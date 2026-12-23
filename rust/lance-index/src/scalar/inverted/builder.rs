@@ -92,6 +92,11 @@ static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
 const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 // Bound the payload copied into each v3 write batch. A single posting can
 // exceed this target; it remains indivisible in the current format.
+// Default read chunk target for streaming FTS remap (16 MiB vs 128 MiB prewarm):
+// saturates S3 Standard GET throughput in a single coalesced request for normal
+// partitions without over-reserving 256 MiB of read-window permits per partition.
+const REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
+
 const POSTING_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 fn default_num_workers() -> usize {
@@ -1274,12 +1279,24 @@ impl InvertedIndexBuilder {
         let strict_memory_limit = policy.constrained_cgroup_limit.is_some()
             || self.params.memory_limit_mb.is_some()
             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+        // Keep token and document writes strictly sequential under constrained
+        // (< 2 GiB) cgroups or explicit `memory_limit_mb` budgets; under ample
+        // memory, overlap them to save a full object-store PUT RTT per partition.
+        let serialize_token_and_doc_writes =
+            policy.constrained_cgroup_limit.is_some() || self.params.memory_limit_mb.is_some();
 
-        let file_sizes: HashMap<String, u64> = src_store
-            .list_files_with_sizes()
-            .await
-            .map(|files| files.into_iter().map(|f| (f.path, f.size_bytes)).collect())
-            .unwrap_or_default();
+        // Only list partition file sizes when coordinating multiple partitions;
+        // single-partition segments (e.g. 180-segment tables) run exclusively
+        // and avoid an extra S3 ListObjectsV2 round-trip per segment.
+        let file_sizes: HashMap<String, u64> = if self.partitions.len() > 1 {
+            src_store
+                .list_files_with_sizes()
+                .await
+                .map(|files| files.into_iter().map(|f| (f.path, f.size_bytes)).collect())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
 
         enum PartitionRemapResult {
             Done(Vec<IndexFile>),
@@ -1291,27 +1308,35 @@ impl InvertedIndexBuilder {
             let budget_semaphore = budget_semaphore.clone();
             let oversized_gate = oversized_gate.clone();
             let existing_token_set = existing_tokens.get(&part_id).cloned();
-            let tokens_file_bytes = file_sizes
+            let known_tokens_file_bytes = file_sizes
                 .get(&token_file_path(part_id))
                 .copied()
-                .unwrap_or(0) as usize;
-            let stored_bytes = PARTITION_FILE_SUFFIXES
-                .iter()
-                .map(|suffix| {
-                    file_sizes
-                        .get(&partition_file_path(part_id, suffix))
-                        .copied()
-                        .unwrap_or(0)
-                })
-                .sum::<u64>();
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let known_posting_file_bytes = file_sizes
+                .get(&posting_file_path(part_id))
+                .copied()
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+            let known_stored_bytes: Option<u64> = (!file_sizes.is_empty()).then(|| {
+                PARTITION_FILE_SUFFIXES
+                    .iter()
+                    .map(|suffix| {
+                        file_sizes
+                            .get(&partition_file_path(part_id, suffix))
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .sum::<u64>()
+            });
 
             async move {
                 let doc_src = doc_file_path(part_id);
                 let posting_src = posting_file_path(part_id);
                 let token_src = token_file_path(part_id);
 
-                let doc_reader = src_store.open_index_file(&doc_src).await?;
-                let posting_reader_raw = src_store.open_index_file(&posting_src).await?;
+                let (doc_reader, posting_reader_raw) = tokio::try_join!(
+                    src_store.open_index_file(&doc_src),
+                    src_store.open_index_file(&posting_src),
+                )?;
 
                 let doc_rows = doc_reader.num_rows();
                 let coord_rank = super::stored_document_coordinates(doc_reader.schema()).len();
@@ -1345,6 +1370,33 @@ impl InvertedIndexBuilder {
                     && !is_legacy_positions
                     && (!part_with_position || part_format_version.uses_shared_position_stream());
 
+                let stored_bytes = if !can_stream {
+                    match known_stored_bytes {
+                        Some(bytes) => bytes,
+                        None => src_store
+                            .list_files_with_sizes()
+                            .await
+                            .map(|files| {
+                                let by_path: HashMap<String, u64> =
+                                    files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                                PARTITION_FILE_SUFFIXES
+                                    .iter()
+                                    .map(|suffix| {
+                                        by_path
+                                            .get(&partition_file_path(part_id, suffix))
+                                            .copied()
+                                            .unwrap_or(0)
+                                    })
+                                    .sum()
+                            })
+                            .unwrap_or(0),
+                    }
+                } else {
+                    known_stored_bytes.unwrap_or(0)
+                };
+                let tokens_file_bytes =
+                    known_tokens_file_bytes.unwrap_or_else(|| posting_rows.saturating_mul(64));
+
                 let target_posting_schema = inverted_list_schema_for_version_with_block_size(
                     part_with_position,
                     part_format_version,
@@ -1357,14 +1409,35 @@ impl InvertedIndexBuilder {
                 // defaulting to 8 MiB per physical column when uncapped) until `finish()`.
                 // `drain_writer(&tx)` frees ONLY queued RecordBatches (`output_pipeline_bytes`),
                 // never `writer_retained_bytes`, so they are tracked separately.
-                let writer_retained_bytes = applied_write_buffer_bytes
-                    .unwrap_or_else(|| physical_posting_cols.saturating_mul(8 << 20));
+                // When the source posting file size is known and smaller than the
+                // uncapped multi-column ceiling, bound the estimate conservatively at
+                // 4x stored posting size (floor 4 MiB) so small partitions don't starve peers.
+                let writer_retained_bytes = match applied_write_buffer_bytes {
+                    Some(capped) => capped,
+                    None => {
+                        let uncapped = physical_posting_cols.saturating_mul(8 << 20);
+                        match known_posting_file_bytes {
+                            Some(sz) => uncapped.min(sz.saturating_mul(4).max(4 << 20)),
+                            None => uncapped,
+                        }
+                    }
+                };
+                let token_writer_retained_bytes = match applied_write_buffer_bytes {
+                    Some(capped) => capped,
+                    None => (2usize.saturating_mul(8 << 20))
+                        .min(tokens_file_bytes.saturating_mul(4).max(1 << 20)),
+                };
+                let doc_row_bytes = 8usize + 4usize + 4usize.saturating_mul(coord_rank);
+                let doc_resident_bytes = doc_rows.saturating_mul(doc_row_bytes);
+                let doc_writer_retained_bytes = match applied_write_buffer_bytes {
+                    Some(capped) => capped,
+                    None => ((2usize.saturating_add(coord_rank)).saturating_mul(8 << 20))
+                        .min(doc_resident_bytes.saturating_mul(2).max(1 << 20)),
+                };
 
                 // Exact static per-partition reservation (R5 Refinement 2: charges
                 // 2x Arrow 59.3.3 retained capacity across ALL write_queue_size + 2
                 // live batches, plus structural writer retained encoder buffers).
-                let doc_row_bytes = 8usize + 4usize + 4usize.saturating_mul(coord_rank);
-                let doc_resident_bytes = doc_rows.saturating_mul(doc_row_bytes);
                 let removed_docs_bytes = doc_rows.saturating_mul(4);
                 // `DocSet::load_for_remap` streams `docs.lance` in 65_536-row chunks,
                 // keeping transient Arrow decode buffers bounded to one chunk.
@@ -1377,20 +1450,48 @@ impl InvertedIndexBuilder {
                     .as_ref()
                     .map(|t| t.deep_size_of().saturating_mul(2))
                     .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4))
-                    .saturating_add(writer_retained_bytes);
+                    .saturating_add(token_writer_retained_bytes);
                 let doc_write_phase_bytes =
-                    doc_load_chunk_bytes.saturating_add(writer_retained_bytes);
+                    doc_load_chunk_bytes.saturating_add(doc_writer_retained_bytes);
+                let post_stream_phase_bytes = if serialize_token_and_doc_writes {
+                    token_phase_bytes.max(doc_write_phase_bytes)
+                } else {
+                    token_phase_bytes.saturating_add(doc_write_phase_bytes)
+                };
                 let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
                 let scratch_overhead_bytes = (available_budget_bytes / 16).clamp(64 << 10, 8 << 20);
 
-                let mut target_chunk_bytes =
+                let base_chunk_bytes =
                     usize::try_from(constrained_posting_read_chunk_target_bytes(
                         lance_core::memory::cgroup_memory_limit_bytes(),
                     ))
-                    .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
+                    .unwrap_or(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES)
+                    .min(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES);
+                // `plan_posting_chunks` sizes chunks at ~8 B/entry (typically
+                // ~2.5-3.5x compressed `invert.lance` size), so bound by 4x
+                // stored posting size to keep normal partitions in 1 coalesced
+                // read while avoiding multi-hundred-MiB reservations for tiny files.
+                let mut target_chunk_bytes = known_posting_file_bytes
+                    .map_or(base_chunk_bytes, |sz| {
+                        base_chunk_bytes.min(sz.saturating_mul(4).max(64 << 10))
+                    })
                     .max(32 << 10);
                 let mut posting_batch_bytes = policy.write_options.posting_batch_bytes.max(1);
-                let mut write_queue_size = policy.write_options.write_queue_size.max(1);
+                if let Some(sz) = known_posting_file_bytes {
+                    posting_batch_bytes = posting_batch_bytes
+                        .min(sz.saturating_mul(2).max(512 << 10))
+                        .max(1);
+                }
+                let mut write_queue_size = if !exclusive_mode && max_concurrency > 1 {
+                    policy.write_options.write_queue_size.clamp(1, 2)
+                } else {
+                    policy.write_options.write_queue_size.max(1)
+                };
+                if let Some(sz) = known_posting_file_bytes
+                    && sz <= posting_batch_bytes
+                {
+                    write_queue_size = 1;
+                }
                 let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS;
                 let mut posting_batch_rows = (*LANCE_FTS_POSTING_BATCH_ROWS).max(1);
 
@@ -1413,11 +1514,7 @@ impl InvertedIndexBuilder {
                             doc_resident_bytes
                                 .saturating_add(removed_docs_bytes)
                                 .saturating_add(removed_tokens_bytes)
-                                .saturating_add(
-                                    stream_phase
-                                        .max(token_phase_bytes)
-                                        .max(doc_write_phase_bytes),
-                                )
+                                .saturating_add(stream_phase.max(post_stream_phase_bytes))
                                 .saturating_add(covering_bytes),
                         )
                     } else {
@@ -1645,9 +1742,20 @@ impl InvertedIndexBuilder {
                 // Fast Path 3: Modern streaming remap (no whole-partition
                 // PostingListBuilder or TokenDictionary materialization).
                 if can_stream {
-                    let posting_list_reader =
-                        PostingListReader::try_new(posting_reader_raw, &LanceCache::no_cache())
-                            .await?;
+                    // Overlap opening the token file footer (~2 KiB) with
+                    // PostingListReader initialization to hide 1 S3 GET RTT per
+                    // partition without loading token data before posting drop.
+                    let no_cache = LanceCache::no_cache();
+                    let (posting_list_reader, opened_token_reader) = tokio::try_join!(
+                        PostingListReader::try_new(posting_reader_raw, &no_cache),
+                        async {
+                            if existing_token_set.is_some() {
+                                Result::Ok(None)
+                            } else {
+                                src_store.open_index_file(&token_src).await.map(Some)
+                            }
+                        }
+                    )?;
                     let docs_arc = Arc::new(docs);
                     let removed_arc = Arc::new(removed);
                     let exclusive_oversized_budget = available_budget_bytes.saturating_sub(
@@ -1709,7 +1817,10 @@ impl InvertedIndexBuilder {
                     let tokens_arc = match existing_token_set {
                         Some(tokens) => tokens,
                         None => {
-                            let token_reader = src_store.open_index_file(&token_src).await?;
+                            let token_reader = match opened_token_reader {
+                                Some(reader) => reader,
+                                None => src_store.open_index_file(&token_src).await?,
+                            };
                             Arc::new(TokenSet::load(token_reader, token_set_format).await?)
                         }
                     };
@@ -1730,7 +1841,7 @@ impl InvertedIndexBuilder {
                         removed: removed_arc.as_slice(),
                         batch_bytes: covering_read_bytes,
                     });
-                    let (token_file, doc_file) = if strict_memory_limit {
+                    let (token_file, doc_file) = if serialize_token_and_doc_writes {
                         let token_file = write_tokens.await?;
                         let doc_file = InnerBuilder::write_docs_inner(
                             part_id,
