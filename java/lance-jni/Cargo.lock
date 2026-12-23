@@ -4447,6 +4447,7 @@ dependencies = [
  "futures",
  "goosefs-sdk",
  "http",
+ "http-body-util",
  "io-uring",
  "lance-core",
  "lance-derive",

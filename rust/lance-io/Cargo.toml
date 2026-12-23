@@ -34,6 +34,7 @@ bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 http.workspace = true
+http-body-util = { version = "0.1", optional = true }
 log.workspace = true
 metrics = { workspace = true, optional = true }
 moka.workspace = true
@@ -92,6 +93,7 @@ gcs-test = []
 goosefs-test = []
 gcp = [
     "object_store/gcp",
+    "dep:http-body-util",
     "dep:opendal",
     "opendal/services-gcs",
     "dep:object_store_opendal",
@@ -101,8 +103,8 @@ gcp = [
     "dep:serde_json",
     "dep:quick-xml",
 ]
-aws = ["object_store/aws", "dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
-azure = ["object_store/azure", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:object_store_opendal", "dep:quick-xml"]
+aws = ["object_store/aws", "dep:http-body-util", "dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
+azure = ["object_store/azure", "dep:http-body-util", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:object_store_opendal", "dep:quick-xml"]
 oss = ["dep:opendal", "opendal/services-oss", "dep:object_store_opendal"]
 goosefs = [
     "dep:opendal",

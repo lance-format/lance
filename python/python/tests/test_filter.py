@@ -19,6 +19,14 @@ import pyarrow.compute as pc
 import pytest
 from lance.vector import vec_to_table
 
+# PyArrow 16 and later write unsigned integers, large_string, large_binary,
+# date64, time32 and time64("ns") as types Lance can decode inside a struct or
+# list. Older versions cannot filter on such nested fields.
+requires_pyarrow_16 = pytest.mark.skipif(
+    int(pa.__version__.split(".")[0]) < 16,
+    reason="PyArrow < 16 cannot write these nested types to Substrait",
+)
+
 
 def create_table(nrows=100):
     intcol = pa.array(range(nrows))
@@ -596,6 +604,117 @@ def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, index
     ds.delete(expr)
     kept = [i for i in range(len(values)) if i not in expected]
     assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(
+            pc.field("meta", "name") == "b",
+            id="large_string",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(
+            pc.field("meta", "count") > 1, id="uint32", marks=requires_pyarrow_16
+        ),
+        pytest.param(
+            pc.field("meta", "day") > pa.scalar(date(2024, 1, 1), pa.date64()),
+            id="date64",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(
+            pc.field("meta", "inner", "key") == pa.scalar(b"y", pa.large_binary()),
+            id="nested_large_binary",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(pc.field("meta", "id") == 2, id="int64_beside_large_string"),
+        pytest.param(
+            pc.field("meta", "inner", "level") > 1,
+            id="nested_int32_beside_large_binary",
+        ),
+        pytest.param(pc.field("meta").is_null(), id="struct_is_null"),
+        pytest.param(
+            pc.field("tags").is_valid(),
+            id="list_of_large_string",
+            marks=requires_pyarrow_16,
+        ),
+    ],
+)
+def test_pyarrow_filter_on_struct_fields(tmp_path: Path, expr):
+    """Filters can name any struct field Lance can decode, even when other
+    fields of the struct cannot be written to Substrait. PyArrow writes
+    large_string, unsigned and date64 values as user-defined types, which Lance
+    decodes inside structs and lists too. Polars writes every string, including
+    struct fields, as large_string, and lists as large_list."""
+    meta_type = pa.struct(
+        [
+            ("embedding", pa.list_(pa.float32(), 2)),
+            ("notes", pa.large_list(pa.large_string())),
+            ("id", pa.int64()),
+            ("name", pa.large_string()),
+            ("count", pa.uint32()),
+            ("day", pa.date64()),
+            (
+                "inner",
+                pa.struct(
+                    [
+                        ("wait", pa.duration("s")),
+                        ("key", pa.large_binary()),
+                        ("level", pa.int32()),
+                    ]
+                ),
+            ),
+        ]
+    )
+
+    def meta(name, count, day, key):
+        return {
+            "embedding": [0.5, 1.5],
+            "notes": [name],
+            "id": count,
+            "name": name,
+            "count": count,
+            "day": date(2024, 1, day),
+            "inner": {"wait": timedelta(seconds=count), "key": key, "level": count},
+        }
+
+    table = pa.table(
+        {
+            "id": range(4),
+            "meta": pa.array(
+                [
+                    meta("a", 1, 1, b"x"),
+                    meta("b", 2, 2, b"y"),
+                    None,
+                    meta("b", 3, 3, b"y"),
+                ],
+                meta_type,
+            ),
+            "tags": pa.array([["x"], None, [], ["y"]], pa.list_(pa.large_string())),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert ds.to_table(filter=expr)["id"].to_pylist() == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+    ds.delete(expr)
+    kept = [i for i in range(4) if i not in expected]
+    assert ds.to_table()["id"].to_pylist() == kept
+
+
+@requires_pyarrow_16
+def test_duckdb_filter_on_polars_struct_field(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+    pl = pytest.importorskip("polars")
+    meta = [{"src": "a", "tags": ["x"]}, {"src": "b", "tags": []}, {"src": "a"}]
+    df = pl.DataFrame({"id": [1, 2, 3], "meta": meta})
+    ds = lance.write_dataset(df, tmp_path)
+
+    rows = duckdb.query("SELECT id FROM ds WHERE meta.src = 'a' ORDER BY id")
+    assert rows.fetchall() == [(1,), (3,)]
+    filtered = ds.to_table(filter=pc.field("meta", "src") == "a")
+    assert filtered["id"].to_pylist() == [1, 3]
 
 
 @pytest.mark.parametrize(

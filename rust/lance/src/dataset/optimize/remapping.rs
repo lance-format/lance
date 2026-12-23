@@ -8,6 +8,7 @@ use crate::index::field_dependencies::input_field_ids;
 
 use crate::Result;
 use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::write::CommitBuilder;
 use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::{
     MissingCoverageReason, decode_frag_reuse_ledger, load_frag_reuse_index_details,
@@ -290,19 +291,33 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         },
     };
 
+    commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
+}
+
+/// Commits `remapped` in place of `removed`. The remap has already narrowed
+/// the segment's coverage to what holds at its read snapshot (no overlays
+/// committed after the build, no fragments it no longer owns, no hops it
+/// cannot apply), so a segment stamped with that snapshot is proven by it, as
+/// a freshly built index is, and a replayed commit need not walk the history.
+async fn commit_remapped_segment(
+    dataset: &mut Dataset,
+    remapped: IndexMetadata,
+    removed: IndexMetadata,
+) -> Result<()> {
+    let read_version = dataset.manifest.version;
+    let built_here = (remapped.dataset_version == read_version).then(|| remapped.clone());
     let transaction = Transaction::new(
-        dataset.manifest.version,
+        read_version,
         Operation::CreateIndex {
-            new_indices: vec![new_index_meta],
-            removed_indices: vec![curr_index_meta],
+            new_indices: vec![remapped],
+            removed_indices: vec![removed],
         },
         None,
     );
-
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
+    *dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_local_built_indices(built_here.into_iter().collect())
+        .execute(transaction)
         .await?;
-
     Ok(())
 }
 
@@ -1016,20 +1031,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     };
     new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);
 
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![new_index_meta],
-            removed_indices: vec![curr_index_meta],
-        },
-        None,
-    );
-
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
-
-    Ok(())
+    commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
 }
 
 /// Remap every stored segment of the index named `name` (default
@@ -2516,6 +2518,41 @@ mod tests {
                 sorted_values(&dataset, Some("i < 4")).await,
                 (0..4).collect::<Vec<_>>()
             );
+        }
+
+        /// A tagged remap replayed over later appends proves its coverage from
+        /// its read snapshot instead of re-reading the table history since.
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn replayed_tagged_remap_reads_no_table_history() {
+            use crate::utils::test::captured_warnings::CapturedWarnings;
+            use tracing_subscriber::layer::SubscriberExt;
+
+            let dataset = reader_tests::fixture().await;
+            let mut dataset = append_two_fragments(dataset).await;
+            reserve_fragments(&mut dataset, 40).await;
+            let dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+            let mut stale = dataset.clone();
+            let read_version = stale.manifest.version;
+            append_two_fragments(dataset).await;
+
+            let warnings = CapturedWarnings::default();
+            let subscriber = tracing_subscriber::registry().with(warnings.clone());
+            let _guard = tracing::subscriber::set_default(subscriber);
+            remap_column_index(&mut stale, &["i"], None).await.unwrap();
+
+            assert!(
+                !warnings.contains("Verifying index coverage by reading every table version"),
+                "a replayed remap commit must not walk table history: {:?}",
+                warnings.messages()
+            );
+            assert!(
+                stale.manifest.version > read_version + 1,
+                "committed over the appends"
+            );
+            let after = stored_index(&stale, "i_idx").await;
+            assert_eq!(after.dataset_version, read_version);
+            assert_eq!(sorted_values(&stale, Some("i = 5")).await, vec![5]);
         }
 
         /// The bitmap family translates its rows at load and again through

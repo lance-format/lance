@@ -3378,6 +3378,58 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         }
     }
 
+    fn compact_row_id_batch(batch: RecordBatch) -> Result<RecordBatch> {
+        // Arrow IPC slices report their backing allocation's capacity.
+        // A row ID slice can keep the omitted vectors alive.
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
+        let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+        let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
+        if row_ids.get_buffer_memory_size() > logical_bytes {
+            return Ok(batch.shrink_to_fit()?);
+        }
+        Ok(batch)
+    }
+
+    fn project_partition_stream(
+        store: &Q::Storage,
+        with_vector: bool,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = if with_vector {
+            store.schema().clone()
+        } else {
+            let schema = store.schema();
+            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
+        };
+        let batches = if !with_vector
+            && S::name() == HNSW::name()
+            && Q::quantization_type() == QuantizationType::Rabit
+        {
+            // Export only row IDs. Serializing the vector store would repack
+            // row-major RaBitQ graph signs just to discard them.
+            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
+            vec![Ok(batch)]
+        } else {
+            store
+                .to_batches()?
+                .map(|batch| {
+                    let batch = batch.project_by_schema(&schema)?;
+                    if with_vector {
+                        return Ok(batch);
+                    }
+                    Self::compact_row_id_batch(batch).map_err(Into::into)
+                })
+                .collect()
+        };
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(batches),
+        )))
+    }
+
     /// A native flat partition read through its code-only entry, which is
     /// cached (admitted when `write_cache`) while the partition entry built
     /// from it, with the resident rows attached as `attach` says, is built
@@ -4001,6 +4053,36 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             quantizer: self.storage.retained_quantizer().cloned(),
         }))
     }
+    fn build_sub_index_statistics(&self) -> Result<serde_json::Value> {
+        super::statistics::build_v2_sub_index_statistics(
+            &self.sub_index_metadata,
+            serde_json::to_value(self.storage.metadata())?,
+            S::name(),
+            Q::quantization_type(),
+            self.distance_type,
+        )
+    }
+
+    pub(super) fn write_statistics_json(&self, out: &mut Vec<u8>) -> Result<String> {
+        let (sub_index_type, quantization_type) = self.sub_index_type();
+        super::statistics::write_v2_statistics_json(
+            super::statistics::V2IvfStatisticsInput {
+                index_type: index_type_string(sub_index_type, quantization_type),
+                uuid: self.uuid.to_string(),
+                uri: self.uri.clone(),
+                distance_type: self.distance_type,
+                num_partitions: self.ivf.num_partitions(),
+                sub_index_metadata: &self.sub_index_metadata,
+                store_metadata: self.storage.metadata(),
+                sub_index_name: S::name(),
+                quantization_type: Q::quantization_type(),
+                centroids: self.ivf.centroids.as_ref().unwrap(),
+                loss: self.ivf.loss(),
+            },
+            |part_id| self.storage.partition_size(part_id) as u32,
+            out,
+        )
+    }
 }
 
 #[async_trait]
@@ -4095,45 +4177,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
 
         let (sub_index_type, quantization_type) = self.sub_index_type();
         let index_type = index_type_string(sub_index_type, quantization_type);
-        let mut sub_index_stats: serde_json::Map<String, serde_json::Value> =
-            if let Some(metadata) = self.sub_index_metadata.iter().find(|m| !m.is_empty()) {
-                serde_json::from_str(metadata)?
-            } else {
-                serde_json::map::Map::new()
-            };
-        let mut store_stats = serde_json::to_value(self.storage.metadata())?;
-        let store_stats = store_stats.as_object_mut().ok_or(Error::internal(
-            "failed to get storage metadata".to_string(),
-        ))?;
-
-        sub_index_stats.append(store_stats);
-        if S::name() == "FLAT" {
-            let qt_label = match Q::quantization_type() {
-                // FlatBin is the Hamming variant of Flat; report as "FLAT".
-                QuantizationType::FlatBin => "FLAT".to_string(),
-                other => other.to_string(),
-            };
-            sub_index_stats.insert("index_type".to_string(), qt_label.into());
-        } else {
-            sub_index_stats.insert("index_type".to_string(), S::name().into());
-        }
-
-        let sub_index_distance_type = if matches!(Q::quantization_type(), QuantizationType::Product)
-            && self.distance_type == DistanceType::Cosine
-        {
-            DistanceType::L2
-        } else {
-            self.distance_type
-        };
-        sub_index_stats.insert(
-            "metric_type".to_string(),
-            sub_index_distance_type.to_string().into(),
-        );
-
-        // we need to drop some stats from the metadata
-        sub_index_stats.remove("codebook_position");
-        sub_index_stats.remove("codebook");
-        sub_index_stats.remove("codebook_tensor");
+        let sub_index = self.build_sub_index_statistics()?;
 
         Ok(serde_json::to_value(IvfIndexStatistics {
             index_type,
@@ -4141,7 +4185,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             uri: self.uri.clone(),
             metric_type: self.distance_type.to_string(),
             num_partitions: self.ivf.num_partitions(),
-            sub_index: serde_json::Value::Object(sub_index_stats),
+            sub_index,
             partitions: partitions_statistics,
             centroids: centroid_vecs,
             loss: self.ivf.loss(),
@@ -4892,53 +4936,67 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         with_vector: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<SendableRecordBatchStream> {
+        if !with_vector {
+            let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
+            self.validate_partition_id(partition_id)?;
+            if Q::quantization_type() == QuantizationType::Product {
+                let pq_schema =
+                    Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                        ROW_ID,
+                        DataType::UInt64,
+                        false,
+                    )]));
+                let cache_key = PqPartitionKey::<S>::new(partition_id);
+                let batch =
+                    if let Some(entry) = self.index_cache.get_resident_with_key(&cache_key).await {
+                        metrics.record_index_cache_hit();
+                        let row_ids = entry.row_id_column()?;
+                        let batch = RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?;
+                        Self::compact_row_id_batch(batch)?
+                    } else {
+                        let batch = self
+                            .storage
+                            .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+                            .await?;
+                        let row_ids = batch
+                            .column_by_name(ROW_ID)
+                            .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?
+                            .clone();
+                        RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?
+                    };
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    pq_schema,
+                    stream::iter([Ok(batch)]),
+                )));
+            }
+            if !self.caches_partition_codes() {
+                let cache_key = IVFPartitionKey::<S, Q>::new(partition_id);
+                if let Some(partition) = self.index_cache.get_resident_with_key(&cache_key).await {
+                    metrics.record_index_cache_hit();
+                    return Self::project_partition_stream(&partition.storage, false);
+                }
+            }
+            let batch = self
+                .storage
+                .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+                .await?;
+            let schema = batch.schema();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::iter([Ok(batch)]),
+            )));
+        }
         // The stream leaves the index: its caller may hold the batches after
         // the index, and its lease on the resident store, are gone, where a
         // view of the store would keep a whole store column alive, uncharged.
         let partition = self
             .load_partition_attached(partition_id, false, ResidentAttach::Copy, metrics)
             .await?;
-        let store = &partition.storage;
-        let schema = if with_vector {
-            store.schema().clone()
-        } else {
-            let schema = store.schema();
-            Arc::new(schema.project(&[schema.index_of(ROW_ID)?])?)
-        };
-        let batches = if !with_vector
-            && S::name() == HNSW::name()
-            && Q::quantization_type() == QuantizationType::Rabit
-        {
-            // Export only row IDs. Serializing the vector store would repack
-            // row-major RaBitQ graph signs just to discard them.
-            let row_ids = UInt64Array::from(store.row_ids().copied().collect::<Vec<_>>());
-            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids)])?;
-            vec![Ok(batch)]
-        } else {
-            store
-                .to_batches()?
-                .map(|batch| {
-                    let batch = batch.project_by_schema(&schema)?;
-                    if with_vector {
-                        return Ok(batch);
-                    }
-                    // Arrow IPC slices report their backing allocation's capacity.
-                    // A row ID slice can keep the omitted vectors alive.
-                    let row_ids = batch
-                        .column_by_name(ROW_ID)
-                        .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
-                    let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
-                    let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
-                    if row_ids.get_buffer_memory_size() > logical_bytes {
-                        return Ok(batch.shrink_to_fit()?);
-                    }
-                    Ok(batch)
-                })
-                .collect()
-        };
+        Self::project_partition_stream(&partition.storage, true)
+    }
 
-        let stream = RecordBatchStreamAdapter::new(schema, stream::iter(batches));
-        Ok(Box::pin(stream))
+    fn supports_row_id_only_partition_reader(&self) -> bool {
+        true
     }
 
     async fn partition_storage_batches(&self, partition_id: usize) -> Result<Vec<RecordBatch>> {

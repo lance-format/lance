@@ -1939,7 +1939,7 @@ impl Scanner {
                 new_query.upper_bound = None;
                 new_query
             });
-        let mut ann_nodes = Vec::with_capacity(new_queries.len());
+        let mut ann_nodes: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(new_queries.len());
         for query in new_queries {
             // this produces `nprobes * k * over_fetch_factor * num_indices` candidates
             let ann_node = new_knn_exec(
@@ -1951,6 +1951,9 @@ impl Scanner {
                 self.external_row_mask.clone(),
                 None,
             )?;
+            // The scoring reads its inputs closest first. Rescale below the sort: a
+            // projection above it may run in parallel and lose that order.
+            let ann_node = scale_distance(ann_node, ann_score_scale)?;
             let sort_expr = PhysicalSortExpr {
                 expr: expressions::col(DIST_COL, ann_node.schema().as_ref())?,
                 options: SortOptions {
@@ -1965,15 +1968,19 @@ impl Scanner {
                     nulls_first: false,
                 },
             };
-            let ann_node = Arc::new(
-                SortExec::new([sort_expr, sort_expr_row_id].into(), ann_node)
-                    .with_fetch(Some(q.k * over_fetch_factor as usize)),
-            );
-            let ann_node = scale_distance(ann_node, ann_score_scale)?;
+            // Not limited here: the index returns one entry per vector of a row, so
+            // the scoring below limits each query vector's candidates by row.
+            let ann_node = Arc::new(SortExec::new(
+                [sort_expr, sort_expr_row_id].into(),
+                ann_node,
+            ));
             ann_nodes.push(ann_node);
         }
 
-        let ann_node = Arc::new(MultivectorScoringExec::try_new(ann_nodes, q.clone())?);
+        let ann_node = Arc::new(
+            MultivectorScoringExec::try_new(ann_nodes, q.clone())?
+                .with_rows_per_input(q.k * over_fetch_factor as usize),
+        );
 
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, ann_node.schema().as_ref())?,

@@ -425,6 +425,48 @@ impl ObjectStoreProvider for HuggingfaceStoreProvider {
         self.new_store_impl(base_path, params, None, true).await
     }
 
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let store = self.new_store_impl(base_path, params, None, false).await?;
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(store.inner.clone()),
+            store.scheme,
+        );
+        config.store_prefix = Some(store.store_prefix);
+        config.block_size = store.block_size;
+        config.has_explicit_block_size = store.has_explicit_block_size;
+        config.max_iop_size = store.max_iop_size;
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = store.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = store.list_is_lexically_ordered;
+        config.opendal_path_encoding = true;
+        Ok(config)
+    }
+
+    async fn new_backend_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<super::BackendConfig> {
+        let store = self.new_store_impl(base_path, params, None, true).await?;
+        let mut config = super::BackendConfig::new(
+            crate::storage::backend::object_store::from_object_store(store.inner.clone()),
+            store.scheme,
+        );
+        config.store_prefix = Some(store.store_prefix);
+        config.block_size = store.block_size;
+        config.has_explicit_block_size = store.has_explicit_block_size;
+        config.max_iop_size = store.max_iop_size;
+        config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        config.use_constant_size_upload_parts = store.use_constant_size_upload_parts;
+        config.list_is_lexically_ordered = store.list_is_lexically_ordered;
+        config.opendal_path_encoding = true;
+        Ok(config)
+    }
+
     fn extract_path(&self, url: &Url) -> Result<Path> {
         let parsed = parse_hf_url(url)?;
         Path::from_url_path(&parsed.relative_path).map_err(|_| {

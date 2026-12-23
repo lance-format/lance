@@ -16,8 +16,112 @@ use crate::object_store::WrappingObjectStore;
 use crate::object_store::uri_to_url;
 use crate::scheduler::SchedulerErrorMode;
 
-use super::{ObjectStore, ObjectStoreParams, StorageOptions, tracing::ObjectStoreTracingExt};
+use super::{
+    LocalDirOperations, MutationBackend, ObjectStore, ObjectStoreParams, StorageOptions,
+    tracing::ObjectStoreTracingExt,
+};
 use lance_core::error::{Error, LanceOptionExt, Result};
+
+/// How local filesystem reads and writes are dispatched for a [`BackendConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalIo {
+    /// Route all reads and writes through the configured `StorageBackend`.
+    #[default]
+    Backend,
+    /// Direct local file reads and writes using standard OS calls.
+    Direct,
+    /// Direct local file reads using Linux io_uring.
+    Uring,
+    /// Direct local file reads using `O_DIRECT` (`file+direct://`).
+    DirectIo,
+}
+
+/// Physical storage backend and capability metadata returned by [`ObjectStoreProvider::new_backend`].
+///
+/// Providers construct an uninstrumented [`crate::storage::StorageBackend`] and declare its
+/// capabilities here; the registry owns handle construction, tracing, metrics, caller wrappers,
+/// and per-binding IO tracking.
+#[derive(Clone)]
+pub struct BackendConfig {
+    /// The underlying storage backend.
+    pub backend: Arc<dyn crate::storage::StorageBackend>,
+    /// Optional delete-only view of directory marker keys (wrapped alongside `backend`).
+    pub(crate) directory_backend: Option<Arc<dyn crate::storage::StorageBackend>>,
+    /// Stable identity prefix for cache keys; defaults to the provider's calculated prefix.
+    pub store_prefix: Option<String>,
+    /// Preferred read block size in bytes.
+    pub block_size: usize,
+    pub(crate) has_explicit_block_size: bool,
+    pub(crate) max_iop_size: u64,
+    /// URI scheme identifying this backend (e.g., `"s3"`, `"file"`, `"memory"`).
+    pub scheme: String,
+    /// Default concurrent IO limit for this backend.
+    pub io_parallelism: usize,
+    /// Whether multipart uploads require equal-sized non-final parts (e.g., Cloudflare R2).
+    pub use_constant_size_upload_parts: bool,
+    /// Whether backend listings are guaranteed to be lexically ordered.
+    pub list_is_lexically_ordered: bool,
+    pub(crate) local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
+    pub(crate) local_fsync: bool,
+    pub(crate) direct_local_io: bool,
+    pub(crate) local_io: LocalIo,
+    /// Whether this backend exposes local directory semantics.
+    pub is_local: bool,
+    /// Whether this backend uses remote/cloud IO policies.
+    pub is_remote: bool,
+    pub(crate) prefers_lite_scheduler: bool,
+    /// Largest single-request server-side copy supported; `None` means no known limit.
+    pub max_single_copy_size: Option<u64>,
+    pub(crate) commit_handler_type: Option<CommitHandlerType>,
+    pub(in crate::object_store) mutation_backend: Option<MutationBackend>,
+    pub(crate) opendal_path_encoding: bool,
+    pub(crate) native_s3_lister_backend: bool,
+    pub(crate) builtin_physical_store: Option<BuiltinPhysicalStoreKind>,
+}
+
+impl BackendConfig {
+    /// Describe a backend with conservative defaults and a 64 KiB read block.
+    /// Native filesystem access is reserved for the built-in file provider.
+    pub fn new(
+        backend: Arc<dyn crate::storage::StorageBackend>,
+        scheme: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend,
+            directory_backend: None,
+            store_prefix: None,
+            block_size: 64 * 1024,
+            has_explicit_block_size: false,
+            max_iop_size: *super::DEFAULT_MAX_IOP_SIZE,
+            scheme: scheme.into(),
+            io_parallelism: super::DEFAULT_CLOUD_IO_PARALLELISM,
+            use_constant_size_upload_parts: false,
+            list_is_lexically_ordered: false,
+            local_dir_operations: None,
+            local_fsync: false,
+            direct_local_io: false,
+            local_io: LocalIo::Backend,
+            is_local: false,
+            is_remote: true,
+            prefers_lite_scheduler: false,
+            max_single_copy_size: None,
+            commit_handler_type: None,
+            mutation_backend: None,
+            opendal_path_encoding: false,
+            native_s3_lister_backend: false,
+            builtin_physical_store: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for BackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendConfig")
+            .field("backend", &self.backend)
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}
 
 #[cfg(feature = "aws")]
 pub mod aws;
@@ -112,6 +216,31 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
         params: &ObjectStoreParams,
     ) -> Result<ObjectStore> {
         self.new_store(base_path, params).await
+    }
+
+    /// Construct the physical [`crate::storage::StorageBackend`] and its capability metadata
+    /// without installing caller wrappers or IO tracking.
+    async fn new_backend(
+        &self,
+        _base_path: Url,
+        _params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        Err(Error::not_supported(
+            "ObjectStoreProvider::new_backend is not implemented for this provider yet",
+        ))
+    }
+
+    /// Build a backend for an authorized table or base read.
+    ///
+    /// Providers whose resolved target can drift across credential refreshes
+    /// (such as unpinned Hugging Face stores) can override this to pin the
+    /// initial revision.
+    async fn new_backend_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<BackendConfig> {
+        self.new_backend(base_path, params).await
     }
 
     /// Override the default commit policy for stores built by this provider.
@@ -1677,5 +1806,38 @@ mod tests {
             store.commit_handler_type(),
             Some(CommitHandlerType::TencentCos)
         );
+    }
+
+    #[cfg(feature = "tencent")]
+    #[tokio::test]
+    async fn test_tencent_new_backend_sets_commit_handler_and_opendal_flags() {
+        let provider = super::tencent::TencentStoreProvider;
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                crate::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([
+                    ("cos_secret_id".to_string(), "test-id".to_string()),
+                    ("cos_secret_key".to_string(), "test-key".to_string()),
+                    (
+                        "cos_endpoint".to_string(),
+                        "https://cos.ap-shanghai.myqcloud.com".to_string(),
+                    ),
+                ])),
+            )),
+            ..Default::default()
+        };
+        let config = provider
+            .new_backend(
+                Url::parse("cos://example-bucket/manifest").unwrap(),
+                &params,
+            )
+            .await
+            .unwrap();
+        assert_eq!(config.scheme, "cos");
+        assert_eq!(
+            config.commit_handler_type,
+            Some(CommitHandlerType::TencentCos)
+        );
+        assert!(config.opendal_path_encoding);
+        assert!(config.directory_backend.is_some());
     }
 }

@@ -9,8 +9,8 @@ use std::sync::{Arc, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
+use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{ExprSchemable, Operator};
@@ -22,7 +22,7 @@ use lance_datafusion::planner::Planner;
 use lance_io::object_store::ObjectStoreParams;
 use tokio::sync::watch;
 
-use super::block_list::{in_memory_membership, on_disk_pk_key};
+use super::block_list::{in_memory_membership, on_disk_pk_keys};
 use super::data_source::LsmDataSource;
 use super::exec::resolve_pk_indices;
 use super::generation_read::{GenerationRead, filter_above};
@@ -78,15 +78,7 @@ impl<'a> CountRead<'a> {
         let _keys = self
             .budget
             .reserve(workspace, "count primary-key values and masks")?;
-        let keys: Vec<ScalarValue> = (0..row_count)
-            .map(|row| {
-                let values = pk_indices
-                    .iter()
-                    .map(|&column| ScalarValue::try_from_array(batch.column(column), row))
-                    .collect::<datafusion::error::Result<Vec<_>>>()?;
-                on_disk_pk_key(&values)
-            })
-            .collect::<Result<_>>()?;
+        let keys = on_disk_pk_keys(batch, &pk_indices)?;
         let mut mask = vec![false; row_count];
         for source in sources {
             self.budget.check_caller()?;
@@ -609,6 +601,7 @@ mod tests {
 
     use arrow_array::{BooleanArray, RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
     use lance_file::version::LanceFileVersion;
     use rstest::rstest;
     use uuid::Uuid;
