@@ -251,25 +251,7 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    let dropped_ids: HashSet<i32> = targets.iter().map(|&(_, id)| id).collect();
-    for &(col, id) in &targets {
-        if let Some((ancestor, key)) = extension_ancestor(&manifest.schema, id)
-            && !manifest
-                .schema
-                .field_ancestry_by_id(ancestor.id)
-                .is_some_and(|ancestry| {
-                    ancestry.iter().any(|field| dropped_ids.contains(&field.id))
-                })
-        {
-            let ancestor_path = manifest.schema.field_path(ancestor.id)?;
-            return Err(Error::invalid_input(format!(
-                "Cannot drop column \"{col}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
-                 dropping a child field would break the extension type's storage layout. \
-                 Drop the extension column instead"
-            )));
-        }
-    }
-    let ids: Vec<i32> = targets.into_iter().map(|(_, id)| id).collect();
+    let ids: Vec<i32> = targets.iter().map(|&(_, id)| id).collect();
 
     // Selected by field id, not with `Schema::project`, which reads a whole map
     // for any path through it: dropping `m.entries.value.x` drops only `x`.
@@ -329,6 +311,20 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
         ));
     }
 
+    // Checked on the result: dropping every child of an extension column
+    // drops the column too, which leaves no layout to break.
+    for &(col, id) in &targets {
+        if let Some((ancestor, key)) = extension_ancestor(&manifest.schema, id)
+            && new_schema.field_by_id(ancestor.id).is_some()
+        {
+            let ancestor_path = manifest.schema.field_path(ancestor.id)?;
+            return Err(Error::invalid_input(format!(
+                "Cannot drop column \"{col}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
+                 dropping a child field would break the extension type's storage layout. \
+                 Drop the extension column instead"
+            )));
+        }
+    }
     validate_packed_struct_drop(manifest, &new_schema)?;
     Ok(new_schema)
 }
@@ -628,13 +624,6 @@ mod tests {
         "point",
         ARROW_EXT_NAME_KEY
     )]
-    #[case::all_children(
-        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
-        &["point.x", "point.y"],
-        "lon",
-        "point",
-        ARROW_EXT_NAME_KEY
-    )]
     #[case::nested_struct_ext(
         &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
         &["wrapper.point.x"],
@@ -723,6 +712,26 @@ mod tests {
 
         let with_enclosing = plan_drop_columns(&manifest, &["wrapper", "wrapper.point.x"]).unwrap();
         assert!(with_enclosing.field("wrapper").is_none());
+
+        // Dropping every child drops the extension column with them.
+        let all_children = plan_drop_columns(
+            &manifest,
+            &["point.x", "point.y", "wrapper.point.x", "wrapper.point.y"],
+        )
+        .unwrap();
+        assert!(all_children.field("point").is_none());
+        assert!(all_children.field("wrapper.point").is_none());
+        assert!(all_children.field("wrapper.note").is_some());
+
+        // Files before 2.2 cannot drop part of a list, so the whole column goes.
+        let older_files = Manifest::new(
+            manifest.schema.clone(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_1),
+            Default::default(),
+        );
+        let list_child = plan_drop_columns(&older_files, &["line.item.x"]).unwrap();
+        assert!(list_child.field("line").is_none());
     }
 
     #[test]

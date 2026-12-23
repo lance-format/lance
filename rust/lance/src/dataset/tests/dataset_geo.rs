@@ -1657,7 +1657,8 @@ async fn test_geo_drop_and_rename_extension_child_rejected() {
     )
     .await;
 
-    dataset.drop_columns(&["loc"]).await.unwrap();
+    // Dropping every coordinate drops the geometry column and its index too.
+    dataset.drop_columns(&["loc.x", "loc.y"]).await.unwrap();
     assert!(dataset.schema().field("loc").is_none());
     assert!(
         dataset
