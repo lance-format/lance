@@ -228,9 +228,11 @@ impl CacheBackend for SeededExBackend {
     }
 }
 
+/// `on`: the fixtures' files colocate each partition's pages, where `auto`
+/// keeps the small columns in the file.
 fn resident_session(backend: Arc<dyn CacheBackend>) -> Session {
     Session::with_index_cache_backend(backend, 4 << 20, Arc::default())
-        .with_index_resident_columns(ResidentColumnsSetting::Auto)
+        .with_index_resident_columns(ResidentColumnsSetting::On)
         .with_rabit_scan_factory(Arc::new(DeclineScan::new(RabitCacheLayout::Planes)))
 }
 

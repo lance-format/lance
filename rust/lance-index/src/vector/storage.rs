@@ -11,7 +11,9 @@ use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use crate::vector::bq::planes::{
     EntryColumns, PlaneBatch, PlaneKey, plane_columns, plane_entry_columns,
 };
-use crate::vector::bq::resident::{ResidentLoadTrigger, ResidentRows, is_resident};
+use crate::vector::bq::resident::{
+    ResidentLoadTrigger, ResidentRows, is_resident, resident_pages_follow_partitions,
+};
 use crate::vector::bq::row_addresses::{SignTombstonesKey, TranslatedRowAddressesKey};
 use crate::vector::bq::scan_stats;
 use crate::vector::bq::storage::{
@@ -1231,7 +1233,12 @@ pub fn resident_store_fits(charge: u64, max_entry_bytes: Option<u64>) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ResidentColumnsSetting {
     /// On when the store's charge fits the ordinary cache entry limit
-    /// ([`resident_store_fits`]), whatever the origin; off otherwise.
+    /// ([`resident_store_fits`]), whatever the origin, and the file keeps
+    /// the columns apart from each partition's codes; off otherwise. A file
+    /// that writes them next to each partition's codes
+    /// ([`IvfQuantizationStorage::resident_columns_colocated`]) gives every
+    /// partition read them in its one request, so a store loaded from the
+    /// file's many small pages would save none.
     #[default]
     Auto,
     /// On whatever the store's size or cache. Cache entries stay evictable
@@ -2204,6 +2211,17 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             bytes,
             charge: resident_store_charge(&self.reader)?,
         })
+    }
+
+    /// Whether this storage's file keeps each partition's resident columns
+    /// next to its codes, so that a partition read fetches them in the same
+    /// request and a resident store saves none; see
+    /// [`resident_pages_follow_partitions`]. It reads nothing.
+    pub fn resident_columns_colocated(&self) -> Result<bool> {
+        resident_pages_follow_partitions(
+            &self.reader,
+            (0..self.ivf.num_partitions()).map(|part_id| self.ivf.row_range(part_id)),
+        )
     }
 
     /// Ask the cache entries to hold `entry_columns`, resolved when the

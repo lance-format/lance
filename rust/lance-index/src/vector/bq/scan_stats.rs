@@ -326,6 +326,10 @@ rabit_scan_counters! {
         /// cache's largest admissible entry than `auto` allows, so `auto`
         /// kept the small columns in the file (`on` keeps them resident).
         resident_columns_oversize,
+        /// Index opens whose file writes each partition's small columns next
+        /// to its codes, so a partition read fetches them in its one request
+        /// and `auto` kept them in the file (`on` keeps them resident).
+        resident_columns_colocated,
         /// Resident store entries the index cache dropped: evicted while
         /// idle, cleared, or refused at admission.
         resident_store_evictions,
