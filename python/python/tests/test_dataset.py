@@ -928,6 +928,36 @@ def test_pydantic_serialized_positional_struct(tmp_path, write):
     )
 
 
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_aliased_model_tuple(tmp_path, write):
+    from pydantic import ConfigDict, Field, model_serializer
+
+    class Point(BaseModel):
+        latitude: float
+        longitude: float
+
+        @model_serializer
+        def coordinates(self):
+            return self.latitude, self.longitude
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        point: Point = Field(serialization_alias="location")
+
+    dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
+    schema = pa.schema([("location", dtype)])
+    args = () if write is lance.write_dataset else (Row,)
+    row = Row(point=Point(latitude=48.85, longitude=2.35))
+    for mode in ("create", "append"):
+        write(*args, [row], tmp_path, schema=schema, mode=mode)
+    assert (
+        lance.dataset(tmp_path).to_table().to_pylist()
+        == [{"location": {"latitude": 48.85, "longitude": 2.35}}] * 2
+    )
+
+
 def test_write_dataset_pydantic_tuple_of_field_values(tmp_path: Path):
     class Row(BaseModel):
         pair: tuple[tuple[str, int], tuple[str, float]]

@@ -697,6 +697,15 @@ def _has_custom_serialization(model) -> bool:
     return False
 
 
+def _fields_by_dump_name(fields):
+    aliases = {
+        field.serialization_alias: field
+        for field in fields.values()
+        if field.serialization_alias is not None
+    }
+    return {**aliases, **fields} if aliases else fields
+
+
 def _serialized_value(value, annotation=None, dtype=None):
     if isinstance(value, pa.Scalar):
         if isinstance(value, pa.StructScalar) and value.is_valid:
@@ -781,6 +790,7 @@ def _serialized_value(value, annotation=None, dtype=None):
             for name, field in fields.items():
                 if field.serialization_alias and name in types:
                     types.setdefault(field.serialization_alias, types[name])
+        fields = _fields_by_dump_name(fields)
         return {
             key: _serialized_value(
                 item, fields[key].annotation if key in fields else None, types.get(key)
@@ -843,14 +853,10 @@ def _matches_dump(value, stored):
 
 
 def _dump_fields(model, rows):
-    aliases = {
-        field.serialization_alias: field
-        for field in model.model_fields.values()
-        if field.serialization_alias
-    }
+    fields = _fields_by_dump_name(model.model_fields)
     names = dict.fromkeys(key for row in rows for key in row)
     for name in names if rows else model.model_fields:
-        yield name, model.model_fields.get(name) or aliases.get(name)
+        yield name, fields.get(name)
 
 
 def _declared_dump_type(annotation, field, values):
