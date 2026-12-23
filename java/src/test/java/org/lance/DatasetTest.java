@@ -1679,6 +1679,57 @@ public class DatasetTest {
   }
 
   @Test
+  void testIoStats(@TempDir Path tempDir) throws Exception {
+    String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
+    String datasetPath = tempDir.resolve(testMethodName).toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+
+      Dataset closed;
+      try (Dataset dataset2 = testDataset.write(1, 5)) {
+        closed = dataset2;
+        dataset2.ioStatsIncremental();
+        try (LanceScanner scanner = dataset2.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          int rows = 0;
+          while (reader.loadNextBatch()) {
+            rows += reader.getVectorSchemaRoot().getRowCount();
+          }
+          assertEquals(5, rows);
+        }
+
+        IoStats scan = dataset2.ioStatsSnapshot();
+        assertTrue(scan.getReadIops() > 0, scan.toString());
+        assertTrue(scan.getReadBytes() > scan.getReadIops(), scan.toString());
+        assertEquals(0, scan.getWriteIops());
+        assertEquals(0, scan.getWrittenBytes());
+        // A snapshot leaves the counters alone.
+        assertSameIoStats(scan, dataset2.ioStatsSnapshot());
+        // An incremental read returns the same counts, then clears them.
+        assertSameIoStats(scan, dataset2.ioStatsIncremental());
+        assertSameIoStats(new IoStats(0, 0, 0, 0), dataset2.ioStatsSnapshot());
+
+        dataset2.delete("id = 0");
+        IoStats write = dataset2.ioStatsIncremental();
+        assertTrue(write.getWriteIops() > 0, write.toString());
+        assertTrue(write.getWrittenBytes() > write.getWriteIops(), write.toString());
+        assertSameIoStats(new IoStats(0, 0, 0, 0), dataset2.ioStatsSnapshot());
+      }
+      assertThrows(IllegalArgumentException.class, closed::ioStatsSnapshot);
+      assertThrows(IllegalArgumentException.class, closed::ioStatsIncremental);
+    }
+  }
+
+  private static void assertSameIoStats(IoStats expected, IoStats actual) {
+    assertEquals(expected.getReadIops(), actual.getReadIops(), actual.toString());
+    assertEquals(expected.getReadBytes(), actual.getReadBytes(), actual.toString());
+    assertEquals(expected.getWriteIops(), actual.getWriteIops(), actual.toString());
+    assertEquals(expected.getWrittenBytes(), actual.getWrittenBytes(), actual.toString());
+  }
+
+  @Test
   void testDeleteRows(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
