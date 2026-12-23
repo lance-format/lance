@@ -2912,7 +2912,8 @@ mod tests {
 
         // Non-trivial distance curves across r_bar, selectivity, effort, and query scale:
         // certified unit-norm Dot must match Cosine's exact L2-centroid filtered budget.
-        let cos_vals: Vec<f64> = (0..2048).map(|i| 0.85 - (i as f64) * 0.0005).collect();
+        // Use non-lattice spacing (0.000503) so no point lands within 1 ULP of a profile margin.
+        let cos_vals: Vec<f64> = (0..2048).map(|i| 0.85 - (i as f64) * 0.000503).collect();
         for r_bar in [1.0_f64, 0.65_f64] {
             let cos_l2_dists: Vec<f32> = cos_vals
                 .iter()
