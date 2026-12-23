@@ -1733,6 +1733,9 @@ async fn test_fts_9058_phrase_corpus(
         stable_row_ids,
     )
     .await;
+    let query = PhraseQuery::new("alpha beta".to_owned())
+        .with_column(Some("text".to_owned()))
+        .with_recheck_text(!with_position);
     let mut observations = Vec::with_capacity(4);
     for stage in ["partial_index", "complete_index"] {
         if stage == "complete_index" {
@@ -1758,7 +1761,7 @@ async fn test_fts_9058_phrase_corpus(
         }
         for limit in [Some(1), None] {
             observations.push(
-                restricted_fts_observation(&dataset, domain, stage, limit, phrase_corpus_query())
+                restricted_fts_observation(&dataset, domain, stage, limit, query.clone().into())
                     .await,
             );
         }
@@ -1796,10 +1799,8 @@ async fn test_fts_9058_phrase_deletions_corpus_scores(
     #[case] domain: RestrictedMatchDomain,
     #[case] candidate_ids: &[i32],
     #[values(false, true)] stable_row_ids: bool,
-    #[values(false, true)] with_position: bool,
 ) {
-    let mut dataset =
-        phrase_dataset(&phrase_corpus_fragments(), 1, with_position, stable_row_ids).await;
+    let mut dataset = phrase_dataset(&phrase_corpus_fragments(), 1, true, stable_row_ids).await;
     dataset.delete("id = 1 OR id = 5").await.unwrap();
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 3);
@@ -1834,9 +1835,7 @@ async fn test_fts_9058_phrase_deletions_corpus_scores(
         .filter(|(id, _)| *id != 5)
         .collect();
     assert_restricted_oracle(
-        &format!(
-            "9058-phrase-deletions-{domain:?}-stable-{stable_row_ids}-positions-{with_position}.json"
-        ),
+        &format!("9058-phrase-deletions-{domain:?}-stable-{stable_row_ids}.json"),
         &corpus,
         raw_phrase_oracle(&corpus, "alpha beta"),
         domain,
@@ -1846,9 +1845,8 @@ async fn test_fts_9058_phrase_deletions_corpus_scores(
 }
 
 #[tokio::test]
-async fn test_fts_9058_phrase_corpus_without_positions() {
+async fn test_fts_9058_phrase_corpus_requires_positions() {
     let dataset = phrase_dataset(&phrase_corpus_fragments(), 1, false, false).await;
-    // The indexed fragment's candidates are confirmed on their text.
     let observation = restricted_fts_observation(
         &dataset,
         RestrictedMatchDomain::Unrestricted,
@@ -1857,11 +1855,12 @@ async fn test_fts_9058_phrase_corpus_without_positions() {
         phrase_corpus_query(),
     )
     .await;
-    assert_restricted_match_membership(
-        "9058-phrase-without-positions-unrestricted",
-        &[0, 1, 5, 8],
-        &[observation],
+    let error = observation.rows.unwrap_err();
+    assert!(
+        error.contains("position is not found but required for phrase queries"),
+        "{error}"
     );
+    // Only the indexed fragments need positions.
     let observation = restricted_fts_observation(
         &dataset,
         RestrictedMatchDomain::Fragments(&[2]),
@@ -1871,7 +1870,7 @@ async fn test_fts_9058_phrase_corpus_without_positions() {
     )
     .await;
     assert_restricted_match_membership("9058-phrase-without-positions", &[8], &[observation]);
-    // Like Match, a zero limit returns no rows.
+    // Like Match, a zero limit returns no rows, before positions are checked.
     let observation = restricted_fts_observation(
         &dataset,
         RestrictedMatchDomain::Unrestricted,
@@ -2784,8 +2783,7 @@ async fn test_fts_index<
     // for non-phrasal query, the order of the tokens doesn't matter
     // so there should be 4 documents that contain "database" or "lance"
 
-    // we built the index without position, so the phrase query reads the
-    // candidates' text and finds the rows the positional index finds below
+    // we built the index without position, so the phrase query will not work
     let result = ds
         .scan()
         .project(&["id"])
@@ -2796,11 +2794,9 @@ async fn test_fts_index<
         )
         .unwrap()
         .try_into_batch()
-        .await
-        .unwrap();
-    let mut ids = result["id"].as_primitive::<UInt64Type>().values().to_vec();
-    ids.sort_unstable();
-    assert_eq!(ids, vec![0, 1, 7], "{:?}", result);
+        .await;
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("position is not found but required for phrase queries, try recreating the index with position"),"{}",err);
 
     // recreate the index with position
     let ds =
@@ -3290,8 +3286,7 @@ async fn test_fts_phrase_query() {
     full_text_count += 1;
     doc_array.push("position for phrase query".to_owned());
 
-    // 1) Build index without positions; the phrase query confirms its
-    //    candidates on their text
+    // 1) Build index without positions and assert phrase query errors
     let params_no_pos = InvertedIndexParams::default().with_position(false);
     let doc_col: Arc<dyn Array> = Arc::new(GenericStringArray::<i32>::from(doc_array.clone()));
     let ids = UInt64Array::from_iter_values(0..doc_col.len() as u64);
@@ -3312,23 +3307,20 @@ async fn test_fts_phrase_query() {
         .await
         .unwrap();
 
-    for (phrase, expected) in [
-        ("lance search", lance_search_count),
-        ("full text", full_text_count),
-    ] {
-        let result = dataset
-            .scan()
-            .project(&["id"])
-            .unwrap()
-            .full_text_search(FullTextSearchQuery::new_query(
-                PhraseQuery::new(phrase.to_owned()).into(),
-            ))
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        assert_eq!(result.num_rows(), expected, "{phrase}");
-    }
+    let err = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(
+            PhraseQuery::new("lance search".to_owned()).into(),
+        ))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("position is not found but required for phrase queries, try recreating the index with position"), "{}", err);
+    assert!(err.starts_with("Invalid user input: "), "{}", err);
 
     // 2) Recreate index with positions and assert phrase query works
     let params_with_pos = InvertedIndexParams::default().with_position(true);

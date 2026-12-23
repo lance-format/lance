@@ -54,15 +54,7 @@ impl JsonParser for MatchQuery {
             parse_bounded_u64(&value["prefix_length"], "prefix_length", u32::MAX as u64)?
                 .map(|v| v as u32)
                 .unwrap_or(0);
-        let last_as_prefix = match value.get("last_as_prefix") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(other) => {
-                return Err(Error::invalid_input(format!(
-                    "last_as_prefix must be a boolean, got {other}"
-                )));
-            }
-        };
+        let last_as_prefix = parse_bool(value, "last_as_prefix")?;
         let document_granularity = parse_document_granularity(value)?;
 
         Ok(Self {
@@ -89,14 +81,27 @@ impl JsonParser for PhraseQuery {
         let slop = parse_bounded_u64(&value["slop"], "slop", u32::MAX as u64)?
             .map(|v| v as u32)
             .unwrap_or(0);
+        let recheck_text = parse_bool(value, "recheck_text")?;
         let document_granularity = parse_document_granularity(value)?;
 
         Ok(Self {
             column,
             terms,
             slop,
+            recheck_text,
             document_granularity,
         })
+    }
+}
+
+/// Parses an optional boolean field. An absent key or an explicit null is false.
+fn parse_bool(value: &Value, field: &str) -> Result<bool> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(Error::invalid_input(format!(
+            "{field} must be a boolean, got {other}"
+        ))),
     }
 }
 
@@ -439,7 +444,8 @@ mod tests {
             "phrase": {
                 "column": "text",
                 "terms": "hello world",
-                "slop": 1
+                "slop": 1,
+                "recheck_text": true
             }
         }"#;
         let fts_query = from_json(json).unwrap();
@@ -447,9 +453,18 @@ mod tests {
             column: Some("text".to_string()),
             terms: "hello world".to_string(),
             slop: 1,
+            recheck_text: true,
             document_granularity: None,
         });
         assert_eq!(fts_query, expected_query);
+
+        for value in ["1", "\"true\"", "[]"] {
+            let json = format!(
+                r#"{{ "phrase": {{ "column": "text", "terms": "hello", "recheck_text": {value} }} }}"#
+            );
+            let err = from_json(&json).unwrap_err().to_string();
+            assert!(err.contains("recheck_text must be a boolean"), "{err}");
+        }
     }
 
     #[test]

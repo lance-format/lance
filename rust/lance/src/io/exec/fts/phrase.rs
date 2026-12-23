@@ -669,27 +669,22 @@ impl ExecutionPlan for PhraseQueryExec {
             let mut tokenizer = first_index.tokenizer();
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
             record_tokenized_query(&tokenized_query, &tokens);
-            // Segments built without positions confirm the phrase on its
-            // candidates' text; see `phrase_text`.
-            let confirms_on_text = indices.iter().any(|index| !index.params().has_positions());
-            if confirms_on_text {
-                if document_granularity.is_list_element()
+            // With `recheck_text`, segments built without positions confirm the
+            // phrase on its candidates' text; see `phrase_text`.
+            let confirms_on_text =
+                query.recheck_text && indices.iter().any(|index| !index.params().has_positions());
+            if confirms_on_text
+                && (document_granularity.is_list_element()
                     || tokenizer.query_tokens_are_independent()
                     || !matches!(tokenizer.doc_type(), DocType::Text)
-                    || params.expands_vocabulary()
-                {
-                    return Err(Error::invalid_input(format!(
-                        "FTS index on column '{column}' has no positions, which this phrase \
-                         query needs (list-element documents, ngram or JSON tokens, or \
-                         vocabulary expansion); recreate the index with with_position=True"
-                    ))
-                    .into());
-                }
-                log::warn!(
-                    "FTS index on column '{column}' has no positions: the phrase query is \
-                     answered by re-reading the text of each candidate row; recreate the index \
-                     with with_position=True for faster phrase queries"
-                );
+                    || params.expands_vocabulary())
+            {
+                return Err(Error::invalid_input(format!(
+                    "recheck_text does not support this phrase query on column '{column}' \
+                     (list-element documents, ngram or JSON tokens, or vocabulary expansion); \
+                     recreate the FTS index with positions"
+                ))
+                .into());
             }
             let base_scorer = match (preset_base_scorer, shared_scorer) {
                 (Some(scorer), _) => scorer,
@@ -747,9 +742,8 @@ impl ExecutionPlan for PhraseQueryExec {
             let text_search = if confirms_on_text {
                 if stable_bounded {
                     return Err(Error::invalid_input(format!(
-                        "FTS index on column '{column}' has no positions, which a phrase query \
-                         with the stable row id tie-break needs; recreate the index with \
-                         with_position=True"
+                        "recheck_text does not support the stable row id tie-break of a phrase \
+                         query on column '{column}'; recreate the FTS index with positions"
                     ))
                     .into());
                 }
@@ -895,13 +889,17 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use arrow_array::{RecordBatchIterator, record_batch};
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+    use lance_index::IndexType;
+    use lance_index::scalar::InvertedIndexParams;
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::inverted::query::{FtsSearchParams, PhraseQuery};
     use uuid::Uuid;
 
+    use crate::index::DatasetIndexExt;
     use crate::io::exec::PreFilterSource;
     use crate::io::exec::fts::FTS_SEGMENT_BIND_DURATION_METRIC;
     use crate::io::exec::fts::tests::{
@@ -1139,5 +1137,30 @@ mod tests {
             .unwrap()
             .with_shared_scorer(shared.clone());
         assert!(bound.with_limit(20).uses_shared_scorer(&shared));
+    }
+
+    /// An exec built without the planner needs the flag too.
+    #[tokio::test]
+    async fn test_phrase_query_exec_rechecks_text_only_with_the_flag() {
+        let batch = record_batch!(("text", Utf8, ["quick brown fox", "brown quick fox"])).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+        let params = InvertedIndexParams::default().with_position(false);
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let exec = |recheck_text| {
+            let query = PhraseQuery::new("quick brown".to_string())
+                .with_column(Some("text".to_string()))
+                .with_document_granularity(DocumentGranularity::Row)
+                .with_recheck_text(recheck_text);
+            let params = FtsSearchParams::default();
+            PhraseQueryExec::new(dataset.clone(), query, params, PreFilterSource::None).unwrap()
+        };
+        let error = execute_row_ids(&exec(false)).await.unwrap_err().to_string();
+        assert!(error.contains("position is not found"), "{error}");
+        assert_eq!(execute_row_ids(&exec(true)).await.unwrap(), [0]);
     }
 }

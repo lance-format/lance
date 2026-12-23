@@ -4849,10 +4849,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
-            positions of the words in the document, so that phrase queries read
-            them from the index. Without positions, a phrase query re-reads the text
-            of each candidate row, which is slower, and logs a warning. Positions
-            significantly increase the index size.
+            positions of the words in the document, so that you can conduct phrase
+            query. This will significantly increase the index size. Without
+            positions, a phrase query fails unless it sets ``recheck_text``; see
+            :class:`lance.query.PhraseQuery`.
             It won't impact the performance of non-phrase queries even if it is set to
             True.
             This option is not supported with the ``ngram`` tokenizer when creating

@@ -11,6 +11,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::Scanner;
+use super::fts::phrase_needs_positions;
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::{
     ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_named_fts_index,
@@ -138,10 +139,16 @@ impl Scanner {
             std::slice::from_ref(&index.field.canonical_path),
             false,
         )?;
-        self.bind_named_fts_leaves(query, index)
+        let standalone = matches!(query, FtsQuery::Phrase(_));
+        self.bind_named_fts_leaves(query, index, standalone)
     }
 
-    fn bind_named_fts_leaves(&self, query: &mut FtsQuery, index: &ResolvedFtsIndex) -> Result<()> {
+    fn bind_named_fts_leaves(
+        &self,
+        query: &mut FtsQuery,
+        index: &ResolvedFtsIndex,
+        standalone: bool,
+    ) -> Result<()> {
         match query {
             FtsQuery::Match(query) => {
                 let column = query
@@ -164,6 +171,9 @@ impl Scanner {
                     .document_granularity
                     .unwrap_or(index.field.document_granularity);
                 index.validate_target(&self.dataset, column, granularity)?;
+                if !index.details.with_position && !(standalone && query.recheck_text) {
+                    return Err(phrase_needs_positions(&index.segments[0].name, standalone));
+                }
                 query.column = Some(index.field.canonical_path.clone());
                 query.document_granularity = Some(granularity);
             }
@@ -174,12 +184,12 @@ impl Scanner {
                     .chain(&mut query.should)
                     .chain(&mut query.must_not)
                 {
-                    self.bind_named_fts_leaves(child, index)?;
+                    self.bind_named_fts_leaves(child, index, false)?;
                 }
             }
             FtsQuery::Boost(query) => {
-                self.bind_named_fts_leaves(&mut query.positive, index)?;
-                self.bind_named_fts_leaves(&mut query.negative, index)?;
+                self.bind_named_fts_leaves(&mut query.positive, index, false)?;
+                self.bind_named_fts_leaves(&mut query.negative, index, false)?;
             }
             FtsQuery::MultiMatch(query) => {
                 for child in &mut query.match_queries {

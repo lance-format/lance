@@ -5389,9 +5389,9 @@ def test_fts_phrase_query(tmp_path):
     )
 
 
-# An index without positions answers a phrase query by confirming the
-# candidates of its conjunction on their text. These tests check it against an
-# index with positions on the same rows: same rows, same scores.
+# With recheck_text, an index without positions answers a phrase query by
+# confirming the candidates of its conjunction on their text. These tests check
+# it against an index with positions on the same rows: same rows, same scores.
 PHRASE_FALLBACK_WORDS = (
     "the a of quick brown fox foxes jumps jumping jumped over lazy dog dogs "
     "river bank new york city Quick Brown"
@@ -5523,10 +5523,13 @@ def test_phrase_without_positions_matches_positions(
 ):
     positioned, unpositioned = phrase_fallback_datasets[layout]
     text, slop = PHRASE_FALLBACK_QUERIES[query_name]
-    query = PhraseQuery(text, "text", slop=slop)
+    query = PhraseQuery(text, "text", slop=slop, recheck_text=True)
     for search in PHRASE_FALLBACK_SEARCHES.values():
         assert_same_phrase_hits(positioned, unpositioned, query, **search)
     if query_name == "exact":
+        # The flag has no effect on an index with positions.
+        default = PhraseQuery(text, "text", slop=slop)
+        assert scored_rows(positioned, query) == scored_rows(positioned, default)
         assert phrase_text_rechecks(positioned, query) == 0
         assert phrase_text_rechecks(unpositioned, query) > 0
 
@@ -5542,7 +5545,7 @@ def test_phrase_without_positions_top_k_reads_past_first_batch(tmp_path):
         texts += [" ".join(filler[: 1 + row % 4]) for row in range(24)]
         texts.append(" ".join(["brown fox", *filler * (1 + (39 - phrase_row) // 4)]))
     table = pa.table({"id": range(len(texts)), "text": texts})
-    query = PhraseQuery("brown fox", "text")
+    query = PhraseQuery("brown fox", "text", recheck_text=True)
     datasets = []
     for with_position in (True, False):
         ds = lance.write_dataset(table, tmp_path / str(with_position))
@@ -5564,7 +5567,7 @@ def test_phrase_without_positions_ties_at_cutoff(tmp_path, stable_row_ids, num_t
     for _ in range(num_tied):
         texts += ["quick brown fox", "fox quick brown", "brown quick fox"]
     table = pa.table({"id": range(len(texts)), "text": texts})
-    query = PhraseQuery("quick brown fox", "text")
+    query = PhraseQuery("quick brown fox", "text", recheck_text=True)
     datasets = []
     for with_position in (True, False):
         ds = lance.write_dataset(
@@ -5606,57 +5609,26 @@ def test_phrase_without_positions_code_analyzer(tmp_path):
         datasets.append(ds)
     positioned, unpositioned = datasets
     for text in ["new_dataset", "user name", "load_dataset make_data", "getUserName"]:
-        query = PhraseQuery(text, "code")
+        query = PhraseQuery(text, "code", recheck_text=True)
         assert_same_phrase_hits(positioned, unpositioned, query, limit=10)
         assert_same_phrase_hits(positioned, unpositioned, query)
 
 
-def test_phrase_without_positions_warns_once(tmp_path, capfd):
-    message = "has no positions: the phrase query is answered"
-    data = phrase_fallback_table(0, 300, 0)
-    query = PhraseQuery("quick brown fox", "text")
-    ds = lance.write_dataset(data, tmp_path / "positions", max_rows_per_file=100)
-    ds.create_scalar_index("text", "INVERTED", with_position=True)
-    ds.to_table(full_text_query=query, limit=10)
-    assert message not in capfd.readouterr().err
-
-    ds = lance.write_dataset(data, tmp_path / "no_positions", max_rows_per_file=100)
-    ds.create_scalar_index("text", "INVERTED", with_position=False)
-    ds = lance.write_dataset(
-        phrase_fallback_table(300, 100, 1), tmp_path / "no_positions", mode="append"
-    )
-    ds.optimize.optimize_indices(num_indices_to_merge=0)
-    ds.to_table(full_text_query=query, limit=10)
-    assert capfd.readouterr().err.count(message) == 1
-
-
-def test_phrase_without_positions_keeps_errors(tmp_path):
+def test_phrase_without_positions_errors(tmp_path):
     data = pa.table({"text": ["quick brown fox", "brown fox", "quick fox"]})
     ds = lance.write_dataset(data, tmp_path / "simple")
     ds.create_scalar_index("text", "INVERTED", with_position=False)
-    compound = "a phrase query inside a Boolean or Boost query needs positions"
-    for query in [
-        BooleanQuery(
-            [
-                (Occur.MUST, PhraseQuery("brown fox", "text")),
-                (Occur.SHOULD, MatchQuery("quick", "text")),
-            ]
-        ),
-        BoostQuery(
-            PhraseQuery("brown fox", "text"),
-            MatchQuery("quick", "text"),
-            negative_boost=0.5,
-        ),
-    ]:
-        with pytest.raises(ValueError, match=compound):
-            ds.to_table(full_text_query=query)
+    message = "position is not found but required for phrase queries"
+    with pytest.raises(ValueError, match=f"{message}.* set recheck_text .*text_idx"):
+        ds.to_table(full_text_query=PhraseQuery("brown fox", "text"))
 
     ds = lance.write_dataset(data, tmp_path / "ngram")
     ds.create_scalar_index(
         "text", "INVERTED", base_tokenizer="ngram", with_position=False
     )
-    with pytest.raises(ValueError, match="has no positions"):
-        ds.to_table(full_text_query=PhraseQuery("brown fox", "text"))
+    with pytest.raises(ValueError, match="recheck_text does not support"):
+        query = PhraseQuery("brown fox", "text", recheck_text=True)
+        ds.to_table(full_text_query=query)
 
 
 def test_fts_boost_query(tmp_path):

@@ -54,7 +54,10 @@ use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
 use lance_select::MaskDomain;
 
 use super::Scanner;
-use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
+use super::fts::{
+    FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query,
+    phrase_needs_positions,
+};
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
 use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
 use super::pagination_exec::{encode_len_bytes, pagination_err};
@@ -122,7 +125,13 @@ pub(super) fn encode_fts_query_canonical(query: &FtsQuery, out: &mut Vec<u8>) {
     match query {
         FtsQuery::Match(m) => encode_match_query(m, out),
         FtsQuery::Phrase(p) => {
-            encode_len_bytes(out, b"Phrase");
+            // A separate tag for the flag, as for `last_as_prefix` above.
+            let tag: &[u8] = if p.recheck_text {
+                b"PhraseRecheckText"
+            } else {
+                b"Phrase"
+            };
+            encode_len_bytes(out, tag);
             encode_opt_str(p.column.as_deref(), out);
             encode_len_bytes(out, p.terms.as_bytes());
             out.extend_from_slice(&p.slop.to_le_bytes());
@@ -403,12 +412,16 @@ impl Scanner {
             return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
         }
 
-        if is_phrase {
+        if let IndexedFtsLeaf::Phrase(phrase) = &leaf {
             let details = load_segment_details(&self.dataset, column, &segments).await?;
             if !details.with_position {
-                // The indexed search-after cannot confirm a phrase on text; the
-                // general path pages the exact phrase plan in the same order.
-                return Ok(None);
+                let standalone = !was_unwrapped_boolean;
+                if standalone && phrase.recheck_text {
+                    // The indexed search-after cannot confirm a phrase on text; the
+                    // general path pages the exact phrase plan in the same order.
+                    return Ok(None);
+                }
+                return Err(phrase_needs_positions(&index.name, standalone));
             }
         }
 
@@ -699,7 +712,7 @@ mod tests {
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::inverted::query::{
         BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, MatchQuery, MultiMatchQuery,
-        Operator, PhraseQuery, normalize_fts_score,
+        Occur, Operator, PhraseQuery, normalize_fts_score,
     };
     use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
     use rstest::rstest;
@@ -716,19 +729,34 @@ mod tests {
     mod memory;
 
     #[test]
-    fn test_last_as_prefix_changes_the_query_fingerprint() {
-        let encode = |query: MatchQuery| {
+    fn test_query_flags_change_the_query_fingerprint() {
+        let encode = |query: FtsQuery| {
             let mut out = Vec::new();
-            encode_fts_query_canonical(&FtsQuery::Match(query), &mut out);
+            encode_fts_query_canonical(&query, &mut out);
             out
         };
-        let query = MatchQuery::new("lazy wal".to_string()).with_column(Some("text".to_string()));
-        let plain = encode(query.clone());
-        // Queries without the flag keep the encoding cursors were issued with.
-        let mut expected = Vec::new();
-        encode_len_bytes(&mut expected, b"Match");
-        assert!(plain.starts_with(&expected));
-        assert_ne!(plain, encode(query.with_last_as_prefix(true)));
+        let column = Some("text".to_string());
+        let query = MatchQuery::new("lazy wal".to_string()).with_column(column.clone());
+        let phrase = PhraseQuery::new("lazy wal".to_string()).with_column(column);
+        for (query, flagged, tag) in [
+            (
+                query.clone().into(),
+                query.with_last_as_prefix(true).into(),
+                b"Match".as_slice(),
+            ),
+            (
+                phrase.clone().into(),
+                phrase.with_recheck_text(true).into(),
+                b"Phrase".as_slice(),
+            ),
+        ] {
+            let plain = encode(query);
+            // Queries without the flag keep the encoding cursors were issued with.
+            let mut expected = Vec::new();
+            encode_len_bytes(&mut expected, tag);
+            assert!(plain.starts_with(&expected));
+            assert_ne!(plain, encode(flagged));
+        }
     }
 
     fn init_mock_clock() {
@@ -1840,8 +1868,6 @@ mod tests {
         assert_eq!(extract_id_addr_score(&batches), oracle);
     }
 
-    /// Pages of a phrase on an index without positions follow the positional
-    /// index's order, ties included.
     #[tokio::test]
     async fn test_fts_pagination_phrase_without_positions() {
         init_mock_clock();
@@ -1849,54 +1875,73 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("text", DataType::Utf8, false),
         ]));
-        let texts = [
-            "quick brown fox",
-            "quick fox",
-            "brown fox",
-            "quick brown",
-            "brown quick fox",
-            "a quick brown dog",
-            "quick brown fox",
-            "the quick brown",
-        ];
-        let mut datasets = Vec::with_capacity(2);
-        for with_position in [true, false] {
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(Int32Array::from_iter_values(0..texts.len() as i32)),
-                    Arc::new(StringArray::from(texts.to_vec())),
-                ],
-            )
-            .unwrap();
-            let mut ds = Dataset::write(
-                RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
-                &format!("memory://fts_pagination_positions_{with_position}"),
-                None,
-            )
-            .await
-            .unwrap();
-            ds.create_index(
-                &["text"],
-                IndexType::Inverted,
-                None,
-                &InvertedIndexParams::default().with_position(with_position),
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    "quick brown fox",
+                    "quick fox",
+                    "brown fox",
+                    "quick brown",
+                    "quick brown dog",
+                    "quick brown cat",
+                ])),
+            ],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://fts_pagination_no_pos",
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default().with_position(false),
+            false,
+        )
+        .await
+        .unwrap();
+        let ds = Arc::new(ds);
+        let phrase =
+            PhraseQuery::new("quick brown".to_owned()).with_column(Some("text".to_owned()));
+        let recheck = phrase.clone().with_recheck_text(true);
+        for (query, suggests_recheck) in [
+            (FtsQuery::from(phrase), true),
+            (
+                BooleanQuery::new([(Occur::Must, recheck.clone().into())]).into(),
                 false,
-            )
-            .await
-            .unwrap();
-            datasets.push(Arc::new(ds));
+            ),
+        ] {
+            let mut scan = ds.scan();
+            scan.full_text_search(FullTextSearchQuery::new_query(query))
+                .unwrap()
+                .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+            let Err(MetadataExecutionError::Execution(error)) = scan
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+            else {
+                panic!("expected an execution error");
+            };
+            let error = error.to_string();
+            assert!(error.contains("position is not found"), "{error}");
+            assert_eq!(error.contains("recheck_text"), suggests_recheck, "{error}");
         }
-        let query = FullTextSearchQuery::new_query(FtsQuery::Phrase(
-            PhraseQuery::new("quick brown".to_owned()).with_column(Some("text".to_owned())),
-        ));
-        let oracle = collect_fts_oracle(&datasets[0], |s| {
+
+        // The pages keep the unpaginated order across the tie of the three-word rows.
+        let query = FullTextSearchQuery::new_query(recheck.into());
+        let oracle = collect_fts_oracle(&ds, |s| {
             s.full_text_search(query.clone()).unwrap();
         })
         .await;
-        assert_eq!(oracle.len(), 5);
+        let ids = oracle.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+        assert_eq!(ids, vec![3, 0, 4, 5]);
         let (batches, _, _) = collect_fts_pages(
-            &datasets[1],
+            &ds,
             2,
             |s| {
                 s.full_text_search(query.clone())

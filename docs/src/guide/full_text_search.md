@@ -81,7 +81,7 @@ Create an `INVERTED` index on a text column:
 
 The default index name is `<column>_idx`. Use a custom `name=...` when a column needs more than one index, such as both an inverted index and an N-gram index.
 
-Use `with_position=True` for faster phrase queries. Positions increase index size but do not affect non-phrase query performance:
+Use `with_position=True` when phrase queries are required. Positions increase index size but do not affect non-phrase query performance:
 
 === "Python"
 
@@ -374,7 +374,7 @@ A column can have several FTS indices with different analyzers or fragment cover
 
     `HybridQueryUDTF` accepts the same `index_name` option for its FTS branch.
 
-All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, and incompatible fields or granularity fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
+All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions or `recheck_text` fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
 
 An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage.
 
@@ -427,7 +427,7 @@ Exporting statistics does not run a distributed search.
 
 ## Phrase Queries
 
-Phrase queries are fastest on an index built with `with_position=True`:
+Phrase queries require an index built with `with_position=True`:
 
 === "Python"
 
@@ -468,7 +468,7 @@ Phrase queries are fastest on an index built with `with_position=True`:
     }
     ```
 
-On an index without positions, a standalone phrase query re-reads the text of each candidate row to confirm the phrase. It finds the same matches, more slowly, and logs a warning. A phrase query inside a Boolean or Boost query still requires positions and fails without them.
+For an occasional phrase query on an index without positions, set `recheck_text=True` on the `PhraseQuery` (`with_recheck_text(true)` in Rust). Lance then confirms the phrase on the text of each candidate row, which finds the same matches but is much slower. A phrase query inside a Boolean or Boost query always requires positions, and so do list-element documents and the ngram and JSON tokenizers.
 
 Stop words affect phrase positions. If phrases must contain stop words, build the index with `remove_stop_words=False`; otherwise those words are absent from the indexed positions and the exact phrase may not match.
 

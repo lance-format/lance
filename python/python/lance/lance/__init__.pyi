@@ -1528,6 +1528,9 @@ class PyFullTextQuery:
     def phrase_query(
         query: str,
         column: str,
+        slop: int,
+        document_granularity: Optional[str] = None,
+        recheck_text: bool = False,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def boost_query(

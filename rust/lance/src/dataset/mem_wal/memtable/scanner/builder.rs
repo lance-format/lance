@@ -476,6 +476,11 @@ fn to_local_expr(query: &IndexFtsQuery) -> Result<FtsQueryExpr> {
             },
             m.column.as_ref(),
         ),
+        IndexFtsQuery::Phrase(p) if p.recheck_text => {
+            return Err(Error::not_supported(
+                "recheck_text is not supported for MemTable full text search yet",
+            ));
+        }
         IndexFtsQuery::Phrase(p) => bind(
             FtsQueryExpr::phrase_with_slop(p.terms.clone(), p.slop),
             p.column.as_ref(),
@@ -2245,11 +2250,17 @@ mod tests {
         );
 
         // Phrase -> local Phrase.
-        let phrase = FullTextSearchQuery::new_query(IndexFtsQuery::Phrase(
-            PhraseQuery::new("quick fox".to_string()).with_column(Some("text".to_string())),
-        ));
-        let local = local_fts_query(phrase, None).unwrap();
+        let phrase =
+            PhraseQuery::new("quick fox".to_string()).with_column(Some("text".to_string()));
+        let query = FullTextSearchQuery::new_query(phrase.clone().into());
+        let local = local_fts_query(query, None).unwrap();
         assert!(matches!(local.expr, FtsQueryExpr::Phrase { .. }));
+
+        // A MemTable index without positions finds no phrase, so the flag is
+        // refused instead of losing the unflushed rows.
+        let recheck = FullTextSearchQuery::new_query(phrase.with_recheck_text(true).into());
+        let err = local_fts_query(recheck, None).unwrap_err();
+        assert!(err.to_string().contains("recheck_text"), "{err}");
 
         // Compound (boolean) -> mapped onto the index's own tree, clause for
         // clause, rather than refused.

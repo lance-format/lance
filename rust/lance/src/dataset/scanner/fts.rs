@@ -187,13 +187,19 @@ pub(super) async fn load_physical_fts_details(
     normalize_inverted_details(segment, details)
 }
 
-/// The compound scorer confirms phrase positions while it iterates postings,
-/// so a phrase leaf it plans cannot fall back to reading text.
-fn compound_phrase_needs_positions(column: &str) -> Error {
+/// The error for a phrase on an index without positions. Only a `standalone`
+/// phrase query can use `recheck_text`: the compound scorer checks positions
+/// while it iterates postings and cannot read text, so a phrase inside a Boolean
+/// or Boost query needs positions, even when each leaf gets its own plan.
+pub(super) fn phrase_needs_positions(index_name: &str, standalone: bool) -> Error {
+    let hint = if standalone {
+        ", or set recheck_text on the phrase query to confirm it on the text of each candidate row"
+    } else {
+        ""
+    };
     Error::invalid_input(format!(
-        "a phrase query inside a Boolean or Boost query needs positions, but the FTS index on \
-         column '{column}' has none; recreate the index with with_position=True, or run the \
-         phrase query on its own"
+        "position is not found but required for phrase queries, try recreating the index with \
+         positions{hint} (FTS index '{index_name}')"
     ))
 }
 
@@ -1457,6 +1463,12 @@ impl Scanner {
         {
             return Ok(plan);
         }
+        // Phrases below the root pass `false`; see `phrase_needs_positions`.
+        if let FtsQuery::Phrase(query) = raw_query {
+            return self
+                .plan_phrase_query(query, &params, filter_plan, &prefilter_source, true)
+                .await;
+        }
         // Normalize Boolean wrappers after `plan_corpus_query` so a root
         // Boolean never switches into corpus-aware `SharedFtsScorer`. On
         // partial index coverage (non-`fast_search`), keep a root single-clause
@@ -1532,8 +1544,7 @@ impl Scanner {
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
-                let index = self
-                    .fts_index_metadata(&column, document_granularity)
+                let index = self.fts_index_metadata(&column, document_granularity)
                     .await?;
                 let Some(index) = index else {
                     return Ok(None);
@@ -1563,7 +1574,8 @@ impl Scanner {
                     && has_bounded_query_local_residual_rows(&unindexed_fragments);
                 if !unindexed_fragments.is_empty()
                     && (!self.fast_search || unindexed_fragments.len() == target_fragments.len())
-                    && !(has_bounded_residual && unindexed_fragments.len() < target_fragments.len())
+                    && !(has_bounded_residual
+                        && unindexed_fragments.len() < target_fragments.len())
                 {
                     // Flat and posting-backed leaves do not share a document
                     // domain, so preserve the exact fallback for partial index
@@ -1575,14 +1587,15 @@ impl Scanner {
                 }
                 let segments = match overlay_plan {
                     FtsOverlayPlan::Unchanged(Some(segments)) => segments,
-                    FtsOverlayPlan::Unchanged(None) => self
-                        .fts_segments(&column, document_granularity)
-                        .await?
-                        .ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "No Inverted index found for column {column}"
-                            ))
-                        })?,
+                    FtsOverlayPlan::Unchanged(None) => {
+                        self.fts_segments(&column, document_granularity)
+                            .await?
+                            .ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "No Inverted index found for column {column}"
+                                ))
+                            })?
+                    }
                     FtsOverlayPlan::RowLevel { .. } | FtsOverlayPlan::FullScan => return Ok(None),
                 };
                 if has_bounded_residual && !unindexed_fragments.is_empty() {
@@ -1604,15 +1617,19 @@ impl Scanner {
                 }
 
                 if cross_column {
-                    let details =
-                        futures::future::try_join_all(segments.iter().map(|segment| {
+                    let details = futures::future::try_join_all(
+                        segments.iter().map(|segment| {
                             load_physical_fts_details(&self.dataset, &column, segment)
-                        }))
-                        .await?;
+                        }),
+                    )
+                    .await?;
                     if phrase_columns.contains(&column)
                         && details.iter().any(|details| !details.with_position)
                     {
-                        return Err(compound_phrase_needs_positions(&column));
+                        return Err(Error::invalid_input(
+                            "position is not found but required for phrase queries, try recreating the index with position"
+                                .to_string(),
+                        ));
                     }
                     let all_modern = details.iter().all(|details| {
                         matches!(
@@ -1626,7 +1643,10 @@ impl Scanner {
                 } else if phrase_columns.contains(&column) {
                     let details = load_segment_details(&self.dataset, &column, &segments).await?;
                     if !details.with_position {
-                        return Err(compound_phrase_needs_positions(&column));
+                        return Err(Error::invalid_input(
+                            "position is not found but required for phrase queries, try recreating the index with position"
+                                .to_string(),
+                        ));
                     }
                 }
 
@@ -1765,7 +1785,7 @@ impl Scanner {
                     .await?
             }
             FtsQuery::Phrase(query) => {
-                self.plan_phrase_query(query, params, filter_plan, prefilter_source)
+                self.plan_phrase_query(query, params, filter_plan, prefilter_source, false)
                     .await?
             }
 
@@ -1995,6 +2015,7 @@ impl Scanner {
         params: &FtsSearchParams,
         filter_plan: &ExprFilterPlan,
         prefilter_source: &PreFilterSource,
+        standalone: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let column = query.column.clone().ok_or(Error::invalid_input(
             "the column must be specified in the query".to_string(),
@@ -2090,6 +2111,11 @@ impl Scanner {
                             ))
                         })?,
                 };
+                let details = load_segment_details(&self.dataset, &column, &segments).await?;
+                if !details.with_position && !(standalone && query.recheck_text) {
+                    return Err(phrase_needs_positions(&index.name, standalone));
+                }
+
                 let has_flat_path = !self.fast_search
                     && (!unindexed_fragments.is_empty() || !stale_rows.is_empty());
                 let shared_scorer = (has_flat_path && document_granularity.is_list_element())
@@ -2264,6 +2290,14 @@ impl Scanner {
                     Some(INVERTED_INDEX_VERSION_V2 | INVERTED_INDEX_VERSION_V3)
                 )
             }) {
+                return Ok(None);
+            }
+            // An index without positions cannot run an indexed phrase unless it rechecks text.
+            // Its phrase planner keeps reporting that, or scans a selection of unindexed
+            // fragments only.
+            if phrase.is_some_and(|phrase| !phrase.recheck_text)
+                && details.iter().any(|details| !details.with_position)
+            {
                 return Ok(None);
             }
             (corpus_fragments, Some(segments))
