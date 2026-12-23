@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
+use crate::cast_preservation::CastPreservingSimplifier;
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{
@@ -1623,7 +1624,7 @@ impl Planner {
             .with_schema(df_schema.clone())
             .with_query_execution_start_time(Some(Utc::now()))
             .build();
-        let simplifier = ExprSimplifier::new(simplify_context);
+        let simplifier = CastPreservingSimplifier::new(simplify_context);
         // Simplify a part of the filter with the same membership protection the
         // whole filter gets below. The passes before it fold operands, such as the
         // `x IN (..) AND x IN (..)` in `(..) = TRUE`, and DataFusion's set rules
@@ -2256,6 +2257,286 @@ mod tests {
             .optimize_expr(planner.parse_filter(expected).unwrap())
             .unwrap();
         assert_eq!(optimized, expected);
+    }
+
+    #[rstest]
+    #[case::equal(
+        "CAST(price AS INT) = 5",
+        [Some(true), Some(true), Some(false), Some(false), None]
+    )]
+    #[case::not_equal(
+        "CAST(price AS INT) != 5",
+        [Some(false), Some(false), Some(true), Some(true), None]
+    )]
+    #[case::less(
+        "CAST(price AS INT) < 0",
+        [Some(false), Some(false), Some(false), Some(false), None]
+    )]
+    #[case::greater(
+        "CAST(price AS INT) > 5",
+        [Some(false), Some(false), Some(true), Some(false), None]
+    )]
+    #[case::reversed(
+        "5 = CAST(price AS INT)",
+        [Some(true), Some(true), Some(false), Some(false), None]
+    )]
+    #[case::distinct(
+        "CAST(price AS INT) IS DISTINCT FROM 5",
+        [Some(false), Some(false), Some(true), Some(true), Some(true)]
+    )]
+    #[case::in_list(
+        "CAST(price AS INT) IN (5, 9)",
+        [Some(true), Some(true), Some(false), Some(false), None]
+    )]
+    #[case::not_in_list(
+        "CAST(price AS INT) NOT IN (5, 9)",
+        [Some(false), Some(false), Some(true), Some(true), None]
+    )]
+    #[case::between(
+        "CAST(price AS INT) BETWEEN 5 AND 5",
+        [Some(true), Some(true), Some(false), Some(false), None]
+    )]
+    #[case::smaller_scale(
+        "CAST(price AS DECIMAL(10, 0)) = 5",
+        [Some(true), Some(true), Some(false), Some(false), None]
+    )]
+    #[case::two_casts(
+        "CAST(price AS INT) = 5 AND CAST(price AS INT) != 6",
+        [Some(true), Some(true), Some(false), Some(false), None]
+    )]
+    #[case::in_case(
+        "CASE WHEN price > 0 THEN CAST(price AS INT) = 5 ELSE FALSE END",
+        [Some(true), Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::try_equal(
+        "TRY_CAST(big AS INT) = 5",
+        [Some(true), None, Some(false), Some(false), None]
+    )]
+    #[case::try_not_equal(
+        "TRY_CAST(big AS INT) != 5",
+        [Some(false), None, Some(true), Some(true), None]
+    )]
+    #[case::try_not_in_list(
+        "TRY_CAST(big AS INT) NOT IN (5, 9)",
+        [Some(false), None, Some(true), Some(true), None]
+    )]
+    fn test_value_changing_casts_preserve_values(
+        #[case] filter: &str,
+        #[case] expected: [Option<bool>; 5],
+    ) {
+        // As INT these are 5, 5, 6, 0 and NULL.
+        let price = Decimal128Array::from(vec![Some(530), Some(500), Some(675), Some(-40), None])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        // The second value does not fit an INT, so TRY_CAST makes it NULL.
+        let big = Int64Array::from(vec![Some(5), Some(3_000_000_000), Some(-7), Some(0), None]);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("price", Arc::new(price) as ArrayRef, true),
+            ("big", Arc::new(big) as ArrayRef, true),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        for (expr, expected) in [
+            (expr.clone(), expected),
+            (
+                !expr.clone(),
+                expected.map(|value| value.map(|value| !value)),
+            ),
+            (expr.is_null(), expected.map(|value| Some(value.is_none()))),
+        ] {
+            let optimized = planner.optimize_expr(expr).unwrap();
+            let result = planner
+                .create_physical_expr(&optimized)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                result.as_ref(),
+                &BooleanArray::from(expected.to_vec()),
+                "{optimized}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::wider("CAST(i AS BIGINT) = 5")]
+    #[case::try_wider("TRY_CAST(i AS BIGINT) = 5")]
+    fn test_value_preserving_casts_are_unwrapped(#[case] filter: &str) {
+        let batch = arrow_array::record_batch!(("i", Int32, [5]), ("big", Int64, [5])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(filter).unwrap())
+            .unwrap();
+        // A cast left on the column would hide it from a scalar index.
+        assert!(!expr.to_string().contains("CAST"), "{expr}");
+    }
+
+    #[rstest]
+    #[case::not_equal("CAST(big AS INT) != 5")]
+    #[case::not_in_list("CAST(big AS INT) NOT IN (5, 9)")]
+    #[case::fewer_digits("CAST(price AS DECIMAL(5, 2)) != 5")]
+    fn test_overflowing_casts_still_fail(#[case] filter: &str) {
+        // Each column holds one value that does not fit the cast type.
+        let price = Decimal128Array::from(vec![530, 1_234_567])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let big = Int64Array::from(vec![5, 3_000_000_000]);
+        let batch = RecordBatch::try_from_iter([
+            ("price", Arc::new(price) as ArrayRef),
+            ("big", Arc::new(big) as ArrayRef),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        let evaluate = |expr: &Expr| planner.create_physical_expr(expr).unwrap().evaluate(&batch);
+        // The unsimplified filter, only coerced so that it can be planned.
+        let schema = Arc::new(DFSchema::try_from(batch.schema().as_ref().clone()).unwrap());
+        let coerced = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build(),
+        )
+        .coerce(expr.clone(), &schema)
+        .unwrap();
+        assert!(evaluate(&coerced).is_err());
+        let optimized = planner.optimize_expr(expr).unwrap();
+        let result = evaluate(&optimized);
+        assert!(result.is_err(), "{optimized}: {result:?}");
+    }
+
+    #[rstest]
+    #[case::equal_casts(false)]
+    #[case::equal_try_casts(true)]
+    fn test_repeated_volatile_casts_are_evaluated_separately(#[case] is_try: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Returns 5 and 6 in turn, so two calls never agree.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let udf_calls = calls.clone();
+        let alternating = datafusion::logical_expr::create_udf(
+            "alternating",
+            vec![DataType::Int32],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(move |_| {
+                let call = udf_calls.fetch_add(1, Ordering::SeqCst) as i64;
+                Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(
+                    5 + call % 2,
+                ))))
+            }),
+        );
+        let input = Box::new(alternating.call(vec![col("id")]));
+        let cast = if is_try {
+            Expr::TryCast(datafusion::logical_expr::TryCast::new(
+                input,
+                DataType::Int32,
+            ))
+        } else {
+            Expr::Cast(datafusion::logical_expr::Cast::new(input, DataType::Int32))
+        };
+        let batch = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |expr: &Expr| {
+            calls.store(0, Ordering::SeqCst);
+            planner
+                .create_physical_expr(expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+        for expr in [
+            cast.clone().eq(cast.clone()),
+            cast.clone()
+                .eq(cast.clone())
+                .and(cast.clone().eq(lit(5i32))),
+            cast.clone().eq(lit(5i32)).and(cast.not_eq(lit(5i32))),
+        ] {
+            let expected = evaluate(&expr);
+            let optimized = planner.optimize_expr(expr).unwrap();
+            assert_eq!(
+                evaluate(&optimized).as_ref(),
+                expected.as_ref(),
+                "{optimized}"
+            );
+        }
+    }
+
+    /// A narrowing cast compared with a list that holds a column must not be
+    /// merged with a list built from `=` comparisons of the same cast: lists
+    /// are intersected by comparing items as expressions, so `peer` never
+    /// matched `1` even in rows where `peer = 1`.
+    #[rstest]
+    #[case::or_of_equalities(
+        "(CAST(big AS INT) IN (peer, CAST(3 AS INT)) AND (CAST(big AS INT) = CAST(1 AS INT) \
+         OR CAST(big AS INT) = CAST(2 AS INT))) IS FALSE"
+    )]
+    #[case::two_lists("CAST(big AS INT) IN (peer, 3) AND CAST(big AS INT) IN (1, 2)")]
+    #[case::try_cast(
+        "(TRY_CAST(big AS INT) IN (peer, 3) AND (TRY_CAST(big AS INT) = 1 \
+         OR TRY_CAST(big AS INT) = 2)) IS FALSE"
+    )]
+    fn test_value_changing_cast_memberships_keep_column_items(#[case] filter: &str) {
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "big",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(3),
+                    Some(2),
+                    None,
+                ])) as ArrayRef,
+                true,
+            ),
+            (
+                "peer",
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                ])) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        let evaluate = |expr: &Expr| {
+            planner
+                .create_physical_expr(expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+        // The unsimplified filter, only coerced so that it can be planned.
+        let schema = Arc::new(DFSchema::try_from(batch.schema().as_ref().clone()).unwrap());
+        let coerced = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build(),
+        )
+        .coerce(expr.clone(), &schema)
+        .unwrap();
+        for (expr, coerced) in [
+            (expr.clone(), coerced.clone()),
+            (!expr.clone(), !coerced.clone()),
+            (expr.is_null(), coerced.is_null()),
+        ] {
+            let optimized = planner.optimize_expr(expr).unwrap();
+            assert_eq!(
+                evaluate(&optimized).as_ref(),
+                evaluate(&coerced).as_ref(),
+                "{optimized}"
+            );
+        }
     }
 
     #[test]
