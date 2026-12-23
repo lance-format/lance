@@ -10,12 +10,14 @@
 
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
+use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
 use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
+use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use lance_core::cache::WeakLanceCache;
 use lance_core::utils::address::RowAddress;
@@ -48,7 +50,8 @@ use super::{
     global_heap_to_batch, hold_for_scoring, rotated_partition_centroid_slice,
 };
 use crate::index::vector::ivf::search_memory::{
-    PartitionReservation, partition_memory, with_partition_memory,
+    AdmittedPartition, PartitionReservation, SegmentSearchMemory, admit_partitions,
+    partition_memory, with_partition_memory,
 };
 
 pub(crate) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
@@ -132,6 +135,42 @@ pub trait RabitScan: Debug + Send + Sync {
         _context: Arc<RabitScanContext>,
     ) -> Result<Option<SendableRecordBatchStream>> {
         Ok(None)
+    }
+
+    /// Whether this strategy prepares every partition in the scope of a
+    /// [`RabitProbeAdmission`] from [`RabitScanContext::admit_probes`].
+    ///
+    /// A query whose task memory pool has a finite or unknown limit calls only
+    /// strategies that return `true`; others are skipped for the built-in scan,
+    /// which admits each partition itself. The context's preparation and search
+    /// methods then fail outside an admission scope.
+    fn prepares_admitted_probes(&self) -> bool {
+        false
+    }
+}
+
+/// One probe admitted to the query's partition search memory.
+///
+/// Its reservation covers the whole partition, as the built-in scan charges
+/// it, so reads of a subset, such as candidate gathers, need no charge of
+/// their own while a value prepared in [`Self::scope`] is held. Prepared
+/// values keep the reservation until they are dropped; drop this admission
+/// once they exist.
+pub struct RabitProbeAdmission {
+    /// The probe's rank in [`RabitScanContext::partitions`].
+    pub rank: usize,
+    /// The partition to prepare in [`Self::scope`].
+    pub partition_id: usize,
+    /// The query-to-centroid distance of `partition_id`.
+    pub centroid_distance: f32,
+    reservation: Arc<PartitionReservation>,
+}
+
+impl RabitProbeAdmission {
+    /// Run the preparation of this probe's partition within its reservation.
+    /// Task-local, so call it on the future before spawning it.
+    pub fn scope<F: Future>(&self, work: F) -> impl Future<Output = F::Output> {
+        with_partition_memory(Some(self.reservation.clone()), work)
     }
 }
 
@@ -237,6 +276,7 @@ pub struct RabitScanContext {
     pub pre_filter: Arc<dyn PreFilter>,
     /// The calling query's metrics, including its I/O accounting.
     pub metrics: Arc<dyn MetricsCollector>,
+    memory: Option<SegmentSearchMemory>,
 }
 
 /// A prepared full partition whose ownership bounds its buffer lifetime.
@@ -308,6 +348,7 @@ impl RabitScanContext {
         probes: Range<usize>,
         pre_filter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
+        memory: Option<SegmentSearchMemory>,
     ) -> Self {
         Self {
             index,
@@ -319,13 +360,54 @@ impl RabitScanContext {
             probes,
             pre_filter,
             metrics,
+            memory,
         }
+    }
+
+    /// Admit `probes` in order, as the built-in scan does.
+    ///
+    /// `None` means the next probe waits for memory this query holds: score
+    /// and drop the partitions prepared so far before polling again, or the
+    /// search cannot progress. Without a task memory limit every probe is
+    /// admitted at once.
+    pub fn admit_probes(&self) -> BoxStream<'static, Option<RabitProbeAdmission>> {
+        let partitions = self.partitions.clone();
+        let distances = self.centroid_distances.clone();
+        let ids = partitions.clone();
+        admit_partitions(
+            stream::iter(self.probes.clone()),
+            self.memory.clone(),
+            move |rank| ids.value(*rank) as usize,
+        )
+        .map(move |admitted| {
+            let AdmittedPartition { probe, reservation } = admitted?;
+            Some(RabitProbeAdmission {
+                rank: probe,
+                partition_id: partitions.value(probe) as usize,
+                centroid_distance: distances.value(probe),
+                reservation: reservation.unwrap_or_else(PartitionReservation::unpooled),
+            })
+        })
+        .boxed()
+    }
+
+    /// The holder for a preparation: the enclosing probe admission, if any.
+    fn partition_holder(&self, partition_id: usize) -> Result<Option<Arc<PartitionReservation>>> {
+        let holder = partition_memory();
+        if holder.is_none() && self.memory.is_some() {
+            return Err(Error::internal(format!(
+                "RaBitQ partition {partition_id} was prepared outside a probe admission under a task memory limit"
+            )));
+        }
+        Ok(holder)
     }
 
     /// Storage primitives for reading whole planes or selected rows.
     ///
     /// Reads made here are not charged to the session's read memory budget;
-    /// the preparation and search methods of this context are.
+    /// the preparation and search methods of this context are. Under a task
+    /// memory limit, a read is covered only while a value prepared for its
+    /// partition in a [`RabitProbeAdmission::scope`] is held.
     pub fn storage(&self) -> &IvfQuantizationStorage<RabitQuantizer> {
         &self.index.storage
     }
@@ -499,7 +581,7 @@ impl RabitScanContext {
     ) -> Result<RabitPreparedPartition> {
         // Boxed so the scope does not inline the large preparation future.
         with_partition_memory(
-            None,
+            self.partition_holder(partition_id)?,
             Box::pin(self.prepare_partition_in_scope(partition_id, dist_q_c)),
         )
         .await
@@ -608,7 +690,7 @@ impl RabitScanContext {
         scope: RabitScanScope,
     ) -> Result<Option<RabitSignPartition>> {
         with_partition_memory(
-            None,
+            self.partition_holder(partition_id)?,
             Box::pin(self.prepare_sign_partition_in_scope(partition_id, dist_q_c, scope)),
         )
         .await
@@ -750,7 +832,7 @@ impl RabitScanContext {
         dist_q_c: f32,
     ) -> Result<RecordBatch> {
         with_partition_memory(
-            None,
+            self.partition_holder(partition_id)?,
             Box::pin(self.search_partition_in_scope(partition_id, dist_q_c)),
         )
         .await
