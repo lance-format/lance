@@ -9,6 +9,7 @@ use arrow_schema::DataType;
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
+use lance_core::datatypes::format_field_path_minimal;
 use lance_core::{Error, ROW_ID};
 use lance_io::stream::RecordBatchStream;
 
@@ -24,7 +25,7 @@ impl DatasetDelta {
     /// This filters the ordinary updated-row feed, not inserts or deletions.
     /// Comparison columns must be nonempty, distinct top-level user columns
     /// with matching scalar types at both endpoints (numeric, boolean, or
-    /// string/binary). Equality is null-safe and follows Arrow comparison
+    /// string/binary); Blob columns are not supported. Equality is null-safe and follows Arrow comparison
     /// semantics, including total ordering of floats. Output projection is
     /// independent. Comparison takes read only selected values in each batch.
     ///
@@ -86,16 +87,18 @@ impl DatasetDelta {
                     ))
                 })?;
             let ty = field.data_type();
-            if !(ty.is_numeric()
-                || matches!(
-                    ty,
-                    DataType::Boolean
-                        | DataType::Utf8
-                        | DataType::LargeUtf8
-                        | DataType::Binary
-                        | DataType::LargeBinary
-                        | DataType::FixedSizeBinary(_)
-                ))
+            // Takes return descriptors, not contents, for Blob columns.
+            if field.is_blob()
+                || !(ty.is_numeric()
+                    || matches!(
+                        ty,
+                        DataType::Boolean
+                            | DataType::Utf8
+                            | DataType::LargeUtf8
+                            | DataType::Binary
+                            | DataType::LargeBinary
+                            | DataType::FixedSizeBinary(_)
+                    ))
             {
                 return Err(Error::invalid_input(format!(
                     "unsupported changed column {name:?} type {ty}"
@@ -103,7 +106,7 @@ impl DatasetDelta {
             }
             if let Some(begin) = &begin {
                 let old = begin.schema().fields.iter().find(|f| f.name == name);
-                if !old.is_some_and(|f| f.data_type() == ty) {
+                if !old.is_some_and(|f| f.data_type() == ty && !f.is_blob()) {
                     return Err(Error::invalid_input(format!(
                         "changed column {name:?} must have type {ty} at version {begin_version}"
                     )));
@@ -114,7 +117,11 @@ impl DatasetDelta {
         let Some(begin) = begin else {
             return Ok(candidates);
         };
-        let mut take_columns = columns.clone();
+        // Projections parse field paths, so quote the literal names.
+        let mut take_columns = columns
+            .iter()
+            .map(|name| format_field_path_minimal(&[name]))
+            .collect::<Vec<_>>();
         take_columns.push(ROW_ID.to_owned());
         let before = ProjectionRequest::try_from_columns(&take_columns, begin.schema())?;
         let after = ProjectionRequest::try_from_columns(&take_columns, end.schema())?;

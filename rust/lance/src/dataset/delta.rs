@@ -3630,6 +3630,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_changed_columns_match_literal_names() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("a", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new("`a`", arrow_schema::DataType::Utf8, false),
+        ]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["x", "y"])),
+                Arc::new(arrow_array::StringArray::from(vec!["x", "y"])),
+            ],
+        )
+        .unwrap();
+        let ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+            .update_where("a = 'x'")
+            .unwrap()
+            .set("a", "'z'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let delta = updated
+            .new_dataset
+            .delta()
+            .compared_against_version(1)
+            .build()
+            .unwrap();
+        let options = DeltaScanOptions::default();
+        for (column, expected) in [("`a`", 0), ("a", 1)] {
+            let rows = collect_stream(
+                delta
+                    .get_updated_rows_with_changed_columns(&[column], &options)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(rows.num_rows(), expected, "{column}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_changed_columns_reject_legacy_blob() {
+        let blob = arrow_schema::Field::new("blob", arrow_schema::DataType::LargeBinary, true)
+            .with_metadata(std::collections::HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )]));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            blob,
+        ]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int32Array::from(vec![1])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![Some(&b"x"[..])])),
+            ],
+        )
+        .unwrap();
+        let ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let delta = ds.delta().compared_against_version(1).build().unwrap();
+        let result = delta
+            .get_updated_rows_with_changed_columns(&["blob"], &DeltaScanOptions::default())
+            .await;
+        assert!(
+            matches!(result, Err(lance_core::Error::InvalidInput { .. })),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test]
     async fn test_get_updated_rows() {
         // Create initial dataset (version 1)
         let ds = create_test_dataset(100, 1, "value", true).await;
