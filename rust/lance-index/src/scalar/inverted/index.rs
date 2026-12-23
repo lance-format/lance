@@ -114,6 +114,7 @@ mod posting_builder;
 mod posting_list;
 mod posting_prewarm;
 mod posting_reader;
+pub(super) mod posting_remap;
 mod prewarm;
 mod residual_text;
 #[doc(hidden)]
@@ -140,8 +141,8 @@ pub(super) use posting_batch_builder::*;
 pub use posting_builder::*;
 pub use posting_list::*;
 pub use posting_reader::*;
-pub(super) use prewarm::POSTING_READ_CHUNK_TARGET_BYTES;
 use prewarm::*;
+pub(super) use prewarm::{POSTING_READ_CHUNK_TARGET_BYTES, POSTING_READ_MAX_CHUNK_TOKENS};
 pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;

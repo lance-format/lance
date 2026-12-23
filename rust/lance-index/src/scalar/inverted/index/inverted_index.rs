@@ -1743,8 +1743,19 @@ impl InvertedIndex {
         fields: &[i32],
     ) -> Result<CreatedIndex> {
         let mut builder = self.to_builder();
+        let existing_tokens: HashMap<u64, Arc<TokenSet>> = self
+            .partitions
+            .iter()
+            .map(|part| (part.id(), part.tokens.clone()))
+            .collect();
         let files = builder
-            .remap_with(mapping, self.store.clone(), dest_store, fields)
+            .remap_with_existing_tokens(
+                mapping,
+                self.store.clone(),
+                dest_store,
+                fields,
+                &existing_tokens,
+            )
             .await?;
 
         builder.into_created_index(files, self.index_version())

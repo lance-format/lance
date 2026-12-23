@@ -2010,77 +2010,136 @@ impl InvertedPartition {
         }
 
         let with_position = self.inverted_list.has_positions();
-        let schema = inverted_list_schema_for_version_with_block_size(
-            with_position,
-            format_version,
-            block_size,
-        );
-        self.inverted_list.ensure_metadata_loaded().await?;
-        let chunk_ranges = self
-            .inverted_list
-            .posting_read_chunk_ranges_with_byte_target(
-                POSTING_READ_MAX_CHUNK_TOKENS,
-                POSTING_READ_MAX_LIST_CHILDREN,
-                with_position,
-                Some(read_chunk_target_bytes),
-            )?;
-        let state = self.inverted_list.chunk_build_state();
-
-        let mut writer = dest_store
-            .new_index_file(posting_path, schema.clone())
+        let orig_num_docs = u32::try_from(docs.len() + removed.len()).map_err(|_| {
+            Error::index("FTS partition document count exceeds u32 range".to_owned())
+        })?;
+        let (posting_file, removed_token_ids) = if matches!(
+            self.inverted_list.positions_layout,
+            PositionsLayout::None | PositionsLayout::SharedStream(_)
+        ) && (!with_position
+            || format_version.uses_shared_position_stream())
+            && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
+            && self.inverted_list.block_size() == block_size
+        {
+            let docs_arc = Arc::new(docs);
+            let removed_arc = Arc::new(removed);
+            let budget = lance_core::memory::cgroup_memory_limit_bytes()
+                .map(|limit| (limit / 2) as usize)
+                .unwrap_or(usize::MAX);
+            let config = posting_remap::StreamRemapConfig {
+                format_version,
+                posting_batch_bytes: posting_batch_bytes.max(1),
+                posting_batch_rows: posting_batch_rows.max(1),
+                write_queue_size: 1,
+                target_chunk_bytes: usize::try_from(read_chunk_target_bytes)
+                    .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
+                    .max(256 << 10),
+                max_chunk_tokens: POSTING_READ_MAX_CHUNK_TOKENS,
+                oversized_gate: Arc::new(tokio::sync::Mutex::new(())),
+                oversized_headroom_bytes: 0,
+                own_pipeline_bytes: 0,
+                available_budget_bytes: budget,
+                exclusive_mode: true,
+                strict_memory_limit: lance_core::memory::cgroup_memory_limit_bytes().is_some(),
+                #[cfg(test)]
+                on_oversized_entered: None,
+            };
+            let outcome = posting_remap::stream_remap_posting_file(
+                &self.inverted_list,
+                dest_store,
+                posting_path,
+                docs_arc.clone(),
+                orig_num_docs,
+                removed_arc,
+                config,
+            )
             .await?;
-        let mut batch_builder = PostingListBatchBuilder::new(
-            schema,
-            with_position,
-            format_version,
-            posting_batch_rows.max(1),
-        );
-        let mut removed_token_ids = Vec::new();
-        for (tok_start, tok_end) in chunk_ranges {
-            let chunk_postings = self
+            let stats = match outcome {
+                posting_remap::StreamRemapOutcome::Completed(stats) => stats,
+                posting_remap::StreamRemapOutcome::NeedsExclusiveRetry => {
+                    unreachable!("exclusive_mode stream remap cannot request exclusive retry")
+                }
+            };
+            docs = Arc::try_unwrap(docs_arc).unwrap_or_else(|arc| (*arc).clone());
+            (
+                stats
+                    .posting_file
+                    .expect("completed stream remap must return posting file"),
+                stats.removed_token_ids,
+            )
+        } else {
+            let schema = inverted_list_schema_for_version_with_block_size(
+                with_position,
+                format_version,
+                block_size,
+            );
+            self.inverted_list.ensure_metadata_loaded().await?;
+            let chunk_ranges = self
                 .inverted_list
-                .build_chunk_postings(
-                    tok_start,
-                    tok_end,
+                .posting_read_chunk_ranges_with_byte_target(
+                    POSTING_READ_MAX_CHUNK_TOKENS,
+                    POSTING_READ_MAX_LIST_CHILDREN,
                     with_position,
-                    &state,
-                    ChunkPostingMode::Merge,
-                )
+                    Some(read_chunk_target_bytes),
+                )?;
+            let state = self.inverted_list.chunk_build_state();
+
+            let mut writer = dest_store
+                .new_index_file(posting_path, schema.clone())
                 .await?;
-            for (token_id, posting_list) in chunk_postings {
-                let mut pb = posting_list.into_builder(&docs);
-                if !removed.is_empty() {
-                    pb.remap(&removed);
-                }
-                if pb.is_empty() {
-                    removed_token_ids.push(token_id);
-                    continue;
-                }
-                pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
-                if batch_builder.len() >= posting_batch_rows.max(1)
-                    || batch_builder.payload_bytes() >= posting_batch_bytes
-                {
-                    let batch = batch_builder.finish()?;
-                    writer.write_record_batch(batch).await?;
+            let mut batch_builder = PostingListBatchBuilder::new(
+                schema,
+                with_position,
+                format_version,
+                posting_batch_rows.max(1),
+            );
+            let mut removed_token_ids = Vec::new();
+            for (tok_start, tok_end) in chunk_ranges {
+                let chunk_postings = self
+                    .inverted_list
+                    .build_chunk_postings(
+                        tok_start,
+                        tok_end,
+                        with_position,
+                        &state,
+                        ChunkPostingMode::Merge,
+                    )
+                    .await?;
+                for (token_id, posting_list) in chunk_postings {
+                    let mut pb = posting_list.into_builder(&docs);
+                    if !removed.is_empty() {
+                        pb.remap(&removed);
+                    }
+                    if pb.is_empty() {
+                        removed_token_ids.push(token_id);
+                        continue;
+                    }
+                    pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
+                    if batch_builder.len() >= posting_batch_rows.max(1)
+                        || batch_builder.payload_bytes() >= posting_batch_bytes
+                    {
+                        let batch = batch_builder.finish()?;
+                        writer.write_record_batch(batch).await?;
+                    }
                 }
             }
-        }
-        if !batch_builder.is_empty() {
-            let batch = batch_builder.finish()?;
-            writer.write_record_batch(batch).await?;
-        }
-        let posting_file = writer.finish().await?;
-        drop(writer);
-        drop(batch_builder);
+            if !batch_builder.is_empty() {
+                let batch = batch_builder.finish()?;
+                writer.write_record_batch(batch).await?;
+            }
+            let posting_file = writer.finish().await?;
+            drop(writer);
+            drop(batch_builder);
+            (posting_file, removed_token_ids)
+        };
         drop(self.inverted_list);
 
         let token_set_format = self.token_set_format;
-        let mut tokens = Arc::unwrap_or_clone(self.tokens);
-        if !removed_token_ids.is_empty() {
-            tokens.remap(&removed_token_ids);
-        }
-        let token_batch =
-            lance_core::utils::tokio::spawn_cpu(move || tokens.to_batch(token_set_format)).await?;
+        let tokens = self.tokens;
+        let token_batch = lance_core::utils::tokio::spawn_cpu(move || {
+            tokens.to_remapped_batch(&removed_token_ids, token_set_format)
+        })
+        .await?;
         let mut token_writer = dest_store
             .new_index_file(token_path, token_batch.schema())
             .await?;

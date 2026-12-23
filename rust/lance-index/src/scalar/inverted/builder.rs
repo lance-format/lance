@@ -1138,12 +1138,19 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
+        self.remap_with_existing_tokens(mapping, src_store, dest_store, covered, &HashMap::new())
+            .await
+    }
+
+    pub(crate) async fn remap_with_existing_tokens(
+        &mut self,
+        mapping: RowAddrTranslatorRef<'_>,
+        src_store: Arc<dyn IndexStore>,
+        dest_store: &dyn IndexStore,
+        covered: &[i32],
+        existing_tokens: &HashMap<u64, Arc<TokenSet>>,
+    ) -> Result<Vec<IndexFile>> {
         self.validate_build()?;
-        let posting_schema = inverted_list_schema_for_version_with_block_size(
-            self.params.with_position,
-            self.format_version,
-            self.params.block_size,
-        );
         let can_copy = !src_store.is_same_storage_binding(dest_store);
         let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
         let covering_read_bytes = if covered.is_empty() {
@@ -1151,115 +1158,565 @@ impl InvertedIndexBuilder {
         } else {
             policy.covering_read_bytes
         };
-        let concurrency = self.remap_concurrency(&src_store, &policy).await;
         let write_store = bounded_write_store(dest_store, &policy)?;
         let write_store = write_store.as_ref();
-        let posting_schema = &posting_schema;
         let (token_set_format, segment_format, segment_block_size) = (
             self.token_set_format,
             self.format_version,
             self.params.block_size,
         );
-        // Ordered, so files come out in partition order as in a sequential remap.
-        let mut partition_files = futures::stream::iter(self.partitions.iter().copied())
-            .map(|part_id| {
-                let src_store = src_store.clone();
-                async move {
-                    let mut files = Vec::new();
-                    let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
-                    let carried = (!covered.is_empty()).then(|| RemappedColumns {
-                        reader: reader.clone(),
-                        fields: covered,
-                        removed: &[],
-                        batch_bytes: covering_read_bytes,
-                    });
-                    let mut docs = DocSet::load(reader, false, None).await?;
-                    let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
-                    if can_copy && docs.remap(&resolved).is_empty() {
-                        let posting_src = posting_file_path(part_id);
-                        let source_schema =
-                            Schema::from(src_store.open_index_file(&posting_src).await?.schema());
-                        // Keep the copy path for partitions already in the segment's
-                        // write format. Older distributed partitions can need a rewrite
-                        // even when every document keeps its slot.
-                        if source_schema == **posting_schema {
-                            drop(resolved);
-                            let token_src = token_file_path(part_id);
-                            let doc_dst = doc_file_path(part_id);
-                            let (posting_file, token_file, doc_file) = tokio::try_join!(
-                                src_store.copy_index_file_to(
-                                    &posting_src,
-                                    &posting_src,
-                                    dest_store
-                                ),
-                                src_store.copy_index_file_to(&token_src, &token_src, dest_store),
-                                InnerBuilder::write_docs_inner(
-                                    part_id,
-                                    docs.identity_column(),
+
+        let resident_tokens_bytes: usize = existing_tokens
+            .values()
+            .map(|tokens| tokens.deep_size_of())
+            .sum();
+        let pre_open_overhead_bytes = self.partitions.len().saturating_mul(64 * 1024);
+        let raw_budget_bytes = usize::try_from(finalize_budget_bytes(
+            &self.params,
+            policy.worker_memory_limit_bytes,
+        ))
+        .unwrap_or(usize::MAX);
+        let available_budget_bytes = raw_budget_bytes
+            .saturating_sub(resident_tokens_bytes.saturating_add(pre_open_overhead_bytes))
+            .max(1 << 20);
+        let oversized_headroom_bytes = if self.partitions.len() > 1 {
+            (available_budget_bytes / 4).min(64 << 20)
+        } else {
+            0
+        };
+        let partition_pool_bytes = available_budget_bytes
+            .saturating_sub(oversized_headroom_bytes)
+            .max(1 << 20);
+        let total_permits =
+            (partition_pool_bytes >> 20).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let budget_semaphore = Arc::new(tokio::sync::Semaphore::new(total_permits));
+        let oversized_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let strict_memory_limit = policy.constrained_cgroup_limit.is_some()
+            || self.params.memory_limit_mb.is_some()
+            || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+
+        let file_sizes: HashMap<String, u64> = src_store
+            .list_files_with_sizes()
+            .await
+            .map(|files| files.into_iter().map(|f| (f.path, f.size_bytes)).collect())
+            .unwrap_or_default();
+
+        let max_concurrency = if policy.write_options.sequential_writes {
+            1
+        } else {
+            get_num_compute_intensive_cpus()
+                .min(self.partitions.len())
+                .max(1)
+        };
+        let initial_exclusive = max_concurrency <= 1;
+
+        enum PartitionRemapResult {
+            Done(Vec<IndexFile>),
+            NeedsExclusiveRetry,
+        }
+
+        let run_partition = |part_id: u64, exclusive_mode: bool| {
+            let src_store = src_store.clone();
+            let budget_semaphore = budget_semaphore.clone();
+            let oversized_gate = oversized_gate.clone();
+            let existing_token_set = existing_tokens.get(&part_id).cloned();
+            let tokens_file_bytes = file_sizes
+                .get(&token_file_path(part_id))
+                .copied()
+                .unwrap_or(0) as usize;
+            let stored_bytes = PARTITION_FILE_SUFFIXES
+                .iter()
+                .map(|suffix| {
+                    file_sizes
+                        .get(&partition_file_path(part_id, suffix))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .sum::<u64>();
+
+            async move {
+                let doc_src = doc_file_path(part_id);
+                let posting_src = posting_file_path(part_id);
+                let token_src = token_file_path(part_id);
+
+                let doc_reader = src_store.open_index_file(&doc_src).await?;
+                let posting_reader_raw = src_store.open_index_file(&posting_src).await?;
+
+                let doc_rows = doc_reader.num_rows();
+                let coord_rank = super::stored_document_coordinates(doc_reader.schema()).len();
+                let posting_rows = posting_reader_raw.num_rows();
+                let is_modern_posting = posting_reader_raw.schema().field(POSTING_COL).is_some();
+                let is_legacy_positions = posting_reader_raw.schema().field(POSITION_COL).is_some();
+                let part_with_position = posting_reader_raw
+                    .schema()
+                    .field(COMPRESSED_POSITION_COL)
+                    .is_some()
+                    || is_legacy_positions;
+
+                let (part_format_version, part_block_size) = if is_modern_posting {
+                    let src_tail = parse_posting_tail_codec(&posting_reader_raw.schema().metadata)?;
+                    let src_block =
+                        parse_posting_block_size(&posting_reader_raw.schema().metadata)?;
+                    let fmt = if src_tail == segment_format.posting_tail_codec()
+                        && src_block == segment_block_size
+                    {
+                        segment_format
+                    } else {
+                        parse_format_version_from_metadata(&posting_reader_raw.schema().metadata)?
+                    };
+                    (fmt, src_block)
+                } else {
+                    (segment_format, segment_block_size)
+                };
+
+                let can_stream = is_modern_posting
+                    && !is_legacy_positions
+                    && (!part_with_position || part_format_version.uses_shared_position_stream());
+
+                // Exact static per-partition reservation (R5 Refinement 2: charges
+                // 2x Arrow 59.3.3 retained capacity across ALL write_queue_size + 2
+                // live batches).
+                let doc_row_bytes = 8usize + 4usize + 4usize.saturating_mul(coord_rank);
+                let doc_resident_bytes = doc_rows.saturating_mul(doc_row_bytes);
+                let removed_docs_bytes = doc_rows.saturating_mul(4);
+                let doc_load_peak_bytes = doc_resident_bytes
+                    .saturating_mul(2)
+                    .saturating_add(1 << 20)
+                    .saturating_add(removed_docs_bytes);
+                let removed_tokens_bytes = posting_rows.saturating_mul(4);
+                let token_phase_bytes = existing_token_set
+                    .as_ref()
+                    .map(|t| t.deep_size_of().saturating_mul(2))
+                    .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4));
+                let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
+
+                let mut target_chunk_bytes =
+                    usize::try_from(constrained_posting_read_chunk_target_bytes(
+                        lance_core::memory::cgroup_memory_limit_bytes(),
+                    ))
+                    .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
+                    .max(256 << 10);
+                let mut posting_batch_bytes = policy.write_options.posting_batch_bytes.max(1);
+                let mut write_queue_size = policy.write_options.write_queue_size.max(1);
+                let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS;
+                let mut posting_batch_rows = (*LANCE_FTS_POSTING_BATCH_ROWS).max(1);
+
+                let compute_pipeline_and_needed = |chunk_b: usize,
+                                                   batch_b: usize,
+                                                   q_sz: usize,
+                                                   batch_r: usize|
+                 -> (usize, usize) {
+                    let read_window = chunk_b.saturating_mul(2);
+                    let max_batch_footprint = batch_b
+                        .saturating_add(batch_r.saturating_mul(64))
+                        .saturating_mul(2);
+                    let pipeline = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
+                    let needed = if can_stream {
+                        let stream_phase =
+                            read_window.saturating_add(pipeline).saturating_add(8 << 20);
+                        doc_load_peak_bytes.max(
+                            doc_resident_bytes
+                                .saturating_add(removed_docs_bytes)
+                                .saturating_add(removed_tokens_bytes)
+                                .saturating_add(stream_phase.max(token_phase_bytes))
+                                .saturating_add(covering_bytes),
+                        )
+                    } else {
+                        usize::try_from(estimated_merge_working_set_bytes(stored_bytes))
+                            .unwrap_or(usize::MAX)
+                            .max(doc_load_peak_bytes)
+                    };
+                    (pipeline, needed)
+                };
+
+                let (mut output_pipeline_bytes, mut needed_bytes) = compute_pipeline_and_needed(
+                    target_chunk_bytes,
+                    posting_batch_bytes,
+                    write_queue_size,
+                    posting_batch_rows,
+                );
+
+                // Deterministically shrink streaming knobs when needed_bytes
+                // exceeds the concurrent partition pool.
+                if can_stream && needed_bytes > partition_pool_bytes {
+                    write_queue_size = 1;
+                    (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
+                        target_chunk_bytes,
+                        posting_batch_bytes,
+                        write_queue_size,
+                        posting_batch_rows,
+                    );
+                    while needed_bytes > partition_pool_bytes && target_chunk_bytes > (256 << 10) {
+                        target_chunk_bytes = (target_chunk_bytes / 2).max(256 << 10);
+                        (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
+                            target_chunk_bytes,
+                            posting_batch_bytes,
+                            write_queue_size,
+                            posting_batch_rows,
+                        );
+                    }
+                    while needed_bytes > partition_pool_bytes && posting_batch_bytes > (512 << 10) {
+                        posting_batch_bytes = (posting_batch_bytes / 2).max(512 << 10);
+                        (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
+                            target_chunk_bytes,
+                            posting_batch_bytes,
+                            write_queue_size,
+                            posting_batch_rows,
+                        );
+                    }
+                    while needed_bytes > partition_pool_bytes && max_chunk_tokens > 1024 {
+                        max_chunk_tokens = (max_chunk_tokens / 2).max(1024);
+                        posting_batch_rows = (posting_batch_rows / 2).max(256);
+                        (output_pipeline_bytes, needed_bytes) = compute_pipeline_and_needed(
+                            target_chunk_bytes,
+                            posting_batch_bytes,
+                            write_queue_size,
+                            posting_batch_rows,
+                        );
+                    }
+                }
+
+                // Tier 1: Acquire budget_semaphore ONCE before DocSet load;
+                // never acquire additional permits while holding permits.
+                let _budget_permit = if exclusive_mode {
+                    None
+                } else {
+                    let raw_permits = needed_bytes.div_ceil(1 << 20).max(1);
+                    let permits = if raw_permits > total_permits {
+                        tracing::warn!(
+                            partition_id = part_id,
+                            needed_bytes,
+                            partition_pool_bytes,
+                            available_budget_bytes,
+                            "FTS remap partition irreducible working set exceeds partition pool; running exclusively"
+                        );
+                        total_permits
+                    } else {
+                        raw_permits
+                    };
+                    Some(
+                        budget_semaphore
+                            .acquire_many(permits as u32)
+                            .await
+                            .map_err(|_| {
+                                Error::internal("FTS remap budget semaphore closed".to_owned())
+                            })?,
+                    )
+                };
+
+                let mut docs = DocSet::load_for_remap(doc_reader.clone()).await?;
+                let orig_num_docs = u32::try_from(docs.len()).map_err(|_| {
+                    Error::index(format!(
+                        "FTS partition {part_id} document count {} exceeds u32 range",
+                        docs.len()
+                    ))
+                })?;
+                let (removed, row_ids_changed) = docs.remap_streaming_with_changed(mapping).await?;
+
+                let target_posting_schema = inverted_list_schema_for_version_with_block_size(
+                    part_with_position,
+                    part_format_version,
+                    part_block_size,
+                );
+
+                // Fast Path 1: zero-delete copy (3-file when doc identities and
+                // schemas are unchanged; 2-file + doc rewrite otherwise).
+                if can_copy && removed.is_empty() {
+                    let source_posting_schema = Schema::from(posting_reader_raw.schema());
+                    if source_posting_schema == *target_posting_schema {
+                        let token_reader = src_store.open_index_file(&token_src).await?;
+                        if token_schema_matches_format(token_reader.as_ref(), token_set_format) {
+                            drop(token_reader);
+                            if !row_ids_changed
+                                && doc_schema_matches_for_copy(
+                                    doc_reader.as_ref(),
                                     dest_store,
                                     &docs,
-                                    &doc_dst,
-                                    carried,
-                                    None,
-                                ),
-                            )?;
-                            files.extend([posting_file, token_file, doc_file]);
-                            return Result::Ok(files);
+                                    covered,
+                                )
+                            {
+                                let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                    src_store.copy_index_file_to(
+                                        &posting_src,
+                                        &posting_src,
+                                        dest_store
+                                    ),
+                                    src_store
+                                        .copy_index_file_to(&token_src, &token_src, dest_store),
+                                    src_store.copy_index_file_to(&doc_src, &doc_src, dest_store),
+                                )?;
+                                return Result::Ok(PartitionRemapResult::Done(vec![
+                                    posting_file,
+                                    token_file,
+                                    doc_file,
+                                ]));
+                            } else {
+                                let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                                    reader: doc_reader.clone(),
+                                    fields: covered,
+                                    removed: &[],
+                                    batch_bytes: covering_read_bytes,
+                                });
+                                let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                    src_store.copy_index_file_to(
+                                        &posting_src,
+                                        &posting_src,
+                                        dest_store
+                                    ),
+                                    src_store
+                                        .copy_index_file_to(&token_src, &token_src, dest_store),
+                                    InnerBuilder::write_docs_inner(
+                                        part_id,
+                                        docs.identity_column(),
+                                        write_store,
+                                        &docs,
+                                        &doc_src,
+                                        carried,
+                                        None,
+                                    ),
+                                )?;
+                                return Result::Ok(PartitionRemapResult::Done(vec![
+                                    posting_file,
+                                    token_file,
+                                    doc_file,
+                                ]));
+                            }
                         }
                     }
-                    drop(docs);
+                }
 
-                    // Decoding is CPU-bound; its own task lets partitions decode in parallel.
-                    let mut builder = spawn(async move {
-                        let part = InvertedPartition::load(
-                            src_store,
+                // Fast Path 2: all-deleted partition — emit valid empty files
+                // without reading invert.lance or tokens.lance.
+                if docs.is_empty() {
+                    drop(posting_reader_raw);
+                    let empty_posting_batch = RecordBatch::new_empty(target_posting_schema.clone());
+                    let empty_token_batch = TokenSet::empty_batch(token_set_format)?;
+                    let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                        reader: doc_reader.clone(),
+                        fields: covered,
+                        removed: &removed,
+                        batch_bytes: covering_read_bytes,
+                    });
+                    let write_empty_posting = async {
+                        let mut w = write_store
+                            .new_index_file(&posting_src, target_posting_schema.clone())
+                            .await?;
+                        w.write_record_batch(empty_posting_batch).await?;
+                        w.finish().await
+                    };
+                    let write_empty_token = async {
+                        let mut w = write_store
+                            .new_index_file(&token_src, empty_token_batch.schema())
+                            .await?;
+                        w.write_record_batch(empty_token_batch).await?;
+                        w.finish().await
+                    };
+                    let (posting_file, token_file, doc_file) = tokio::try_join!(
+                        write_empty_posting,
+                        write_empty_token,
+                        InnerBuilder::write_docs_inner(
                             part_id,
+                            docs.identity_column(),
+                            write_store,
+                            &docs,
+                            &doc_src,
+                            carried,
                             None,
-                            &LanceCache::no_cache(),
-                            token_set_format,
-                        )
-                        .await?;
-                        let format_version =
-                            part.remap_format(segment_format, segment_block_size)?;
-                        part.into_builder_for_format(format_version).await
-                    })
-                    .await??;
-                    // The doc set is remapped here because `resolved` may borrow the
-                    // caller's mapping; the posting-list rewrite needs only `removed`.
-                    let removed = builder.docs.remap(&resolved);
-                    drop(resolved);
-                    let (mut builder, removed) = spawn_cpu(move || {
-                        builder.remove_docs_from_posting_lists(&removed);
-                        Result::Ok((builder, removed))
+                        ),
+                    )?;
+                    return Result::Ok(PartitionRemapResult::Done(vec![
+                        posting_file,
+                        token_file,
+                        doc_file,
+                    ]));
+                }
+
+                // Fast Path 3: Modern streaming remap (no whole-partition
+                // PostingListBuilder or TokenDictionary materialization).
+                if can_stream {
+                    let posting_list_reader =
+                        PostingListReader::try_new(posting_reader_raw, &LanceCache::no_cache())
+                            .await?;
+                    let docs_arc = Arc::new(docs);
+                    let removed_arc = Arc::new(removed);
+                    let exclusive_oversized_budget = available_budget_bytes.saturating_sub(
+                        doc_resident_bytes
+                            .saturating_add(removed_docs_bytes)
+                            .saturating_add(removed_tokens_bytes),
+                    );
+                    let stream_config = posting_remap::StreamRemapConfig {
+                        format_version: part_format_version,
+                        posting_batch_bytes,
+                        posting_batch_rows,
+                        write_queue_size,
+                        target_chunk_bytes,
+                        max_chunk_tokens,
+                        oversized_gate: oversized_gate.clone(),
+                        oversized_headroom_bytes,
+                        own_pipeline_bytes: output_pipeline_bytes,
+                        available_budget_bytes: exclusive_oversized_budget,
+                        exclusive_mode,
+                        strict_memory_limit,
+                        #[cfg(test)]
+                        on_oversized_entered: None,
+                    };
+                    let outcome = posting_remap::stream_remap_posting_file(
+                        &posting_list_reader,
+                        write_store,
+                        &posting_src,
+                        docs_arc.clone(),
+                        orig_num_docs,
+                        removed_arc.clone(),
+                        stream_config,
+                    )
+                    .await?;
+                    // Drop posting reader before token phase (temporally disjoint).
+                    drop(posting_list_reader);
+
+                    let stats = match outcome {
+                        posting_remap::StreamRemapOutcome::Completed(stats) => stats,
+                        posting_remap::StreamRemapOutcome::NeedsExclusiveRetry => {
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
+                    };
+                    let posting_file = stats
+                        .posting_file
+                        .expect("completed stream remap must return posting file");
+                    let removed_token_ids = stats.removed_token_ids;
+
+                    let tokens_arc = match existing_token_set {
+                        Some(tokens) => tokens,
+                        None => {
+                            let token_reader = src_store.open_index_file(&token_src).await?;
+                            Arc::new(TokenSet::load(token_reader, token_set_format).await?)
+                        }
+                    };
+                    let token_batch = spawn_cpu(move || {
+                        tokens_arc.to_remapped_batch(&removed_token_ids, token_set_format)
                     })
                     .await?;
-                    let schema = inverted_list_schema_for_version_with_block_size(
-                        builder.with_position,
-                        builder.format_version,
-                        builder.block_size,
-                    );
-                    let carried = carried.map(|columns| RemappedColumns {
-                        removed: &removed,
-                        ..columns
+                    let write_tokens = async {
+                        let mut token_writer = write_store
+                            .new_index_file(&token_src, token_batch.schema())
+                            .await?;
+                        token_writer.write_record_batch(token_batch).await?;
+                        token_writer.finish().await
+                    };
+                    let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                        reader: doc_reader.clone(),
+                        fields: covered,
+                        removed: removed_arc.as_slice(),
+                        batch_bytes: covering_read_bytes,
                     });
-                    files.extend(
-                        builder
-                            .write_with_schema_and_options(
-                                write_store,
-                                schema,
-                                policy.write_options,
-                                carried,
-                                None,
-                            )
-                            .await?,
-                    );
-                    Result::Ok(files)
+                    let (token_file, doc_file) = tokio::try_join!(
+                        write_tokens,
+                        InnerBuilder::write_docs_inner(
+                            part_id,
+                            docs_arc.identity_column(),
+                            write_store,
+                            docs_arc.as_ref(),
+                            &doc_src,
+                            carried,
+                            None,
+                        ),
+                    )?;
+                    return Result::Ok(PartitionRemapResult::Done(vec![
+                        posting_file,
+                        token_file,
+                        doc_file,
+                    ]));
                 }
-            })
-            .buffered(concurrency);
+
+                // Fallback: legacy V1 or LegacyPerDoc positions.
+                drop(docs);
+                drop(posting_reader_raw);
+                let mut builder = spawn(async move {
+                    let part = InvertedPartition::load(
+                        src_store,
+                        part_id,
+                        None,
+                        &LanceCache::no_cache(),
+                        token_set_format,
+                    )
+                    .await?;
+                    let format_version = part.remap_format(segment_format, segment_block_size)?;
+                    part.into_builder_for_format(format_version).await
+                })
+                .await??;
+                let (removed, _) = builder.docs.remap_streaming_with_changed(mapping).await?;
+                let (mut builder, removed) = spawn_cpu(move || {
+                    builder.remove_docs_from_posting_lists(&removed);
+                    Result::Ok((builder, removed))
+                })
+                .await?;
+                let schema = inverted_list_schema_for_version_with_block_size(
+                    builder.with_position,
+                    builder.format_version,
+                    builder.block_size,
+                );
+                let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                    reader: doc_reader,
+                    fields: covered,
+                    removed: &removed,
+                    batch_bytes: covering_read_bytes,
+                });
+                let files = builder
+                    .write_with_schema_and_options(
+                        write_store,
+                        schema,
+                        policy.write_options,
+                        carried,
+                        None,
+                    )
+                    .await?;
+                Result::Ok(PartitionRemapResult::Done(files))
+            }
+        };
+
+        let mut completed: Vec<Option<Vec<IndexFile>>> = vec![None; self.partitions.len()];
+        let mut deferred_exclusive: Vec<(usize, u64)> = Vec::new();
+
+        {
+            let mut stream =
+                futures::stream::iter(self.partitions.iter().copied().enumerate().map(
+                    |(idx, part_id)| {
+                        let fut = run_partition(part_id, initial_exclusive);
+                        async move { Result::Ok((idx, part_id, fut.await?)) }
+                    },
+                ))
+                .buffer_unordered(max_concurrency);
+
+            while let Some((idx, part_id, outcome)) = stream.try_next().await? {
+                match outcome {
+                    PartitionRemapResult::Done(part_files) => {
+                        completed[idx] = Some(part_files);
+                    }
+                    PartitionRemapResult::NeedsExclusiveRetry => {
+                        deferred_exclusive.push((idx, part_id));
+                    }
+                }
+            }
+        }
+
+        // Second pass: run any deferred oversized partitions sequentially with
+        // 0 concurrent peers so 100% of available_budget_bytes is available
+        // without nested semaphore acquisition or deadlock.
+        for (idx, part_id) in deferred_exclusive {
+            match run_partition(part_id, true).await? {
+                PartitionRemapResult::Done(part_files) => {
+                    completed[idx] = Some(part_files);
+                }
+                PartitionRemapResult::NeedsExclusiveRetry => {
+                    return Err(Error::internal(format!(
+                        "exclusive FTS remap retry for partition {part_id} requested another retry"
+                    )));
+                }
+            }
+        }
+
         let mut files = Vec::new();
-        while let Some(part_files) = partition_files.try_next().await? {
-            files.extend(part_files);
+        for part_files in completed {
+            files.extend(part_files.expect("every partition must complete"));
         }
         files.push(self.write_metadata(dest_store, &self.partitions).await?);
         Ok(files)
@@ -1271,6 +1728,7 @@ impl InvertedIndexBuilder {
     /// finalize memory budget limits how many run; a policy that writes
     /// sequentially keeps remap sequential. Sizing is best-effort: a layout it
     /// cannot measure remaps one at a time.
+    #[cfg(test)]
     async fn remap_concurrency(
         &self,
         src_store: &Arc<dyn IndexStore>,
@@ -2308,9 +2766,74 @@ async fn refresh_covering_documents(
     writer.finish_with_metadata(metadata).await
 }
 
+/// Check whether an existing token file matches the target `TokenSetFormat`
+/// schema so zero-delete partitions can copy `tokens.lance` verbatim.
+fn token_schema_matches_format(
+    reader: &dyn crate::scalar::IndexReader,
+    format: TokenSetFormat,
+) -> bool {
+    let schema = reader.schema();
+    match format {
+        TokenSetFormat::Fst => {
+            schema.field(TOKEN_FST_BYTES_COL).is_some()
+                && schema.field(TOKEN_NEXT_ID_COL).is_some()
+                && schema.field(TOKEN_TOTAL_LENGTH_COL).is_some()
+        }
+        TokenSetFormat::Arrow => {
+            schema.field(TOKEN_COL).is_some() && schema.field(TOKEN_ID_COL).is_some()
+        }
+    }
+}
+
+/// Check whether an existing `docs.lance` file matches the target output doc
+/// schema (identity column, list-element coordinates, covering fields, and
+/// `total_tokens` metadata) so unchanged partitions can copy `docs.lance`
+/// verbatim without reading or rewriting document rows.
+fn doc_schema_matches_for_copy(
+    reader: &dyn crate::scalar::IndexReader,
+    dest_store: &dyn IndexStore,
+    docs: &DocSet,
+    covered: &[i32],
+) -> bool {
+    if document_columns(dest_store).is_some() {
+        return false;
+    }
+    let schema = reader.schema();
+    if !schema
+        .metadata
+        .contains_key(super::documents::TOTAL_TOKENS_KEY)
+    {
+        return false;
+    }
+    let expected_base_fields = 2 + docs.coordinate_rank();
+    if covered.is_empty() {
+        return schema.fields.len() == expected_base_fields
+            && !schema.metadata.contains_key("covering_field_ids")
+            && !schema.metadata.contains_key(super::COVERING_SOURCE);
+    }
+    let declared = super::covering_document_fields(schema, covered).unwrap_or_default();
+    let present: Vec<String> = covered
+        .iter()
+        .filter(|id| declared.contains_key(id))
+        .map(|id| id.to_string())
+        .collect();
+    if present.is_empty() {
+        schema.fields.len() == expected_base_fields
+            && !schema.metadata.contains_key("covering_field_ids")
+    } else {
+        schema.fields.len() == expected_base_fields + present.len()
+            && schema
+                .metadata
+                .get("covering_field_ids")
+                .map(|v| v.as_str())
+                == Some(present.join(",").as_str())
+    }
+}
+
 /// Partitions a remap may rewrite at once: up to `max_partitions`, while the
 /// largest one's estimated working set fits the budget. At least one, so a
 /// partition larger than the budget still makes progress.
+#[cfg(test)]
 fn remap_concurrency(
     max_partitions: usize,
     budget_bytes: u64,

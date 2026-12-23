@@ -869,6 +869,52 @@ impl EncodedBlocks {
         Ok(())
     }
 
+    pub(super) fn push_raw_block(&mut self, block: &[u8]) {
+        self.offsets.push(self.bytes.len() as u32);
+        self.bytes.extend_from_slice(block);
+    }
+
+    /// A constant downward shift during remap changes only the first doc id of
+    /// a full block. The sorted doc-id deltas and frequency payload are copied
+    /// verbatim without decoding or re-encoding.
+    pub(super) fn push_shifted_full_block_sub(
+        &mut self,
+        block: &[u8],
+        doc_id_shift: u32,
+        block_size: usize,
+    ) -> Result<()> {
+        let prefix_len = super::super::encoding::posting_block_score_prefix_len(block_size);
+        let first = block
+            .get(prefix_len..)
+            .and_then(|payload| payload.first_chunk::<4>())
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "compressed posting block too short ({} bytes) for header shift",
+                    block.len()
+                ))
+            })?;
+        let shifted = first.checked_sub(doc_id_shift).ok_or_else(|| {
+            Error::index(format!(
+                "posting block first doc id {first} - shift {doc_id_shift} underflows u32"
+            ))
+        })?;
+        let start = self.bytes.len();
+        self.offsets.push(start as u32);
+        self.bytes.extend_from_slice(block);
+        if doc_id_shift > 0 {
+            let first_offset = start + prefix_len;
+            self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.offsets.clear();
+        self.bytes.clear();
+    }
+
     pub(super) fn set_block_score(&mut self, index: usize, score: f32) {
         let (start, _) = self.block_range(index);
         self.bytes[start..start + 4].copy_from_slice(&score.to_le_bytes());

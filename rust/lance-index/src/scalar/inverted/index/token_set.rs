@@ -562,6 +562,248 @@ impl TokenSet {
     pub fn next_id(&self) -> u32 {
         self.next_id
     }
+
+    /// Build an empty token batch for an all-deleted partition without reading
+    /// or constructing any dictionary structures.
+    pub(crate) fn empty_batch(format: TokenSetFormat) -> Result<RecordBatch> {
+        match format {
+            TokenSetFormat::Arrow => arrow_token_batch(StringBuilder::new(), UInt32Builder::new()),
+            TokenSetFormat::Fst => fst_token_batch(fst::Map::default(), 0, 0),
+        }
+    }
+
+    /// Stream this `TokenSet` directly into a remapped Arrow or FST
+    /// `RecordBatch` without building a `HashMap` or `TokenDictionary` or
+    /// re-sorting already-lexicographical FST keys.
+    ///
+    /// `removed_token_ids` must be strictly increasing (sorted and
+    /// deduplicated).
+    pub(crate) fn to_remapped_batch(
+        &self,
+        removed_token_ids: &[u32],
+        format: TokenSetFormat,
+    ) -> Result<RecordBatch> {
+        let orig_count = self.len();
+        for pair in removed_token_ids.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err(Error::index(format!(
+                    "removed_token_ids must be strictly ascending, got {} followed by {}",
+                    pair[0], pair[1]
+                )));
+            }
+        }
+        if let Some(&last) = removed_token_ids.last()
+            && (last as usize) >= orig_count
+        {
+            return Err(Error::index(format!(
+                "removed token id {last} out of range for token set of size {orig_count}"
+            )));
+        }
+
+        let retained_count = orig_count - removed_token_ids.len();
+        if retained_count == 0 {
+            return Self::empty_batch(format);
+        }
+
+        let rank = RemovedTokenRank::new(removed_token_ids, orig_count);
+
+        match self.token_map() {
+            TokenMap::Fst(map) => match format {
+                TokenSetFormat::Fst => {
+                    let mut builder = fst::MapBuilder::memory();
+                    let mut stream = map.stream();
+                    let mut retained = 0usize;
+                    let mut retained_length = 0usize;
+                    while let Some((token_bytes, token_id)) = stream.next() {
+                        let token_id = u32::try_from(token_id).map_err(|_| {
+                            Error::index(format!("token id {token_id} exceeds u32 range"))
+                        })?;
+                        if (token_id as usize) >= orig_count {
+                            return Err(Error::index(format!(
+                                "token id {token_id} out of range for token set of size {orig_count}"
+                            )));
+                        }
+                        if let Some(new_id) = rank.remap(token_id) {
+                            let token = std::str::from_utf8(token_bytes).map_err(|err| {
+                                Error::index(format!(
+                                    "token {token_bytes:?} is not valid UTF-8: {err}"
+                                ))
+                            })?;
+                            if (new_id as usize) >= retained_count {
+                                return Err(Error::index(format!(
+                                    "remapped token id {new_id} out of dense range 0..{retained_count}"
+                                )));
+                            }
+                            builder
+                                .insert(token.as_bytes(), new_id as u64)
+                                .map_err(|e| {
+                                    Error::index(format!("failed to insert token {token}: {e}"))
+                                })?;
+                            retained += 1;
+                            retained_length += token.len();
+                        }
+                    }
+                    if retained != retained_count {
+                        return Err(Error::index(format!(
+                            "remapped FST token count mismatch: expected {retained_count}, got {retained}"
+                        )));
+                    }
+                    fst_token_batch(builder.into_map(), retained_count as u32, retained_length)
+                }
+                TokenSetFormat::Arrow => {
+                    let mut token_builder =
+                        StringBuilder::with_capacity(retained_count, self.total_length);
+                    let mut token_id_builder = UInt32Builder::with_capacity(retained_count);
+                    let mut stream = map.stream();
+                    let mut retained = 0usize;
+                    while let Some((token_bytes, token_id)) = stream.next() {
+                        let token_id = u32::try_from(token_id).map_err(|_| {
+                            Error::index(format!("token id {token_id} exceeds u32 range"))
+                        })?;
+                        if (token_id as usize) >= orig_count {
+                            return Err(Error::index(format!(
+                                "token id {token_id} out of range for token set of size {orig_count}"
+                            )));
+                        }
+                        if let Some(new_id) = rank.remap(token_id) {
+                            let token = std::str::from_utf8(token_bytes).map_err(|err| {
+                                Error::index(format!(
+                                    "token {token_bytes:?} is not valid UTF-8: {err}"
+                                ))
+                            })?;
+                            if (new_id as usize) >= retained_count {
+                                return Err(Error::index(format!(
+                                    "remapped token id {new_id} out of dense range 0..{retained_count}"
+                                )));
+                            }
+                            token_builder.append_value(token);
+                            token_id_builder.append_value(new_id);
+                            retained += 1;
+                        }
+                    }
+                    if retained != retained_count {
+                        return Err(Error::index(format!(
+                            "remapped Arrow token count mismatch: expected {retained_count}, got {retained}"
+                        )));
+                    }
+                    arrow_token_batch(token_builder, token_id_builder)
+                }
+            },
+            TokenMap::HashMap(map) => {
+                let mut entries: Vec<(&str, u32)> = Vec::with_capacity(retained_count);
+                let mut retained_length = 0usize;
+                for (token, &token_id) in map {
+                    if (token_id as usize) >= orig_count {
+                        return Err(Error::index(format!(
+                            "token id {token_id} out of range for token set of size {orig_count}"
+                        )));
+                    }
+                    if let Some(new_id) = rank.remap(token_id) {
+                        if (new_id as usize) >= retained_count {
+                            return Err(Error::index(format!(
+                                "remapped token id {new_id} out of dense range 0..{retained_count}"
+                            )));
+                        }
+                        entries.push((token.as_str(), new_id));
+                        retained_length += token.len();
+                    }
+                }
+                if entries.len() != retained_count {
+                    return Err(Error::index(format!(
+                        "remapped HashMap token count mismatch: expected {retained_count}, got {}",
+                        entries.len()
+                    )));
+                }
+                entries.sort_unstable_by(|(lhs, _), (rhs, _)| lhs.cmp(rhs));
+                match format {
+                    TokenSetFormat::Fst => {
+                        let mut builder = fst::MapBuilder::memory();
+                        for (token, new_id) in entries {
+                            builder
+                                .insert(token.as_bytes(), new_id as u64)
+                                .map_err(|e| {
+                                    Error::index(format!("failed to insert token {token}: {e}"))
+                                })?;
+                        }
+                        fst_token_batch(builder.into_map(), retained_count as u32, retained_length)
+                    }
+                    TokenSetFormat::Arrow => {
+                        let mut token_builder =
+                            StringBuilder::with_capacity(retained_count, retained_length);
+                        let mut token_id_builder = UInt32Builder::with_capacity(retained_count);
+                        for (token, new_id) in entries {
+                            token_builder.append_value(token);
+                            token_id_builder.append_value(new_id);
+                        }
+                        arrow_token_batch(token_builder, token_id_builder)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// O(1) membership and rank lookup over sorted removed token IDs.
+enum RemovedTokenRank<'a> {
+    Empty,
+    BinarySearch(&'a [u32]),
+    BitRank {
+        words: Vec<u64>,
+        prefix_counts: Vec<u32>,
+    },
+}
+
+impl<'a> RemovedTokenRank<'a> {
+    fn new(removed: &'a [u32], num_tokens: usize) -> Self {
+        if removed.is_empty() {
+            Self::Empty
+        } else if removed.len() <= 64 {
+            Self::BinarySearch(removed)
+        } else {
+            let num_words = num_tokens.div_ceil(64);
+            let mut words = vec![0u64; num_words];
+            for &id in removed {
+                let idx = id as usize;
+                words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+            let mut prefix_counts = Vec::with_capacity(num_words);
+            let mut acc = 0u32;
+            for &word in &words {
+                prefix_counts.push(acc);
+                acc += word.count_ones();
+            }
+            Self::BitRank {
+                words,
+                prefix_counts,
+            }
+        }
+    }
+
+    #[inline]
+    fn remap(&self, token_id: u32) -> Option<u32> {
+        match self {
+            Self::Empty => Some(token_id),
+            Self::BinarySearch(removed) => match removed.binary_search(&token_id) {
+                Ok(_) => None,
+                Err(idx) => Some(token_id - idx as u32),
+            },
+            Self::BitRank {
+                words,
+                prefix_counts,
+            } => {
+                let idx = token_id as usize;
+                let word_idx = idx >> 6;
+                let bit = idx & 63;
+                let word = words[word_idx];
+                if (word & (1u64 << bit)) != 0 {
+                    return None;
+                }
+                let mask = (1u64 << bit) - 1;
+                let removed_before = prefix_counts[word_idx] + (word & mask).count_ones();
+                Some(token_id - removed_before)
+            }
+        }
+    }
 }
 
 fn arrow_token_batch(

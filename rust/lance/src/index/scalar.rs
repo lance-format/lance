@@ -1346,6 +1346,81 @@ pub(super) async fn open_scalar_index_with_remapping(
     load_scalar_index(dataset, column, index, resolved, metrics, store).await
 }
 
+/// Open a scalar index segment once without admitting its handle, partitions,
+/// or dictionary into `dataset.index_cache`. Used by background remap so
+/// remapping many segments does not pollute or bloat foreground query caches.
+pub(crate) async fn open_scalar_index_without_cache_admission(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
+        dataset,
+        index,
+        None,
+        super::frag_reuse::OpenPurpose::Query,
+        metrics,
+    )
+    .await?;
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+    let index_store = Arc::new(store);
+
+    let mut index_details = fetch_index_details(dataset, column, index).await?;
+    if list_element::is_list_element(&index_details) {
+        index_details = list_element::details_for_open(dataset.schema(), index, index_details)?;
+    }
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
+
+    let PreparedScalarOpen {
+        frag_reuse_index,
+        batch_remapping,
+        ..
+    } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+
+    if index_details.type_url.ends_with("LabelListIndexDetails") {
+        validate_label_list_index_compatibility(dataset, column, index, index_store.as_ref())
+            .await?;
+    }
+
+    let index_version = u32::try_from(index.index_version).unwrap_or(0);
+    let no_cache = LanceCache::no_cache();
+
+    let opened = match batch_remapping {
+        Some(remapping) => {
+            plugin
+                .load_index_with_remapping(
+                    index_store,
+                    &index_details,
+                    index_version,
+                    Some(remapping),
+                    &no_cache,
+                )
+                .await?
+        }
+        None => {
+            plugin
+                .load_index(
+                    index_store,
+                    &index_details,
+                    index_version,
+                    frag_reuse_index,
+                    &no_cache,
+                )
+                .await?
+        }
+    };
+
+    tracing::info!(
+        target: TRACE_IO_EVENTS,
+        index_uuid = %index.uuid,
+        r#type = IO_TYPE_OPEN_SCALAR,
+        index_type = opened.index_type().to_string()
+    );
+    metrics.record_index_load();
+    Ok(opened)
+}
+
 async fn load_scalar_index(
     dataset: &Dataset,
     column: &str,

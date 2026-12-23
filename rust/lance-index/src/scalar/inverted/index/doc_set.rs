@@ -216,6 +216,16 @@ impl NumTokens {
             Self::Shared(values) => values.inner().capacity(),
         }
     }
+
+    fn as_mut_vec(&mut self) -> &mut Vec<u32> {
+        if let Self::Shared(values) = self {
+            *self = Self::Owned(values.to_vec());
+        }
+        match self {
+            Self::Owned(values) => values,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
 }
 
 // DocSet is a mapping from row ids to the number of tokens in the document
@@ -540,6 +550,52 @@ impl DocSet {
         Ok(docs)
     }
 
+    /// Load scoring columns for remap without building or sorting the reverse
+    /// `inv` lookup table (16 B/doc + sort scratch), which remap never reads.
+    pub(crate) async fn load_for_remap(reader: Arc<dyn IndexReader>) -> Result<Self> {
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
+        let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
+        let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
+        let num_rows = row_id_col.len();
+        if num_tokens_col.len() != num_rows {
+            return Err(Error::index(format!(
+                "FTS doc_set length mismatch: {} row ids vs {} num_tokens",
+                num_rows,
+                num_tokens_col.len()
+            )));
+        }
+        let mut doc_indices = Vec::new();
+        for rank in 0.. {
+            let column_name = doc_index_storage_column(rank);
+            let Some(column) = batch.column_by_name(&column_name) else {
+                break;
+            };
+            let values = column.as_primitive::<datatypes::UInt32Type>();
+            if values.len() != num_rows {
+                return Err(Error::index(format!(
+                    "FTS doc_set coordinate column {column_name} length mismatch: expected {num_rows}, got {}",
+                    values.len()
+                )));
+            }
+            doc_indices.push(values.values().to_vec());
+        }
+        let row_ids = row_id_col.values().to_vec();
+        let num_tokens = num_tokens_col.values().to_vec();
+        let total_tokens = num_tokens.iter().map(|&x| x as u64).sum();
+        Ok(Self {
+            row_ids,
+            num_tokens: NumTokens::Owned(num_tokens),
+            doc_indices,
+            inv: Vec::new(),
+            total_tokens,
+            scoring_quantized: false,
+            norms: Arc::new(std::sync::OnceLock::new()),
+            row_ids_ascending: Arc::new(std::sync::OnceLock::new()),
+            identity_column: identity,
+        })
+    }
+
     /// Additive sibling of [`Self::load`] for mappings that require
     /// asynchronous batch row-ID translation.
     pub(crate) async fn load_with_remapping(
@@ -798,6 +854,122 @@ impl DocSet {
             }
         }
         removed
+    }
+
+    /// Remap row identities in place without allocating duplicate `DocSet`
+    /// arrays or a whole-partition translation `HashMap`.
+    ///
+    /// Returns `(removed_doc_ids, row_ids_changed)` where `row_ids_changed` is
+    /// true when any surviving document's identity changed or any document was
+    /// removed.
+    pub(crate) async fn remap_streaming_with_changed(
+        &mut self,
+        mapping: crate::scalar::RowAddrTranslatorRef<'_>,
+    ) -> Result<(Vec<u32>, bool)> {
+        const TRANSLATION_CHUNK_ROWS: usize = 65_536;
+
+        let len = self.row_ids.len();
+        let mut removed = Vec::new();
+        let mut row_ids_changed = false;
+        let mut write_idx = 0usize;
+        let mut total_tokens = 0u64;
+
+        self.invalidate_norms();
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+
+        let num_tokens = self.num_tokens.as_mut_vec();
+        match mapping {
+            crate::scalar::RowAddrTranslatorRef::Sync(remap) => {
+                for read_idx in 0..len {
+                    let row_id = self.row_ids[read_idx];
+                    match remap.get(row_id) {
+                        Some(None) => {
+                            removed.push(read_idx as u32);
+                            row_ids_changed = true;
+                        }
+                        Some(Some(new_row_id)) => {
+                            if new_row_id != row_id {
+                                row_ids_changed = true;
+                            }
+                            self.row_ids[write_idx] = new_row_id;
+                            let nt = num_tokens[read_idx];
+                            num_tokens[write_idx] = nt;
+                            for coords in &mut self.doc_indices {
+                                coords[write_idx] = coords[read_idx];
+                            }
+                            total_tokens += nt as u64;
+                            write_idx += 1;
+                        }
+                        None => {
+                            if write_idx != read_idx {
+                                self.row_ids[write_idx] = row_id;
+                                let nt = num_tokens[read_idx];
+                                num_tokens[write_idx] = nt;
+                                for coords in &mut self.doc_indices {
+                                    coords[write_idx] = coords[read_idx];
+                                }
+                                total_tokens += nt as u64;
+                            } else {
+                                total_tokens += num_tokens[read_idx] as u64;
+                            }
+                            write_idx += 1;
+                        }
+                    }
+                }
+            }
+            other => {
+                for chunk_start in (0..len).step_by(TRANSLATION_CHUNK_ROWS) {
+                    let chunk_end = (chunk_start + TRANSLATION_CHUNK_ROWS).min(len);
+                    let translated = other
+                        .remap_row_addrs(&self.row_ids[chunk_start..chunk_end])
+                        .await?;
+                    if translated.len() != chunk_end - chunk_start {
+                        return Err(Error::internal(format!(
+                            "row-ID remapper returned {} results for {} inputs",
+                            translated.len(),
+                            chunk_end - chunk_start
+                        )));
+                    }
+                    for (offset, target) in translated.into_iter().enumerate() {
+                        let read_idx = chunk_start + offset;
+                        let old_row_id = self.row_ids[read_idx];
+                        match target {
+                            None => {
+                                removed.push(read_idx as u32);
+                                row_ids_changed = true;
+                            }
+                            Some(new_row_id) => {
+                                if new_row_id != old_row_id {
+                                    row_ids_changed = true;
+                                }
+                                if write_idx != read_idx || new_row_id != old_row_id {
+                                    self.row_ids[write_idx] = new_row_id;
+                                }
+                                let nt = num_tokens[read_idx];
+                                if write_idx != read_idx {
+                                    num_tokens[write_idx] = nt;
+                                    for coords in &mut self.doc_indices {
+                                        coords[write_idx] = coords[read_idx];
+                                    }
+                                }
+                                total_tokens += nt as u64;
+                                write_idx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.row_ids.truncate(write_idx);
+        num_tokens.truncate(write_idx);
+        for coords in &mut self.doc_indices {
+            coords.truncate(write_idx);
+        }
+        self.total_tokens = total_tokens;
+        Ok((removed, row_ids_changed))
     }
 
     #[inline]
