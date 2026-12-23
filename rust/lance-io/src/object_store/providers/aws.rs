@@ -325,6 +325,19 @@ impl AwsStoreProvider {
             )));
         }
 
+        // OpenDAL does not read `aws_security_token`, which `as_s3_options`
+        // treats as the session token and which keeps an ambient
+        // `AWS_SESSION_TOKEN` out, so pass it under a name OpenDAL knows.
+        if let Some(token) = find_option(&storage_options.0, &["aws_security_token"])
+            && !config_map.keys().any(|key| {
+                ["session_token", "aws_session_token", "aws_token", "token"]
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
+            })
+        {
+            config_map.insert("aws_session_token".to_string(), token.clone());
+        }
+
         // Set required OpenDAL configuration
         config_map.insert("bucket".to_string(), bucket);
 
@@ -1092,18 +1105,22 @@ mod tests {
 
     /// A base-scoped `aws_security_token` replaces the shared
     /// `aws_session_token`, so the static S3 store must send it as the
-    /// session token.
+    /// session token, with the native and the OpenDAL backend.
     #[rstest::rstest]
     #[case::security_token("aws_security_token")]
     #[case::session_token("aws_session_token")]
     #[tokio::test]
-    async fn test_scoped_security_token_is_sent_by_static_s3_store(#[case] scoped_key: &str) {
+    async fn test_scoped_security_token_is_sent_by_static_s3_store(
+        #[case] scoped_key: &str,
+        #[values(false, true)] use_opendal: bool,
+    ) {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_string("payload"))
             .mount(&server)
             .await;
         let parent = StorageOptionsAccessor::with_static_options(HashMap::from([
+            ("use_opendal".into(), use_opendal.to_string()),
             ("aws_endpoint".into(), server.uri()),
             ("aws_region".into(), "us-east-1".into()),
             ("aws_allow_http".into(), "true".into()),
