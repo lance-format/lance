@@ -334,14 +334,19 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
 }
 
 /// Whether the children of `projected` and `stored` can be matched by field
-/// id: both sides carry ids and every projected child's id is one of the
-/// stored children's. A metadata-only rename keeps the ids, so after swapping
-/// the names of `s.a` and `s.b` the ids still say which child is which. When
-/// the projection comes from a schema with other ids (for example one whose ids
-/// were reassigned), the ids say nothing about the file and the names do.
+/// id: both structs have the same id, both sides' children carry ids and every
+/// projected child's id is one of the stored children's. A metadata-only rename
+/// keeps the ids, so after swapping the names of `s.a` and `s.b` the ids still
+/// say which child is which. When the projection comes from a schema with other
+/// ids (for example one whose ids were reassigned), the ids say nothing about
+/// the file and the names do. Reassigned ids can still overlap the stored ones
+/// (`s`, `a`, `b` renumbered from 0, 1, 2 to 1, 2, 3 gives `a` the stored id of
+/// `b`), so the struct's own id must match before its children's ids are used.
 fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
     let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
-    has_ids(projected)
+    projected.id >= 0
+        && projected.id == stored.id
+        && has_ids(projected)
         && has_ids(stored)
         && projected
             .children

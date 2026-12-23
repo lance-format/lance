@@ -2568,6 +2568,9 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
 /// written as `a` whether the read takes both children in order, only `b`, or
 /// both in reverse order. With reassigned ids and unchanged names, the ids say
 /// nothing about the file, so a reversed read matches the children by name.
+/// The same holds when the reassigned ids overlap the stored ones: with `s`,
+/// `a` and `b` renumbered from 0, 1, 2 to 1, 2, 3, `a` has the stored id of `b`,
+/// and reading only `s.a` must still return `a`.
 #[rstest]
 #[tokio::test]
 async fn test_project_packed_struct_after_swapping_child_names(
@@ -2579,7 +2582,14 @@ async fn test_project_packed_struct_after_swapping_child_names(
     )]
     version: ConcreteFileVersion,
     #[values(false, true)] is_blocking: bool,
-    #[values("swapped", "swapped_only_b", "swapped_reversed", "new_ids_reversed")] case: &str,
+    #[values(
+        "swapped",
+        "swapped_only_b",
+        "swapped_reversed",
+        "new_ids_reversed",
+        "shifted_ids_only_a"
+    )]
+    case: &str,
 ) {
     let children = vec![
         Field::new("a", DataType::Int32, false),
@@ -2624,6 +2634,10 @@ async fn test_project_packed_struct_after_swapping_child_names(
         let mut schema = reader.schema().as_ref().clone();
         schema.try_reassign_field_ids(Some(100)).unwrap();
         versions::reader_projection_from_column_names(version, &schema, &["s.b", "s.a"]).unwrap()
+    } else if case == "shifted_ids_only_a" {
+        let mut schema = reader.schema().as_ref().clone();
+        schema.try_reassign_field_ids(Some(0)).unwrap();
+        versions::reader_projection_from_column_names(version, &schema, &["s.a"]).unwrap()
     } else {
         let mut projection =
             versions::reader_projection_from_column_names(version, reader.schema(), &["s"])
@@ -2697,6 +2711,10 @@ async fn test_project_packed_struct_after_swapping_child_names(
             assert_eq!(names, ["a", "b"]);
             assert_eq!(values("b"), [100, 101]);
             assert_eq!(values("a"), [200, 201]);
+        }
+        "shifted_ids_only_a" => {
+            assert_eq!(names, ["a"]);
+            assert_eq!(values("a"), [100, 101]);
         }
         _ => {
             assert_eq!(names, ["b", "a"]);
