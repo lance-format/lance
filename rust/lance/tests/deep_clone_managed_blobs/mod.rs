@@ -276,8 +276,10 @@ async fn deep_clone_empty_managed_ranges(
         .any(|(id, size)| id != present && size > 0)
     {
         let error = result.unwrap_err();
-        assert!(matches!(error, Error::IO { .. }), "{error}");
-        assert!(error.to_string().contains(uri), "{error}");
+        assert!(
+            matches!(&error, Error::NotFound { uri: path, .. } if path.ends_with(uri)),
+            "{error}"
+        );
         assert!(matches!(
             Dataset::open(&target).await,
             Err(Error::DatasetNotFound { .. })
