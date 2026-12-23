@@ -312,9 +312,9 @@ impl TailCachedRangeReader {
     }
 
     fn stitch_prefix_and_tail(
-        prefix_fut: BoxFuture<'static, object_store::Result<Bytes>>,
+        prefix_fut: BoxFuture<'static, lance_io::storage::Result<Bytes>>,
         tail_suffix: Bytes,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         async move {
             let prefix = prefix_fut.await?;
             let mut out = BytesMut::with_capacity(prefix.len() + tail_suffix.len());
