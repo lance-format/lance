@@ -1043,3 +1043,196 @@ async fn idle_runs_do_not_keep_manifest_readers_alive() -> Result<()> {
     assert_eq!(store.probe.manifest_live.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ConcurrencyProbeStore {
+    inner: Arc<dyn IndexStore>,
+    io_parallelism: usize,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+    delay: std::time::Duration,
+    fail_slow_path: Option<(String, String)>,
+    fail_fast_path: Option<(String, String)>,
+}
+
+impl ConcurrencyProbeStore {
+    fn new(inner: Arc<dyn IndexStore>, io_parallelism: usize, delay: std::time::Duration) -> Self {
+        Self {
+            inner,
+            io_parallelism,
+            in_flight: Default::default(),
+            peak: Default::default(),
+            delay,
+            fail_slow_path: None,
+            fail_fast_path: None,
+        }
+    }
+}
+
+impl lance_core::deepsize::DeepSizeOf for ConcurrencyProbeStore {
+    fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
+        0
+    }
+}
+
+#[lance_derive::async_trait]
+impl IndexStore for ConcurrencyProbeStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+    fn io_parallelism(&self) -> usize {
+        self.io_parallelism
+    }
+    fn with_io_priority(&self, priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(priority),
+            ..self.clone()
+        })
+    }
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+            ..self.clone()
+        })
+    }
+    fn with_write_buffer_size(&self, bytes: u64) -> Result<Arc<dyn IndexStore>> {
+        Ok(Arc::new(Self {
+            inner: self.inner.with_write_buffer_size(bytes)?,
+            ..self.clone()
+        }))
+    }
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<Schema>,
+    ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        let live = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(live, Ordering::Relaxed);
+        let _guard = InFlightGuard(self.in_flight.clone());
+        if let Some((path, msg)) = &self.fail_fast_path
+            && name == path
+        {
+            return Err(Error::execution(msg.clone()));
+        }
+        if let Some((path, msg)) = &self.fail_slow_path
+            && name == path
+        {
+            tokio::time::sleep(self.delay).await;
+            return Err(Error::execution(msg.clone()));
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.open_index_file(name).await
+    }
+    async fn copy_index_file(&self, name: &str, dest: &dyn IndexStore) -> Result<IndexFile> {
+        self.inner.copy_index_file(name, dest).await
+    }
+    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+    async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+#[tokio::test]
+async fn bounded_concurrent_run_opens_preserve_output() -> Result<()> {
+    let seq_inner = store();
+    let seq_input = {
+        let mut output = WorkerOutput::default();
+        for id in 0..8 {
+            let (id, files) =
+                write_run(run(id, false, false), seq_inner.as_ref(), &Stop::default()).await?;
+            output.partitions.push(id);
+            output.files.extend(files);
+        }
+        output
+    };
+    let seq_store = ConcurrencyProbeStore::new(seq_inner.clone(), 1, std::time::Duration::ZERO);
+    let seq_out = merger(Arc::new(seq_store.clone()), false)
+        .finish(seq_input)
+        .await?;
+    assert_eq!(seq_store.peak.load(Ordering::Relaxed), 1);
+
+    let par_inner = store();
+    let par_input = {
+        let mut output = WorkerOutput::default();
+        for id in 0..8 {
+            let (id, files) =
+                write_run(run(id, false, false), par_inner.as_ref(), &Stop::default()).await?;
+            output.partitions.push(id);
+            output.files.extend(files);
+        }
+        output
+    };
+    let par_store =
+        ConcurrencyProbeStore::new(par_inner.clone(), 64, std::time::Duration::from_millis(25));
+    let par_out = merger(Arc::new(par_store.clone()), false)
+        .finish(par_input)
+        .await?;
+
+    let peak = par_store.peak.load(Ordering::Relaxed);
+    assert!(peak >= 2, "expected concurrent run opens, got peak={peak}");
+    assert!(
+        peak <= MAX_MERGE_OPEN_CONCURRENCY,
+        "expected concurrency capped at {MAX_MERGE_OPEN_CONCURRENCY}, got peak={peak}"
+    );
+    assert_eq!(par_store.in_flight.load(Ordering::Relaxed), 0);
+    assert_eq!(par_out.partitions, seq_out.partitions);
+    for &id in &par_out.partitions {
+        let seq_tokens = TokenSet::load(
+            seq_inner.open_index_file(&token_file_path(id)).await?,
+            TokenSetFormat::Fst,
+        )
+        .await?;
+        let par_tokens = TokenSet::load(
+            par_inner.open_index_file(&token_file_path(id)).await?,
+            TokenSetFormat::Fst,
+        )
+        .await?;
+        assert_eq!(par_tokens.len(), seq_tokens.len());
+        let seq_docs = seq_inner.open_index_file(&doc_file_path(id)).await?;
+        let par_docs = par_inner.open_index_file(&doc_file_path(id)).await?;
+        assert_eq!(par_docs.num_rows(), seq_docs.num_rows());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_open_preserves_first_error_precedence() -> Result<()> {
+    let inner = store();
+    let input = inputs(inner.as_ref(), false, false).await?;
+    let mut probe = ConcurrencyProbeStore::new(inner, 64, std::time::Duration::from_millis(40));
+    probe.fail_slow_path = Some((manifest_path(0), "error-run-0".into()));
+    probe.fail_fast_path = Some((manifest_path(1), "error-run-1".into()));
+
+    let err = merger(Arc::new(probe.clone()), false)
+        .finish(input)
+        .await
+        .err()
+        .expect("expected first run error");
+    assert!(
+        err.to_string().contains("error-run-0"),
+        "expected earliest-run error 'error-run-0', got: {err}"
+    );
+    assert_eq!(probe.in_flight.load(Ordering::Relaxed), 0);
+    Ok(())
+}

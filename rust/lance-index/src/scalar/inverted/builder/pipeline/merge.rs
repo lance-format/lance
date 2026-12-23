@@ -13,6 +13,7 @@ use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use fst::Streamer;
 use futures::future::join_all;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
@@ -34,6 +35,10 @@ const RETAINED: &str = "retained_bytes";
 const SCRATCH: &str = "scratch_bytes";
 const MAX_COVERING_ROW_BYTES: &str = "max_covering_row_bytes";
 const MAX_FAN_IN: usize = 4;
+// Bound concurrent run file opens so high object-store parallelism (e.g. S3's
+// 64+) cannot pile up buffered readers/batches behind a slow or failing run,
+// and keep live manifest readers within the admitted merge-group cap.
+const MAX_MERGE_OPEN_CONCURRENCY: usize = MAX_FAN_IN;
 const METADATA_ROWS: usize = 128;
 // Merge scans are sequential and do not share query-time read amplification
 // goals. Amortize remote latency for small terms while the byte quota below
@@ -446,45 +451,83 @@ impl FinalMerge {
         }
     }
 
+    fn open_concurrency(&self) -> usize {
+        self.store
+            .io_parallelism()
+            .clamp(1, MAX_MERGE_OPEN_CONCURRENCY)
+    }
+
     async fn runs(&self, output: &WorkerOutput) -> Result<Vec<Run>> {
         let sizes = output
             .files
             .iter()
             .map(|file| (file.path.as_str(), file.size_bytes))
             .collect::<HashMap<_, _>>();
-        let mut runs = Vec::with_capacity(output.partitions.len());
-        for &id in &output.partitions {
-            check_running(&self.stop)?;
-            let manifest = self.store.open_index_file(&manifest_path(id)).await?;
-            let docs = usize::try_from(header(manifest.as_ref(), "docs")?)
-                .map_err(|_| Error::index("FTS run document count overflows usize"))?;
-            let rank = usize::try_from(header(manifest.as_ref(), "coordinate_rank")?)
-                .map_err(|_| Error::index("FTS run coordinate rank overflows usize"))?;
-            let dictionary_bytes = header(manifest.as_ref(), "dictionary_bytes")?;
-            let size = [
-                posting_file_path(id),
-                token_file_path(id),
-                doc_file_path(id),
-            ]
-            .iter()
-            .try_fold(0u64, |sum, path| {
-                let size = sizes
-                    .get(path.as_str())
-                    .ok_or_else(|| Error::internal(format!("missing FTS run file {path}")))?;
-                sum.checked_add(*size)
-                    .ok_or_else(|| Error::index("FTS run file size overflow"))
-            })?;
-            runs.push(Run {
-                id,
-                size,
-                terms: manifest.num_rows(),
-                docs,
-                rank,
-                dictionary_bytes,
-                max_covering_row_bytes: header(manifest.as_ref(), MAX_COVERING_ROW_BYTES)?,
-            });
+        let concurrency = self.open_concurrency();
+        if output.partitions.len() <= 1 || concurrency == 1 {
+            let mut runs = Vec::with_capacity(output.partitions.len());
+            for &id in &output.partitions {
+                runs.push(self.open_run(id, &sizes).await?);
+            }
+            return Ok(runs);
         }
-        Ok(runs)
+        let futures = output
+            .partitions
+            .iter()
+            .map(|&id| self.open_run(id, &sizes))
+            .collect::<Vec<_>>();
+        self.collect_ordered(futures, concurrency).await
+    }
+
+    async fn collect_ordered<T, F>(&self, futures: Vec<F>, concurrency: usize) -> Result<Vec<T>>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let mut results = Vec::with_capacity(futures.len());
+        let mut stream = stream::iter(futures).buffered(concurrency);
+        loop {
+            check_running(&self.stop)?;
+            let Some(item) = stream.try_next().await? else {
+                break;
+            };
+            results.push(item);
+        }
+        Ok(results)
+    }
+
+    async fn open_run(&self, id: u64, sizes: &HashMap<&str, u64>) -> Result<Run> {
+        check_running(&self.stop)?;
+        let manifest = self.store.open_index_file(&manifest_path(id)).await?;
+        let docs = usize::try_from(header(manifest.as_ref(), "docs")?)
+            .map_err(|_| Error::index("FTS run document count overflows usize"))?;
+        let rank = usize::try_from(header(manifest.as_ref(), "coordinate_rank")?)
+            .map_err(|_| Error::index("FTS run coordinate rank overflows usize"))?;
+        let dictionary_bytes = header(manifest.as_ref(), "dictionary_bytes")?;
+        let terms = manifest.num_rows();
+        let max_covering_row_bytes = header(manifest.as_ref(), MAX_COVERING_ROW_BYTES)?;
+        drop(manifest);
+        let size = [
+            posting_file_path(id),
+            token_file_path(id),
+            doc_file_path(id),
+        ]
+        .iter()
+        .try_fold(0u64, |sum, path| {
+            let size = sizes
+                .get(path.as_str())
+                .ok_or_else(|| Error::internal(format!("missing FTS run file {path}")))?;
+            sum.checked_add(*size)
+                .ok_or_else(|| Error::index("FTS run file size overflow"))
+        })?;
+        Ok(Run {
+            id,
+            size,
+            terms,
+            docs,
+            rank,
+            dictionary_bytes,
+            max_covering_row_bytes,
+        })
     }
 
     pub(super) async fn finish(mut self, original: WorkerOutput) -> Result<WorkerOutput> {
@@ -641,29 +684,35 @@ impl FinalMerge {
         if doc_count > u32::MAX as usize || metadata_bytes > self.budget / 4 {
             return Ok(None);
         }
-        let mut tokens = Vec::with_capacity(runs.len());
-        for run in runs {
-            check_running(&self.stop)?;
-            let reader = self.store.open_index_file(&token_file_path(run.id)).await?;
-            let dictionary = TokenSet::load(reader, self.token_format).await?;
-            if dictionary.len() != run.terms {
-                return Err(Error::index(
-                    "FTS run dictionary and resource manifest lengths differ",
-                ));
+        let concurrency = self.open_concurrency();
+        let tokens = if runs.len() <= 1 || concurrency == 1 {
+            let mut tokens = Vec::with_capacity(runs.len());
+            for run in runs {
+                tokens.push(self.open_tokens(run).await?);
             }
-            tokens.push(dictionary);
-        }
+            tokens
+        } else {
+            let futures = runs
+                .iter()
+                .map(|run| self.open_tokens(run))
+                .collect::<Vec<_>>();
+            self.collect_ordered(futures, concurrency).await?
+        };
         let read_limit = self.budget / (8 * runs.len() as u64);
         let work_limit = self.budget / 4;
-        let mut manifests = Vec::with_capacity(runs.len());
-        for run in runs {
-            check_running(&self.stop)?;
-            let reader = self.store.open_index_file(&manifest_path(run.id)).await?;
-            if reader.num_rows() != run.terms {
-                return Err(Error::index("FTS run manifest changed after planning"));
+        let mut manifests = if runs.len() <= 1 || concurrency == 1 {
+            let mut manifests = Vec::with_capacity(runs.len());
+            for run in runs {
+                manifests.push(self.open_manifest(run).await?);
             }
-            manifests.push(ManifestCursor::new(reader));
-        }
+            manifests
+        } else {
+            let futures = runs
+                .iter()
+                .map(|run| self.open_manifest(run))
+                .collect::<Vec<_>>();
+            self.collect_ordered(futures, concurrency).await?
+        };
         let mut terms = Terms::new(&tokens)?;
         let mut count = 0u64;
         let mut chunk_positions = true;
@@ -712,52 +761,44 @@ impl FinalMerge {
             self.block_size,
             chunk_positions,
         );
-        for (index, run) in runs.iter().enumerate() {
-            check_running(&self.stop)?;
-            let reader = self.store.open_index_file(&doc_file_path(run.id)).await?;
-            if reader.num_rows() != run.docs {
-                return Err(Error::index("FTS run document count differs from manifest"));
+        let expected_posting_schema = inverted_list_schema_for_version_with_block_size(
+            self.with_position,
+            InvertedListFormatVersion::V3,
+            self.block_size,
+        );
+        if runs.len() <= 1 || concurrency == 1 {
+            for (index, run) in runs.iter().enumerate() {
+                let (run_lengths, doc_reader, posting) = self
+                    .open_docs_and_postings(
+                        run,
+                        manifests[index].clone(),
+                        read_limit,
+                        expected_posting_schema.as_ref(),
+                    )
+                    .await?;
+                lengths.extend_from_slice(&run_lengths);
+                doc_readers.push(doc_reader);
+                postings.push(posting);
             }
-            // Metadata admission charges sixteen bytes per document. The final
-            // lengths slab and one projected UInt32 input each use four, so a
-            // single sequential read fits the existing reservation without
-            // hundreds of small remote requests. Identities/coordinates below
-            // remain byte-windowed because their rank is caller-driven.
-            let batch = reader
-                .read_range(0..run.docs, Some(&[NUM_TOKEN_COL]))
-                .await?;
-            lengths.extend_from_slice(
-                batch
-                    .column_by_name(NUM_TOKEN_COL)
-                    .ok_or_else(|| Error::index(format!("missing FTS column {NUM_TOKEN_COL}")))?
-                    .as_primitive::<arrow_array::types::UInt32Type>()
-                    .values(),
-            );
-            doc_readers.push(reader);
-            let reader = self
-                .store
-                .open_index_file(&posting_file_path(run.id))
-                .await?;
-            let input_schema: Schema = reader.schema().into();
-            if without_position_chunk_hint(input_schema)
-                != *inverted_list_schema_for_version_with_block_size(
-                    self.with_position,
-                    InvertedListFormatVersion::V3,
-                    self.block_size,
-                )
-            {
-                return Err(Error::index("FTS run posting schemas differ"));
+        } else {
+            let futures = runs
+                .iter()
+                .enumerate()
+                .map(|(index, run)| {
+                    self.open_docs_and_postings(
+                        run,
+                        manifests[index].clone(),
+                        read_limit,
+                        expected_posting_schema.as_ref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let opened = self.collect_ordered(futures, concurrency).await?;
+            for (run_lengths, doc_reader, posting) in opened {
+                lengths.extend_from_slice(&run_lengths);
+                doc_readers.push(doc_reader);
+                postings.push(posting);
             }
-            if reader.num_rows() != run.terms {
-                return Err(Error::index("FTS run posting and manifest lengths differ"));
-            }
-            postings.push(PostingCursor {
-                reader,
-                manifest: manifests[index].clone(),
-                start: 0,
-                batch: None,
-                limit: read_limit,
-            });
         }
         let docs = Arc::new(DocSet::from_num_tokens_only(&UInt32Array::from(lengths)));
         let id = self
@@ -883,6 +924,80 @@ impl FinalMerge {
         );
         check_running(&self.stop)?;
         Ok(Some((id, files)))
+    }
+
+    async fn open_tokens(&self, run: &Run) -> Result<TokenSet> {
+        check_running(&self.stop)?;
+        let reader = self.store.open_index_file(&token_file_path(run.id)).await?;
+        let dictionary = TokenSet::load(reader, self.token_format).await?;
+        if dictionary.len() != run.terms {
+            return Err(Error::index(
+                "FTS run dictionary and resource manifest lengths differ",
+            ));
+        }
+        Ok(dictionary)
+    }
+
+    async fn open_manifest(&self, run: &Run) -> Result<ManifestCursor> {
+        check_running(&self.stop)?;
+        let reader = self.store.open_index_file(&manifest_path(run.id)).await?;
+        if reader.num_rows() != run.terms {
+            return Err(Error::index("FTS run manifest changed after planning"));
+        }
+        Ok(ManifestCursor::new(reader))
+    }
+
+    async fn open_docs_and_postings(
+        &self,
+        run: &Run,
+        manifest: ManifestCursor,
+        read_limit: u64,
+        expected_posting_schema: &Schema,
+    ) -> Result<(Vec<u32>, Arc<dyn IndexReader>, PostingCursor)> {
+        check_running(&self.stop)?;
+        let doc_reader = self.store.open_index_file(&doc_file_path(run.id)).await?;
+        if doc_reader.num_rows() != run.docs {
+            return Err(Error::index("FTS run document count differs from manifest"));
+        }
+        // Metadata admission charges sixteen bytes per document. The final
+        // lengths slab and one projected UInt32 input each use four, so a
+        // single sequential read fits the existing reservation without
+        // hundreds of small remote requests. Identities/coordinates below
+        // remain byte-windowed because their rank is caller-driven.
+        let batch = doc_reader
+            .read_range(0..run.docs, Some(&[NUM_TOKEN_COL]))
+            .await?;
+        let run_lengths = batch
+            .column_by_name(NUM_TOKEN_COL)
+            .ok_or_else(|| Error::index(format!("missing FTS column {NUM_TOKEN_COL}")))?
+            .as_primitive::<arrow_array::types::UInt32Type>()
+            .values()
+            .to_vec();
+        // Release the RecordBatch before awaiting the posting open or buffering
+        // this future's output behind an earlier run.
+        drop(batch);
+        let reader = self
+            .store
+            .open_index_file(&posting_file_path(run.id))
+            .await?;
+        let input_schema: Schema = reader.schema().into();
+        if without_position_chunk_hint(input_schema) != *expected_posting_schema {
+            return Err(Error::index("FTS run posting schemas differ"));
+        }
+        if reader.num_rows() != run.terms {
+            return Err(Error::index("FTS run posting and manifest lengths differ"));
+        }
+        Ok((
+            run_lengths,
+            doc_reader,
+            PostingCursor {
+                reader,
+                manifest,
+                start: 0,
+                batch: None,
+                limit: read_limit,
+            },
+        ))
     }
 
     async fn encode_batch(
