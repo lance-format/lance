@@ -1872,6 +1872,49 @@ async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: 
     assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test]
+async fn test_vocabulary_diagnostic_reads_lengths_not_documents_or_postings() {
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let (index, counter, _tmpdir) = load_counted_v2_index(1000, LanceCache::no_cache()).await;
+    counter.docs_opened.store(0, Ordering::Relaxed);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let consume = async {
+        let mut rows = 0;
+        while let Some(batch) = rx.recv().await {
+            let batch: DataFusionResult<RecordBatch> = batch;
+            rows += batch.unwrap().num_rows();
+        }
+        rows
+    };
+    let produce = async {
+        visit_inverted_term_frequencies(index.store.as_ref(), &pool, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+    };
+    let ((), count) = tokio::join!(produce, consume);
+    assert_eq!(count, 1000);
+    assert_eq!(counter.metadata_rows_read(), 1000);
+    assert_eq!(counter.posting_rows_read(), 0);
+    assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+    assert!(counter.read_range_calls() < 10);
+    assert_eq!(pool.reserved(), 0);
+    // The compact length table alone needs 4 KiB. A caller with a smaller
+    // budget must fail before reading it, not allocate outside the pool.
+    let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert!(
+        visit_inverted_term_frequencies(index.store.as_ref(), &small_pool, &tx)
+            .await
+            .is_err()
+    );
+    drop(tx);
+    assert!(rx.recv().await.is_none());
+    assert_eq!(counter.metadata_rows_read(), 1000);
+    assert_eq!(small_pool.reserved(), 0);
+}
+
 #[rstest::rstest]
 #[case::empty(true)]
 #[case::multiple_partitions(false)]
@@ -1940,6 +1983,14 @@ async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bo
             .await
             .unwrap();
         assert_eq!(frequencies, [Some(0)]);
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        visit_inverted_term_frequencies(&store, &pool, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
         return;
     }
     assert_eq!(corpus.document_granularity, Some(DocumentGranularity::Row));

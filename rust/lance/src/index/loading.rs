@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
+use datafusion::common::Column;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
 use lance_core::cache::{CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache};
@@ -456,7 +457,9 @@ pub struct ScalarIndexInfo {
     /// The value pairs the column's data type with a [`MultiQueryParser`]
     /// that fans out to every per-index parser registered for that column.
     /// When a column carries more than one index (e.g. BTree + bitmap), the
-    /// `MultiQueryParser` tries each in order and the first match wins; the
+    /// `MultiQueryParser` tries each in order and the first match wins, unless
+    /// a later index answers exactly and covers at least the same fragments
+    /// (see [`MultiQueryParser::set_fragment_bitmap`]); the
     /// resulting [`crate::scalar::expression::ScalarIndexSearch`] records
     /// which specific index was chosen. So *which* index served the query is
     /// an output of parsing, not an input — that's why this map is keyed only
@@ -470,8 +473,9 @@ pub struct ScalarIndexInfo {
     /// [`IndexMetadata`] at construction time. Used by the optimizer rule for
     /// aggregate pushdown to reason about index coverage synchronously.
     /// Indices that omit `fragment_bitmap` (legacy or unsupported) simply
-    /// don't appear here and so report coverage as unknown.
-    fragment_bitmaps: HashMap<(String, String), RoaringBitmap>,
+    /// don't appear here and so report coverage as unknown. Each column's
+    /// `MultiQueryParser` shares these bitmaps.
+    fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>>,
     /// One planner per index keyed on more than one column.
     planners: Vec<Box<dyn ScalarIndexPlanner>>,
 }
@@ -486,7 +490,7 @@ impl IndexInformationProvider for ScalarIndexInfo {
     fn fragment_bitmap(&self, column: &str, index_name: &str) -> Option<RoaringBitmap> {
         self.fragment_bitmaps
             .get(&(column.to_string(), index_name.to_string()))
-            .cloned()
+            .map(|fragment_bitmap| fragment_bitmap.as_ref().clone())
     }
 
     fn planners(&self) -> &[Box<dyn ScalarIndexPlanner>] {
@@ -596,6 +600,25 @@ pub(crate) async fn find_frag_reuse_index_meta(dataset: &Dataset) -> Result<Opti
         .iter()
         .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
         .cloned())
+}
+
+/// Open the legacy remapper from already resolved metadata without restarting index discovery.
+pub(super) async fn open_v0_fri(
+    dataset: &Dataset,
+    fri: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<CompactFragReuseIndex>> {
+    let identity = frag_reuse::v0_cache_identity(dataset, fri);
+    dataset
+        .index_cache
+        .get_or_insert_with_key(FragReuseIndexKey { uuid: &identity }, || async {
+            let details = load_frag_reuse_index_details(dataset, fri).await?;
+            let index = open_frag_reuse_index(fri.uuid, details.as_ref()).await?;
+            info!(target: TRACE_IO_EVENTS, index_uuid=%fri.uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
+            metrics.record_index_load();
+            Ok(index)
+        })
+        .await
 }
 
 /// A trait for internal dataset utilities
@@ -1019,6 +1042,22 @@ pub(crate) enum ScalarIndexPlanning<'a> {
 }
 
 impl Dataset {
+    pub(super) fn index_key_referenced(
+        &self,
+        index: &IndexMetadata,
+        columns: &HashSet<&Column>,
+    ) -> bool {
+        index.keyed_fields().iter().any(|field| {
+            let root = self.schema().field_ancestry_by_id(*field);
+            let path = self.schema().field_path(*field).ok();
+            columns.iter().any(|column| {
+                root.as_ref()
+                    .is_some_and(|ancestry| column.name == ancestry[0].name)
+                    || path.as_ref() == Some(&column.name)
+            })
+        })
+    }
+
     pub(crate) async fn scalar_index_info_for_filter(
         &self,
         expr: &Expr,
@@ -1086,16 +1125,7 @@ impl Dataset {
         let referenced_names = indices
             .iter()
             .filter(|index| {
-                scoped_names.contains(&index.name)
-                    && index.keyed_fields().iter().any(|field| {
-                        let root = self.schema().field_ancestry_by_id(*field);
-                        let path = self.schema().field_path(*field).ok();
-                        columns.iter().any(|column| {
-                            root.as_ref()
-                                .is_some_and(|ancestry| column.name == ancestry[0].name)
-                                || path.as_ref() == Some(&column.name)
-                        })
-                    })
+                scoped_names.contains(&index.name) && self.index_key_referenced(index, &columns)
             })
             .map(|index| &index.name)
             .collect();
@@ -1367,10 +1397,16 @@ impl Dataset {
                 });
         }
         // Drop entries we couldn't pin to a known bitmap.
-        let fragment_bitmaps = fragment_bitmaps
+        let fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>> = fragment_bitmaps
             .into_iter()
-            .filter_map(|(k, v)| v.map(|bm| (k, bm)))
+            .filter_map(|(k, v)| v.map(|bm| (k, Arc::new(bm))))
             .collect();
+        // A column with several indices uses coverage to choose between them.
+        for ((column, index_name), fragment_bitmap) in &fragment_bitmaps {
+            if let Some((_, parser)) = index_info_map.get_mut(column) {
+                parser.set_fragment_bitmap(index_name.clone(), fragment_bitmap.clone());
+            }
+        }
         Ok(ScalarIndexInfo {
             indexed_columns: index_info_map,
             fragment_bitmaps,
@@ -2978,27 +3014,9 @@ impl DatasetIndexInternalExt for Dataset {
                     ))),
                 };
             }
-            let frag_reuse_uuid = frag_reuse_index_meta.uuid;
-            let identity = frag_reuse::v0_cache_identity(self, &frag_reuse_index_meta);
-            let frag_reuse_key = FragReuseIndexKey { uuid: &identity };
-
-            let index = self
-                .index_cache
-                .get_or_insert_with_key(frag_reuse_key, || async move {
-                    let index_details =
-                        load_frag_reuse_index_details(self, &frag_reuse_index_meta).await?;
-                    let index =
-                        open_frag_reuse_index(frag_reuse_index_meta.uuid, index_details.as_ref())
-                            .await?;
-
-                    info!(target: TRACE_IO_EVENTS, index_uuid=%frag_reuse_uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
-                    metrics.record_index_load();
-
-                    Ok(index)
-                })
-                .await?;
-
-            Ok(Some(index))
+            Ok(Some(
+                open_v0_fri(self, &frag_reuse_index_meta, metrics).await?,
+            ))
         } else {
             Ok(None)
         }

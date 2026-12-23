@@ -114,6 +114,34 @@ where
     Ok(documents)
 }
 
+/// Sort `items` in-place under a strict total order `cmp` and retain at most `limit` items.
+///
+/// When `limit` is small relative to `items.len()`, partition with
+/// `select_nth_unstable_by` before sorting only the retained prefix, producing the
+/// same output as a full sort followed by `truncate(limit)`.
+fn sort_and_truncate_unstable_by<T>(
+    items: &mut Vec<T>,
+    limit: Option<usize>,
+    mut cmp: impl FnMut(&T, &T) -> Ordering,
+) {
+    let Some(limit) = limit else {
+        items.sort_unstable_by(cmp);
+        return;
+    };
+    if limit == 0 {
+        items.clear();
+        return;
+    }
+    if limit < items.len() / 2 {
+        items.select_nth_unstable_by(limit, &mut cmp);
+        items.truncate(limit);
+        items.sort_unstable_by(cmp);
+    } else {
+        items.sort_unstable_by(cmp);
+        items.truncate(limit);
+    }
+}
+
 /// Keep each hit's optional payload location attached while ranking in address order.
 pub(super) fn finalize_scored_documents<D>(
     documents: &mut Vec<D>,
@@ -315,9 +343,10 @@ pub(super) async fn stable_row_id_rank_order<D: Sync>(
             order.rows.push((index, row_id));
         }
     }
-    order
-        .rows
-        .sort_unstable_by(|&(left, left_id), &(right, right_id)| {
+    sort_and_truncate_unstable_by(
+        &mut order.rows,
+        limit,
+        |&(left, left_id), &(right, right_id)| {
             let (_, left_score, left_coord) = key(&hits[left]);
             let (_, right_score, right_coord) = key(&hits[right]);
             right_score
@@ -325,10 +354,8 @@ pub(super) async fn stable_row_id_rank_order<D: Sync>(
                 .then_with(|| left_id.cmp(&right_id))
                 .then_with(|| left_coord.cmp(right_coord))
                 .then_with(|| left.cmp(&right))
-        });
-    if let Some(limit) = limit {
-        order.rows.truncate(limit);
-    }
+        },
+    );
     Ok(order)
 }
 
@@ -340,12 +367,19 @@ pub(super) fn reserved_rank_order<D>(
     document: impl Fn(&D) -> &ScoredDoc,
 ) -> Result<FtsSearchResults<usize>> {
     let mut order = FtsSearchResults::collect(0..hits.len(), Some(memory))?;
-    order.rows.sort_unstable_by(|&left, &right| {
+    let cmp = |&left: &usize, &right: &usize| {
         compare_ranked_documents(document(&hits[left]), document(&hits[right]))
-            .then(left.cmp(&right))
-    });
-    if let Some(limit) = limit {
-        order.rows.truncate(limit);
+            .then_with(|| left.cmp(&right))
+    };
+    let use_partial = limit.is_some_and(|k| k > 0 && k < hits.len() / 2)
+        && !hits.iter().any(|hit| document(hit).score.0.is_nan());
+    if use_partial {
+        sort_and_truncate_unstable_by(&mut order.rows, limit, cmp);
+    } else {
+        order.rows.sort_unstable_by(cmp);
+        if let Some(limit) = limit {
+            order.rows.truncate(limit);
+        }
     }
     Ok(order)
 }
@@ -671,3 +705,114 @@ pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    fn oracle_reserved_order(hits: &[ScoredDoc], limit: Option<usize>) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..hits.len()).collect();
+        order.sort_unstable_by(|&left, &right| {
+            compare_ranked_documents(&hits[left], &hits[right]).then_with(|| left.cmp(&right))
+        });
+        if let Some(limit) = limit {
+            order.truncate(limit);
+        }
+        order
+    }
+
+    fn make_tie_heavy_docs(n: usize) -> Vec<ScoredDoc> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        (0..n)
+            .map(|i| {
+                let score = match i % 10 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => 1.5,
+                    3 => 1.5,
+                    4 => f32::INFINITY,
+                    5 => f32::NEG_INFINITY,
+                    _ => ((next() % 5) as f32) * 0.5,
+                };
+                let row_id = (next() % 12) + 1;
+                ScoredDoc::with_doc_index(row_id, vec![(i % 7) as u32, i as u32], score)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_sort_stable_row_id_matches_oracle() {
+        let mut docs = make_tie_heavy_docs(256);
+        docs[13].score.0 = f32::NAN;
+        docs[199].score.0 = f32::from_bits(0x7fc0_0001);
+        let row_ids: Vec<u64> = (0..docs.len()).map(|i| (i % 19) as u64).collect();
+        let cmp = |&(left, left_id): &(usize, u64), &(right, right_id): &(usize, u64)| {
+            let l = &docs[left];
+            let r = &docs[right];
+            r.score
+                .0
+                .total_cmp(&l.score.0)
+                .then_with(|| left_id.cmp(&right_id))
+                .then_with(|| l.doc_index.cmp(&r.doc_index))
+                .then_with(|| left.cmp(&right))
+        };
+
+        for limit in [
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(17),
+            Some(127),
+            Some(128),
+            Some(255),
+            Some(256),
+            Some(500),
+        ] {
+            let mut expected: Vec<(usize, u64)> = row_ids.iter().copied().enumerate().collect();
+            expected.sort_unstable_by(cmp);
+            if let Some(limit) = limit {
+                expected.truncate(limit);
+            }
+            let mut actual: Vec<(usize, u64)> = row_ids.iter().copied().enumerate().collect();
+            sort_and_truncate_unstable_by(&mut actual, limit, cmp);
+            assert_eq!(actual, expected, "mismatch for limit={limit:?}");
+        }
+    }
+
+    #[test]
+    fn reserved_rank_order_matches_oracle() {
+        let base = make_tie_heavy_docs(256);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        for limit in [
+            None,
+            Some(0),
+            Some(1),
+            Some(10),
+            Some(127),
+            Some(128),
+            Some(256),
+            Some(500),
+        ] {
+            let expected = oracle_reserved_order(&base, limit);
+            let actual = reserved_rank_order(&base, limit, &memory, |doc| doc).unwrap();
+            assert_eq!(actual.rows, expected, "mismatch for limit={limit:?}");
+        }
+
+        let mut with_nan = base;
+        with_nan[7].score.0 = f32::NAN;
+        for limit in [Some(1), Some(10), Some(100), None] {
+            let expected = oracle_reserved_order(&with_nan, limit);
+            let actual = reserved_rank_order(&with_nan, limit, &memory, |doc| doc).unwrap();
+            assert_eq!(actual.rows, expected, "NaN mismatch for limit={limit:?}");
+        }
+    }
+}

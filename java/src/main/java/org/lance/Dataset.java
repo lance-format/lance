@@ -1153,7 +1153,12 @@ public class Dataset implements Closeable {
   /**
    * Drop columns from the dataset.
    *
+   * <p>A field under a column with an Arrow extension type (for example a coordinate of a GeoArrow
+   * point) cannot be dropped while the column stays. Drop the whole column instead.
+   *
    * @param columns The columns to drop
+   * @throws IllegalArgumentException if a column is a field under an Arrow extension type column
+   *     that stays in the dataset
    */
   public void dropColumns(List<String> columns) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1168,6 +1173,8 @@ public class Dataset implements Closeable {
    * Alter columns in the dataset.
    *
    * @param columnAlterations The list of columns need to be altered.
+   * @throws IllegalArgumentException if an alteration renames a field under a column with an Arrow
+   *     extension type
    */
   public void alterColumns(List<ColumnAlteration> columnAlterations) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1590,6 +1597,31 @@ public class Dataset implements Closeable {
   }
 
   private native UUID nativeGetUUID();
+
+  /**
+   * Identifies the opened version, to pass to {@link CommitBuilder#readSnapshot(ReadSnapshot)}.
+   *
+   * <p>The commit then fails if the table or branch was deleted and recreated under the same name
+   * since it was read. A {@link ReadSnapshot} can be serialized, so one process can read and
+   * another can commit.
+   *
+   * <p>On a branch other than main, this reads the manifest and the branch metadata again, in case
+   * the branch was recreated while it was opened.
+   *
+   * @return the snapshot of the opened version
+   * @throws IllegalArgumentException if the version is detached, or if this is the main branch of a
+   *     table that has neither a table UUID (see {@link #uuid()}) nor a transaction file
+   * @throws RuntimeException if the opened branch was deleted or recreated, or its opened version
+   *     was removed
+   */
+  public ReadSnapshot readSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadSnapshot();
+    }
+  }
+
+  private native ReadSnapshot nativeReadSnapshot();
 
   /**
    * Get the version history of the dataset.

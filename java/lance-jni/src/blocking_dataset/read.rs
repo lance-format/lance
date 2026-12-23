@@ -1358,6 +1358,36 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetUUID<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeReadSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(env, inner_read_snapshot(&mut env, java_dataset))
+}
+
+fn inner_read_snapshot<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+) -> Result<JObject<'local>> {
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let snapshot = block_on(dataset.inner.read_snapshot())?;
+    let branch = match snapshot.branch() {
+        Some(branch) => env.new_string(branch)?.into(),
+        None => JObject::null(),
+    };
+    let json = env.new_string(serde_json::to_string(&snapshot)?)?;
+    Ok(env.new_object(
+        "org/lance/ReadSnapshot",
+        "(JLjava/lang/String;Ljava/lang/String;)V",
+        &[
+            JValue::Long(snapshot.version() as jlong),
+            JValue::Object(&branch),
+            JValue::Object(&json),
+        ],
+    )?)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetTableMetadata<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,

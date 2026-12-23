@@ -109,6 +109,153 @@ fn test_mem_wal_install_conflicts_with_merge() {
     );
 }
 
+#[rstest::rstest]
+#[case::cast_indexed_field("cast_a", false, true)]
+#[case::cast_unrelated_field("cast_b", false, false)]
+#[case::add_column("add_c", false, false)]
+#[case::retype_indexed_field_in_place("retype_a", false, true)]
+#[case::drop_index_only("cast_a", true, false)]
+#[tokio::test]
+async fn test_merge_over_create_index(
+    #[case] merge_kind: &str,
+    #[case] drop_only: bool,
+    #[case] expect_conflict: bool,
+) {
+    let dataset = test_dataset(4, 2).await;
+    let a_id = dataset.schema().field("a").unwrap().id;
+    let b_id = dataset.schema().field("b").unwrap().id;
+    let mut merge_schema = dataset.schema().clone();
+    match merge_kind {
+        "cast_a" => {
+            merge_schema = dataset.schema().project_by_ids(&[b_id], true);
+            let mut cast_a =
+                lance_core::datatypes::Field::new_arrow("a", DataType::Int64, false).unwrap();
+            let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
+            cast_a.try_set_id(-1, &mut next_id).unwrap();
+            merge_schema.fields.insert(0, cast_a);
+        }
+        "cast_b" => {
+            merge_schema = dataset.schema().project_by_ids(&[a_id], true);
+            let mut cast_b =
+                lance_core::datatypes::Field::new_arrow("b", DataType::Int64, true).unwrap();
+            let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
+            cast_b.try_set_id(-1, &mut next_id).unwrap();
+            merge_schema.fields.push(cast_b);
+        }
+        "add_c" => {
+            let mut col_c =
+                lance_core::datatypes::Field::new_arrow("c", DataType::Int32, true).unwrap();
+            let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
+            col_c.try_set_id(-1, &mut next_id).unwrap();
+            merge_schema.fields.push(col_c);
+        }
+        "retype_a" => {
+            let field = merge_schema.mut_field_by_id(a_id).unwrap();
+            field.logical_type =
+                lance_core::datatypes::LogicalType::try_from(&DataType::Int64).unwrap();
+        }
+        other => panic!("unknown merge kind: {other}"),
+    }
+
+    let merge_txn = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::Merge {
+            fragments: dataset.fragments().as_ref().clone(),
+            schema: merge_schema,
+            preserves_nullability: true,
+        },
+    );
+    let idx = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "a_idx".to_string(),
+        fields: vec![a_id],
+        covering_fields: vec![],
+        dataset_version: dataset.manifest.version + 1,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let create_index_txn = Transaction::new_from_version(
+        dataset.manifest.version,
+        if drop_only {
+            Operation::CreateIndex {
+                new_indices: vec![],
+                removed_indices: vec![idx],
+            }
+        } else {
+            Operation::CreateIndex {
+                new_indices: vec![idx],
+                removed_indices: vec![],
+            }
+        },
+    );
+
+    let mut rebase = TransactionRebase::try_new(&dataset, merge_txn, None)
+        .await
+        .unwrap();
+    let result = rebase.check_txn(&create_index_txn, dataset.manifest.version + 1);
+    if expect_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "expected RetryableCommitConflict, got {error:?}"
+        );
+        let message = error.to_string();
+        let expected = "Merge transaction was preempted by concurrent transaction CreateIndex";
+        assert!(message.contains(expected), "{message}");
+    } else {
+        assert!(result.is_ok(), "expected compatible merge, got {result:?}");
+    }
+}
+
+/// A merge replaces the schema, so it cannot be judged across a cleaned-up
+/// version: a field or an index added there would be dropped unseen. Merges
+/// over fragments were already refused. This one has none and only adds a
+/// field.
+#[tokio::test]
+async fn test_fragmentless_merge_over_missing_versions() {
+    let dataset = test_dataset(4, 2).await;
+    let version = dataset.manifest.version;
+    let mut merge_schema = dataset.schema().clone();
+    let mut new_field =
+        lance_core::datatypes::Field::new_arrow("c", DataType::Int64, true).unwrap();
+    let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
+    new_field.try_set_id(-1, &mut next_id).unwrap();
+    merge_schema.fields.push(new_field);
+    let merge_txn = Transaction::new_from_version(
+        version,
+        Operation::Merge {
+            fragments: vec![],
+            schema: merge_schema,
+            preserves_nullability: true,
+        },
+    );
+
+    let mut rebase = TransactionRebase::try_new(&dataset, merge_txn, None)
+        .await
+        .unwrap();
+    let error = rebase
+        .check_missing_versions(
+            &[version + 1],
+            version + 2,
+            dataset.schema(),
+            dataset.schema(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("schema changes"), "{error}");
+}
+
 #[test]
 fn test_create_index_conflicts_only_on_same_name() {
     let index0 = IndexMetadata {

@@ -2056,13 +2056,14 @@ impl LateSearchBudget {
     }
 }
 
-/// Those of `identifiers` whose vector in `column` is not null, in their
-/// original order.
+/// Those of `identifiers` whose vector in `column` an index with `metric` can
+/// hold, in their original order.
 ///
-/// A vector index has no entry for a row without a vector, so probing never
+/// A vector index has no entry for a row it could not index, so probing never
 /// reaches one. The fewer-than-k shortcut returns the prefilter rows that
 /// probing has not reached without scoring them, so it must drop these first:
-/// no vector search matches a row that has no vector.
+/// no vector search matches a row the index left out. See
+/// [`indexable_vectors`] for which rows those are.
 ///
 /// `identifiers` are whatever the segment stores, and `address_domain` says
 /// which that is. They are read and joined in that same domain and returned
@@ -2076,6 +2077,7 @@ async fn retain_rows_with_vectors(
     column: &str,
     identifiers: Vec<u64>,
     address_domain: bool,
+    metric: DistanceType,
 ) -> Result<Vec<u64>> {
     if identifiers.is_empty() {
         return Ok(identifiers);
@@ -2083,18 +2085,79 @@ async fn retain_rows_with_vectors(
     let (returned, batch) =
         take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
     let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
+    let indexable = indexable_vectors(&vectors, metric)?;
     // Join on the returned identity: a take may omit or reorder rows.
     let with_vectors = returned
         .values()
         .iter()
         .enumerate()
-        .filter(|(row, _)| vectors.is_valid(*row))
+        .filter(|(row, _)| indexable[*row])
         .map(|(_, identifier)| *identifier)
         .collect::<HashSet<_>>();
     Ok(identifiers
         .into_iter()
         .filter(|identifier| with_vectors.contains(identifier))
         .collect())
+}
+
+/// For each row of `vectors`, whether an index with `metric` holds an entry
+/// for it.
+///
+/// Index builds drop a row whose vector is null, has a null element or, for
+/// float vectors, a non-finite element (`KeepFiniteVectors`). A cosine index
+/// normalizes first, so a zero vector, whose normalized form is `NaN`, is
+/// dropped as well, while a null element counts as zero there: normalizing
+/// does not keep element nulls, so `[1.0, NULL]` stays in the index. Other
+/// column types keep the plain null check.
+fn indexable_vectors(vectors: &ArrayRef, metric: DistanceType) -> Result<Vec<bool>> {
+    let Some(fsl) = vectors.as_fixed_size_list_opt() else {
+        return Ok((0..vectors.len())
+            .map(|row| vectors.is_valid(row))
+            .collect());
+    };
+    let is_float = matches!(
+        fsl.value_type(),
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    );
+    // Check what the build checks: the normalized vectors under cosine, whose
+    // elements carry no nulls, and the vectors themselves otherwise. Only the
+    // row nulls are read from `fsl`.
+    let normalized = if is_float && metric == DistanceType::Cosine && fsl.value_length() > 0 {
+        Some(lance_linalg::kernels::normalize_fsl(fsl)?)
+    } else {
+        None
+    };
+    let checked = normalized.as_ref().unwrap_or(fsl);
+    Ok((0..fsl.len())
+        .map(|row| {
+            let vector = checked.value(row);
+            fsl.is_valid(row)
+                && vector.null_count() == 0
+                && (!is_float || is_all_finite(vector.as_ref()))
+        })
+        .collect())
+}
+
+/// Whether every element of a float vector is finite.
+fn is_all_finite(values: &dyn Array) -> bool {
+    match values.data_type() {
+        DataType::Float16 => values
+            .as_primitive::<arrow::datatypes::Float16Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_finite()),
+        DataType::Float32 => values
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_finite()),
+        DataType::Float64 => values
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_finite()),
+        _ => true,
+    }
 }
 
 /// Read `column` for `identifiers`, returning the identifier of each row read
@@ -3503,6 +3566,7 @@ impl ANNIvfSubIndexExec {
                                 column,
                                 not_found_addrs,
                                 address_domain,
+                                index.metric_type(),
                             )
                             .await
                             {
@@ -9833,5 +9897,67 @@ mod tests {
             1,
             "parallel fused partitions must share one CachedRestrictedPreFilter per segment"
         );
+    }
+
+    /// The fewer-than-k shortcut must leave out exactly the rows an index
+    /// build leaves out, so the build itself is the oracle here.
+    #[rstest::rstest]
+    #[case::cosine(DistanceType::Cosine)]
+    #[case::l2(DistanceType::L2)]
+    #[case::dot(DistanceType::Dot)]
+    fn test_indexable_vectors_match_index_build(#[case] metric: DistanceType) {
+        use lance_index::vector::ivf::IvfTransformer;
+        use lance_index::vector::transform::Transformer;
+
+        let rows: [Option<[Option<f32>; 2]>; 7] = [
+            Some([Some(1.0), Some(2.0)]),
+            Some([Some(1.0), None]),
+            Some([None, None]),
+            Some([Some(0.0), Some(0.0)]),
+            Some([Some(f32::NAN), Some(1.0)]),
+            Some([Some(f32::INFINITY), Some(1.0)]),
+            None,
+        ];
+        let values = Float32Array::from_iter(
+            rows.iter()
+                .flat_map(|row| row.unwrap_or([Some(0.0), Some(0.0)])),
+        );
+        let vectors: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(values),
+                Some(rows.iter().map(Option::is_some).collect()),
+            )
+            .unwrap(),
+        );
+        let row_ids = UInt64Array::from_iter_values(0..rows.len() as u64);
+        let batch = RecordBatch::try_from_iter([
+            ("vector", vectors.clone()),
+            (ROW_ID, Arc::new(row_ids) as ArrayRef),
+        ])
+        .unwrap();
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0]),
+            2,
+        )
+        .unwrap();
+        let built = IvfTransformer::new_flat(centroids, metric, "vector", None)
+            .transform(&batch)
+            .unwrap();
+        let kept = built[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        let expected = (0..rows.len() as u64)
+            .map(|row| kept.contains(&row))
+            .collect::<Vec<_>>();
+        if metric == DistanceType::Cosine {
+            // The build keeps a nonzero vector with a null element.
+            assert!(expected[1], "{expected:?}");
+        }
+        assert_eq!(indexable_vectors(&vectors, metric).unwrap(), expected);
     }
 }

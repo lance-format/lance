@@ -122,18 +122,43 @@ where
 }
 
 /// A source struct that supplies only part of the target subtree.
-struct PartialStruct {
+#[derive(Debug)]
+pub(super) struct PartialStruct {
     index: usize,
+    name: String,
     path: String,
     children: Vec<Self>,
+    /// The path of a non-nullable target field this struct does not supply,
+    /// if any.
+    omitted_required: Option<String>,
 }
 
 impl PartialStruct {
+    /// The partial structs among the columns of a merge source. `on` names
+    /// the join keys, which are never patched.
+    pub(super) fn from_source(
+        source: &[Arc<Field>],
+        on: &[String],
+        target_fields: &[LanceField],
+    ) -> Vec<Self> {
+        source
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                if on.contains(field.name()) {
+                    return None;
+                }
+                Self::from_fields(index, field, target_fields, &mut Vec::new(), false)
+            })
+            .collect()
+    }
+
     fn from_fields<'a>(
         index: usize,
         source: &'a Field,
         target_fields: &[LanceField],
         ancestors: &mut Vec<&'a str>,
+        nullable_ancestor: bool,
     ) -> Option<Self> {
         let DataType::Struct(source_children) = source.data_type() else {
             return None;
@@ -146,18 +171,33 @@ impl PartialStruct {
         }
 
         ancestors.push(source.name());
+        // This struct can only be null where it or an enclosing struct is nullable.
+        let nullable = nullable_ancestor || target.nullable;
         let children: Vec<_> = source_children
             .iter()
             .enumerate()
             .filter_map(|(index, child)| {
-                Self::from_fields(index, child, &target.children, ancestors)
+                Self::from_fields(index, child, &target.children, ancestors, nullable)
             })
             .collect();
+        let omitted_required = target
+            .children
+            .iter()
+            .find(|child| {
+                nullable && !child.nullable && source_children.find(&child.name).is_none()
+            })
+            .map(|child| {
+                let mut segments: Vec<&str> = ancestors.to_vec();
+                segments.push(&child.name);
+                format_field_path_minimal(&segments)
+            });
         let partial =
             (source_children.len() < target.children.len() || !children.is_empty()).then(|| Self {
                 index,
+                name: source.name().clone(),
                 path: format_field_path_minimal(ancestors),
                 children,
+                omitted_required,
             });
         ancestors.pop();
         partial
@@ -182,6 +222,59 @@ impl PartialStruct {
         // children only need to skip the same unmatched rows.
         for child in &self.children {
             child.validate(array.columns(), unmatched)?;
+        }
+        Ok(())
+    }
+
+    /// The name of the source column that holds this struct.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether this struct, or a struct nested in it, omits a non-nullable
+    /// target field.
+    pub(super) fn omits_required(&self) -> bool {
+        self.omitted_required.is_some() || self.children.iter().any(Self::omits_required)
+    }
+
+    /// Rejects a matched row whose target struct is null where the source
+    /// omits a non-nullable field.
+    ///
+    /// `target` holds this struct as the target stores it, for matched rows
+    /// only. It needs the children the source supplies and no others.
+    /// `ancestors` is the validity of the structs that enclose it.
+    pub(super) fn validate_target(
+        &self,
+        target: &ArrayRef,
+        ancestors: Option<&NullBuffer>,
+    ) -> Result<()> {
+        let Some(target) = target.as_struct_opt() else {
+            return Err(Error::internal(format!(
+                "merge insert join holds {} for the target of partial struct '{}'",
+                target.data_type(),
+                self.path
+            )));
+        };
+        let nulls = NullBuffer::union(ancestors, target.nulls());
+        if let Some(omitted) = &self.omitted_required
+            && nulls.as_ref().is_some_and(|nulls| nulls.null_count() > 0)
+        {
+            // A column patch stores only the supplied leaves. The omitted
+            // field keeps recording the struct as null while the patched
+            // leaves record it as valid, and that row can no longer be read.
+            return Err(Error::invalid_input(format!(
+                "Cannot update a matched row where '{}' is null with a partial struct, because the omitted field '{}' is not nullable; supply the complete struct schema",
+                self.path, omitted
+            )));
+        }
+        for child in self.children.iter().filter(|child| child.omits_required()) {
+            let child_target = target.column_by_name(&child.name).ok_or_else(|| {
+                Error::internal(format!(
+                    "merge insert join is missing the target of partial struct '{}'",
+                    child.path
+                ))
+            })?;
+            child.validate_target(child_target, nulls.as_ref())?;
         }
         Ok(())
     }
@@ -217,17 +310,8 @@ impl MergeInsertJob {
     ) -> Result<MergeInsertWriteResult> {
         let source_schema = source.schema();
         let row_addr_index = source_schema.index_of(ROW_ADDR)?;
-        let partial_structs: Vec<_> = source_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| {
-                if on.contains(field.name()) {
-                    return None;
-                }
-                PartialStruct::from_fields(index, field, &dataset.schema().fields, &mut Vec::new())
-            })
-            .collect();
+        let partial_structs =
+            PartialStruct::from_source(source_schema.fields(), on, &dataset.schema().fields);
 
         // Fully stage the joined updates before starting the fragment sort. An
         // indexed join can keep the merge stream of its target sort live while

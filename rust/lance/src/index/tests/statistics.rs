@@ -4149,6 +4149,15 @@ async fn test_index_term_statistics_unknown_contributor_and_invalid_family() {
         .await
         .unwrap();
     let terms = ["alpha".to_owned(), "absent".to_owned()];
+    let frequent = dataset.index_top_terms("fts", 2).await.unwrap();
+    assert_eq!(
+        frequent
+            .iter()
+            .map(|s| (s.term.as_str(), s.document_frequency))
+            .collect::<Vec<_>>(),
+        [("alpha", Some(2)), ("beta", Some(1))]
+    );
+    assert!(dataset.index_top_terms("fts", 0).await.unwrap().is_empty());
     let error = dataset
         .index_term_statistics("scalar", &terms)
         .await
@@ -4210,6 +4219,7 @@ async fn test_index_term_statistics_unknown_contributor_and_invalid_family() {
     segments.push(unsupported);
     persist_fixture(&mut dataset, segments).await;
     let results = dataset.index_term_statistics("fts", &terms).await.unwrap();
+    assert!(dataset.index_top_terms("fts", 1).await.is_err());
     assert_eq!(
         results
             .iter()

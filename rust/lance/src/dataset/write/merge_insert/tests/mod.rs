@@ -12,6 +12,7 @@ mod overlap_write;
 mod semantics;
 mod subcols;
 mod subcols_indexed;
+mod subcols_null_target;
 mod types;
 mod units;
 

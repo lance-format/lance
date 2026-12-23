@@ -21,7 +21,7 @@ pub(crate) mod segment_merge;
 pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
-use super::frag_reuse::ResolvedRemapping;
+use super::frag_reuse::{ResolvedRemapping, SegmentRemappingPlan};
 #[doc(hidden)]
 pub use cursor_text::AdmittedFtsText;
 pub use inverted::{
@@ -1276,6 +1276,7 @@ pub(crate) async fn open_scalar_index_for_pruning(
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let (opened, _) = open_scalar_index_for_pruning_admitted(
@@ -1283,6 +1284,7 @@ pub(crate) async fn open_scalar_index_for_pruning(
         column,
         index,
         stored,
+        plan,
         shared,
         || async {},
         |_, _| {},
@@ -1296,11 +1298,13 @@ pub(crate) async fn open_scalar_index_for_pruning(
 /// returning the guard alongside the opened handle so callers can hold the
 /// admission until the handle is dropped. Warm `LanceCache` hits bypass
 /// `admit_cold_load` and return `None` for the guard.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_scalar_index_for_pruning_admitted<G, F, Fut, R>(
     dataset: &Dataset,
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
     admit_cold_load: F,
     on_cold_loaded: R,
@@ -1316,7 +1320,7 @@ where
         dataset,
         index,
         stored,
-        None,
+        plan,
         super::frag_reuse::OpenPurpose::Query,
         metrics,
     )

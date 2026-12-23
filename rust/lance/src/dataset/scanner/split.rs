@@ -148,8 +148,10 @@ impl Scanner {
     /// Divide this scan into splits of fragment slices that workers scan independently.
     ///
     /// The splits cover, in manifest order and each physical row once, the
-    /// fragments of the [`Self::with_fragments`] scope that
-    /// [`crate::Dataset::candidate_fragment_ids`] keeps for the filter. With
+    /// fragments of the [`Self::with_fragments`] scope that may match the filter.
+    /// Scalar index pruning respects [`Self::use_scalar_index`] and
+    /// [`Self::with_ignored_scalar_indices`]. Physical `_rowaddr` predicates
+    /// can still prune fragments without a scalar index. With
     /// [`Self::include_deleted_rows`], scoped fragments with a deletion file
     /// are kept even when pruning rules them out. Consecutive fragments share
     /// a split while they fit the [`SplitOptions`] caps, and a larger fragment
@@ -375,7 +377,11 @@ impl Scanner {
             && let Some(filter) = &filter
         {
             let (mut kept, indices) = dataset
-                .candidates_and_indices(ExprFilter::Datafusion(filter.clone()))
+                .candidates_and_indices(
+                    ExprFilter::Datafusion(filter.clone()),
+                    self.use_scalar_index,
+                    &self.ignored_scalar_index_names,
+                )
                 .await?;
             if self.include_deleted_rows {
                 // Index statistics leave out deleted rows, which this scan returns.
@@ -1051,6 +1057,79 @@ mod tests {
             .as_primitive::<UInt64Type>()
             .values()
             .to_vec()
+    }
+
+    #[rstest]
+    #[case::default(true, &[], vec![vec![slice(2, 0, 2)], vec![slice(3, 0, 2)]])]
+    #[case::disabled(false, &["id_zones"], vec![
+        vec![slice(0, 0, 2)], vec![slice(1, 0, 2)], vec![slice(2, 0, 2)], vec![slice(3, 0, 2)]
+    ])]
+    #[case::ignore_one(true, &["id_zones"], vec![vec![slice(1, 0, 2), slice(2, 0, 2)], vec![slice(3, 0, 2)]])]
+    #[tokio::test]
+    async fn split_pruning_respects_scalar_index_options(
+        #[case] use_index: bool,
+        #[case] ignored_names: &[&str],
+        #[case] expected: Vec<Vec<FragmentSlice>>,
+    ) -> Result<()> {
+        let mut dataset = gen_batch()
+            .col("id", array::step::<UInt64Type>())
+            .col("other", array::step::<UInt64Type>())
+            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(2))
+            .await?;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap);
+        for (field, fragments) in [("id", vec![0, 1, 2, 3]), ("other", vec![0, 1, 2])] {
+            dataset
+                .create_index_builder(&[field], IndexType::ZoneMap, &params)
+                .name(format!("{field}_zones"))
+                .fragments(fragments)
+                .await?;
+        }
+        let mut scan = dataset.scan();
+        scan.filter("id >= 4 AND other >= 2")?
+            .use_scalar_index(use_index)
+            .with_ignored_scalar_indices(ignored_names.iter().copied());
+        let options = SplitOptions::default();
+        assert_eq!(
+            scan.plan_splits(&options).await?,
+            expected
+                .iter()
+                .flatten()
+                .map(|&s| vec![s])
+                .collect::<Vec<_>>()
+        );
+        let policy = IndexSplitPolicy::default()
+            .with_indexed_max_fragments(2)
+            .with_unindexed_max_fragments(1);
+        let splits = scan.plan_splits_by_index(&options, &policy).await?;
+        assert_eq!(splits, expected);
+        let mut rows = scan.clone();
+        scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+        let plan = scan
+            .plan_aggregate_splits_by_index(&options, &policy)
+            .await?;
+        assert_eq!(plan.splits(), splits);
+        if !use_index || ignored_names.is_empty() {
+            return Ok(());
+        }
+
+        rows.with_row_address();
+        let mut scanned = Vec::new();
+        for split in &splits {
+            let mut worker = rows.clone();
+            worker.with_fragment_slices(split).await?;
+            scanned.extend(row_addrs(&worker).await);
+        }
+        let mut unsplit = row_addrs(&rows).await;
+        scanned.sort_unstable();
+        unsplit.sort_unstable();
+        assert_eq!(unsplit.len(), 4);
+        assert_eq!(scanned, unsplit);
+
+        assert_eq!(
+            merged_splits(&scan, &plan).await,
+            scan.try_into_batch().await?
+        );
+        Ok(())
     }
 
     #[rstest]

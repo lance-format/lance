@@ -1347,6 +1347,119 @@ def test_asof_checkout(tmp_path: Path):
     assert lance.dataset(base_dir, version=1, asof=pd.NaT).version == 1
 
 
+def test_asof_current_branch(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path, max_rows_per_file=1)
+    dev = main.create_branch("dev")
+    main.tags.create("start", ("dev", 1))
+    dev = lance.write_dataset(pa.table({"id": [2]}), dev, mode="append")
+    main = lance.write_dataset(pa.table({"id": [3]}), main, mode="append")
+    dev = lance.write_dataset(pa.table({"id": [4]}), dev, mode="append")
+    cutoff = dev.get_version()["timestamp"]
+
+    # The same version number on main has different rows.
+    assert main.checkout_asof(cutoff).to_table()["id"].to_pylist() == [0, 1, 3]
+    snapshot = dev.checkout_asof(cutoff)
+    assert snapshot.version == 2
+    assert snapshot.uri == dev.uri
+    assert snapshot.to_table()["id"].to_pylist() == [0, 1, 2]
+    assert dev.version == 3
+
+    # A historical handle selects from the whole branch with its scan defaults.
+    tagged = lance.dataset(
+        tmp_path, version="start", default_scan_options={"filter": "id > 0"}
+    )
+    historical = tagged.checkout_asof(cutoff)
+    assert historical.version == 2
+    assert historical.to_table()["id"].to_pylist() == [1, 2]
+    assert tagged.version == 1
+
+
+@pytest.mark.parametrize("alias", ["3.backup.manifest", "3.manifest"])
+def test_asof_uses_checkout_manifest(tmp_path: Path, alias: str):
+    main = lance.write_dataset(
+        pa.table({"id": [1, 2]}),
+        tmp_path,
+        max_rows_per_file=1,
+        enable_v2_manifest_paths=True,
+    )
+    main = lance.write_dataset(pa.table({"id": [3]}), main, mode="append")
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [4]}), dev, mode="append")
+    versions = Path(dev.uri) / "_versions"
+    saved = (versions / f"{(1 << 64) - 1 - dev.version:020}.manifest").read_bytes()
+    main.branches.delete("dev")
+
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [5]}), dev, mode="append")
+    # An older backup or V1 copy cannot supply the timestamp of V2 version 3.
+    (versions / alias).write_bytes(saved)
+    assert dev.count_versions() == 3
+    before = dev.checkout_asof(dev.get_version()["timestamp"])
+    assert before.version == 2
+    assert before.to_table()["id"].to_pylist() == [1, 2, 3]
+
+
+def test_asof_recreated_branch_during_lookup(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    dev = main.create_branch("dev")
+
+    class Cutoff(datetime):
+        def __gt__(self, other):
+            main.branches.delete("dev")
+            main.create_branch("dev")
+            return True
+
+    with pytest.raises(ValueError, match="deleted and recreated"):
+        dev.checkout_asof(Cutoff(2030, 1, 1))
+
+
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_asof_replaced_main_during_lookup(tmp_path: Path, enable_table_uuid):
+    def write(value):
+        return lance.write_dataset(
+            pa.table({"id": [value]}), tmp_path, enable_table_uuid=enable_table_uuid
+        )
+
+    original = write(1)
+
+    class Cutoff(datetime):
+        def __gt__(self, other):
+            shutil.rmtree(tmp_path)
+            replacement = write(2)
+            assert replacement.version == original.version
+            return super().__gt__(other)
+
+    with pytest.raises(ValueError, match="changed during as-of checkout"):
+        original.checkout_asof(Cutoff.now())
+
+
+def test_asof_replaced_table_before_lookup(tmp_path: Path):
+    old = lance.write_dataset(pa.table({"id": [1]}), tmp_path, enable_table_uuid=True)
+    shutil.rmtree(tmp_path)
+    new = lance.write_dataset(pa.table({"id": [2]}), tmp_path, enable_table_uuid=True)
+    assert old.uuid != new.uuid
+    with pytest.raises(ValueError, match="changed during as-of checkout"):
+        old.checkout_asof(new.get_version()["timestamp"] + timedelta(seconds=1))
+
+
+def test_asof_revalidates_equal_version(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    left = main.create_branch("left")
+    right = main.create_branch("right")
+    left = lance.write_dataset(pa.table({"id": [2]}), left, mode="append")
+    right = lance.write_dataset(pa.table({"id": [3]}), right, mode="append")
+    saved = pickle.dumps(left.create_branch("dev"))
+    main.branches.delete("dev")
+    current = right.create_branch("dev")
+
+    # Unpickling resolves today's location but carries the previous manifest.
+    restored = pickle.loads(saved)
+    assert restored.version == current.version
+    assert restored.to_table()["id"].to_pylist() == [1, 2]
+    cutoff = current.get_version()["timestamp"] + timedelta(seconds=1)
+    assert restored.checkout_asof(cutoff).to_table()["id"].to_pylist() == [1, 3]
+
+
 def test_asof_preserves_default_scan_options(tmp_path: Path):
     first = lance.write_dataset(
         pa.table({"id": range(4)}), tmp_path, max_rows_per_file=2
@@ -1532,7 +1645,7 @@ def test_asof_cutoff_in_repeated_local_hour(
             for version, instant in zip(ds._ds.versions(), instants, strict=True)
         }
         monkeypatch.setattr(
-            lance,
+            importlib.import_module("lance.dataset"),
             "_timestamp_from_nanos",
             lambda nanos: _timestamp_from_nanos(stamps[nanos]),
         )
@@ -2088,6 +2201,84 @@ def test_numpy_integer_version_refs(tmp_path: Path):
     ds.tags.update("v1", np.uint32(2))
     assert ds.tags.get_version("v1") == 2
     assert ds.create_branch("branch", v1).count_rows() == 2
+
+
+@pytest.mark.parametrize("kind", ["tags", "branches"])
+def test_reference_page(tmp_path: Path, kind: str):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    refs = getattr(ds, kind)
+    assert refs.list_page(1) == ({}, None)
+
+    middle = "build/next" if kind == "branches" else "build"
+    for name in ("release", middle, "alpha"):
+        if kind == "branches":
+            ds.create_branch(name, metadata={"owner": name})
+        else:
+            ds.tags.create(name, 1, metadata={"owner": name})
+
+    expected = refs.list()
+    assert refs.list_page(0) == ({}, None)
+    first, cursor = refs.list_page(2)
+    assert list(first) == ["alpha", middle]
+    assert first == {name: expected[name] for name in ("alpha", middle)}
+    assert cursor == middle
+
+    # The exclusive boundary survives deletion of the last selected name.
+    refs.delete(middle)
+    assert refs.list_page(1, start_after=cursor) == (
+        {"release": expected["release"]},
+        None,
+    )
+    assert refs.list_page(1, start_after="release") == ({}, None)
+
+
+@pytest.mark.parametrize("kind", ["tags", "branches"])
+def test_reference_page_reads_only_selected_metadata(tmp_path: Path, kind: str):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    if kind == "branches":
+        ds.create_branch("alpha")
+    else:
+        ds.tags.create("alpha", 1)
+    refs = getattr(ds, kind)
+    (tmp_path / "_refs" / kind / "broken.json").write_text("invalid JSON")
+
+    page, cursor = refs.list_page(1)
+    assert page == {"alpha": refs.get("alpha")}
+    assert cursor == "alpha"
+    with pytest.raises(RuntimeError, match="expected value"):
+        refs.list_page(1, start_after=cursor)
+    with pytest.raises(RuntimeError, match="expected value"):
+        refs.list()
+
+
+def test_reference_page_preserves_escaped_tag_selector(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    ds.tags.create("α", 1)
+    # A historical writer used the raw name beside the escaped object.
+    (tmp_path / "_refs" / "tags" / "α.json").write_text(
+        '{"version":1,"manifestSize":12}'
+    )
+    first, cursor = ds.tags.list_page(1)
+    assert cursor == "%CE%B1"
+    assert first == {cursor: ds.tags.get(cursor)}
+    assert first[cursor]["manifest_size"] == 12
+    assert ds.tags.list_page(1, start_after=cursor) == ({"α": ds.tags.get("α")}, None)
+
+
+@pytest.mark.parametrize("kind", ["tags", "branches"])
+def test_reference_page_arguments(tmp_path: Path, kind: str):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    refs = getattr(ds, kind)
+    with pytest.raises(ValueError, match="limit"):
+        refs.list_page(-1)
+    with pytest.raises(TypeError):
+        refs.list_page(True)
+    with pytest.raises(TypeError):
+        refs.list_page(1.5)
+    with pytest.raises(OverflowError):
+        refs.list_page(1 << 100)
+    with pytest.raises(TypeError):
+        refs.list_page(1, start_after=1)
 
 
 def test_tag_order(tmp_path: Path):
@@ -9026,6 +9217,76 @@ def test_merge_insert_partial_struct_allows_unmatched_null(tmp_path):
     assert ds.to_table().sort_by("id").column("info").to_pylist() == [
         {"x": 10, "y": "one"},
         None,
+    ]
+
+
+@pytest.mark.parametrize("write", ["append", "insert", "merge_update", "merge_upsert"])
+@pytest.mark.parametrize("stored", ["packed_struct", "map_value"])
+def test_write_rejects_partial_packed_struct_or_map(tmp_path, stored, write):
+    """A packed struct and a map are each stored whole, so no write can leave
+    out one of their fields."""
+    full = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    partial = pa.struct([("x", pa.int64())])
+    if stored == "packed_struct":
+        field = pa.field("w", full, metadata={"lance-encoding:packed": "true"})
+        value, patch, patch_type = {"x": 1, "y": 10}, {"x": 100}, partial
+        missing = "w.y"
+    else:
+        field = pa.field("w", pa.map_(pa.string(), full))
+        value, patch = [("k", {"x": 1, "y": 10})], [("k", {"x": 100})]
+        patch_type = pa.map_(pa.string(), partial)
+        missing = "w.entries.value.y"
+    schema = pa.schema([pa.field("id", pa.int64()), field])
+    initial = pa.table({"id": [1], "w": pa.array([value], field.type)}, schema=schema)
+    ds = lance.write_dataset(initial, tmp_path, data_storage_version="2.2")
+    # Only the merge update matches the stored row. Every other write adds a row.
+    source_id = 1 if write == "merge_update" else 2
+    source = pa.table(
+        {
+            "id": pa.array([source_id], pa.int64()),
+            "w": pa.array([patch], patch_type),
+        }
+    )
+
+    with pytest.raises(OSError, match=rf"missing=\[{re.escape(missing)}\]"):
+        if write == "append":
+            lance.write_dataset(source, tmp_path, mode="append")
+        elif write == "insert":
+            ds.insert(source)
+        else:
+            builder = ds.merge_insert("id").when_matched_update_all()
+            if write == "merge_upsert":
+                builder = builder.when_not_matched_insert_all()
+            builder.execute(source)
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == 1
+    assert reopened.to_table() == initial
+
+
+def test_merge_insert_partial_packed_struct_on_legacy_file(tmp_path):
+    """Legacy files store each field of a packed struct in its own column, so
+    a merge can still update some of them."""
+    full = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    field = pa.field("w", full, metadata={"lance-encoding:packed": "true"})
+    schema = pa.schema([pa.field("id", pa.int64()), field])
+    initial = pa.table(
+        {"id": [1, 2], "w": pa.array([{"x": 1, "y": 10}, {"x": 2, "y": 20}], full)},
+        schema=schema,
+    )
+    ds = lance.write_dataset(initial, tmp_path, data_storage_version="legacy")
+    source = pa.table(
+        {
+            "id": pa.array([1], pa.int64()),
+            "w": pa.array([{"x": 100}], pa.struct([("x", pa.int64())])),
+        }
+    )
+
+    ds.merge_insert("id").when_matched_update_all().execute(source)
+
+    assert lance.dataset(tmp_path).to_table().sort_by("id").to_pylist() == [
+        {"id": 1, "w": {"x": 100, "y": 10}},
+        {"id": 2, "w": {"x": 2, "y": 20}},
     ]
 
 

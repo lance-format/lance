@@ -755,6 +755,38 @@ impl FileFragment {
             .await
     }
 
+    pub(crate) async fn updater_with_read_config<T: AsRef<str>>(
+        &self,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+        read_config: FragReadConfig,
+    ) -> Result<Updater> {
+        let write_version = self
+            .dataset
+            .manifest
+            .data_storage_format
+            .lance_file_format();
+        let updater = Box::pin(self.core.updater_with_version_and_budget(
+            columns,
+            schemas,
+            batch_size,
+            blob_handling,
+            write_version,
+            || super::scanner::get_default_batch_size().unwrap_or(1024),
+            read_config,
+            None,
+            None,
+        ))
+        .await?;
+        let hook = Arc::new(LanceWriteSeedHook::new(self.dataset.session.clone()));
+        Ok(Updater::from_runtime(
+            self.clone(),
+            updater.with_seed_hook(hook),
+        ))
+    }
+
     pub(crate) async fn updater_with_version<T: AsRef<str>>(
         &self,
         columns: Option<&[T]>,

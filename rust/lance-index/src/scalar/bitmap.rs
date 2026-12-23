@@ -964,6 +964,29 @@ impl BitmapIndex {
         self.index_map.get(key).copied()
     }
 
+    /// Seek in the in-memory dictionary without loading the corresponding postings.
+    pub(super) fn entries_in_range<'a>(
+        &'a self,
+        start: Bound<&ScalarValue>,
+        end: Bound<&ScalarValue>,
+    ) -> impl Iterator<Item = (&'a ScalarValue, usize)> + use<'a> {
+        let start = start.cloned().map(OrderableScalarValue);
+        let end = end.cloned().map(OrderableScalarValue);
+        // BTreeMap::range panics on inverted bounds or equal excluded bounds.
+        let empty = match (&start, &end) {
+            (Bound::Included(lower), Bound::Included(upper)) => lower > upper,
+            (Bound::Included(lower), Bound::Excluded(upper))
+            | (Bound::Excluded(lower), Bound::Included(upper))
+            | (Bound::Excluded(lower), Bound::Excluded(upper)) => lower >= upper,
+            _ => false,
+        };
+        (!empty)
+            .then(|| self.index_map.range((start, end)))
+            .into_iter()
+            .flatten()
+            .map(|(key, &offset)| (&key.0, offset))
+    }
+
     /// Read a resolved non-null key, without propagating the NULL-key bitmap.
     pub(super) async fn search_exact_at(
         &self,
@@ -1907,35 +1930,10 @@ impl ScalarIndex for BitmapIndex {
                 }
             }
             SargableQuery::Range(start, end) => {
-                let range_start = match start {
-                    Bound::Included(val) => Bound::Included(OrderableScalarValue(val.clone())),
-                    Bound::Excluded(val) => Bound::Excluded(OrderableScalarValue(val.clone())),
-                    Bound::Unbounded => Bound::Unbounded,
-                };
-
-                let range_end = match end {
-                    Bound::Included(val) => Bound::Included(OrderableScalarValue(val.clone())),
-                    Bound::Excluded(val) => Bound::Excluded(OrderableScalarValue(val.clone())),
-                    Bound::Unbounded => Bound::Unbounded,
-                };
-
-                // Empty range if lower > upper, or if any bound is excluded and lower >= upper.
-                let empty_range = match (&range_start, &range_end) {
-                    (Bound::Included(lower), Bound::Included(upper)) => lower > upper,
-                    (Bound::Included(lower), Bound::Excluded(upper))
-                    | (Bound::Excluded(lower), Bound::Included(upper))
-                    | (Bound::Excluded(lower), Bound::Excluded(upper)) => lower >= upper,
-                    _ => false,
-                };
-
-                let offsets: Vec<_> = if empty_range {
-                    Vec::new()
-                } else {
-                    self.index_map
-                        .range((range_start, range_end))
-                        .map(|(_, &offset)| offset)
-                        .collect()
-                };
+                let offsets: Vec<_> = self
+                    .entries_in_range(start.as_ref(), end.as_ref())
+                    .map(|(_, offset)| offset)
+                    .collect();
 
                 metrics.record_comparisons(offsets.len());
 
