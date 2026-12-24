@@ -1214,7 +1214,7 @@ impl ManifestBuildConfig {
     /// use lance_table::feature_flags::FeatureChange;
     /// use lance_table::format::ManifestBuildConfig;
     ///
-    /// let change = FeatureChange::parse(Some("16"), &[] as &[&str], &[] as &[&str])?;
+    /// let change = FeatureChange::parse(Some("15"), &[] as &[&str], &[] as &[&str])?;
     /// let config = ManifestBuildConfig::new().with_feature_change(change);
     /// assert!(config.feature_change().is_some());
     /// # Ok::<(), lance_core::Error>(())

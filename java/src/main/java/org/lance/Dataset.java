@@ -986,7 +986,7 @@ public class Dataset implements Closeable {
 
   /**
    * The features this version of the dataset has enabled, relative to the nearest edition, such as
-   * {@code 16 +stable_row_ids}.
+   * {@code 15 +stable_row_ids}.
    */
   public String getFeatures() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
@@ -1008,7 +1008,7 @@ public class Dataset implements Closeable {
    *
    * <pre>{@code
    * dataset.updateFeatures(
-   *     Optional.of("16"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
+   *     Optional.of("15"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
    * }</pre>
    *
    * @param edition the edition to move to. Extra features that the dataset has enabled are kept

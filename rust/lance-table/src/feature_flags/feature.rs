@@ -439,6 +439,8 @@ impl Feature {
             }
             // Bit 9 was behind an environment variable until 17.
             Self::FragReuseWithStableRowIds | Self::TableUuid | Self::PinnedFeatures => Some(17),
+            Self::SpilledRowLineage | Self::ManagedBlobs | Self::NonReusableFieldIds => Some(14),
+            Self::FragmentReuseIndex => Some(13),
             Self::DeletionFiles
             | Self::StableRowIds
             | Self::UseV2FormatDeprecated
@@ -446,11 +448,7 @@ impl Feature {
             | Self::BasePaths
             | Self::DisableTransactionFile
             | Self::CoveredIndexMetadata
-            | Self::MixedDataFileVersions
-            | Self::FragmentReuseIndex
-            | Self::SpilledRowLineage
-            | Self::ManagedBlobs
-            | Self::NonReusableFieldIds => Some(14),
+            | Self::MixedDataFileVersions => Some(12),
         }
     }
 

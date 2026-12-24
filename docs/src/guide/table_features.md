@@ -5,8 +5,8 @@ Lance refuse a table with a feature they do not know, so enabling a feature deci
 versions of Lance can use the table.
 
 An **edition** is a named set of features and a default data file version. Its name is the
-first major version of Lance that supports it: every client from Lance 16.0 on can read and
-write a table with edition `16`.
+first major version of Lance that supports it: every client from Lance 15.0 on can read and
+write a table with edition `15`.
 
 ## Creating a table
 
@@ -16,13 +16,13 @@ import pyarrow as pa
 
 data = pa.table({"id": [1, 2, 3]})
 ds = lance.write_dataset(
-    data, "./editions.lance", edition="16", features=["stable_row_ids"]
+    data, "./editions.lance", edition="15", features=["stable_row_ids"]
 )
-assert ds.features == "16 +stable_row_ids"
-assert ds.min_lance_version == "16.0"
+assert ds.features == "15 +stable_row_ids"
+assert ds.min_lance_version == "15.0"
 ```
 
-If you leave out `edition`, the table gets the features of edition `14`, which every table has.
+If you leave out `edition`, the table gets the features of edition `12`, which every table has.
 It uses the library's `stable` data file version, though, and a table with Blob v2 columns also
 gets `managed_blobs`.
 
@@ -31,14 +31,14 @@ gets `managed_blobs`.
 Upgrade every client that uses the table first, including maintenance jobs.
 
 ```python
-ds = lance.write_dataset(data, "./upgrade.lance", edition="14")
+ds = lance.write_dataset(data, "./upgrade.lance", edition="12")
 
 # Move to a newer edition. Extra features are kept.
-ds.update_features(edition="16")
+ds.update_features(edition="15")
 
 # Add one feature.
 ds.update_features(enable=["mixed_data_file_versions"])
-assert ds.features == "16 +mixed_data_file_versions"
+assert ds.features == "15 +mixed_data_file_versions"
 
 # Remove it again. This fails while the table uses the feature.
 ds.update_features(disable=["mixed_data_file_versions"])
@@ -46,8 +46,8 @@ ds.update_features(disable=["mixed_data_file_versions"])
 
 Moving to another edition does not rewrite files, and it does not change the data file version
 that the table writes by default. To drop a feature that belongs to an edition, move the table
-to an older edition. `zone_write_seeds` can never be disabled, so leaving edition `16` means
-keeping it: `ds.update_features(edition="14", enable=["zone_write_seeds"])`.
+to an older edition. `zone_write_seeds` can never be disabled, so leaving edition `15` means
+keeping it: `ds.update_features(edition="12", enable=["zone_write_seeds"])`.
 
 Enabling `stable_row_ids` or `non_reusable_field_ids` is permanent. Both are one commit, but
 it conflicts with every write that runs at the same time. If it fails with a conflict, call

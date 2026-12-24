@@ -14,16 +14,16 @@ def table():
 @pytest.mark.parametrize(
     "options, features, file_version, min_lance_version",
     [
-        ({"edition": "14"}, "14", "2.1", "14.0"),
-        ({"edition": "16"}, "16", "2.2", "16.0"),
+        ({"edition": "12"}, "12", "2.1", "12.0"),
+        ({"edition": "15"}, "15", "2.2", "15.0"),
         (
-            {"edition": "16", "features": ["stable_row_ids"]},
-            "16 +stable_row_ids",
+            {"edition": "15", "features": ["stable_row_ids"]},
+            "15 +stable_row_ids",
             "2.2",
-            "16.0",
+            "15.0",
         ),
-        ({"features": ["object_metadata"]}, "14 +object_metadata", "2.2", None),
-        ({"edition": "16", "data_storage_version": "2.1"}, "16", "2.1", "16.0"),
+        ({"features": ["object_metadata"]}, "12 +object_metadata", "2.2", None),
+        ({"edition": "15", "data_storage_version": "2.1"}, "15", "2.1", "15.0"),
     ],
 )
 def test_create(tmp_path, table, options, features, file_version, min_lance_version):
@@ -45,25 +45,25 @@ def test_create_with_unknown_names(tmp_path, table):
 
 
 def test_append_does_not_change_features(tmp_path, table):
-    lance.write_dataset(table, tmp_path, edition="14")
+    lance.write_dataset(table, tmp_path, edition="12")
     with pytest.raises(OSError, match="update_features"):
-        lance.write_dataset(table, tmp_path, mode="append", edition="16")
+        lance.write_dataset(table, tmp_path, mode="append", edition="15")
     dataset = lance.write_dataset(table, tmp_path, mode="append")
-    assert dataset.features == "14"
+    assert dataset.features == "12"
     assert dataset.count_rows() == 6
 
 
 def test_update_features(tmp_path, table):
-    dataset = lance.write_dataset(table, tmp_path, edition="14")
-    dataset.update_features(edition="16", enable=["stable_row_ids"])
-    assert dataset.features == "16 +stable_row_ids"
+    dataset = lance.write_dataset(table, tmp_path, edition="12")
+    dataset.update_features(edition="15", enable=["stable_row_ids"])
+    assert dataset.features == "15 +stable_row_ids"
     assert dataset.has_stable_row_ids
     # Moving to an edition leaves the files alone.
     assert dataset.data_storage_version == "2.1"
-    assert lance.dataset(tmp_path).features == "16 +stable_row_ids"
+    assert lance.dataset(tmp_path).features == "15 +stable_row_ids"
 
     version = dataset.version
-    dataset.update_features(edition="16")
+    dataset.update_features(edition="15")
     assert dataset.version == version
 
     with pytest.raises(ValueError, match="stable_row_ids"):
@@ -72,7 +72,7 @@ def test_update_features(tmp_path, table):
 
 
 def test_mixed_file_versions_are_opt_in(tmp_path, table):
-    dataset = lance.write_dataset(table, tmp_path, edition="14")
+    dataset = lance.write_dataset(table, tmp_path, edition="12")
     append = {"mode": "append", "data_storage_version": "2.2"}
     with pytest.raises(OSError, match="needs feature mixed_data_file_versions"):
         lance.write_dataset(table, tmp_path, **append)
