@@ -1681,13 +1681,14 @@ impl ScanScheduler {
         size: &CachedFileSize,
         budget: Arc<dyn PayloadReadBudget>,
     ) -> Result<FileScheduler> {
+        let file_size = size.get().map(u64::from);
         let reader = self
             .storage
-            .open_admitted_range_reader(path, size.get().map(u64::from))
+            .open_admitted_range_reader(path, file_size)
             .await?;
-        self.open_reader(reader.into())
-            .with_priority(base_priority)
-            .with_payload_read_budget(budget)
+        let mut file = self.open_reader(reader.into()).with_priority(base_priority);
+        file.file_size = file_size;
+        file.with_payload_read_budget(budget)
     }
 
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
@@ -3251,24 +3252,14 @@ impl FileScheduler {
             .then_some(self.root.storage.store_prefix.as_str())
     }
 
-    /// Rejects ranges that cannot be read from this file, before anything is
-    /// allocated or split in proportion to their size.
+    /// Rejects ranges that cannot be read from this file.
     ///
-    /// Every submit method runs this check. Call it directly only when splitting
-    /// ranges before submitting them. Ranges are often computed from offsets
-    /// stored in the file, so a non-empty range past the end of the file is
-    /// reported as [`Error::CorruptFile`]. Files opened with
-    /// [`ScanScheduler::open_reader`] or [`ScanScheduler::open_file_for_ranges`]
-    /// have no known size, so that part is skipped for them.
-    ///
-    /// ```
-    /// # use lance_io::scheduler::FileScheduler;
-    /// fn page_is_readable(file: &FileScheduler, offset: u64, size: u64) -> bool {
-    ///     file.validate_ranges(&[offset..offset + size]).is_ok()
-    /// }
-    /// ```
+    /// Every submit method runs this check. Only code that splits ranges before
+    /// submitting them needs to call it, because splitting allocates in
+    /// proportion to the size of the range. A file opened without a known size
+    /// skips the end-of-file check.
+    #[doc(hidden)]
     pub fn validate_ranges(&self, ranges: &[Range<u64>]) -> Result<()> {
-        validate_buffered_ranges(ranges)?;
         if let Some(file_size) = self.file_size
             && let Some(range) = ranges
                 .iter()
@@ -3281,7 +3272,7 @@ impl FileScheduler {
                 ),
             ));
         }
-        Ok(())
+        validate_buffered_ranges(ranges)
     }
 
     /// Largest single read this scheduler issues; larger requests are split.
@@ -3670,16 +3661,33 @@ mod tests {
     #[rstest]
     #[case::small(90..101)]
     #[case::huge(0..(1 << 62))]
+    #[case::larger_than_a_buffer(0..u64::MAX)]
     #[tokio::test]
-    async fn test_read_past_end_of_file_is_rejected(#[case] range: Range<u64>) {
+    async fn test_read_past_end_of_file_is_rejected(
+        #[case] range: Range<u64>,
+        #[values(false, true)] budgeted: bool,
+    ) {
         let storage = Arc::new(Storage::memory());
         let path = Path::from("foo");
         storage.put(&path, &[0; 100]).await.unwrap();
-        let scheduler = ScanScheduler::new(storage, SchedulerConfig::default_for_testing());
-        let file = scheduler
-            .open_file(&path, &CachedFileSize::unknown())
-            .await
-            .unwrap();
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(false),
+            ..SchedulerConfig::default_for_testing()
+        };
+        let scheduler = ScanScheduler::new(storage, config);
+        let file = if budgeted {
+            let budget = Arc::new(TestPayloadBudget {
+                limit: 1024,
+                used: Arc::new(AtomicU64::new(0)),
+            });
+            let size = CachedFileSize::new(100);
+            scheduler
+                .open_file_with_payload_read_budget(&path, 0, &size, budget)
+                .await
+        } else {
+            scheduler.open_file(&path, &CachedFileSize::unknown()).await
+        }
+        .unwrap();
 
         let mut results = vec![
             file.submit_single(range.clone(), 0).await.map(|b| vec![b]),

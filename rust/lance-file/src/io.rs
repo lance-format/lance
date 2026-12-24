@@ -378,6 +378,7 @@ mod tests {
     #[rstest]
     #[case::small(90..101)]
     #[case::huge(0..(1 << 62))]
+    #[case::larger_than_a_buffer(0..u64::MAX)]
     #[tokio::test]
     async fn test_read_past_end_of_file_is_rejected(
         #[case] range: std::ops::Range<u64>,
