@@ -27,6 +27,7 @@ use crate::feature_flags::{
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
+use crate::paths::{DATA_DIR, INDICES_DIR};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::{Projectable, Schema};
 use lance_core::{Error, Result};
@@ -870,6 +871,27 @@ impl BasePath {
     pub fn extract_path(&self, registry: Arc<StorageRegistry>) -> Result<Path> {
         Storage::extract_path_from_uri(registry, &self.path).map_err(Into::into)
     }
+
+    /// The directory holding this base's data files. `root` is the base's own
+    /// path, as [`Self::extract_path`] returns it.
+    ///
+    /// A base that is not a dataset root already points at its files.
+    pub fn data_dir(&self, root: Path) -> Path {
+        self.files_dir(root, DATA_DIR)
+    }
+
+    /// The directory holding this base's index directories. See [`Self::data_dir`].
+    pub fn indices_dir(&self, root: Path) -> Path {
+        self.files_dir(root, INDICES_DIR)
+    }
+
+    fn files_dir(&self, root: Path, directory: &str) -> Path {
+        if self.is_dataset_root {
+            root.join(directory)
+        } else {
+            root
+        }
+    }
 }
 
 impl DeepSizeOf for BasePath {
@@ -1671,6 +1693,20 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::Field;
     use roaring::RoaringBitmap;
+
+    #[rstest::rstest]
+    #[case::dataset_root(true, "bucket/table/data", "bucket/table/_indices")]
+    #[case::plain_base(false, "bucket/table", "bucket/table")]
+    fn base_path_directories_follow_the_root_flag(
+        #[case] is_dataset_root: bool,
+        #[case] data: &str,
+        #[case] indices: &str,
+    ) {
+        let base = BasePath::new(1, "s3://bucket/table".into(), None, is_dataset_root);
+        let root = Path::from("bucket/table");
+        assert_eq!(base.data_dir(root.clone()), Path::from(data));
+        assert_eq!(base.indices_dir(root), Path::from(indices));
+    }
 
     #[test]
     fn clustering_proto_retains_definitions_references_and_generic_metadata() {

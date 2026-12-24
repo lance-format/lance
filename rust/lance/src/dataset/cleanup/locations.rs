@@ -237,11 +237,7 @@ impl<'a> CleanupTask<'a> {
                 references.skip_local_data_gc |= local && retained;
                 continue;
             };
-            let data_dir = if base.is_dataset_root {
-                path.join("data")
-            } else {
-                path
-            };
+            let data_dir = base.data_dir(path);
             if local {
                 let Some(owner) = self
                     .canonical_local_data_dir

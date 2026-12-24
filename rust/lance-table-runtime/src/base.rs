@@ -347,12 +347,7 @@ impl TableStorage {
                 let base_path = base_paths.get(&base_id).ok_or_else(|| {
                     Error::invalid_input(format!("base_path id {} not found", base_id))
                 })?;
-                let path = base_path.extract_path(self.store_registry.clone())?;
-                if base_path.is_dataset_root {
-                    Ok(path.join(DATA_DIR))
-                } else {
-                    Ok(path)
-                }
+                Ok(base_path.data_dir(base_path.extract_path(self.store_registry.clone())?))
             }
             None => Ok(self.data_dir()),
         }
@@ -396,13 +391,7 @@ impl TableStorage {
                         base_id, index.uuid
                     ))
                 })?;
-                let path = base_path.extract_path(self.store_registry.clone())?;
-                if base_path.is_dataset_root {
-                    Ok(path.join(INDICES_DIR))
-                } else {
-                    // For non-dataset-root base paths, we assume the path already points to the indices directory
-                    Ok(path)
-                }
+                Ok(base_path.indices_dir(base_path.extract_path(self.store_registry.clone())?))
             }
             None => Ok(self.indices_dir()),
         }
