@@ -10,6 +10,7 @@ use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
 use crate::dataset::TRANSACTIONS_DIR;
+use crate::dataset::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
@@ -513,6 +514,10 @@ impl<'a> CleanupTask<'a> {
                 },
             )
             .await?;
+        if !inspection.lock().unwrap().verified_read_version {
+            return Err(invalid_cleanup_snapshot(self.dataset));
+        }
+        self.dataset.table_view().ensure_branch_exists().await?;
         // Survivors are only known once every manifest has been seen. Re-read
         // one manifest per occupied bucket, keeping the planning pass bounded by
         // bucket count rather than retaining large manifests in memory.
@@ -735,6 +740,11 @@ impl<'a> CleanupTask<'a> {
         };
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
+        if location.version == self.read_version
+            && check_cleanup_snapshot(self.dataset, &location, Some(&manifest)).await?
+        {
+            inspection.lock().unwrap().verified_read_version = true;
+        }
         let manifest = Arc::new(manifest);
         if (tagged || matches!(self.action, super::CleanupAction::DistributedScan))
             && (manifest.version != location.version

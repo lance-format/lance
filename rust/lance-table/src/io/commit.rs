@@ -1051,6 +1051,22 @@ pub trait VersionTagResolver: Send + Sync {
 // Their maintenance inventories must still include noncanonical objects.
 macro_rules! storage_history {
     () => {
+        fn cleanup_manifest<'a>(
+            &'a self,
+            base: &'a Path,
+            listed: &'a ManifestLocation,
+            storage: &'a Storage,
+        ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+            Box::pin(async move {
+                // Numbered checkout prefers V2. Avoid an extra HEAD in the common case.
+                if listed.path == ManifestNamingScheme::V2.manifest_path(base, listed.version) {
+                    return Ok(Some(listed.clone()));
+                }
+                let resolved = default_resolve_version(base, listed.version, storage).await?;
+                Ok((resolved.path == listed.path).then_some(resolved))
+            })
+        }
+
         fn list_history_locations<'a>(
             &'a self,
             base: &'a Path,
@@ -1240,6 +1256,24 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &'a Storage,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         list_detached_manifests(base_path, storage).boxed()
+    }
+
+    /// Return the record backing a listed cleanup snapshot, without repairing
+    /// or publishing a commit. A different path requires verifying both copies.
+    /// Non-authoritative inventory entries cannot establish ownership.
+    #[doc(hidden)]
+    fn cleanup_manifest<'a>(
+        &'a self,
+        base: &'a Path,
+        listed: &'a ManifestLocation,
+        storage: &'a Storage,
+    ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+        Box::pin(async move {
+            let authoritative = self
+                .is_manifest_path_authoritative(base, listed.version, &listed.path, storage)
+                .await?;
+            Ok(authoritative.then(|| listed.clone()))
+        })
     }
 
     /// Descending history for readers. Preserve custom handlers' authoritative

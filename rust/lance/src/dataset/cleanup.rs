@@ -485,6 +485,7 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Debug, Default)]
 struct CleanupInspection {
+    verified_read_version: bool,
     column_plan: managed_blobs::ColumnPlan,
     file_summaries: managed_blobs::FileSummaries,
     summary_hits: u64,

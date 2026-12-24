@@ -7,7 +7,8 @@
 //! live data files, which is what makes it cheap: on a table taking thousands of commits
 //! an hour, [`cleanup_old_versions`](super::cleanup::cleanup_old_versions) must read
 //! every retained manifest before it can delete anything, and those manifests can total
-//! terabytes.
+//! terabytes. Expiry reads just the checked-out manifest to verify that the
+//! handle still belongs to this table before using its version for retention.
 //!
 //! The data files that only an expired version referenced are left behind as garbage.
 //! That is deliberate — the next `cleanup_old_versions` reclaims them, and it now has far
@@ -45,6 +46,7 @@ use super::Dataset;
 use super::cleanup::calculate_duration;
 use super::version_retention::{
     ProtectedVersions, RetentionTags, ensure_storage_cleanup_supported, thin_to_one_per,
+    verify_cleanup_snapshot,
 };
 use crate::{Error, Result};
 
@@ -257,6 +259,8 @@ pub async fn plan_expire_versions(
             "no manifests found; refusing to expire versions".to_string(),
         ));
     }
+
+    verify_cleanup_snapshot(dataset, &locations).await?;
 
     // The dataset's own version can lag a concurrent writer, so protect whatever the
     // listing says is newest too. Deleting the newest manifest destroys the dataset.
@@ -733,12 +737,14 @@ mod tests {
         let uri = TempStrDir::default();
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let data_before = count_data_files(&dataset).await;
+        let anchor = dataset.manifest_location().path.clone();
 
         let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
-            "reject_manifest_reads",
-            Arc::new(|method, path| {
+            "reject_history_reads",
+            Arc::new(move |method, path| {
                 if method == "get_opts"
+                    && path != &anchor
                     && path
                         .filename()
                         .is_some_and(|filename| filename.ends_with(".manifest"))

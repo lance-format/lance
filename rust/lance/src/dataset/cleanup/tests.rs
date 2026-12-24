@@ -844,6 +844,8 @@ struct IdentifiedStore {
     /// Whether `list_versions` reports that the store cannot list its records,
     /// so the manifests are listed from the object store.
     is_unlisted: bool,
+    /// Model an external store whose staging records are repaired on checkout.
+    without_identity: bool,
     /// A version whose first lookup moves its record off the recorded copy, as
     /// finalizing the commit does: the copy is copied to the given canonical
     /// path, the record is repointed and the copy is deleted.
@@ -933,7 +935,7 @@ impl ExternalManifestStore for IdentifiedStore {
             size: Some(row.1),
             naming_scheme: ManifestNamingScheme::V2,
             e_tag: None,
-            identity: Some(row.2),
+            identity: (!self.without_identity).then_some(row.2),
             last_modified: None,
         })
     }
@@ -1001,10 +1003,13 @@ impl ExternalManifestStore for IdentifiedStore {
     }
 
     fn supports_predecessor_condition(&self) -> bool {
-        true
+        !self.without_identity
     }
 
     async fn get_identity(&self, _base_uri: &str, version: u64) -> Result<Option<String>> {
+        if self.without_identity {
+            return Ok(None);
+        }
         Ok(self
             .rows
             .lock()

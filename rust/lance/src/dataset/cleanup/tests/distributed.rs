@@ -1212,6 +1212,165 @@ async fn row_map_and_scalar_index_survive_cross_worker_join() -> Result<()> {
 }
 
 #[tokio::test]
+async fn retention_follows_migrated_external_manifests() -> Result<()> {
+    let uri = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        without_identity: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: catalog.clone(),
+    });
+    let mut ds = Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_v2_manifest_paths: false,
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    ds.migrate_manifest_paths_v2().await?;
+    let ds = DatasetBuilder::from_uri(uri.as_str())
+        .with_commit_handler(handler)
+        .load()
+        .await?;
+    let state = &ds.table_state;
+    let original = ManifestNamingScheme::V1.manifest_path(&state.base, 1);
+    let migrated = ManifestNamingScheme::V2.manifest_path(&state.base, 1);
+    assert_eq!(ds.manifest_location().path, migrated);
+    assert_eq!(catalog.get("", 1).await?, original.as_ref());
+    let report = parity(ds.cleanup(expire_below(1, false)), None, None).await?;
+    assert_eq!(report.stats, RemovalStats::default());
+    assert_eq!(catalog.get("", 1).await?, original.as_ref());
+
+    let backup = ds.versions_dir().join("backup").join("1.manifest");
+    state.storage.copy(&migrated, &backup).await?;
+    let mut alias = ds.manifest_location().clone();
+    alias.path = backup;
+    assert!(
+        state
+            .commit_handler
+            .cleanup_manifest(&state.base, &alias, &state.storage)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn retention_uses_the_current_record_when_listing_storage(
+    #[values(false, true)] disable_transaction_file: bool,
+) -> Result<()> {
+    let uri = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: catalog.clone(),
+    });
+    Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_table_uuid: false,
+            disable_transaction_file,
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let ds = DatasetBuilder::from_uri(uri.as_str())
+        .with_commit_handler(handler)
+        .load()
+        .await?;
+    let loc = ds.manifest_location();
+    let identity = loc.identity.as_deref().unwrap();
+    let op = ds.cleanup(expire_below(1, false));
+    assert_eq!(op.execute().await?, RemovalStats::default());
+
+    // Same path and bytes, but a different reservation for this version.
+    catalog.forget_version("", 1, identity).await?;
+    catalog
+        .put_if_not_exists("", 1, loc.path.as_ref(), loc.size.unwrap(), None)
+        .await?;
+    assert_ne!(
+        catalog.get_identity("", 1).await?.as_deref(),
+        Some(identity)
+    );
+    assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn retention_must_not_finalize_a_staged_commit(
+    #[values(false, true)] is_unlisted: bool,
+) -> Result<()> {
+    use crate::dataset::expire::{ExpireVersionsPolicyBuilder, explain_expire_versions};
+
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    let catalog = Arc::new(IdentifiedStore {
+        catalog_root: (!is_unlisted).then(|| Path::from("my_db")),
+        is_unlisted,
+        without_identity: true,
+        ..Default::default()
+    });
+    let ds = Dataset::write(
+        some_batch(),
+        &f.dataset_path,
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: catalog.clone(),
+            })),
+            store_params: Some(f.os_params()),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    // COPY succeeded but the external index still points to staging.
+    let objects = &ds.table_state.storage;
+    let canonical = &ds.manifest_location().path;
+    let staged = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
+    objects.copy(canonical, &staged).await?;
+    catalog
+        .put_if_exists("", 1, staged.as_ref(), objects.size(&staged).await?, None)
+        .await?;
+    f.mock_store.policy.lock().unwrap().set_before_policy(
+        "no_repair",
+        Arc::new(|op, _| {
+            assert_ne!(op, "copy");
+            Ok(())
+        }),
+    );
+    let deletes = base_paths::count_deletes(&f);
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(1)
+        .build();
+    assert!(
+        explain_expire_versions(&ds, &policy)
+            .await?
+            .versions
+            .is_empty()
+    );
+    let op = ds.cleanup(expire_below(1, false));
+    if is_unlisted {
+        assert_eq!(op.execute().await?, RemovalStats::default());
+    }
+    let ready = prepare(&op, None).await?;
+    let report = ready.execute(&ds, Arc::new(Fence)).await?;
+    assert_eq!(report.stats, RemovalStats::default());
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(catalog.get("", 1).await?, staged.as_ref());
+    assert!(objects.exists(&staged).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn managed_namespace_allows_only_an_empty_sweep() -> Result<()> {
     let uri = TempStrDir::default();
     let catalog = Arc::new(IdentifiedStore {

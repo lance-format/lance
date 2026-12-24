@@ -1536,7 +1536,9 @@ impl Dataset {
     /// The returned operation can be explained without deleting files, or
     /// executed to re-evaluate the current dataset state and remove files.
     /// Both return an invalid-input error when this dataset is checked out at a
-    /// detached version.
+    /// detached version. The checked-out commit must still exist. A main branch
+    /// without a table UUID needs a transaction file or a manifest record identity
+    /// to distinguish the original table from a replacement at the same path.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tracing::{
@@ -744,6 +745,53 @@ impl CommitHandler for ExternalManifestCommitHandler {
             Err(error) if error.is_not_found() => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    fn cleanup_manifest<'a>(
+        &'a self,
+        base: &'a Path,
+        listed: &'a ManifestLocation,
+        storage: &'a Storage,
+    ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+        Box::pin(async move {
+            let version = listed.version;
+            let record = match self
+                .external_manifest_store
+                .get_manifest_location(base.as_ref(), version)
+                .await
+            {
+                Ok(record) => record,
+                // Numbered checkout also falls back to storage for versions
+                // predating registration. Maintenance must not register them.
+                Err(Error::NotFound { .. }) => {
+                    default_resolve_version(base, version, storage).await?
+                }
+                Err(error) => return Err(error),
+            };
+            if record.path == listed.path {
+                return Ok(Some(record));
+            }
+            if record.identity.is_some()
+                || listed.path != listed.naming_scheme.manifest_path(base, version)
+            {
+                return Ok(None);
+            }
+            if record.path.extension() == Some(MANIFEST_EXTENSION) {
+                // A naming migration can leave the registry pointing at V1.
+                let resolved =
+                    Self::verify_finalized_manifest_location(base, record, storage).await?;
+                return Ok((resolved.path == listed.path).then_some(resolved));
+            }
+            // COPY may have succeeded without updating the registry. Return
+            // the selected staging source so the caller checks both manifests.
+            let copied = record
+                .path
+                .as_ref()
+                .strip_prefix(listed.path.as_ref())
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            Ok(copied.then_some(record))
+        })
     }
 
     async fn resolve_latest_location(

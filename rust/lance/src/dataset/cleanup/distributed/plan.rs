@@ -16,8 +16,11 @@ fn owner_id(dataset: &Dataset) -> Result<Uuid> {
         &state.storage.store_prefix,
         state.base.as_ref(),
         &dataset.manifest.branch,
+        state.branch_identifier.as_ref(),
         dataset.version_id(),
         dataset.manifest.timestamp(),
+        dataset.manifest.table_uuid,
+        &dataset.manifest.transaction_file,
         &dataset.manifest_location().identity,
     ))?);
     Uuid::from_slice(&digest[..16]).map_err(|e| Error::internal(e.to_string()))
@@ -53,8 +56,9 @@ pub(super) async fn protection(
     dataset: &Dataset,
     tags: Arc<RetentionTags>,
     branches: &HashMap<String, BranchContents>,
-    mut inventory: Option<&mut HashMap<Path, Vec<ManifestLocation>>>,
-) -> Result<[u8; 32]> {
+    capture: impl Fn(&Path, u64) -> bool,
+) -> Result<([u8; 32], HashMap<Path, Vec<ManifestLocation>>)> {
+    let mut inventory = HashMap::new();
     let mut task = CleanupTask::new(
         &dataset.cleanup(Default::default()),
         CleanupAction::CascadePreflight,
@@ -108,7 +112,7 @@ pub(super) async fn protection(
             if loc.path.extension() != Some("manifest") {
                 listed_staging.insert(loc.path.clone());
             }
-            if inventory.is_some() {
+            if capture(&base, loc.version) {
                 captured.push(loc);
             }
         }
@@ -153,7 +157,7 @@ pub(super) async fn protection(
                         loc.path.as_ref(),
                         &loc.identity,
                     ))?));
-                    if inventory.is_some() {
+                    if capture(&base, loc.version) {
                         captured.push(loc);
                     }
                 }
@@ -167,16 +171,14 @@ pub(super) async fn protection(
                 meta.version,
             ))?));
         }
-        if let Some(map) = &mut inventory {
-            map.insert(base, captured);
-        }
+        inventory.insert(base, captured);
     }
     digests.sort_unstable();
     let mut hash = Sha256::new();
     for digest in digests {
         hash.update(digest);
     }
-    Ok(hash.finalize().into())
+    Ok((hash.finalize().into(), inventory))
 }
 
 impl CleanupOperation<'_> {
@@ -214,15 +216,9 @@ impl CleanupOperation<'_> {
         )
         .await;
         // Build all work from the exact enumeration covered by the digest.
-        let mut manifests = HashMap::new();
         let branches = self.dataset.branches().list().await?;
-        let protection = protection(
-            self.dataset,
-            root.tags.clone(),
-            &branches,
-            Some(&mut manifests),
-        )
-        .await?;
+        let (protection, manifests) =
+            protection(self.dataset, root.tags.clone(), &branches, |_, _| true).await?;
         let mut plan = DistributedCleanupPlan {
             header: CleanupPlanHeader {
                 id: Uuid::new_v4(),
@@ -329,15 +325,11 @@ impl DistributedCleanupPlan {
             })
         };
         let dataset = task.dataset;
-        if !locations(&dataset.table_state.base)?
-            .iter()
-            .any(|loc| loc.version == task.read_version)
-        {
-            return Err(Error::invalid_input(format!(
-                "Missing cleanup read version {}",
-                task.read_version
-            )));
-        }
+        crate::dataset::version_retention::verify_cleanup_snapshot(
+            dataset,
+            locations(&dataset.table_state.base)?,
+        )
+        .await?;
         let id = owner_id(dataset)?;
         let mode = match inventory {
             Some(layout) => Mode::Inventory(layout),
