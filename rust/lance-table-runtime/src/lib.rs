@@ -7,6 +7,7 @@ pub mod blob;
 pub mod branch_location;
 pub mod builder;
 pub mod caches;
+pub mod cleanup;
 pub mod commit;
 pub mod expire;
 #[doc(hidden)]

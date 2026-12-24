@@ -98,6 +98,7 @@ use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::ManifestLocation,
 };
+use lance_table_runtime::cleanup::{MemWalBlobProtection, blob_protection::MemWalBlobsGuard};
 use lance_table_runtime::{AsTableView, Table, TableView};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -404,6 +405,7 @@ struct CleanupTask<'a> {
     manifest_budget: Arc<ManifestBudget>,
     delete_execution: Option<Arc<DeleteExecution>>,
     dataset: TableView<'a>,
+    blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
     policy: CleanupPolicy,
     payload_merge: PayloadMergeConfig,
     max_isolated_payload_delete_failures: u64,
@@ -541,6 +543,7 @@ pub struct CleanupOperation<'a> {
     inventory: Option<Arc<inventory::Inventory>>,
     unverified_min_age: Duration,
     dataset: TableView<'a>,
+    blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
     policy: CleanupPolicy,
     payload_merge: PayloadMergeConfig,
     max_isolated_payload_delete_failures: u64,
@@ -551,9 +554,16 @@ pub struct CleanupOperation<'a> {
 }
 
 impl<'a> CleanupOperation<'a> {
-    pub(crate) fn new(dataset: TableView<'a>, policy: CleanupPolicy) -> Self {
+    /// `blob_protection` bounds the managed blobs a MemWAL may still need. With
+    /// `None`, a table with a MemWAL index keeps them all.
+    pub(crate) fn new(
+        dataset: TableView<'a>,
+        policy: CleanupPolicy,
+        blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
+    ) -> Self {
         Self {
             dataset,
+            blob_protection,
             policy,
             fast_path: false,
             inventory: None,
@@ -897,6 +907,7 @@ impl<'a> CleanupTask<'a> {
                 .unwrap_or_else(|| Arc::new(ManifestBudget::new(get_num_compute_intensive_cpus()))),
             delete_execution,
             dataset: operation.dataset,
+            blob_protection: operation.blob_protection.clone(),
             policy: operation.policy.clone(),
             payload_merge: operation.payload_merge,
             max_isolated_payload_delete_failures: operation.max_isolated_payload_delete_failures,
@@ -967,8 +978,13 @@ impl<'a> CleanupTask<'a> {
                 let mut children = Vec::new();
                 let mut planned = CleanupRunResult::default();
                 for dataset in datasets.iter().map(TableView::from) {
-                    let Some(operation) =
-                        build_cleanup_operation(dataset, dataset.manifest.as_ref(), true).await?
+                    let Some(operation) = build_cleanup_operation(
+                        dataset,
+                        dataset.manifest.as_ref(),
+                        true,
+                        self.blob_protection.clone(),
+                    )
+                    .await?
                     else {
                         continue;
                     };
@@ -1166,8 +1182,9 @@ impl<'a> CleanupTask<'a> {
         inspection.payloads.lock().await.config = self.payload_merge;
         // The fast path needs the guard too: an expired manifest can verify a
         // payload that a MemWAL SSTable still names.
-        let guard = mem_wal::MemWalBlobsGuard::inspect(
+        let guard = MemWalBlobsGuard::inspect(
             self.dataset,
+            self.blob_protection.as_deref(),
             self.discovery_start,
             self.unverified_min_age,
         )
@@ -1233,9 +1250,11 @@ pub async fn cleanup_old_versions(
     dataset: &Dataset,
     policy: CleanupPolicy,
 ) -> Result<RemovalStats> {
-    CleanupOperation::new(dataset.table_view(), policy)
-        .execute()
-        .await
+    dataset.cleanup(policy).execute().await
+}
+
+pub(super) fn mem_wal_blob_protection() -> Option<Arc<dyn MemWalBlobProtection>> {
+    Some(Arc::new(mem_wal::MemWalShards))
 }
 
 /// If the dataset config has `lance.auto_cleanup` parameters set,
@@ -1248,7 +1267,13 @@ pub async fn auto_cleanup_hook(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(dataset.table_view(), manifest, false).await?
+    let Some(operation) = build_cleanup_operation(
+        dataset.table_view(),
+        manifest,
+        false,
+        mem_wal_blob_protection(),
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1262,7 +1287,13 @@ pub async fn cleanup_cascade_branch(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(dataset.table_view(), manifest, false).await?
+    let Some(operation) = build_cleanup_operation(
+        dataset.table_view(),
+        manifest,
+        false,
+        mem_wal_blob_protection(),
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1298,7 +1329,13 @@ pub async fn build_cleanup_policy(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<CleanupPolicy>> {
-    let operation = build_cleanup_operation(dataset.table_view(), manifest, false).await?;
+    let operation = build_cleanup_operation(
+        dataset.table_view(),
+        manifest,
+        false,
+        mem_wal_blob_protection(),
+    )
+    .await?;
     if operation
         .as_ref()
         .is_some_and(|operation| operation.retention_policy.is_some())

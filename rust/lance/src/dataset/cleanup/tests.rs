@@ -756,7 +756,13 @@ async fn auto_cleanup_operation<'a>(
     dataset: &'a Dataset,
     manifest: &Manifest,
 ) -> Result<Option<CleanupOperation<'a>>> {
-    build_cleanup_operation(dataset.table_view(), manifest, false).await
+    build_cleanup_operation(
+        dataset.table_view(),
+        manifest,
+        false,
+        mem_wal_blob_protection(),
+    )
+    .await
 }
 
 /// Expiry for a task without retention rules, which needs no thinning anchor.

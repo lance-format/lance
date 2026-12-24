@@ -22,6 +22,7 @@ use lance_io::storage::{ListOptions, Path, Storage};
 use lance_table::cleanup::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 use lance_table_runtime::blob::is_local_scheme;
+use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
 
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -262,7 +263,7 @@ impl<'a> CleanupTask<'a> {
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
                         let protected = is_blobs
-                            && super::mem_wal::MemWalBlobsGuard::protects_blob(
+                            && MemWalBlobsGuard::protects_blob(
                                 mem_wal_blobs_watermark,
                                 mem_wal_skip_blobs_orphan_gc,
                                 meta.last_modified,
@@ -347,11 +348,8 @@ impl<'a> CleanupTask<'a> {
         mem_wal_watermark: Option<DateTime<Utc>>,
         mem_wal_skip_orphan_gc: bool,
     ) -> bool {
-        super::mem_wal::MemWalBlobsGuard::protects_blob(
-            mem_wal_watermark,
-            mem_wal_skip_orphan_gc,
-            last_modified,
-        ) || self.maybe_in_progress(last_modified, threshold)
+        MemWalBlobsGuard::protects_blob(mem_wal_watermark, mem_wal_skip_orphan_gc, last_modified)
+            || self.maybe_in_progress(last_modified, threshold)
     }
 
     /// Whether MemWAL protection keeps `path`, a `_blobs/` object an expired
@@ -380,7 +378,7 @@ impl<'a> CleanupTask<'a> {
                 }
             },
         };
-        Ok(Some(super::mem_wal::MemWalBlobsGuard::vetoes_verified(
+        Ok(Some(MemWalBlobsGuard::vetoes_verified(
             dir_id,
             inspection.mem_wal_blobs_watermark,
             skip,
@@ -467,7 +465,7 @@ impl<'a> CleanupTask<'a> {
                                 inspection_ref.mem_wal_blobs_watermark,
                                 inspection_ref.mem_wal_skip_blobs_orphan_gc,
                             ),
-                            super::mem_wal::MemWalBlobsGuard::vetoes_verified(
+                            MemWalBlobsGuard::vetoes_verified(
                                 inspection_ref.inspected_mem_wal_dir_id.as_deref(),
                                 inspection_ref.mem_wal_blobs_watermark,
                                 inspection_ref.mem_wal_skip_blobs_orphan_gc,
@@ -578,7 +576,7 @@ impl<'a> CleanupTask<'a> {
                     let is_blob = file.path.prefix_matches(blobs_dir);
                     let young = if self.inventory.is_some() && is_blob {
                         last_modified.is_none_or(|ts| {
-                            super::mem_wal::MemWalBlobsGuard::protects_blob(
+                            MemWalBlobsGuard::protects_blob(
                                 inspection.mem_wal_blobs_watermark,
                                 inspection.mem_wal_skip_blobs_orphan_gc,
                                 ts,

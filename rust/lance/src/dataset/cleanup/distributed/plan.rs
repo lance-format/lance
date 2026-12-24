@@ -63,7 +63,7 @@ pub(super) async fn protection(
 ) -> Result<([u8; 32], HashMap<Path, Vec<ManifestLocation>>)> {
     let mut inventory = HashMap::new();
     let mut task = CleanupTask::new(
-        &CleanupOperation::new(dataset, Default::default()),
+        &CleanupOperation::new(dataset, Default::default(), None),
         CleanupAction::CascadePreflight,
     )?;
     task.tags = tags;
@@ -212,8 +212,9 @@ impl CleanupOperation<'_> {
         // Inspect MemWAL before capturing the manifest snapshot so any
         // subsequent compaction is reflected in `manifests` or rejected by the
         // finalizer's protection check.
-        let root_mem_wal = mem_wal::MemWalBlobsGuard::inspect(
+        let root_mem_wal = MemWalBlobsGuard::inspect(
             self.dataset,
+            self.blob_protection.as_deref(),
             root.discovery_start,
             root.unverified_min_age,
         )
@@ -270,6 +271,7 @@ impl CleanupOperation<'_> {
                     true,
                     root.discovery_start,
                     Some(child_snapshot.locations),
+                    self.blob_protection.clone(),
                 )
                 .await?
                 else {
@@ -315,7 +317,7 @@ impl DistributedCleanupPlan {
         discovery: Discovery,
         manifests: &HashMap<Path, Vec<ManifestLocation>>,
         inventory: Option<InventoryLayout>,
-        mem_wal_guard: Option<mem_wal::MemWalBlobsGuard>,
+        mem_wal_guard: Option<MemWalBlobsGuard>,
     ) -> Result<HashSet<Path>> {
         let Discovery {
             expiry,
@@ -343,8 +345,9 @@ impl DistributedCleanupPlan {
         let guard = match mem_wal_guard {
             Some(guard) => guard,
             None => {
-                mem_wal::MemWalBlobsGuard::inspect(
+                MemWalBlobsGuard::inspect(
                     dataset,
+                    task.blob_protection.as_deref(),
                     task.discovery_start,
                     task.unverified_min_age,
                 )

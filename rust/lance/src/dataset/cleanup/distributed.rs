@@ -137,6 +137,8 @@ impl CleanupPlanHeader {
                 delete_unverified: owner.delete_unverified,
                 ..Default::default()
             },
+            // The plan already carries each owner's bound.
+            None,
         )
         .with_unverified_min_age(self.options.age)
         .with_payload_merge_config(self.options.merge)?

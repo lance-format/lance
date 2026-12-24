@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
 use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
@@ -26,6 +27,9 @@ use uuid::Uuid;
 use crate::format::{IndexMetadata, pb};
 
 pub const MEM_WAL_INDEX_NAME: &str = "__lance_mem_wal";
+
+/// Default time a MemWAL writer allows a managed blob upload.
+pub const DEFAULT_BLOB_UPLOAD_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 /// Name of the legacy MemWAL directory, used when the index carries no `dir_id`.
 const LEGACY_MEM_WAL_DIR: &str = "_mem_wal";

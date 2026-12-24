@@ -9,22 +9,17 @@
 //! `blob_upload_deadline`. `_blobs/` objects at or after that watermark are
 //! kept, even when `delete_unverified` is enabled and even when only an expired
 //! manifest references them: a WAL entry or SSTable may still name them. Any
-//! missing stamp, unreadable shard state, or late-discovered MemWAL `dir_id`
-//! fails closed and keeps every `_blobs/` object for the run.
-//!
-//! Without a MemWAL index the run's start less the default deadline still
-//! protects unverified uploads in flight, in case a MemWAL is enabled during
-//! the run.
+//! missing stamp or unreadable shard state fails closed and keeps every
+//! `_blobs/` object for the run. `MemWalBlobProtection` applies the watermark.
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::storage::Storage;
 use lance_io::storage::{GetOptions, Path};
-use lance_table::io::manifest::ManifestIndex;
-use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -32,11 +27,8 @@ use crate::dataset::mem_wal::util::{
     manifest_filename, mem_wal_path, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
 use crate::dataset::mem_wal::write::blob_table_settings;
-use crate::dataset::mem_wal::{
-    DEFAULT_BLOB_UPLOAD_DEADLINE, EntryStamp, ShardManifestStore, read_entry_stamp,
-};
-use lance_table_runtime::TableView;
-use lance_table_runtime::commit::load_all_indices;
+use crate::dataset::mem_wal::{EntryStamp, ShardManifestStore, read_entry_stamp};
+use lance_table_runtime::cleanup::{MemWalBlobProtection, MemWalBlobs};
 
 /// WAL positions a guard reads before failing closed. Each restart of a
 /// caught-up shard leaves one more sentinel ahead of the first data entry.
@@ -45,101 +37,25 @@ const MAX_WAL_PROBE_POSITIONS: u64 = 1024;
 /// header does not fit fails closed rather than buffering record batches.
 const WAL_HEADER_PROBE_BYTES: u64 = 1024 * 1024;
 
-/// Snapshot of MemWAL `_blobs/` protection computed for one cleanup owner.
-#[derive(Clone, Debug)]
-pub(super) struct MemWalBlobsGuard {
-    /// MemWAL `dir_id` inspected on the initiating snapshot (`None` if no MemWAL index).
-    pub(super) dir_id: Option<String>,
-    /// `_blobs/` objects with `last_modified >= watermark` are kept.
-    pub(super) watermark: Option<DateTime<Utc>>,
-    /// Fail-closed veto: keep every `_blobs/` object for this run.
-    pub(super) skip_orphan_gc: bool,
-}
-
 enum ShardBound {
     Oldest(Option<DateTime<Utc>>),
     FailClosed,
 }
 
-impl MemWalBlobsGuard {
-    fn fail_closed(dir_id: Option<String>) -> Self {
-        Self {
-            dir_id,
-            watermark: None,
-            skip_orphan_gc: true,
-        }
-    }
+/// Bounds a table's managed blobs by the state of its MemWAL shards.
+#[derive(Debug)]
+pub(super) struct MemWalShards;
 
-    /// Whether the guard keeps a `_blobs/` object modified at `last_modified`
-    /// even when only an expired manifest references it: a MemWAL WAL entry or
-    /// SSTable may still name it. Without a MemWAL index nothing can.
-    pub(super) fn vetoes_verified(
-        dir_id: Option<&str>,
-        watermark: Option<DateTime<Utc>>,
-        skip_orphan_gc: bool,
-        last_modified: DateTime<Utc>,
-    ) -> bool {
-        (dir_id.is_some() || skip_orphan_gc)
-            && Self::protects_blob(watermark, skip_orphan_gc, last_modified)
-    }
-
-    /// Whether a `_blobs/` object modified at `last_modified` must be kept by
-    /// MemWAL protection (overriding `delete_unverified`).
-    pub(super) fn protects_blob(
-        watermark: Option<DateTime<Utc>>,
-        skip_orphan_gc: bool,
-        last_modified: DateTime<Utc>,
-    ) -> bool {
-        skip_orphan_gc || watermark.is_some_and(|w| last_modified >= w)
-    }
-
-    /// The protection a run gets with no MemWAL index: the run-start floor.
-    fn without_mem_wal(discovery_start: DateTime<Utc>) -> Self {
-        let margin = TimeDelta::from_std(DEFAULT_BLOB_UPLOAD_DEADLINE).unwrap_or(TimeDelta::MAX);
-        Self {
-            dir_id: None,
-            watermark: discovery_start.checked_sub_signed(margin),
-            skip_orphan_gc: false,
-        }
-    }
-
-    /// Compute `_blobs/` protection from `dataset`'s snapshot MemWAL state.
-    pub(super) async fn inspect(
-        dataset: TableView<'_>,
-        discovery_start: DateTime<Utc>,
-        unverified_min_age: TimeDelta,
-    ) -> Self {
-        let indices = match load_all_indices(&dataset.to_table(), None).await {
-            Ok(indices) => indices,
-            Err(error) => {
-                warn!(
-                    target: "lance::dataset::cleanup",
-                    %error,
-                    "Failed to load dataset indices for MemWAL blob protection; skipping unverified _blobs/ orphan GC"
-                );
-                return Self::fail_closed(None);
-            }
-        };
-        let Some(index_meta) = indices
-            .iter()
-            .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
-            .cloned()
-        else {
-            return Self::without_mem_wal(discovery_start);
-        };
-        let details = match load_mem_wal_index_details(index_meta) {
-            Ok(details) => details,
-            Err(error) => {
-                warn!(
-                    target: "lance::dataset::cleanup",
-                    %error,
-                    "Failed to decode MemWAL index details; skipping unverified _blobs/ orphan GC"
-                );
-                return Self::fail_closed(None);
-            }
-        };
-
-        let dir_id = details.dir_id;
+#[async_trait]
+impl MemWalBlobProtection for MemWalShards {
+    async fn watermark(&self, blobs: MemWalBlobs<'_>) -> Option<DateTime<Utc>> {
+        let MemWalBlobs {
+            table,
+            details,
+            discovery_start,
+            unverified_min_age,
+        } = blobs;
+        let dir_id = &details.dir_id;
         let (deadline, max_in_flight_puts) =
             match blob_table_settings(&details.writer_config_defaults) {
                 Ok(settings) => settings,
@@ -150,13 +66,13 @@ impl MemWalBlobsGuard {
                         %error,
                         "Invalid MemWAL blob settings; skipping unverified _blobs/ orphan GC"
                     );
-                    return Self::fail_closed(Some(dir_id));
+                    return None;
                 }
             };
 
-        let store = Arc::clone(&dataset.state().storage);
-        let base = &dataset.state().base;
-        let shard_ids = match list_shard_ids(&store, base, &dir_id).await {
+        let store = Arc::clone(&table.state().storage);
+        let base = &table.state().base;
+        let shard_ids = match list_shard_ids(&store, base, dir_id).await {
             Ok(ids) => ids,
             Err(error) => {
                 warn!(
@@ -165,7 +81,7 @@ impl MemWalBlobsGuard {
                     %error,
                     "Failed to list MemWAL shards; skipping unverified _blobs/ orphan GC"
                 );
-                return Self::fail_closed(Some(dir_id));
+                return None;
             }
         };
 
@@ -194,7 +110,7 @@ impl MemWalBlobsGuard {
                 }
                 Ok(ShardBound::Oldest(None)) => {}
                 Ok(ShardBound::FailClosed) => {
-                    return Self::fail_closed(Some(dir_id));
+                    return None;
                 }
                 Err(error) => {
                     warn!(
@@ -204,7 +120,7 @@ impl MemWalBlobsGuard {
                         %error,
                         "Failed to inspect MemWAL shard; skipping unverified _blobs/ orphan GC"
                     );
-                    return Self::fail_closed(Some(dir_id));
+                    return None;
                 }
             }
         }
@@ -221,7 +137,7 @@ impl MemWalBlobsGuard {
                 dir_id = %dir_id,
                 "MemWAL blob watermark underflowed timestamp range; skipping unverified _blobs/ orphan GC"
             );
-            return Self::fail_closed(Some(dir_id));
+            return None;
         };
 
         if let Some(threshold) = discovery_start.checked_sub_signed(unverified_min_age)
@@ -237,54 +153,7 @@ impl MemWalBlobsGuard {
             );
         }
 
-        Self {
-            dir_id: Some(dir_id),
-            watermark: Some(watermark),
-            skip_orphan_gc: false,
-        }
-    }
-
-    /// Check the MemWAL index entry of a retained manifest newer than the
-    /// inspected snapshot against the `dir_id` inspected before manifest
-    /// scanning. Returns `true` to fail closed if the
-    /// index cannot be decoded or introduces an uninspected `dir_id`.
-    pub(super) fn check_retained_manifest_index(
-        inspected_dir_id: Option<&str>,
-        index: &ManifestIndex,
-    ) -> bool {
-        if index.summary.name != MEM_WAL_INDEX_NAME {
-            return false;
-        }
-        let Some(metadata) = index.metadata.as_ref() else {
-            warn!(
-                target: "lance::dataset::cleanup",
-                entry_uuid = %index.summary.uuid,
-                "Selective index read omitted MemWAL metadata; skipping unverified _blobs/ orphan GC"
-            );
-            return true;
-        };
-        let details = match load_mem_wal_index_details(metadata.clone()) {
-            Ok(details) => details,
-            Err(error) => {
-                warn!(
-                    target: "lance::dataset::cleanup",
-                    entry_uuid = %index.summary.uuid,
-                    %error,
-                    "Cannot decode retained manifest MemWAL index; skipping unverified _blobs/ orphan GC"
-                );
-                return true;
-            }
-        };
-        if inspected_dir_id != Some(details.dir_id.as_str()) {
-            warn!(
-                target: "lance::dataset::cleanup",
-                inspected_dir_id = ?inspected_dir_id,
-                discovered_dir_id = %details.dir_id,
-                "Discovered uninspected MemWAL directory in retained manifest; skipping unverified _blobs/ orphan GC"
-            );
-            return true;
-        }
-        false
+        Some(watermark)
     }
 }
 
