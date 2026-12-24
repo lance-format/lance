@@ -133,6 +133,290 @@ fn test_build_index_params_rejects_invalid_ivf_rq_num_bits(
     );
 }
 
+fn build_vector_params(request: &CreateTableIndexRequest) -> Result<VectorIndexParams> {
+    let DirectoryIndexParams::Vector { index_type, params } =
+        DirectoryNamespace::build_index_params(request)?
+    else {
+        panic!("expected {} vector index params", request.index_type);
+    };
+    assert_eq!(params.index_type(), index_type);
+    Ok(params)
+}
+
+#[rstest]
+fn test_build_index_params_vector_defaults_unchanged(
+    #[values(
+        "IVF_FLAT",
+        "IVF_PQ",
+        "VECTOR",
+        "IVF_SQ",
+        "IVF_RQ",
+        "IVF_HNSW_FLAT",
+        "IVF_HNSW_SQ",
+        "IVF_HNSW_PQ",
+        "IVF_HNSW_RQ"
+    )]
+    index_type: &str,
+) {
+    let request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    let params = build_vector_params(&request).unwrap();
+
+    for stage in &params.stages {
+        match stage {
+            StageParams::Ivf(ivf) => {
+                assert_eq!(ivf.num_partitions, None);
+                assert_eq!(ivf.target_partition_size, None);
+                assert_eq!(ivf.sample_rate, 256);
+                assert_eq!(ivf.max_iters, 50);
+            }
+            StageParams::PQ(pq) => {
+                assert_eq!(pq.num_sub_vectors, 16);
+                assert_eq!(pq.num_bits, 8);
+                assert_eq!(pq.sample_rate, 256);
+                assert_eq!(pq.max_iters, 50);
+            }
+            StageParams::SQ(sq) => {
+                assert_eq!(sq.num_bits, 8);
+                assert_eq!(sq.sample_rate, 256);
+            }
+            StageParams::RQ(rq) => {
+                assert_eq!(rq.num_bits, 5);
+            }
+            StageParams::Hnsw(hnsw) => {
+                assert_eq!(hnsw.m, 20);
+                assert_eq!(hnsw.ef_construction, 150);
+            }
+        }
+    }
+}
+
+#[rstest]
+fn test_build_index_params_ivf_options(
+    #[values(
+        "IVF_FLAT",
+        "IVF_PQ",
+        "VECTOR",
+        "IVF_SQ",
+        "IVF_RQ",
+        "IVF_HNSW_FLAT",
+        "IVF_HNSW_SQ",
+        "IVF_HNSW_PQ",
+        "IVF_HNSW_RQ"
+    )]
+    index_type: &str,
+) {
+    let mut request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    request.num_partitions = Some(4);
+    request.target_partition_size = Some(64);
+    request.sample_rate = Some(32);
+    request.max_iterations = Some(12);
+
+    let params = build_vector_params(&request).unwrap();
+    let mut saw_ivf = false;
+    for stage in &params.stages {
+        match stage {
+            StageParams::Ivf(ivf) => {
+                saw_ivf = true;
+                assert_eq!(ivf.num_partitions, Some(4));
+                assert_eq!(ivf.target_partition_size, Some(64));
+                assert_eq!(ivf.sample_rate, 32);
+                assert_eq!(ivf.max_iters, 12);
+            }
+            StageParams::PQ(pq) => {
+                assert_eq!(pq.sample_rate, 32);
+                assert_eq!(pq.max_iters, 12);
+            }
+            StageParams::SQ(sq) => {
+                assert_eq!(sq.sample_rate, 32);
+            }
+            StageParams::RQ(_) | StageParams::Hnsw(_) => {}
+        }
+    }
+    assert!(saw_ivf, "expected an IVF stage for {index_type}");
+}
+
+#[rstest]
+#[case::four_bit(Some(4), Some(4), 4, 4)]
+#[case::eight_bit_odd_sub_vectors(Some(3), Some(8), 3, 8)]
+#[case::four_bit_default_sub_vectors(None, Some(4), 16, 4)]
+#[case::custom_sub_vectors_default_bits(Some(8), None, 8, 8)]
+fn test_build_index_params_pq_options(
+    #[case] num_sub_vectors: Option<i32>,
+    #[case] num_bits: Option<i32>,
+    #[case] expected_sub_vectors: usize,
+    #[case] expected_bits: usize,
+    #[values("IVF_PQ", "VECTOR", "IVF_HNSW_PQ")] index_type: &str,
+) {
+    let mut request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    request.num_sub_vectors = num_sub_vectors;
+    request.num_bits = num_bits;
+
+    let params = build_vector_params(&request).unwrap();
+    match params.stages.last() {
+        Some(StageParams::PQ(pq)) => {
+            assert_eq!(pq.num_sub_vectors, expected_sub_vectors);
+            assert_eq!(pq.num_bits, expected_bits);
+        }
+        stages => panic!("expected a PQ stage, got {stages:?}"),
+    }
+}
+
+#[rstest]
+#[case::custom(Some(8), Some(50), 8, 50)]
+#[case::min_boundary(Some(4), Some(4), 4, 4)]
+#[case::only_m(Some(12), None, 12, 150)]
+#[case::only_ef_construction(None, Some(80), 20, 80)]
+fn test_build_index_params_hnsw_options(
+    #[case] m: Option<i32>,
+    #[case] ef_construction: Option<i32>,
+    #[case] expected_m: usize,
+    #[case] expected_ef_construction: usize,
+    #[values("IVF_HNSW_FLAT", "IVF_HNSW_SQ", "IVF_HNSW_PQ", "IVF_HNSW_RQ")] index_type: &str,
+) {
+    let mut request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    request.m = m;
+    request.ef_construction = ef_construction;
+
+    let params = build_vector_params(&request).unwrap();
+    let hnsw = params
+        .stages
+        .iter()
+        .find_map(|stage| match stage {
+            StageParams::Hnsw(hnsw) => Some(hnsw),
+            _ => None,
+        })
+        .expect("expected an HNSW stage");
+    assert_eq!(hnsw.m, expected_m);
+    assert_eq!(hnsw.ef_construction, expected_ef_construction);
+}
+
+#[rstest]
+#[case::zero_num_partitions(Some(0), None, None, None, "num_partitions")]
+#[case::negative_num_partitions(Some(-1), None, None, None, "num_partitions")]
+#[case::zero_target_partition_size(None, Some(0), None, None, "target_partition_size")]
+#[case::negative_target_partition_size(None, Some(-5), None, None, "target_partition_size")]
+#[case::zero_target_with_valid_num_partitions(
+    Some(4),
+    Some(0),
+    None,
+    None,
+    "target_partition_size"
+)]
+#[case::zero_sample_rate(None, None, Some(0), None, "sample_rate")]
+#[case::negative_sample_rate(None, None, Some(-8), None, "sample_rate")]
+#[case::zero_max_iterations(None, None, None, Some(0), "max_iterations")]
+#[case::negative_max_iterations(None, None, None, Some(-3), "max_iterations")]
+fn test_build_index_params_rejects_invalid_ivf_options(
+    #[case] num_partitions: Option<i32>,
+    #[case] target_partition_size: Option<i32>,
+    #[case] sample_rate: Option<i32>,
+    #[case] max_iterations: Option<i32>,
+    #[case] expected_field: &str,
+    #[values("IVF_FLAT", "IVF_PQ", "IVF_SQ", "IVF_RQ", "IVF_HNSW_FLAT")] index_type: &str,
+) {
+    let mut request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    request.num_partitions = num_partitions;
+    request.target_partition_size = target_partition_size;
+    request.sample_rate = sample_rate;
+    request.max_iterations = max_iterations;
+
+    let error = build_vector_params(&request).expect_err("invalid IVF option should fail");
+    let message = error.to_string();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    assert!(
+        message.contains(expected_field),
+        "expected '{expected_field}' in error message: {message}"
+    );
+}
+
+#[rstest]
+#[case::zero_sub_vectors(Some(0), None, "num_sub_vectors")]
+#[case::negative_sub_vectors(Some(-2), None, "num_sub_vectors")]
+#[case::zero_bits(None, Some(0), "num_bits")]
+#[case::negative_bits(None, Some(-4), "num_bits")]
+#[case::unsupported_bits(None, Some(6), "num_bits")]
+#[case::odd_sub_vectors_for_4bit(Some(3), Some(4), "even")]
+fn test_build_index_params_rejects_invalid_pq_options(
+    #[case] num_sub_vectors: Option<i32>,
+    #[case] num_bits: Option<i32>,
+    #[case] expected_fragment: &str,
+    #[values("IVF_PQ", "IVF_HNSW_PQ")] index_type: &str,
+) {
+    let mut request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    request.num_sub_vectors = num_sub_vectors;
+    request.num_bits = num_bits;
+
+    let error = build_vector_params(&request).expect_err("invalid PQ option should fail");
+    let message = error.to_string();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    assert!(
+        message.contains(expected_fragment),
+        "expected '{expected_fragment}' in error message: {message}"
+    );
+}
+
+#[rstest]
+#[case::negative_m(Some(-1), None, "m must be at least 4")]
+#[case::zero_m(Some(0), None, "m must be at least 4")]
+#[case::too_small_m(Some(3), None, "m must be at least 4")]
+#[case::negative_ef(None, Some(-1), "ef_construction must be positive")]
+#[case::zero_ef(None, Some(0), "ef_construction must be positive")]
+#[case::ef_below_default_m(None, Some(10), "ef_construction must be at least m")]
+#[case::default_ef_below_m(Some(200), None, "ef_construction must be at least m")]
+#[case::ef_below_explicit_m(Some(16), Some(8), "ef_construction must be at least m")]
+fn test_build_index_params_rejects_invalid_hnsw_options(
+    #[case] m: Option<i32>,
+    #[case] ef_construction: Option<i32>,
+    #[case] expected_fragment: &str,
+    #[values("IVF_HNSW_FLAT", "IVF_HNSW_SQ", "IVF_HNSW_PQ", "IVF_HNSW_RQ")] index_type: &str,
+) {
+    let mut request = CreateTableIndexRequest::new("vector".to_string(), index_type.to_string());
+    request.m = m;
+    request.ef_construction = ef_construction;
+
+    let error = build_vector_params(&request).expect_err("invalid HNSW option should fail");
+    let message = error.to_string();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    assert!(
+        message.contains(expected_fragment),
+        "expected '{expected_fragment}' in error message: {message}"
+    );
+}
+
+#[rstest]
+#[case::scalar_btree("BTREE", Some(0), Some(0), Some(0), Some(0), Some(0))]
+#[case::fts("FTS", Some(0), Some(0), Some(0), Some(0), Some(0))]
+#[case::ivf_flat("IVF_FLAT", None, Some(0), Some(0), Some(0), Some(0))]
+#[case::ivf_sq("IVF_SQ", None, Some(0), Some(4), Some(0), Some(0))]
+#[case::ivf_rq("IVF_RQ", None, Some(0), None, Some(0), Some(0))]
+#[case::ivf_hnsw_flat("IVF_HNSW_FLAT", None, Some(0), Some(0), None, None)]
+#[case::ivf_hnsw_sq("IVF_HNSW_SQ", None, Some(0), Some(4), None, None)]
+fn test_build_index_params_ignores_unapplicable_vector_options(
+    #[case] index_type: &str,
+    #[case] num_partitions: Option<i32>,
+    #[case] num_sub_vectors: Option<i32>,
+    #[case] num_bits: Option<i32>,
+    #[case] m: Option<i32>,
+    #[case] ef_construction: Option<i32>,
+) {
+    let mut request = CreateTableIndexRequest::new("col".to_string(), index_type.to_string());
+    request.num_partitions = num_partitions;
+    request.num_sub_vectors = num_sub_vectors;
+    request.num_bits = num_bits;
+    request.m = m;
+    request.ef_construction = ef_construction;
+
+    let built = DirectoryNamespace::build_index_params(&request)
+        .expect("unapplicable vector options should remain ignored");
+    if let DirectoryIndexParams::Vector { params, .. } = built {
+        for stage in &params.stages {
+            if let StageParams::SQ(sq) = stage {
+                assert_eq!(sq.num_bits, 8);
+            }
+        }
+    }
+}
+
 #[test]
 fn test_query_request_for_analysis_preserves_options() {
     let expected = QueryTableRequest {
