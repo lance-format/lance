@@ -18,6 +18,7 @@
 //! the merge moves only if that is cheaper in total. A tie patches.
 
 use super::exec::{MergeInsertWriteResult, all_preserving_field_ids};
+use super::job::fixed_width_bytes;
 use super::{INDEXED_JOIN_BATCH_ROWS, MergeInsertBudget};
 use crate::Dataset;
 use crate::dataset::blob::BlobPayloadInventory;
@@ -28,13 +29,16 @@ use crate::dataset::write::{
 use crate::io::exec::take::batch::array_size;
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef};
+use arrow_select::concat::concat_batches;
+use datafusion::common::Result as DFResult;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_core::datatypes::{Field, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::chunker::chunk_concat_stream;
+use lance_datafusion::dataframe::BatchStreamGrouper;
 use lance_file::version::ConcreteFileVersion;
 use lance_select::RowAddrTreeMap;
 use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
@@ -49,8 +53,6 @@ pub(super) struct MatchCounts {
     fragments: BTreeMap<u32, usize>,
     /// Rows with no target address, which only a new fragment can hold.
     unmatched: usize,
-    /// Average row size of the batch with the widest rows, in bytes.
-    row_bytes: usize,
 }
 
 impl MatchCounts {
@@ -60,13 +62,6 @@ impl MatchCounts {
                 Some(addr) => *self.fragments.entry((addr >> 32) as u32).or_default() += 1,
                 None => self.unmatched += 1,
             }
-        }
-        if batch.num_rows() > 0 {
-            let mut bytes = 0;
-            for column in batch.columns() {
-                bytes += array_size(column.as_ref())?;
-            }
-            self.row_bytes = self.row_bytes.max(bytes / batch.num_rows());
         }
         Ok(())
     }
@@ -129,9 +124,7 @@ fn collect_field_ids(field: &Field, ids: &mut HashSet<i32>) {
     }
 }
 
-/// Decides whether moving the matched rows writes fewer bytes than patching
-/// columns. Returns how many rows a move should gather at once, or `None` to
-/// patch.
+/// Whether moving the matched rows writes fewer bytes than patching columns.
 ///
 /// For each matched fragment, patching writes the supplied columns of every row
 /// in it, and moving writes every column of the matched rows only. Sizes are the
@@ -142,12 +135,12 @@ fn collect_field_ids(field: &Field, ids: &mut HashSet<i32>) {
 /// source with no column besides the join keys, and fragments without a
 /// physical row count. V1 files record no column sizes, so they price at zero
 /// and tie.
-pub(super) async fn plan_move(
+pub(super) async fn prefers_moving(
     dataset: &Dataset,
     source: &ArrowSchema,
     on: &[String],
     counts: &MatchCounts,
-) -> Result<Option<usize>> {
+) -> Result<bool> {
     let table = dataset.schema();
     let supplied = supplied_fields(table, source, on);
     let supplies_whole_columns = supplied.iter().all(|field| {
@@ -164,7 +157,7 @@ pub(super) async fn plan_move(
             .fields_pre_order()
             .any(|field| field.is_blob() || field.is_blob_v2())
     {
-        return Ok(None);
+        return Ok(false);
     }
 
     let mut patched_ids = HashSet::new();
@@ -174,7 +167,7 @@ pub(super) async fn plan_move(
     let patched_ids = &patched_ids;
 
     let matched: Vec<(u32, usize)> = counts.fragments.iter().map(|(&id, &n)| (id, n)).collect();
-    let prices: Vec<Option<FragmentPrice>> = stream::iter(matched)
+    let prices: Vec<Option<(u128, u128)>> = stream::iter(matched)
         .map(|(fragment_id, matched)| price_fragment(dataset, fragment_id, matched, patched_ids))
         .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
@@ -182,44 +175,24 @@ pub(super) async fn plan_move(
 
     let mut patch_bytes = 0;
     let mut move_bytes = 0;
-    let mut omitted_row_bytes = 0;
     for price in prices {
-        let Some(price) = price else {
-            return Ok(None);
+        let Some((patch, moved)) = price else {
+            return Ok(false);
         };
-        patch_bytes += price.patch_bytes;
-        move_bytes += price.move_bytes;
-        omitted_row_bytes = omitted_row_bytes.max(price.omitted_row_bytes);
+        patch_bytes += patch;
+        move_bytes += moved;
     }
-    Ok((move_bytes < patch_bytes)
-        .then(|| gather_rows(omitted_row_bytes + counts.row_bytes as u128)))
+    Ok(move_bytes < patch_bytes)
 }
 
-/// How many rows of `row_bytes` a move gathers at once: a scan batch, or fewer
-/// when the rows are so wide that it would exceed the merge's byte limit, but
-/// no fewer than the join already puts in a batch.
-fn gather_rows(row_bytes: u128) -> usize {
-    let limit = MergeInsertBudget::MAX_BATCH_BYTES as u128;
-    let rows = limit / row_bytes.max(1);
-    rows.clamp(INDEXED_JOIN_BATCH_ROWS as u128, BATCH_SIZE_FALLBACK as u128) as usize
-}
-
-/// What the two strategies would write for one fragment.
-struct FragmentPrice {
-    patch_bytes: u128,
-    move_bytes: u128,
-    /// Average stored size of the columns a move has to read, per row.
-    omitted_row_bytes: u128,
-}
-
-/// Prices one fragment, or returns `None` when it has no physical row count to
-/// scale by.
+/// The bytes patching and moving would write for one fragment, or `None` when
+/// the fragment has no physical row count to scale by.
 async fn price_fragment(
     dataset: &Dataset,
     fragment_id: u32,
     matched: usize,
     patched_ids: &HashSet<i32>,
-) -> Result<Option<FragmentPrice>> {
+) -> Result<Option<(u128, u128)>> {
     let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
         Error::internal(format!(
             "Merge insert matched fragment {fragment_id}, which is not in the dataset"
@@ -235,12 +208,10 @@ async fn price_fragment(
         .filter(|(field_id, _)| patched_ids.contains(&(*field_id as i32)))
         .map(|(_, bytes)| *bytes as u128)
         .sum();
-    let physical_rows = physical_rows as u128;
-    Ok(Some(FragmentPrice {
-        patch_bytes: patch,
-        move_bytes: total * matched as u128 / physical_rows,
-        omitted_row_bytes: (total - patch) / physical_rows,
-    }))
+    Ok(Some((
+        patch,
+        total * matched as u128 / physical_rows as u128,
+    )))
 }
 
 /// Completes the matched rows with the columns the source omits.
@@ -304,14 +275,78 @@ impl RowCompleter {
     }
 }
 
+/// Joins the sorted source `rows` into the batches a move completes one at a
+/// time, so that the omitted columns of a batch are read together.
+///
+/// The bytes of a batch are bounded before its omitted columns are read. If all
+/// of them have a fixed width, a batch takes as many rows as a scan batch while
+/// its decoded rows stay within the merge's byte limit. Otherwise only their
+/// stored size is known, and a compressed value can decode to many times that,
+/// so a batch holds the rows of one fragment, or those of several up to
+/// `INDEXED_JOIN_BATCH_ROWS`.
+fn gather_batches(
+    rows: SendableRecordBatchStream,
+    omitted: &ArrowSchema,
+) -> impl Stream<Item = DFResult<RecordBatch>> + Send + use<> {
+    let omitted_row_bytes = omitted
+        .fields()
+        .iter()
+        .map(|field| fixed_width_bytes(field.data_type()))
+        .sum::<Option<u64>>();
+    let (groups, max_rows) = if omitted_row_bytes.is_some() {
+        let groups = chunk_concat_stream(rows, INDEXED_JOIN_BATCH_ROWS);
+        (groups.boxed(), BATCH_SIZE_FALLBACK)
+    } else {
+        let groups = BatchStreamGrouper::new(rows, "_fragment_id".into())
+            .map_ok(|(_, batches)| stream::iter(batches.into_iter().map(Ok)))
+            .try_flatten();
+        (groups.boxed(), INDEXED_JOIN_BATCH_ROWS)
+    };
+    let known_bytes = move |group: &RecordBatch| -> Result<u64> {
+        let omitted = omitted_row_bytes.unwrap_or(0);
+        let mut bytes = omitted.saturating_mul(group.num_rows() as u64);
+        for column in group.columns() {
+            bytes = bytes.saturating_add(array_size(column.as_ref())? as u64);
+        }
+        Ok(bytes)
+    };
+
+    // The second part of the state is a group that did not fit the last batch.
+    stream::try_unfold((groups, None), move |(mut groups, mut next)| async move {
+        if next.is_none() {
+            next = groups.try_next().await?;
+        }
+        let Some(first) = next.take() else {
+            return Ok(None);
+        };
+        let mut num_rows = first.num_rows();
+        let mut bytes = known_bytes(&first)?;
+        let mut batch = vec![first];
+        while let Some(group) = groups.try_next().await? {
+            num_rows += group.num_rows();
+            bytes = bytes.saturating_add(known_bytes(&group)?);
+            if num_rows > max_rows || bytes > MergeInsertBudget::MAX_BATCH_BYTES as u64 {
+                next = Some(group);
+                break;
+            }
+            batch.push(group);
+        }
+        Ok(Some((
+            concat_batches(&batch[0].schema(), &batch)?,
+            (groups, next),
+        )))
+    })
+}
+
 /// Writes the matched rows as whole rows into new fragments and deletes them
 /// from the fragments they came from.
 ///
-/// `rows` yields the source rows in address order. They are completed
-/// `gather_rows` at a time and written through a single stream, so no more than
-/// one gathered batch is held at once, however many rows match. A batch covers
-/// as many fragments as its rows come from, so the number of reads that wait
-/// for each other grows with the matched rows, not with the matched fragments.
+/// `rows` yields the source rows in address order. They are completed one batch
+/// of [`gather_batches`] at a time and written through a single stream, so no
+/// more than one gathered batch is held at once, however many rows match. A
+/// batch covers as many fragments as its rows come from, so the number of reads
+/// that wait for each other grows with the matched rows, not with the matched
+/// fragments.
 ///
 /// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
 /// the new fragments carry no index coverage, so an index over the table no
@@ -325,7 +360,6 @@ pub(super) async fn move_rows(
     source: &ArrowSchema,
     on: &[String],
     rows: SendableRecordBatchStream,
-    gather_rows: usize,
     write_version: ConcreteFileVersion,
     write_params: &WriteParams,
     target_bases_info: &Option<Vec<TargetBaseInfo>>,
@@ -376,7 +410,7 @@ pub(super) async fn move_rows(
         output: output.clone(),
         moved: moved.clone(),
     });
-    let rows = chunk_concat_stream(rows, gather_rows).and_then(move |batch| {
+    let rows = gather_batches(rows, &gathered_schema).and_then(move |batch| {
         let completer = completer.clone();
         async move { Ok(completer.complete(batch).await?) }
     });
@@ -442,7 +476,13 @@ pub(super) async fn move_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::{ArrayRef, StringArray, cast::AsArray};
     use arrow_schema::Fields;
+    use rstest::rstest;
+
+    fn struct_of(field: DataType) -> DataType {
+        DataType::Struct(Fields::from(vec![ArrowField::new("f", field, true)]))
+    }
 
     fn point(fields: &[&str]) -> DataType {
         DataType::Struct(Fields::from(
@@ -453,16 +493,84 @@ mod tests {
         ))
     }
 
+    fn vector_of(item: DataType, size: i32) -> DataType {
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", item, true)), size)
+    }
+
     fn list_of(item: DataType) -> DataType {
         DataType::List(Arc::new(ArrowField::new("item", item, true)))
     }
 
-    #[test]
-    fn test_gather_rows_bounds_batch_bytes() {
-        assert_eq!(gather_rows(0), BATCH_SIZE_FALLBACK);
-        assert_eq!(gather_rows(100), BATCH_SIZE_FALLBACK);
-        assert_eq!(gather_rows(100 * 1024), 256);
-        assert_eq!(gather_rows(1 << 40), INDEXED_JOIN_BATCH_ROWS);
+    /// Source rows with a string of the given length each, `per_fragment` in a
+    /// fragment, in batches of 1,000.
+    fn source_rows(lengths: &[usize], per_fragment: usize) -> SendableRecordBatchStream {
+        let batches: Vec<_> = lengths
+            .chunks(1000)
+            .enumerate()
+            .map(|(i, lengths)| {
+                let rows = (i * 1000..).take(lengths.len());
+                let fragments = rows.clone().map(|row| (row / per_fragment) as u64);
+                let addrs = rows.map(|row| (((row / per_fragment) << 32) + row) as u64);
+                let text = lengths.iter().map(|&n| "x".repeat(n));
+                RecordBatch::try_from_iter([
+                    (
+                        ROW_ADDR,
+                        Arc::new(UInt64Array::from_iter_values(addrs)) as ArrayRef,
+                    ),
+                    (
+                        "_fragment_id",
+                        Arc::new(UInt64Array::from_iter_values(fragments)),
+                    ),
+                    ("text", Arc::new(StringArray::from_iter_values(text))),
+                ])
+                .unwrap()
+            })
+            .collect();
+        Box::pin(RecordBatchStreamAdapter::new(
+            batches[0].schema(),
+            stream::iter(batches.into_iter().map(Ok)),
+        ))
+    }
+
+    #[rstest]
+    #[case::narrow(vec![10; 9000], 50, vec![DataType::Int64, point(&["x", "y"])], vec![8192, 808])]
+    // 60 KiB vectors: 426 rows fit the limit, which is three groups of 128.
+    #[case::wide_vectors(vec![10; 1000], 50, vec![vector_of(DataType::Float32, 15 * 1024)], vec![384, 384, 232])]
+    #[case::vectors_over_the_limit(vec![10; 300], 300, vec![vector_of(DataType::Float32, 1 << 18)], vec![128, 128, 44])]
+    // Two groups of 150 KB rows do not fit together, although the average row is far smaller.
+    #[case::uneven_source([vec![10; 128], vec![150_000; 256], vec![10; 616]].concat(), 50, vec![DataType::Int64], vec![256, 744])]
+    #[case::strings_few_per_fragment(vec![10; 300], 1, vec![DataType::Int64, DataType::Utf8], vec![128, 128, 44])]
+    #[case::strings_two_fragments_fit(vec![10; 300], 50, vec![DataType::Utf8], vec![100, 100, 100])]
+    #[case::strings_many_per_fragment(vec![10; 900], 300, vec![DataType::Utf8], vec![300, 300, 300])]
+    #[case::nested_lists(vec![10; 300], 1, vec![struct_of(list_of(DataType::Int8))], vec![128, 128, 44])]
+    #[tokio::test]
+    async fn test_gather_batches_bounds_decoded_bytes(
+        #[case] lengths: Vec<usize>,
+        #[case] per_fragment: usize,
+        #[case] omitted: Vec<DataType>,
+        #[case] expected: Vec<usize>,
+    ) {
+        let omitted = ArrowSchema::new(
+            omitted
+                .into_iter()
+                .enumerate()
+                .map(|(i, data_type)| ArrowField::new(format!("c{i}"), data_type, true))
+                .collect::<Vec<_>>(),
+        );
+        let batches: Vec<_> = gather_batches(source_rows(&lengths, per_fragment), &omitted)
+            .try_collect()
+            .await
+            .unwrap();
+        let sizes: Vec<_> = batches.iter().map(|batch| batch.num_rows()).collect();
+        assert_eq!(sizes, expected);
+
+        let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let read: Vec<_> = rows["text"]
+            .as_string::<i32>()
+            .iter()
+            .map(|s| s.unwrap().len())
+            .collect();
+        assert_eq!(read, lengths);
     }
 
     #[test]
