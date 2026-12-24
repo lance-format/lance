@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+syntax = "proto3";
+
+package lance.table;
+
+import "file.proto";
+import "fragment_metadata.proto";
+
+/* Proposed Manifest LSM layout. See docs/src/format/table/manifest_lsm.md.
+ * The enclosing Manifest and Transaction tags are pending review.
+ */
+
+// Immutable object. Hash and length cover the stored bytes before decompression.
+message RelativeObjectRef {
+  string relative_path = 1;
+  // Resolve by BasePath.id when set, otherwise inherit the containing object's base.
+  optional uint32 base_id = 2;
+  bytes content_hash = 3;
+  uint64 file_size_bytes = 4;
+}
+
+enum LsmDomain {
+  LSM_DOMAIN_UNSPECIFIED = 0;
+  LSM_DOMAIN_FRAG = 1;
+  LSM_DOMAIN_IDX = 2;
+}
+
+// An index base pack or a delta partition. Key and sequence bounds are inclusive.
+message SstRef {
+  RelativeObjectRef object = 1;
+  uint64 min_seq = 2;
+  uint64 max_seq = 3;
+  uint64 min_frag_id = 4;
+  uint64 max_frag_id = 5;
+  bytes min_key = 6;
+  bytes max_key = 7;
+  uint64 num_entries = 8;
+  // Exact visible count, including zero. Absent if unknown or inapplicable.
+  optional uint64 visible_rows = 9;
+  sint64 visible_rows_delta = 10;
+  bool has_unknown_visible_rows = 11;
+  uint64 dict_offset = 12;
+  uint32 dict_len = 13;
+  uint64 dir_offset = 14;
+  uint32 dir_len = 15;
+  uint64 filter_offset = 16;
+  uint32 filter_len = 17;
+  reserved 18;
+}
+
+// A fragment base pack. Its leaves also appear in the global directory.
+message LsmSstPackRef {
+  RelativeObjectRef object = 1;
+  uint64 seq = 2;
+  uint64 min_frag_id = 3;
+  uint64 max_frag_id = 4;
+  uint64 num_entries = 5;
+  // Exact visible count, including zero. Absent if unknown.
+  optional uint64 visible_rows = 6;
+  bool has_unknown_visible_rows = 7;
+  uint64 dict_offset = 8;
+  uint32 dict_len = 9;
+  uint64 dir_offset = 10;
+  uint32 dir_len = 11;
+}
+
+// One fragment base leaf. The exclusive row prefix spans all base packs.
+message LsmFlatLeafPtr {
+  // Zero-based index in FragDomainRoot.l2_packs.
+  uint32 pack_idx = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+  uint64 min_frag_id = 4;
+  uint64 max_frag_id = 5;
+  uint32 num_entries = 6;
+  uint64 visible_rows_prefix_sum = 7;
+  uint64 leaf_visible_rows = 8;
+  bool has_unknown_visible_rows = 9;
+  bytes content_hash = 10;
+}
+
+// Partitions have disjoint key ranges and cover one interval of changes.
+message L1Run {
+  uint64 min_seq = 1;
+  uint64 max_seq = 2;
+  repeated SstRef partitions = 3;
+}
+
+message FragDomainRoot {
+  // Highest sequence incorporated in the base and L1 runs of this domain.
+  uint64 materialized_seq = 1;
+  repeated L1Run l1_runs = 2;
+  repeated LsmSstPackRef l2_packs = 3;
+  repeated LsmFlatLeafPtr l2_leaves = 4;
+}
+
+message IdxDomainRoot {
+  // Highest sequence incorporated in the base and L1 runs of this domain.
+  uint64 materialized_seq = 1;
+  repeated L1Run l1_runs = 2;
+  repeated SstRef l2_base = 3;
+}
+
+message LsmSuperblock {
+  FragDomainRoot frag_root = 1;
+  IdxDomainRoot idx_root = 2;
+  // Shared receipt history for both domains. Absent if no history is indexed.
+  RelativeObjectRef recent_tx_index_ref = 3;
+}
+
+// Each inline list replaces the corresponding external base, if nonempty.
+message InlineLsmSuperblock {
+  LsmSuperblock superblock = 1;
+  repeated DataFragment inline_fragments = 2;
+  repeated bytes inline_indices_pb = 3;
+}
+
+// Shared DataFile field mapping and file format version within one pack.
+message LsmLayoutShape {
+  repeated int32 fields = 1;
+  repeated int32 column_indices = 2;
+  uint32 file_major_version = 3;
+  uint32 file_minor_version = 4;
+}
+
+message LsmLayoutDict {
+  repeated LsmLayoutShape shapes = 1;
+}
+
+message LsmCompactDataFile {
+  string path = 1;
+  // Zero-based index in LsmLayoutDict.shapes.
+  uint32 layout_shape_id = 2;
+  uint64 file_size_bytes = 3;
+  // Size of the metadata suffix when known. Absent if no hint is available.
+  optional uint64 file_metadata_size_bytes = 4;
+  // Resolve by BasePath.id when set, otherwise inherit the containing object's base.
+  optional uint32 base_id = 5;
+}
+
+// A complete fragment upsert using the containing pack's layout dictionary.
+message LsmCompactFragment {
+  uint64 id = 1;
+  repeated LsmCompactDataFile files = 2;
+  repeated DataOverlayFile overlays = 3;
+  DeletionFile deletion_file = 4;
+  oneof row_id_sequence {
+    bytes inline_row_ids = 5;
+    RowLineageColumn column_row_ids = 6;
+  }
+  oneof last_updated_at_version_sequence {
+    bytes inline_last_updated_at_versions = 7;
+    RowLineageColumn column_last_updated_at_versions = 8;
+  }
+  oneof created_at_version_sequence {
+    bytes inline_created_at_versions = 9;
+    RowLineageColumn column_created_at_versions = 10;
+  }
+  // Physical row count before deletions. Absent if unknown.
+  optional uint64 physical_rows = 11;
+  // Identifies the clustering definition when set. Absent for unclustered data.
+  optional uint32 clustering_id = 12;
+  map<string, string> metadata = 13;
+}
+
+// One Arrow IPC stream. The exclusive row prefix is local to this pack.
+message LsmLeafDirEntry {
+  uint32 leaf_idx = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+  bytes content_hash = 4;
+  uint64 min_frag_id = 5;
+  uint64 max_frag_id = 6;
+  bytes min_key = 7;
+  bytes max_key = 8;
+  uint32 num_entries = 9;
+  uint64 visible_rows_prefix_sum = 10;
+  uint64 leaf_visible_rows = 11;
+  sint64 visible_rows_delta = 12;
+  bool has_unknown_visible_rows = 13;
+}
+
+message LsmLeafDirectory {
+  repeated LsmLeafDirEntry entries = 1;
+}
+
+// One transition for a fragment. The summaries describe both sides of the edit.
+message LsmFragDeltaAction {
+  uint64 frag_id = 1;
+  // Exact old count. Absent for a missing fragment or an unknown count.
+  optional uint64 prev_visible_rows = 2;
+  // Exact new count. Absent after removal or for an unknown count.
+  optional uint64 new_visible_rows = 3;
+  bool prev_had_unknown_rows = 4;
+  bool new_has_unknown_rows = 5;
+  // BLAKE3 of the old deletion descriptor. Absent if none existed.
+  optional bytes prev_deletion_digest = 6;
+  // BLAKE3 of the new deletion descriptor. Absent if none remains.
+  optional bytes new_deletion_digest = 7;
+  message ReplaceDeletionFile {
+    DeletionFile deletion_file = 1;
+  }
+  message RemoveFragment {}
+  oneof action {
+    DataFragment upsert_fragment = 8;
+    ReplaceDeletionFile replace_deletion_file = 9;
+    RemoveFragment remove_fragment = 10;
+    LsmCompactFragment upsert_compact_fragment = 11;
+  }
+}
+
+// One index segment, keyed by the encoded name and UUID.
+message LsmIdxDeltaAction {
+  bytes index_key = 1;
+  bytes index_uuid = 2;
+  string index_name = 3;
+  oneof action {
+    bytes upsert_index_pb = 4;
+    bool remove_index = 5;
+  }
+}
+
+message L0InlineDelta {
+  repeated LsmFragDeltaAction frag_actions = 1;
+  repeated LsmIdxDeltaAction idx_actions = 2;
+}
+
+// At most one nonempty entry per domain and committed version.
+message L0Entry {
+  uint64 seq = 1;
+  LsmDomain domain = 2;
+  string tx_uuid = 3;
+  oneof payload {
+    L0InlineDelta inline_delta = 4;
+    SstRef spilled_sst = 5;
+  }
+}
+
+// The fields and schema metadata otherwise stored in Manifest.
+message LsmSchemaSnapshot {
+  repeated lance.file.Field fields = 1;
+  map<string, bytes> schema_metadata = 2;
+}
+
+message LsmRecentTxEntry {
+  string tx_uuid = 1;
+  uint64 version = 2;
+}
+
+// Transaction receipts over an inclusive interval of committed versions.
+message LsmRecentTxIndex {
+  uint64 min_covered_version = 1;
+  uint64 max_covered_version = 2;
+  repeated LsmRecentTxEntry entries = 3;
+}
+
+// Snapshot root embedded in the version manifest.
+message ManifestLsmMetadata {
+  uint32 format_version = 1;
+  // The immediate parent on this history. Absent only for the initial snapshot.
+  optional uint64 parent_version = 2;
+  string tx_uuid = 3;
+  uint64 total_fragments = 4;
+  // Exact physical count before deletions, including zero. Absent if unknown.
+  optional uint64 total_rows = 5;
+  // Exact visible count, including zero. Absent if unknown.
+  optional uint64 visible_rows = 6;
+  // External schema snapshot when set. Otherwise use the inline Manifest schema.
+  RelativeObjectRef schema_ref = 7;
+  oneof superblock {
+    InlineLsmSuperblock inline_superblock = 8;
+    RelativeObjectRef external_superblock = 9;
+  }
+  repeated L0Entry frag_l0_tail = 10;
+  repeated L0Entry idx_l0_tail = 11;
+}
+
+// A layout-only transaction for one domain. The other domain remains live.
+message CompactMetadata {
+  LsmDomain domain = 1;
+  // The current materialized_seq. Excludes this sequence from the flush.
+  uint64 from_seq = 2;
+  // Last consumed L0 sequence. Equal to from_seq for an L1/L2 merge alone.
+  uint64 to_seq = 3;
+  // BLAKE3 over the target domain root and its inline base, if any.
+  bytes expected_domain_root_hash = 4;
+  // BLAKE3 over the consumed L0 entries in sequence order.
+  bytes expected_l0_digest = 6;
+}
