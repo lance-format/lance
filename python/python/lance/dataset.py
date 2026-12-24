@@ -61,6 +61,7 @@ from ._dataset.scanner import (
     _check_non_negative,
     _check_positive,
     _serialize_expression,
+    _slice_tuples,
     _without_pagination_and_ordering,
 )
 from ._dataset.sql import SqlQueryBuilder
@@ -2458,6 +2459,64 @@ class LanceDataset(pa.dataset.Dataset):
         if filter is not None and not isinstance(filter, str):
             raise TypeError("filter must be a SQL string or a PyArrow expression")
         return filter
+
+    def serialize_partial_state(self, slices: Iterable[FragmentSlice]) -> bytes:
+        """Encode one split for :func:`lance.scan_partial_state`. Experimental.
+
+        The state holds only the fragments that ``slices`` name, so a worker
+        reads the split without downloading the full manifest. Use a split
+        from :meth:`LanceScanner.plan_splits` and send the worker the bytes,
+        this table's URI, and the scanner's columns and SQL filter.
+        Unpublished datasets and legacy storage are rejected.
+
+        Known limits:
+
+        - The split does not carry a row ID mask.
+        - The worker's filters do not use scalar indices.
+        - Nothing is cached between tasks: the worker's session caches are
+          neither read nor filled.
+        - The bytes are opaque, valid only for the same Lance version and
+          this table, and not a stable format.
+        - ``_rowoffset`` counts rows in fragments outside the state, so the
+          worker rejects it in ``columns`` and ``filter``.
+
+        Parameters
+        ----------
+        slices : iterable of FragmentSlice
+            The split to encode.
+
+        Returns
+        -------
+        state : bytes
+
+        Raises
+        ------
+        ValueError
+            If a slice names a fragment that is not in this snapshot, its end
+            overflows, or it ends past the fragment's physical row count when
+            the manifest records a trusted one. Otherwise the worker checks
+            the range.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> from tempfile import TemporaryDirectory
+        >>> with TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"id": range(10)}), uri, max_rows_per_file=4
+        ...     )
+        ...     splits = ds.scanner(filter="id > 2").plan_splits(max_rows=6)
+        ...     states = [ds.serialize_partial_state(split) for split in splits]
+        ...     sum(
+        ...         lance.scan_partial_state(uri, state, ["id"], "id > 2")
+        ...         .read_all()
+        ...         .num_rows
+        ...         for state in states
+        ...     )
+        7
+        """
+        return self._ds.serialize_partial_state(_slice_tuples(slices))
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
         """Get the fragment with fragment id."""
