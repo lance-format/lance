@@ -6,6 +6,7 @@ use super::job::fragment_update_session_context;
 use super::{MergeInsertBudget, analysis};
 use super::{MergeInsertJob, exec::MergeInsertWriteResult};
 use crate::dataset::blob::BlobPayloadInventory;
+use crate::dataset::scanner::bound_sort_input;
 use crate::dataset::utils::SchemaAdapter;
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::seeds::collect_write_seeds;
@@ -45,7 +46,7 @@ use lance_core::{
 use lance_datafusion::{
     chunker::chunk_stream,
     dataframe::BatchStreamGrouper,
-    exec::{HardCapBatchSizeExec, LanceExecutionOptions, provider_to_stream},
+    exec::{LanceExecutionOptions, provider_to_stream},
     utils::{from_datafusion_stream, reader_to_stream},
 };
 use lance_file::version::ConcreteFileVersion;
@@ -375,31 +376,28 @@ impl MergeInsertJob {
         use datafusion::logical_expr::{col, lit};
         let session_ctx =
             fragment_update_session_context(spill_session_context, spill_execution_options);
-        // Cap input batches at 25 MiB to leave room for DataFusion's per-batch
-        // sort overhead and spill/merge reservation. SortExec must reserve an
-        // entire input batch even when spilling is enabled. This cap reduces
+        // Bound input batches by the budget's share of the pool to leave room for
+        // DataFusion's per-batch sort overhead and spill/merge reservation. SortExec
+        // must reserve an entire input batch even when spilling is enabled, so small
+        // batches are not joined beyond that share either. The cap reduces
         // reservation pressure but cannot guarantee success with a small pool
         // or competing consumers; indivisible oversized rows pass through with
         // a warning.
+        let batch_bytes = MergeInsertBudget::new(spill_execution_options).batch_bytes;
         let sorted = session_ctx
             .read_one_shot(source)?
             .with_column(&fragment_column, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
-        // Walk the physical plan and insert HardCapBatchSizeExec below every
-        // sort node to enforce the input cap (deep-copying oversized slices).
+        // Walk the physical plan and bound the input batches of every sort node:
+        // small ones are joined, and oversized ones are cut (deep-copying slices).
         let capped_plan = sorted_plan
             .transform_down(|node| {
                 if node.downcast_ref::<SortExec>().is_some() {
                     let children = node.children();
                     let new_children: Vec<Arc<dyn ExecutionPlan>> = children
                         .into_iter()
-                        .map(|c| {
-                            Arc::new(HardCapBatchSizeExec::new(
-                                c.clone(),
-                                MergeInsertBudget::MAX_BATCH_BYTES,
-                            )) as Arc<dyn ExecutionPlan>
-                        })
+                        .map(|c| bound_sort_input(c.clone(), batch_bytes))
                         .collect();
                     let new_node = replace_children_if_necessary(node, new_children)?;
                     Ok(Transformed::yes(new_node))
