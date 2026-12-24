@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::base::{BaseStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
-use crate::manifest::TaggedManifest;
+use crate::manifest::{TaggedManifest, etags_match, normalized_etag};
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
 
@@ -411,14 +411,16 @@ impl<'a> TableView<'a> {
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
-    /// Whether the stored snapshot still matches this physical object generation.
+    /// Return the stable comparison key when this stored snapshot matches the object.
     /// Supplied manifests and derived views cannot inherit a location's ETag.
-    pub fn matches_manifest_generation(&self, location: &ManifestLocation) -> bool {
-        location
-            .e_tag
-            .as_deref()
-            .is_some_and(lance_io::storage::strong_etag)
-            && self.already_checked_out(location, self.manifest.branch.as_deref())
+    pub fn manifest_generation(&self, location: &ManifestLocation) -> Option<&'a str> {
+        let etag = normalized_etag(
+            self.state.storage.scheme(),
+            self.state.manifest_location.e_tag.as_deref()?,
+        );
+        (lance_io::storage::strong_etag(etag)
+            && self.already_checked_out(location, self.manifest.branch.as_deref()))
+        .then_some(etag)
     }
 
     fn already_checked_out(&self, location: &ManifestLocation, branch_name: Option<&str>) -> bool {
@@ -436,7 +438,9 @@ impl<'a> TableView<'a> {
                     .manifest_location
                     .e_tag
                     .as_ref()
-                    .is_some_and(|current_e_tag| e_tag == current_e_tag)
+                    .is_some_and(|current_e_tag| {
+                        etags_match(self.state.storage.scheme(), e_tag, current_e_tag)
+                    })
             })
     }
 
@@ -523,7 +527,7 @@ impl<'a> TableView<'a> {
         } else {
             let (manifest, _) = Table::get_manifest_with_tail(
                 &self.state.storage,
-                &mut manifest_location.clone(),
+                &mut manifest_location,
                 &new_location.uri,
                 &self.state.session,
                 None,

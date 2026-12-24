@@ -23,7 +23,12 @@ fn owner_id(dataset: &Dataset) -> Result<Uuid> {
         dataset.manifest.table_uuid,
         &dataset.manifest.transaction_file,
         &dataset.manifest_location().identity,
-        cleanup_generation(dataset).map(|loc| (loc.path.as_ref(), &loc.e_tag)),
+        cleanup_generation(dataset).map(|loc| {
+            (
+                loc.path.as_ref(),
+                dataset.table_view().manifest_generation(loc),
+            )
+        }),
     ))?);
     Uuid::from_slice(&digest[..16]).map_err(|e| Error::internal(e.to_string()))
 }
@@ -564,5 +569,50 @@ mod tests {
         partitions: NonZeroU32,
     ) -> BoxFuture<'a, Result<DistributedCleanupPlan>> {
         Box::pin(operation.plan_distributed(partitions, None))
+    }
+
+    #[cfg(feature = "azure")]
+    #[tokio::test]
+    async fn inline_only_cleanup_azure_generation() -> Result<()> {
+        use crate::dataset::WriteParams;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_io::storage::{Storage, StorageParams, storage_options::StorageOptionsAccessor};
+        use lance_testing::datagen::some_batch;
+
+        let dir = TempStrDir::default();
+        let params = WriteParams {
+            enable_table_uuid: false,
+            disable_transaction_file: true,
+            ..Default::default()
+        };
+        Dataset::write(some_batch(), dir.as_str(), Some(params)).await?;
+        let ds = Dataset::open(dir.as_str()).await?;
+        let options = StorageParams {
+            storage_options_accessor: Some(std::sync::Arc::new(
+                StorageOptionsAccessor::with_static_options(std::collections::HashMap::from([
+                    ("account_name".to_owned(), "account-a".to_owned()),
+                    ("account_key".to_owned(), "dGVzdA==".to_owned()),
+                ])),
+            )),
+            ..Default::default()
+        };
+        // Compare the two representations without issuing any Azure requests.
+        let (store, _) = Storage::from_uri_and_params(
+            ds.session.store_registry(),
+            "az://container@account-a.dfs.core.windows.net/orders",
+            &options,
+        )
+        .await?;
+        let mut ds = ds.with_storage(store, Some(options));
+        ds.table_state.manifest_location.e_tag = Some("0x123".into());
+        let listed = ds.manifest_location().clone();
+        let id = owner_id(&ds)?;
+        ds.table_state.manifest_location.e_tag = Some("\"0x123\"".into());
+        assert_eq!(id, owner_id(&ds)?);
+        assert_eq!(ds.table_view().manifest_generation(&listed), Some("0x123"));
+        ds.table_state.manifest_location.e_tag = Some("\"0x456\"".into());
+        assert_ne!(id, owner_id(&ds)?);
+        assert!(ds.table_view().manifest_generation(&listed).is_none());
+        Ok(())
     }
 }

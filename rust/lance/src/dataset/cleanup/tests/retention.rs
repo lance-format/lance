@@ -7,13 +7,15 @@ use crate::dataset::expire::{
 };
 
 #[rstest]
-#[case::uuid(true, false)]
-#[case::transaction_file(false, false)]
-#[case::inline_only(false, true)]
+#[case::uuid(true, false, true)]
+#[case::transaction_file(false, false, true)]
+#[case::inline_only(false, true, true)]
+#[case::inline_only_v1(false, true, false)]
 #[tokio::test]
 async fn retention_rejects_replaced_table(
     #[case] enable_table_uuid: bool,
     #[case] disable_transaction_file: bool,
+    #[case] enable_v2_manifest_paths: bool,
     #[values(false, true)] same_version: bool,
 ) -> Result<()> {
     MockClock::set_system_time(Duration::from_secs(3600));
@@ -29,6 +31,7 @@ async fn retention_rejects_replaced_table(
     let params = || WriteParams {
         enable_table_uuid,
         disable_transaction_file,
+        enable_v2_manifest_paths,
         max_rows_per_file: 1,
         ..Default::default()
     };
@@ -38,7 +41,11 @@ async fn retention_rejects_replaced_table(
     if !same_version {
         stale.append(data(), Some(params())).await?;
     }
-    let stale = Dataset::open(uri.as_str()).await?;
+    let stale = if enable_v2_manifest_paths {
+        Dataset::open(uri.as_str()).await?
+    } else {
+        stale.checkout_version(stale.version_id()).await?
+    };
     let op = stale.cleanup(expire_below(stale.version_id(), false));
     let ready = super::distributed::prepare(&op, None).await?;
     stale
@@ -241,29 +248,49 @@ async fn transferred_manifest_cannot_inherit_a_recreated_branch() -> Result<()> 
     Ok(())
 }
 
+#[rstest]
 #[tokio::test]
-async fn inline_only_cleanup_requires_a_stored_generation() -> Result<()> {
+async fn inline_only_cleanup_requires_a_stored_generation(
+    #[values(false, true)] enable_v2_manifest_paths: bool,
+) -> Result<()> {
     use prost::Message;
 
     let uri = TempStrDir::default();
     let params = || WriteParams {
+        enable_v2_manifest_paths,
         disable_transaction_file: true,
         enable_table_uuid: false,
         ..Default::default()
     };
     let mut ds = Dataset::write(some_batch(), uri.as_str(), Some(params())).await?;
     ds.append(some_batch(), Some(params())).await?;
-    let mut reopened = Dataset::open(uri.as_str()).await?;
+    ds.append(some_batch(), Some(params())).await?;
+    let mut reopened = ds.checkout_version(2).await?;
+    assert!(reopened.manifest_location().e_tag.is_some());
     assert!(reopened.manifest.transaction_file.is_none());
     assert!(reopened.manifest.table_uuid.is_none());
     assert!(reopened.manifest_location().identity.is_none());
+
+    // A small tail forces the builder to recover the rest of the manifest.
+    let built = DatasetBuilder::from_uri(uri.as_str())
+        .with_version(2)
+        .with_block_size(64)
+        .load()
+        .await?;
+    assert_eq!(
+        built.manifest_location().e_tag,
+        reopened.manifest_location().e_tag
+    );
+    super::distributed::prepare(&built.cleanup(expire_below(2, false)), None).await?;
 
     let saved = lance_table::format::pb::Manifest::from(reopened.manifest.as_ref()).encode_to_vec();
     let supplied = DatasetBuilder::from_uri(uri.as_str())
         .with_serialized_manifest(&saved)?
         .load()
         .await?;
-    assert!(supplied.manifest_location().e_tag.is_some());
+    if enable_v2_manifest_paths {
+        assert!(supplied.manifest_location().e_tag.is_some());
+    }
     assert!(matches!(
         supplied.cleanup(expire_below(2, false)).execute().await,
         Err(Error::Cleanup { .. })
@@ -289,7 +316,7 @@ async fn inline_only_cleanup_requires_a_stored_generation() -> Result<()> {
     );
     let removed = reopened.cleanup(expire_below(2, false)).execute().await?;
     assert_eq!(removed.old_versions, 1);
-    assert_eq!(reopened.count_versions().await?, 1);
+    assert_eq!(reopened.count_versions().await?, 2);
     Ok(())
 }
 

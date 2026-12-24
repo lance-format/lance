@@ -81,7 +81,11 @@ pub(super) async fn check_cleanup_snapshot(
         if physical.e_tag.is_none() {
             physical.e_tag = state.storage.stat(&location.path).await?.e_tag;
         }
-        if !dataset.table_view().matches_manifest_generation(&physical) {
+        if dataset
+            .table_view()
+            .manifest_generation(&physical)
+            .is_none()
+        {
             return Err(Error::Cleanup {
                 message: format!(
                     "Cannot verify cleanup snapshot at version {} against the stored manifest generation. Reopen the dataset or retry from a commit written with transaction files enabled",

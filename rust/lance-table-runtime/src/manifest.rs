@@ -20,7 +20,10 @@ use lance_table::format::{
     storage_contract::check_manifest_storage_version,
 };
 use lance_table::io::{
-    commit::{ManifestLocation, ManifestSuffixRead, PrefetchedManifestTail, read_manifest_suffix},
+    commit::{
+        ManifestLocation, ManifestNamingScheme, ManifestSuffixRead, PrefetchedManifestTail,
+        read_manifest_suffix,
+    },
     manifest::read_manifest_with_size,
 };
 use lance_table::transaction::Transaction;
@@ -1106,6 +1109,44 @@ impl Table {
         ));
         let load = async |location: &mut ManifestLocation, session: &TableSession| {
             on_manifest_open();
+            // A numbered V1 lookup returns only a path. For inline-only commits,
+            // pin the generation from the response that actually supplied the bytes.
+            if location.naming_scheme == ManifestNamingScheme::V1
+                && location.size.is_none()
+                && location.e_tag.is_none()
+                && location.identity.is_none()
+                && !has_prefetched_tail
+            {
+                let (range, bytes, etag) =
+                    Box::pin(tagged_manifest::read_record_tail(storage, location, None)).await?;
+                let mut observed = location.clone();
+                observed.size = Some(range.end);
+                observed.e_tag = etag.filter(|tag| strong_etag(tag));
+                let read = ManifestRead::Ordinary(OrdinaryManifestRead::PrefetchedTail(
+                    PrefetchedManifestTail {
+                        bytes,
+                        expected_size: None,
+                    },
+                ));
+                // Path-only V1 reads must not populate the shared transaction cache.
+                let isolated = session.with_cache_identity(None);
+                let sections = Box::pin(Self::load_manifest_sections(
+                    storage,
+                    &mut observed,
+                    uri,
+                    &isolated,
+                    read,
+                ))
+                .await?;
+                if sections.manifest.transaction_file.is_none()
+                    && (sections.manifest.branch.is_some()
+                        || sections.manifest.table_uuid.is_none())
+                    && observed.e_tag.as_deref().is_some_and(strong_etag)
+                {
+                    *location = observed;
+                }
+                return Ok(sections);
+            }
             Self::load_manifest_sections(storage, location, uri, session, read).await
         };
         if session.require_manifest_etag && manifest_location.e_tag.is_none() {
@@ -1482,15 +1523,19 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
-fn unquote_etag(etag: &str) -> &str {
-    etag.strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .unwrap_or(etag)
+pub fn normalized_etag<'a>(scheme: &str, etag: &'a str) -> &'a str {
+    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
+    if matches!(scheme, "az" | "abfss") {
+        etag.strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(etag)
+    } else {
+        etag
+    }
 }
 
 pub fn etags_match(scheme: &str, left: &str, right: &str) -> bool {
-    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
-    left == right || (matches!(scheme, "az" | "abfss") && unquote_etag(left) == unquote_etag(right))
+    normalized_etag(scheme, left) == normalized_etag(scheme, right)
 }
 
 fn catch_up_snapshot_location<'a>(
