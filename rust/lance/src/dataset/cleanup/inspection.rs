@@ -25,6 +25,9 @@ use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
     read_manifest_indexes_selective,
 };
+use lance_table_runtime::frag_reuse::{
+    decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
+};
 use std::collections::HashSet;
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -389,7 +392,7 @@ impl CleanupInspection {
 
 impl<'a> CleanupTask<'a> {
     pub(super) async fn read_retention_version(&self, version: u64) -> Result<Manifest> {
-        let state = &self.dataset.table_state;
+        let state = self.dataset.state();
         let location = state
             .commit_handler
             .resolve_cleanup_location(&state.base, Some(version), &state.storage)
@@ -415,12 +418,8 @@ impl<'a> CleanupTask<'a> {
     /// The commit `KeepOne` ages are measured from.
     pub(super) async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
         // Other readers can use a durable hint even when this process disables it.
-        let hinted_version = if !self.dataset.table_state.storage.list_is_lexically_ordered {
-            read_version_hint(
-                &self.dataset.table_state.storage,
-                &self.dataset.table_state.base,
-            )
-            .await?
+        let hinted_version = if !self.dataset.state().storage.list_is_lexically_ordered {
+            read_version_hint(&self.dataset.state().storage, &self.dataset.state().base).await?
         } else {
             None
         };
@@ -435,7 +434,7 @@ impl<'a> CleanupTask<'a> {
         } else {
             None
         };
-        let manifest = hinted_manifest.as_ref().unwrap_or(&self.dataset.manifest);
+        let manifest = hinted_manifest.as_ref().unwrap_or(self.dataset.manifest);
         Ok(ThinningAnchor {
             timestamp: manifest.timestamp(),
             version: manifest.version,
@@ -455,36 +454,33 @@ impl<'a> CleanupTask<'a> {
         let survivors = Mutex::new(ThinningSurvivors::default());
         let recorded = RecordedReferences::default();
         let branch = self.dataset.manifest.branch.as_deref();
-        self.manifest_locations(&self.dataset.table_state.base, branch)
+        self.manifest_locations(&self.dataset.state().base, branch)
             .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
-            .try_for_each_concurrent(
-                self.dataset.table_state.storage.io_parallelism(),
-                |location| {
-                    let (inspection, survivors, recorded) = (&inspection, &survivors, &recorded);
-                    async move {
-                        let version = location.version;
-                        if let Some(candidate) = self
-                            .process_manifest_file_into(
-                                location,
-                                inspection,
-                                expiry,
-                                verification_threshold,
-                                false,
-                                recorded,
-                            )
-                            .await?
-                        {
-                            survivors.lock().unwrap().offer(candidate, version);
-                        }
-                        Ok(())
+            .try_for_each_concurrent(self.dataset.state().storage.io_parallelism(), |location| {
+                let (inspection, survivors, recorded) = (&inspection, &survivors, &recorded);
+                async move {
+                    let version = location.version;
+                    if let Some(candidate) = self
+                        .process_manifest_file_into(
+                            location,
+                            inspection,
+                            expiry,
+                            verification_threshold,
+                            false,
+                            recorded,
+                        )
+                        .await?
+                    {
+                        survivors.lock().unwrap().offer(candidate, version);
                     }
-                },
-            )
+                    Ok(())
+                }
+            })
             .await?;
         if !inspection.lock().unwrap().verified_read_version {
-            return Err(invalid_cleanup_snapshot(self.dataset.table_view()));
+            return Err(invalid_cleanup_snapshot(self.dataset));
         }
-        self.dataset.table_view().ensure_branch_exists().await?;
+        self.dataset.ensure_branch_exists().await?;
         // Keep every copy of a winning version. Either the registered staging
         // object or the canonical copy can finish its read first.
         let winners: HashSet<_> = survivors.into_inner().unwrap().into_survivors().collect();
@@ -501,24 +497,21 @@ impl<'a> CleanupTask<'a> {
             }
         }
         stream::iter(retained.into_iter().map(Ok))
-            .try_for_each_concurrent(
-                self.dataset.table_state.storage.io_parallelism(),
-                |location| {
-                    let (inspection, recorded) = (&inspection, &recorded);
-                    async move {
-                        self.process_manifest_file_into(
-                            location,
-                            inspection,
-                            expiry,
-                            verification_threshold,
-                            true,
-                            recorded,
-                        )
-                        .await
-                        .map(|_| ())
-                    }
-                },
-            )
+            .try_for_each_concurrent(self.dataset.state().storage.io_parallelism(), |location| {
+                let (inspection, recorded) = (&inspection, &recorded);
+                async move {
+                    self.process_manifest_file_into(
+                        location,
+                        inspection,
+                        expiry,
+                        verification_threshold,
+                        true,
+                        recorded,
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
             .await?;
         if self.fast_path {
             self.scan_column_plan(&inspection).await?;
@@ -536,8 +529,8 @@ impl<'a> CleanupTask<'a> {
         base: &'b Path,
         branch: Option<&str>,
     ) -> stream::BoxStream<'b, Result<ManifestLocation>> {
-        let commit_handler = &self.dataset.table_state.commit_handler;
-        let storage = &self.dataset.table_state.storage;
+        let commit_handler = &self.dataset.state().commit_handler;
+        let storage = &self.dataset.state().storage;
         // A staging copy of a detached manifest shares its name prefix and is deleted
         // once the commit is finalized. It is the version's manifest only while the
         // commit handler names it, as when the copy to the canonical path failed.
@@ -665,9 +658,9 @@ impl<'a> CleanupTask<'a> {
 
         let tagged = expiry.is_tagged(location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
-            &self.dataset.table_state.storage,
+            &self.dataset.state().storage,
             location,
-            &self.dataset.table_state.base,
+            &self.dataset.state().base,
             true,
             Some(&self.manifest_budget),
         )
@@ -680,11 +673,7 @@ impl<'a> CleanupTask<'a> {
                 return Err(error);
             }
             Err(error)
-                if is_removed_detached_version(
-                    &location,
-                    &self.dataset.table_state.base,
-                    &error,
-                ) =>
+                if is_removed_detached_version(&location, &self.dataset.state().base, &error) =>
             {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
@@ -726,7 +715,7 @@ impl<'a> CleanupTask<'a> {
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         if location.version == self.read_version
-            && check_cleanup_snapshot(self.dataset.table_view(), &location, Some(&manifest)).await?
+            && check_cleanup_snapshot(self.dataset, &location, Some(&manifest)).await?
         {
             inspection.lock().unwrap().verified_read_version = true;
         }
@@ -751,7 +740,7 @@ impl<'a> CleanupTask<'a> {
         if manifest.has_managed_blobs() {
             if self.fast_path {
                 inspection.lock().unwrap().column_plan.add(
-                    &self.dataset.table_state.base,
+                    &self.dataset.state().base,
                     &manifest,
                     &location,
                     in_working_set,
@@ -767,8 +756,8 @@ impl<'a> CleanupTask<'a> {
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
-        let base = self.dataset.table_state.base.clone();
-        let store = Arc::clone(&self.dataset.table_state.storage);
+        let base = self.dataset.state().base.clone();
+        let store = Arc::clone(&self.dataset.state().storage);
         // The closure holds the last reference, so the CPU pool also pays for
         // dropping the manifest, which is not cheap for a large one.
         let parts = on_cpu_if(
@@ -899,7 +888,7 @@ impl<'a> CleanupTask<'a> {
         if entries.len() <= 1 {
             return 1;
         }
-        let mut cap = self.dataset.table_state.storage.io_parallelism().max(1);
+        let mut cap = self.dataset.state().storage.io_parallelism().max(1);
         let mut seen_bases = HashSet::new();
         for (_, (entry, _)) in entries {
             let Some(base_id) = entry.base_id else {
@@ -953,9 +942,9 @@ impl<'a> CleanupTask<'a> {
             .map(|(uuid, (entry, in_working_set))| async move {
                 let map_ids = async {
                     let content =
-                        crate::index::frag_reuse::load_raw_frag_reuse_content(self.dataset, &entry)
+                        load_raw_frag_reuse_content(&self.dataset.to_table(), &entry)
                             .await?;
-                    let ledger = crate::index::frag_reuse::decode_frag_reuse_ledger_from_content(
+                    let ledger = decode_frag_reuse_ledger_from_content(
                         entry.index_version,
                         &content,
                     )

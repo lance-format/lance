@@ -176,9 +176,9 @@ impl<'a> CleanupTask<'a> {
         manifest: &Arc<Manifest>,
         retained: bool,
     ) -> Result<BaseDataReferences> {
-        let registry = self.dataset.session.store_registry();
-        let store = &self.dataset.table_state.storage;
-        let primary_data_dir = self.dataset.data_dir();
+        let registry = self.dataset.session().store_registry();
+        let store = &self.dataset.state().storage;
+        let primary_data_dir = self.dataset.state().data_dir();
         let mut references = BaseDataReferences::default();
         if manifest.base_paths.is_empty() {
             return Ok(references);
@@ -199,10 +199,7 @@ impl<'a> CleanupTask<'a> {
             .filter(|file| file.path.contains('/'))
             .filter_map(|file| file.base_id)
             .collect();
-        let snapshot = self
-            .dataset
-            .table_view()
-            .with_manifest_view(Arc::clone(manifest));
+        let snapshot = self.dataset.with_manifest_view(Arc::clone(manifest));
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
             if local_owner && !used_bases.contains(id) {
@@ -253,7 +250,7 @@ impl<'a> CleanupTask<'a> {
                     );
                 }
             } else {
-                let params = self.dataset.store_params_for_base(Some(base));
+                let params = self.dataset.state().store_params_for_base(Some(base));
                 let prefix = registry
                     .calculate_storage_prefix(&base.path, params.storage_options())
                     .ok();
@@ -316,8 +313,8 @@ impl<'a> CleanupTask<'a> {
         inspection: &CleanupInspection,
         canonical_dir: &std::path::Path,
     ) -> Result<Option<HashSet<PathBuf>>> {
-        let store = &self.dataset.table_state.storage;
-        let base = &self.dataset.table_state.base;
+        let store = &self.dataset.state().storage;
+        let base = &self.dataset.state().base;
         let full_paths = inspection
             .referenced_files
             .data_paths
@@ -363,10 +360,10 @@ impl<'a> CleanupTask<'a> {
         inspection: &CleanupInspection,
         canonical_dir: &std::path::Path,
     ) -> Result<HashSet<PathBuf>> {
-        let store = &self.dataset.table_state.storage;
+        let store = &self.dataset.state().storage;
         let primary_dirs = inspection
             .referenced_files
-            .sidecar_directories(&self.dataset.table_state.base)?;
+            .sidecar_directories(&self.dataset.state().base)?;
         let directories = primary_dirs
             .into_iter()
             .map(|path| (Arc::clone(store), path))
@@ -398,7 +395,7 @@ impl<'a> CleanupTask<'a> {
         let own = &self.dataset.manifest;
         // A source on main may be recorded as `main`, as the Java binding does.
         let branch = normalize_branch(own.branch.as_deref());
-        let registry = self.dataset.session.store_registry();
+        let registry = self.dataset.session().store_registry();
         let names_this_dataset = |base: &BasePath| {
             // A registration can take the id and path of a branch's root, so
             // only a base listed here unchanged was copied from this dataset.
@@ -406,14 +403,14 @@ impl<'a> CleanupTask<'a> {
                 && normalize_branch(base.name.as_deref()) == branch
                 && own.base_paths.get(&base.id) != Some(base);
             // `base_<id>.account_name` overrides the dataset account.
-            let base_params = self.dataset.store_params_for_base(Some(base));
+            let base_params = self.dataset.state().store_params_for_base(Some(base));
             by_lineage
                 || may_be_same_location(
                     &registry,
-                    &self.dataset.table_state.storage,
+                    &self.dataset.state().storage,
                     base_params.storage_options(),
                     &base.path,
-                    &self.dataset.table_state.base,
+                    &self.dataset.state().base,
                 )
         };
         let own_root = (manifest.branch == own.branch).then_some(None);

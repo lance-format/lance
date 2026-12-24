@@ -245,7 +245,7 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
             ("lance.auto_cleanup.retain_versions".into(), "1".into()),
             ("lance.auto_cleanup.delete_concurrency".into(), "4".into()),
         ]);
-        let operation = build_cleanup_operation(&dataset, &manifest, false)
+        let operation = auto_cleanup_operation(&dataset, &manifest)
             .await
             .unwrap()
             .unwrap();
@@ -253,7 +253,7 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
             manifest
                 .config
                 .insert("lance.auto_cleanup.delete_concurrency".into(), value.into());
-            let error = build_cleanup_operation(&dataset, &manifest, false)
+            let error = auto_cleanup_operation(&dataset, &manifest)
                 .await
                 .err()
                 .unwrap();

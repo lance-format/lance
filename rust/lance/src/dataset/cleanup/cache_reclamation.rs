@@ -42,7 +42,7 @@ impl<'a> CleanupTask<'a> {
     /// masks, row address masks restricted to a query-specific fragment subset,
     /// and per-fragment deletion-vector and row-id-sequence entries.
     pub(super) async fn invalidate_stale_version_caches(&self, inspection: &CleanupInspection) {
-        let state = &self.dataset.table_state;
+        let state = self.dataset.state();
         for location in inspection
             .old_manifests
             .values()
@@ -69,7 +69,7 @@ impl<'a> CleanupTask<'a> {
             // `with_deletions` variant, and cleanup cannot know which variants
             // this session populated, so both are invalidated.
             self.dataset
-                .index_cache
+                .index_cache()
                 .invalidate_with_key(&RowIdIndexKey {
                     version,
                     with_deletions: true,
@@ -77,7 +77,7 @@ impl<'a> CleanupTask<'a> {
                 })
                 .await;
             self.dataset
-                .index_cache
+                .index_cache()
                 .invalidate_with_key(&RowIdIndexKey {
                     version,
                     with_deletions: false,

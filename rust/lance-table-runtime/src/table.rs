@@ -19,7 +19,7 @@ use lance_io::storage::Path;
 use lance_io::storage::{Storage, StorageOptions, StorageOptionsAccessor, StorageParams};
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
-    BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
+    BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, STAGED_VERSION, pb,
 };
 use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
 use lance_table::io::{
@@ -416,8 +416,19 @@ impl TableState {
 #[doc(hidden)]
 pub struct TableView<'a> {
     pub(crate) state: &'a TableState,
-    pub(crate) manifest: &'a Arc<Manifest>,
+    /// The checked-out manifest.
+    pub manifest: &'a Arc<Manifest>,
     pub(crate) refs: &'a Refs,
+}
+
+impl std::fmt::Debug for TableView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableView")
+            .field("uri", &self.state.uri)
+            .field("base", &self.state.base)
+            .field("version", &self.manifest.version)
+            .finish()
+    }
 }
 
 impl<'a> From<&'a Table> for TableView<'a> {
@@ -1099,6 +1110,20 @@ impl<'a> TableView<'a> {
 
     pub fn session(&self) -> &'a Arc<TableSession> {
         &self.state.session
+    }
+
+    /// Reject the synthetic snapshot of an uncommitted staged transaction.
+    pub fn ensure_published(&self) -> Result<()> {
+        if self.manifest.version == STAGED_VERSION {
+            return Err(Error::invalid_input(
+                "Operation requires a committed dataset. Commit the uncommitted staged dataset's owning staged transaction first",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn index_cache(&self) -> &'a LanceCache {
+        &self.state.index_cache
     }
 
     pub fn manifest_location(&self) -> &'a ManifestLocation {

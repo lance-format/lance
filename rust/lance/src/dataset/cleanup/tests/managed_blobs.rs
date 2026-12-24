@@ -1137,7 +1137,7 @@ async fn remapped_blob_summary_uses_physical_column() -> Result<()> {
     let task = CleanupTask::new(&dataset.cleanup(Default::default()), CleanupAction::Execute)?;
     let inspection = Mutex::new(CleanupInspection::default());
     assert!(
-        task.inspect_managed_blobs(&dataset, true, &inspection)
+        task.inspect_managed_blobs(dataset.table_view(), true, &inspection)
             .await?
     );
     let state = inspection.into_inner().unwrap();
@@ -1438,10 +1438,10 @@ async fn managed_cleanup_distinguishes_column_projections(
         )
         .unwrap();
         let inspection = Mutex::new(CleanupInspection::default());
-        task.inspect_managed_blobs(&dataset, true, &inspection)
+        task.inspect_managed_blobs(dataset.table_view(), true, &inspection)
             .await
             .unwrap();
-        task.inspect_managed_blobs(&old, true, &inspection)
+        task.inspect_managed_blobs(old.table_view(), true, &inspection)
             .await
             .unwrap();
         assert_eq!(inspection.lock().unwrap().managed_scans.len(), 2);
@@ -1711,7 +1711,7 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
     )
     .unwrap();
     let inspection = Mutex::new(CleanupInspection::default());
-    task.inspect_managed_blobs(&snapshot, false, &inspection)
+    task.inspect_managed_blobs(snapshot.table_view(), false, &inspection)
         .await
         .unwrap();
     assert_eq!(
@@ -1724,7 +1724,7 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
             .reference_count(false),
         0
     );
-    task.inspect_managed_blobs(&snapshot, true, &inspection)
+    task.inspect_managed_blobs(snapshot.table_view(), true, &inspection)
         .await
         .unwrap();
     assert_eq!(
@@ -1911,7 +1911,7 @@ async fn managed_cleanup_reads_base_and_overlay_columns(
     .unwrap();
     let inspection = Mutex::new(CleanupInspection::default());
     let result = task
-        .inspect_managed_blobs(&dataset, true, &inspection)
+        .inspect_managed_blobs(dataset.table_view(), true, &inspection)
         .await;
     if missing_mapping {
         assert_contains!(
@@ -1985,15 +1985,15 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
         &independent.managed_scan_permits
     ));
     let inspection = Mutex::new(CleanupInspection::default());
-    let mut first = Box::pin(task.inspect_managed_blobs(&old, true, &inspection));
+    let mut first = Box::pin(task.inspect_managed_blobs(old.table_view(), true, &inspection));
     assert!(futures::poll!(&mut first).is_pending());
     assert_eq!(task.managed_scan_permits.available_permits(), 1);
-    let mut duplicate = Box::pin(task.inspect_managed_blobs(&old, true, &inspection));
+    let mut duplicate = Box::pin(task.inspect_managed_blobs(old.table_view(), true, &inspection));
     assert!(futures::poll!(&mut duplicate).is_pending());
     assert_eq!(task.managed_scan_permits.available_permits(), 1);
     let separate_inspection = Mutex::new(CleanupInspection::default());
     let mut separate =
-        Box::pin(independent.inspect_managed_blobs(&old, true, &separate_inspection));
+        Box::pin(independent.inspect_managed_blobs(old.table_view(), true, &separate_inspection));
     assert!(futures::poll!(&mut separate).is_pending());
     assert_eq!(independent.managed_scan_permits.available_permits(), 1);
     assert_eq!(task.managed_scan_permits.available_permits(), 1);
@@ -2005,7 +2005,7 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     assert_eq!(task.managed_scan_permits.available_permits(), 2);
     assert!(futures::poll!(&mut duplicate).is_pending());
     assert_eq!(task.managed_scan_permits.available_permits(), 1);
-    let mut latest = Box::pin(task.inspect_managed_blobs(&dataset, true, &inspection));
+    let mut latest = Box::pin(task.inspect_managed_blobs(dataset.table_view(), true, &inspection));
     assert!(futures::poll!(&mut latest).is_pending());
     assert_eq!(task.managed_scan_permits.available_permits(), 0);
     assert_eq!(inspection.lock().unwrap().managed_scans.len(), 3);
@@ -2023,13 +2023,13 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     );
 
     // One manifest can use the full budget; its third fragment waits.
-    let mut latest = Box::pin(task.inspect_managed_blobs(&dataset, true, &inspection));
+    let mut latest = Box::pin(task.inspect_managed_blobs(dataset.table_view(), true, &inspection));
     assert!(futures::poll!(&mut latest).is_pending());
     assert_eq!(task.managed_scan_permits.available_permits(), 0);
     assert!(latest.await.unwrap());
     assert_eq!(task.managed_scan_permits.available_permits(), 2);
     let permits = task.managed_scan_permits.acquire_many(2).await.unwrap();
-    let mut replay = Box::pin(task.inspect_managed_blobs(&dataset, true, &inspection));
+    let mut replay = Box::pin(task.inspect_managed_blobs(dataset.table_view(), true, &inspection));
     assert!(futures::poll!(&mut replay).is_pending());
     drop(permits);
     assert!(replay.await.unwrap());
@@ -2038,7 +2038,7 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     let tiny = Mutex::new(CleanupInspection::default());
     assert!(
         uncached
-            .inspect_managed_blobs(&dataset, true, &tiny)
+            .inspect_managed_blobs(dataset.table_view(), true, &tiny)
             .await
             .unwrap()
     );
@@ -2323,9 +2323,13 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     )
     .unwrap();
     task.managed_scan_permits = Arc::new(Semaphore::new(1));
-    task.inspect_managed_blobs(&dataset, false, &Mutex::new(CleanupInspection::default()))
-        .await
-        .unwrap();
+    task.inspect_managed_blobs(
+        dataset.table_view(),
+        false,
+        &Mutex::new(CleanupInspection::default()),
+    )
+    .await
+    .unwrap();
     let single_scan_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
     assert!(single_scan_reads > 0);
     // Enabling cascade without any children must still scan this column once.
@@ -2343,7 +2347,8 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
         let inspection = Mutex::new(CleanupInspection::default());
         for (index, retained) in order.into_iter().enumerate() {
             let before = reads.load(std::sync::atomic::Ordering::SeqCst);
-            let scans = (0..8).map(|_| task.inspect_managed_blobs(&dataset, retained, &inspection));
+            let scans = (0..8)
+                .map(|_| task.inspect_managed_blobs(dataset.table_view(), retained, &inspection));
             for result in futures::future::join_all(scans).await {
                 assert!(result.unwrap());
             }
@@ -2352,7 +2357,7 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
                 after - before,
                 if index == 0 { single_scan_reads } else { 0 }
             );
-            task.inspect_managed_blobs(&dataset, retained, &inspection)
+            task.inspect_managed_blobs(dataset.table_view(), retained, &inspection)
                 .await
                 .unwrap();
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), after);
@@ -2409,7 +2414,7 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
 
     let inspection = Mutex::new(CleanupInspection::default());
     let error = task
-        .inspect_managed_blobs(&dataset, true, &inspection)
+        .inspect_managed_blobs(dataset.table_view(), true, &inspection)
         .await
         .unwrap_err();
     assert!(error.is_not_found());
@@ -2417,7 +2422,7 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     // A missing expired descriptor must not publish successful completion.
     assert!(
         !task
-            .inspect_managed_blobs(&dataset, false, &inspection)
+            .inspect_managed_blobs(dataset.table_view(), false, &inspection)
             .await
             .unwrap()
     );
@@ -2437,7 +2442,7 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
         .await
         .unwrap();
     assert!(
-        task.inspect_managed_blobs(&dataset, false, &inspection)
+        task.inspect_managed_blobs(dataset.table_view(), false, &inspection)
             .await
             .unwrap()
     );

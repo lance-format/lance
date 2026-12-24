@@ -77,18 +77,19 @@ async fn verify_outputs(
 /// payloads, descriptors and finally manifests. A fence error stops dispatch.
 /// Already issued requests may still complete. Replan after a failed attempt.
 pub async fn execute_delete_plan(
-    dataset: &Dataset,
+    dataset: &impl AsTableView,
     header: &CleanupPlanHeader,
     summary: &CleanupScanSummary,
     streams: CleanupDeleteStreams<'_>,
     fence: Arc<dyn CleanupDeleteFence>,
 ) -> Result<CleanupReport> {
+    let dataset = dataset.as_table_view();
     fence.check().await?;
     let _phase = telemetry::PhaseTimer::start("total");
     summary.validate(header)?;
     header.owners[0].validate(dataset)?;
     let (mut spool, counts) = verify_outputs(header, streams).await?;
-    let tags = Arc::new(RetentionTags::resolve(dataset.table_view()).await?);
+    let tags = Arc::new(RetentionTags::resolve(dataset).await?);
     let branches = dataset.branches().list().await?;
     // Retain only the owners' read versions from the same listing we fence.
     let versions: HashMap<_, _> = header
@@ -116,16 +117,16 @@ pub async fn execute_delete_plan(
     for owner in &header.owners {
         let ds = owner.open(dataset).await?;
         let locations = anchors
-            .get(&ds.table_state.base)
+            .get(&TableView::from(&ds).state().base)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        crate::dataset::version_retention::verify_cleanup_snapshot(ds.table_view(), locations)
+        crate::dataset::version_retention::verify_cleanup_snapshot(TableView::from(&ds), locations)
             .await?;
         datasets.push(ds);
     }
     let mut sweeps = BTreeMap::new();
     for (owner, ds) in header.owners.iter().zip(&datasets) {
-        let mut task = header.task(ds, owner)?;
+        let mut task = header.task(TableView::from(ds), owner)?;
         task.action = CleanupAction::Execute;
         task.delete_execution = Some(execution.clone());
         task.tags = tags.clone();
@@ -188,7 +189,7 @@ pub async fn execute_delete_plan(
                     _ => b'f',
                 };
                 let safety = &summary.owners[&record.owner];
-                let blobs_dir = sweep.task.dataset.table_state.base.clone().join("_blobs");
+                let blobs_dir = sweep.task.dataset.state().base.clone().join("_blobs");
                 if safety.vetoes(domain, stage)
                     || (safety.skip_mem_wal_blobs_orphan_gc
                         && record.unverified
@@ -200,7 +201,7 @@ pub async fn execute_delete_plan(
                 if let Some(manifest) = record.manifest {
                     let ds = sweep.task.dataset;
                     if let Some(identity) = manifest.identity {
-                        ensure_storage_cleanup_supported(ds.table_view())?;
+                        ensure_storage_cleanup_supported(ds)?;
                         sweep
                             .inspection
                             .retired_records
@@ -248,7 +249,7 @@ pub async fn execute_delete_plan(
     }
     let mut result = CleanupRunResult::default();
     for (id, sweep) in sweeps {
-        if ensure_storage_cleanup_supported(sweep.task.dataset.table_view()).is_err() {
+        if ensure_storage_cleanup_supported(sweep.task.dataset).is_err() {
             // An empty sweep is allowed in a catalog-managed namespace.
             result.unresolved_local_reference |= summary.owners[&id].unresolved;
             result.mem_wal_blobs_orphan_gc_skipped |=

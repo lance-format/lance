@@ -416,12 +416,11 @@ struct MockDatasetFixture {
 }
 
 impl MockDatasetFixture {
-    fn assert_no_data_lists(&self, dataset: &Dataset) {
-        let stats = dataset.table_state.storage.io_stats_snapshot();
-        for prefix in [
-            dataset.data_dir(),
-            dataset.table_state.base.clone().join("_blobs"),
-        ] {
+    fn assert_no_data_lists<'a>(&self, dataset: impl Into<TableView<'a>>) {
+        let table = dataset.into().state();
+        let stats = table.storage.io_stats_snapshot();
+        for prefix in ["data", "_blobs"] {
+            let prefix = table.base.clone().join(prefix);
             assert_eq!(
                 stats
                     .requests
@@ -750,6 +749,14 @@ fn invalidate_summary(bytes: &mut [u8]) {
     if let Some(start) = bytes.windows(4).position(|w| w == b"LBRS") {
         bytes[start + 8] ^= 1;
     }
+}
+
+/// The cleanup that `manifest`'s automatic cleanup settings configure, if one is due.
+async fn auto_cleanup_operation<'a>(
+    dataset: &'a Dataset,
+    manifest: &Manifest,
+) -> Result<Option<CleanupOperation<'a>>> {
+    build_cleanup_operation(dataset.table_view(), manifest, false).await
 }
 
 /// Expiry for a task without retention rules, which needs no thinning anchor.

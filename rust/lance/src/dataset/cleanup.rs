@@ -98,6 +98,7 @@ use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::ManifestLocation,
 };
+use lance_table_runtime::{AsTableView, Table, TableView};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::PathBuf,
@@ -402,7 +403,7 @@ struct CleanupTask<'a> {
     // at once, across this run and its cascaded branches, including previews.
     manifest_budget: Arc<ManifestBudget>,
     delete_execution: Option<Arc<DeleteExecution>>,
-    dataset: &'a Dataset,
+    dataset: TableView<'a>,
     policy: CleanupPolicy,
     payload_merge: PayloadMergeConfig,
     max_isolated_payload_delete_failures: u64,
@@ -539,7 +540,7 @@ pub struct CleanupOperation<'a> {
     fast_path: bool,
     inventory: Option<Arc<inventory::Inventory>>,
     unverified_min_age: Duration,
-    dataset: &'a Dataset,
+    dataset: TableView<'a>,
     policy: CleanupPolicy,
     payload_merge: PayloadMergeConfig,
     max_isolated_payload_delete_failures: u64,
@@ -550,7 +551,7 @@ pub struct CleanupOperation<'a> {
 }
 
 impl<'a> CleanupOperation<'a> {
-    pub(crate) fn new(dataset: &'a Dataset, policy: CleanupPolicy) -> Self {
+    pub(crate) fn new(dataset: TableView<'a>, policy: CleanupPolicy) -> Self {
         Self {
             dataset,
             policy,
@@ -798,7 +799,7 @@ impl<'a> CleanupOperation<'a> {
     /// # Ok(()) }
     /// ```
     pub async fn execute_with_report(&self) -> Result<CleanupReport> {
-        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.table_state.uri);
+        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.state().uri);
         let cleanup = CleanupTask::new(self, CleanupAction::Execute)?;
         let result = cleanup.run().await?;
         Ok(CleanupReport {
@@ -852,7 +853,7 @@ impl<'a> CleanupTask<'a> {
         }
         operation.dataset.ensure_published()?;
         // Detached versions have the high bit set, so every attached version could expire.
-        let read_version = operation.dataset.version().version;
+        let read_version = operation.dataset.version_id();
         if is_detached_version(read_version) {
             return Err(Error::invalid_input(format!(
                 "cannot clean up from detached version {read_version}; \
@@ -864,7 +865,7 @@ impl<'a> CleanupTask<'a> {
         } else if delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
-                .unwrap_or_else(|| operation.dataset.table_state.storage.io_parallelism());
+                .unwrap_or_else(|| operation.dataset.state().storage.io_parallelism());
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
@@ -879,7 +880,7 @@ impl<'a> CleanupTask<'a> {
         }
         let managed_scan_permits = managed_scan_permits.unwrap_or_else(|| {
             Arc::new(Semaphore::new(
-                operation.dataset.table_state.storage.io_parallelism(),
+                operation.dataset.state().storage.io_parallelism(),
             ))
         });
         Ok(Self {
@@ -920,7 +921,7 @@ impl<'a> CleanupTask<'a> {
 
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
-        let tags = RetentionTags::resolve(self.dataset.table_view()).await?;
+        let tags = RetentionTags::resolve(self.dataset).await?;
         let tags = Arc::new(tags);
         self.run_with_tags(tags).boxed().await
     }
@@ -957,7 +958,7 @@ impl<'a> CleanupTask<'a> {
             }
             if self.policy.clean_referenced_branches && !cascade_candidates.is_empty() {
                 let _phase = telemetry::PhaseTimer::start("cascade");
-                let mut datasets = Vec::new();
+                let mut datasets: Vec<Table> = Vec::new();
                 for (name, _) in cascade_candidates {
                     datasets.push(branches::checkout(self.dataset, &name).await?);
                 }
@@ -965,7 +966,7 @@ impl<'a> CleanupTask<'a> {
                 // planned for removal even though they stay on disk until step 3.
                 let mut children = Vec::new();
                 let mut planned = CleanupRunResult::default();
-                for dataset in &datasets {
+                for dataset in datasets.iter().map(TableView::from) {
                     let Some(operation) =
                         build_cleanup_operation(dataset, dataset.manifest.as_ref(), true).await?
                     else {
@@ -1078,7 +1079,7 @@ impl<'a> CleanupTask<'a> {
         let referenced_branches = {
             let _phase = telemetry::PhaseTimer::start("branch_discovery");
             if let Some(DiscoverySnapshot { branches, .. }) = &snapshot {
-                let id = &self.dataset.table_state.branch_identifier;
+                let id = &self.dataset.state().branch_identifier;
                 if let Some(name) = &self.dataset.manifest.branch
                     && branches
                         .get(name)
@@ -1232,7 +1233,9 @@ pub async fn cleanup_old_versions(
     dataset: &Dataset,
     policy: CleanupPolicy,
 ) -> Result<RemovalStats> {
-    CleanupOperation::new(dataset, policy).execute().await
+    CleanupOperation::new(dataset.table_view(), policy)
+        .execute()
+        .await
 }
 
 /// If the dataset config has `lance.auto_cleanup` parameters set,
@@ -1245,7 +1248,8 @@ pub async fn auto_cleanup_hook(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(dataset, manifest, false).await? else {
+    let Some(operation) = build_cleanup_operation(dataset.table_view(), manifest, false).await?
+    else {
         return Ok(None);
     };
     // Bound the cleanup future's type depth in commit callers.
@@ -1258,7 +1262,8 @@ pub async fn cleanup_cascade_branch(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(dataset, manifest, false).await? else {
+    let Some(operation) = build_cleanup_operation(dataset.table_view(), manifest, false).await?
+    else {
         return Ok(None);
     };
     let result = cascade_branch_task(
@@ -1293,7 +1298,7 @@ pub async fn build_cleanup_policy(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<CleanupPolicy>> {
-    let operation = build_cleanup_operation(dataset, manifest, false).await?;
+    let operation = build_cleanup_operation(dataset.table_view(), manifest, false).await?;
     if operation
         .as_ref()
         .is_some_and(|operation| operation.retention_policy.is_some())
