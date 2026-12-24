@@ -914,12 +914,13 @@ Floating-point rounding can differ from a single scan.
 To measure relationships between columns, use `CORR(x, y)` (Pearson
 correlation), `COVAR_SAMP(x, y)` (sample covariance), and
 `COVAR_POP(x, y)` (population covariance). Workers exchange fixed-size
-statistical states per group, not raw pairs. A row contributes only when
+statistical states, not raw pairs. Covariance supports grouping, but split
+correlation is only supported without `GROUP BY`. A row contributes only when
 both arguments are non-null. With no pairs, all three return null. With one
 pair, only population covariance returns zero; correlation also returns null
 when either argument is constant. These split measures do not accept
-`DISTINCT` or aggregate `ORDER BY`. Results may vary slightly with floating-point
-rounding across splits.
+`DISTINCT` or aggregate `ORDER BY`. Floating-point rounding can differ
+from a single scan.
 
 `FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
 For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`

@@ -118,6 +118,8 @@ impl Scanner {
     /// with split boundaries.
     /// `CORR`, `COVAR_SAMP` and `COVAR_POP` follow the same split restrictions
     /// and use only rows where both numeric arguments are non-null.
+    /// Correlation is supported only for global aggregates, while covariance
+    /// also supports grouping.
     ///
     /// `FIRST_VALUE` and `LAST_VALUE` require an explicit `ORDER BY` and do
     /// not support `DISTINCT`. Workers send the selected value and its sort
@@ -301,6 +303,13 @@ impl Scanner {
                     )));
                 }
                 continue;
+            }
+            // The grouped correlation accumulator is not suitable for split
+            // aggregation until the upstream DataFusion fix is available.
+            if implementation.is::<Correlation>() && !aggregate.group_by.is_empty() {
+                return Err(Error::not_supported(format!(
+                    "cannot split aggregate {expr}: CORR is only supported without GROUP BY"
+                )));
             }
             if implementation.is::<VarianceSample>()
                 || implementation.is::<VariancePopulation>()

@@ -1150,13 +1150,12 @@ async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped
     let schema = data.schema();
     let ctx = SessionContext::new();
     ctx.register_batch("source", data.clone()).unwrap();
-    let functions = "CORR(x,y), COVAR_SAMP(x,y), COVAR_POP(x,y)";
     let sql = if grouped {
-        format!("SELECT k, {functions} FROM source GROUP BY k")
+        "SELECT k, COVAR_SAMP(x,y), COVAR_POP(x,y) FROM source GROUP BY k"
     } else {
-        format!("SELECT {functions} FROM source")
+        "SELECT CORR(x,y), COVAR_SAMP(x,y), COVAR_POP(x,y), CORR(x,-y), CORR(x,1.0), CORR(x,y) FILTER (WHERE k = 2), CORR(x,y) FILTER (WHERE k = 3) FROM source"
     };
-    let query = ctx.sql(&sql).await.unwrap();
+    let query = ctx.sql(sql).await.unwrap();
     let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
         .unwrap()
         .encode_to_vec();
@@ -1176,10 +1175,10 @@ async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped
         for row in 0..batch.num_rows() {
             let expected = if grouped {
                 match batch["k"].as_primitive::<Int32Type>().value(row) {
-                    1 => [Some(1.0), Some(56.0), Some(112.0 / 3.0)],
-                    2 => [None, None, Some(0.0)],      // one pair
-                    3 => [None, None, None],           // no paired non-null inputs
-                    4 => [None, Some(0.0), Some(0.0)], // constant x
+                    1 => vec![Some(56.0), Some(112.0 / 3.0)],
+                    2 => vec![None, Some(0.0)],      // one pair
+                    3 => vec![None, None],           // no paired non-null inputs
+                    4 => vec![Some(0.0), Some(0.0)], // constant x
                     key => panic!("unexpected group {key}"),
                 }
             } else {
@@ -1187,10 +1186,15 @@ async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped
                 let cross = 389.0 - 35.0 * 47.0 / 6.0;
                 let xx: f64 = 263.0 - 35.0 * 35.0 / 6.0;
                 let yy: f64 = 705.0 - 47.0 * 47.0 / 6.0;
-                [
-                    Some(cross / (xx * yy).sqrt()),
+                let corr = cross / (xx * yy).sqrt();
+                vec![
+                    Some(corr),
                     Some(cross / 5.0),
                     Some(cross / 6.0),
+                    Some(-corr),
+                    None, // constant argument
+                    None, // one pair
+                    None, // no paired non-null inputs
                 ]
             };
             for (i, expected) in expected.into_iter().enumerate() {
