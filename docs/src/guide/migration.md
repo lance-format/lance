@@ -122,7 +122,7 @@ keys, and `LANCE_OBJECT_STORE_*` environment variables are unchanged.
 
 | Previous name | New name |
 | --- | --- |
-| `lance_io::object_store` | [`lance_io::storage`](https://docs.rs/lance-io/latest/lance_io/storage/) |
+| `lance_io::object_store` | [`lance_io::storage`](https://github.com/lance-format/lance/blob/main/rust/lance-io/src/storage.rs) |
 | `ObjectStore` | `Storage` |
 | `ObjectStoreExt` | `StorageExt` |
 | `ObjectStoreParams` | `StorageParams` |
