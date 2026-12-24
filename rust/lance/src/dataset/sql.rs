@@ -30,6 +30,7 @@ use datafusion::sql::{
     },
 };
 use futures::TryStreamExt;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::{ROW_ADDR, ROW_ID, datatypes::BlobHandling};
 use lance_datafusion::udf::register_functions;
 use std::{convert::Infallible, ops::ControlFlow, sync::Arc};
@@ -187,6 +188,9 @@ impl SqlQueryBuilder {
                  (received {n_batches} batches); use register_table with a MemTable for an empty relation"
             ))
         })?;
+        // Arrow panics on a dictionary with more entries than its keys address when the
+        // query filters, sorts or joins the rows.
+        let batches = batches.into_iter().map(trim_batch_dictionaries).collect();
         Ok(self.register_table(name, Arc::new(MemTable::try_new(schema, vec![batches])?)))
     }
 
