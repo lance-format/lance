@@ -1631,11 +1631,20 @@ impl IndexReader for CurrentIndexReader {
             .await
     }
 
+    fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self(self.0.with_batch_size_bytes(bytes), self.1)))
+    }
+
     fn guarantees_byte_splitting(&self) -> bool {
         // The V2.0 decoder splits a batch before its i32 offsets overflow
-        // (#9225). The V2.1+ structural decoder drains by row count alone, so
-        // a multi-row batch of huge rows can overflow inside one batch.
+        // (#9225). The V2.1+ structural decoder drains by row count, unless it
+        // has a byte limit: without one, a multi-row batch of huge rows can
+        // overflow inside one batch.
         self.0.metadata().version() == ConcreteFileVersion::V2_0
+            || self
+                .0
+                .batch_size_bytes()
+                .is_some_and(|bytes| bytes <= i32::MAX as u64)
     }
 
     // V2 format has removed the row group concept,
@@ -4637,6 +4646,67 @@ mod tests {
                 .await?;
             assert_eq!(repeated, [expected.slice(2, 1), expected.slice(2, 1)]);
         }
+        Ok(())
+    }
+
+    /// Streams of posting lists rely on this limit to keep the i32 offsets of
+    /// a batch from overflowing.
+    #[rstest::rstest]
+    #[case::mini_block(8)]
+    #[case::full_zip(4096)]
+    #[tokio::test]
+    async fn test_with_batch_size_bytes_limits_batches(#[case] value_bytes: usize) -> Result<()> {
+        const LIMIT: usize = 64 * 1024;
+        const ROWS: usize = 2000;
+        let tempdir = TempDir::default();
+        let (storage, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            storage,
+            store.index_dir,
+            store.metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+        // One value in the middle is larger than the limit on its own.
+        let values = arrow_array::BinaryArray::from_iter_values((0..ROWS).map(|row| {
+            let len = if row == ROWS / 2 {
+                3 * LIMIT
+            } else {
+                value_bytes + row % 7
+            };
+            vec![row as u8; len]
+        }));
+        let batch = RecordBatch::try_from_iter([("values", Arc::new(values) as _)])?;
+        let mut writer = store.new_index_file("values.lance", batch.schema()).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        writer.finish().await?;
+
+        let reader = store.open_index_file("values.lance").await?;
+        assert!(!reader.guarantees_byte_splitting());
+        let reader = reader.with_batch_size_bytes(LIMIT as u64).unwrap();
+        assert!(reader.guarantees_byte_splitting());
+        let batches = reader
+            .read_range_stream(0..ROWS, None, ROWS as u64, 2)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        for batch in &batches {
+            let bytes = batch["values"].as_binary::<i32>().values().len();
+            assert!(
+                bytes <= LIMIT || batch.num_rows() == 1,
+                "{} rows with {bytes} bytes in one batch",
+                batch.num_rows()
+            );
+        }
+        let total = ROWS * (value_bytes + 3);
+        assert!(
+            batches.len() <= 4 * total.div_ceil(LIMIT) + 4,
+            "{} batches for {total} bytes",
+            batches.len()
+        );
+        assert_eq!(
+            arrow::compute::concat_batches(&batch.schema(), &batches)?,
+            batch
+        );
         Ok(())
     }
 

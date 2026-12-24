@@ -410,6 +410,14 @@ pub trait IndexReader: Send + Sync {
             .buffered(batch_readahead.max(1) as usize);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
+    /// A copy of this reader whose streams end a batch before its decoded rows
+    /// exceed `bytes`, so batches can be shorter than requested. A single row
+    /// above the limit is a batch of its own.
+    ///
+    /// Returns `None` if this reader cannot limit its batches by size.
+    fn with_batch_size_bytes(&self, _bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        None
+    }
     /// Whether the decoder behind this reader splits batches before their i32
     /// offsets overflow.
     ///
