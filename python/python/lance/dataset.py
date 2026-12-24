@@ -7317,7 +7317,7 @@ class LanceDataset(pa.dataset.Dataset):
         Parameters
         ----------
         edition : str, optional
-            The edition to move to, such as ``"17"``. Extra features that the
+            The edition to move to, such as ``"16"``. Extra features that the
             dataset has enabled are kept.
         enable : list of str, optional
             Names of features to enable. Features they depend on are enabled too.

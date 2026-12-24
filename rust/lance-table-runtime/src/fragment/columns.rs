@@ -15,6 +15,9 @@ use lance_core::{
 };
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
 use lance_io::storage::Path;
+use lance_table::feature_flags::Feature;
+use lance_table::format::Manifest;
+use lance_table::format::storage_contract::mixed_versions_error;
 use lance_table::transaction::DataReplacementGroup;
 
 use crate::blob::{BlobWriteSources, logical_to_prepared_blob_schema};
@@ -110,15 +113,21 @@ pub fn relax_nullability(field: &ArrowField) -> ArrowField {
     ArrowField::new(field.name(), data_type, true).with_metadata(field.metadata().clone())
 }
 
-/// Keep per-operation targets within the dataset's existing reader family.
-pub fn validate_write_version(
-    default_version: ConcreteFileVersion,
-    target: ConcreteFileVersion,
-) -> Result<()> {
+/// Check that an operation can add files of version `target`: the dataset cannot mix
+/// V1 and V2, and can only mix V2 versions once the feature for it is enabled.
+pub fn validate_write_version(manifest: &Manifest, target: ConcreteFileVersion) -> Result<()> {
+    let default_version = manifest.data_storage_format.lance_file_format();
     if (default_version == ConcreteFileVersion::V1) != (target == ConcreteFileVersion::V1) {
         return Err(Error::invalid_input(format!(
             "Cannot write data files in version {target} to a dataset with default version {default_version}: V1 and V2 storage versions cannot be mixed"
         )));
+    }
+    if target != default_version
+        && !manifest
+            .feature_set()
+            .is_enabled(Feature::MixedDataFileVersions)
+    {
+        return Err(mixed_versions_error(target, default_version));
     }
     Ok(())
 }
@@ -295,13 +304,7 @@ impl FileFragment {
         has_blob_sources: bool,
         seed_hook: Option<&dyn WriteSeedHook>,
     ) -> Result<DataReplacementGroup> {
-        validate_write_version(
-            self.table()
-                .manifest
-                .data_storage_format
-                .lance_file_format(),
-            write_version,
-        )?;
+        validate_write_version(&self.table().manifest, write_version)?;
         let expected_rows = self.physical_rows().await? as u64;
 
         let mut writer_schema = self.resolve_writer_schema(schema)?;

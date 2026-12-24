@@ -344,6 +344,11 @@ impl Transaction {
                 "a complete clustering definitions list can only be committed with UpdateConfig",
             ));
         }
+        if config.feature_change().is_some() {
+            return Err(Error::invalid_input(
+                "a restore cannot change the features of a table. Use update_features",
+            ));
+        }
         let location = commit_handler
             .resolve_version_location(base_path, version, object_store)
             .await?;
@@ -2532,6 +2537,7 @@ impl Transaction {
                 &mut manifest,
                 change,
                 current_manifest.map(|current| (current, indices)),
+                config.feature_history_checked_through(),
             )?;
         }
 

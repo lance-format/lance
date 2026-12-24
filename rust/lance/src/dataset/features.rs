@@ -42,7 +42,8 @@ impl Dataset {
     ///
     /// Features that the rows or the schema have to be prepared for, such as
     /// `stable_row_ids`, conflict with every concurrent write. This does not retry;
-    /// check out the latest version and call it again.
+    /// call it again. The change applies to the latest version of the table, which
+    /// this handle then points to.
     ///
     /// Fails if a feature to disable is still used, or can never be disabled.
     ///
@@ -57,6 +58,15 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn update_features(&mut self, change: &FeatureChange) -> Result<()> {
+        // An outdated handle does not know what the table has enabled.
+        let mut latest = self.clone();
+        latest.checkout_latest().await?;
+        latest.update_latest_features(change).await?;
+        *self = latest;
+        Ok(())
+    }
+
+    async fn update_latest_features(&mut self, change: &FeatureChange) -> Result<()> {
         let before = *self.features();
         let after = change.apply(before)?;
         if after == before {
@@ -68,8 +78,9 @@ impl Dataset {
         let assigns_row_ids = is_added(Feature::StableRowIds);
         let fixes_field_ids = is_added(Feature::NonReusableFieldIds);
 
-        let mut builder =
-            CommitBuilder::new(Arc::new(self.clone())).with_feature_change(change.clone());
+        let mut builder = CommitBuilder::new(Arc::new(self.clone()))
+            .with_feature_change(change.clone())
+            .with_feature_history_checked_through(self.manifest.version);
         let operation = if assigns_row_ids || fixes_field_ids {
             // `Merge` conflicts with every operation that modifies data, so a
             // successful commit means that no concurrent write was missed.
@@ -113,8 +124,8 @@ impl Dataset {
         Ok(())
     }
 
-    /// Refuse to drop a feature that an earlier version still needs. The commit only
-    /// checks the version it replaces.
+    /// Refuse to drop a feature that an earlier version still needs. The commit is
+    /// refused if a version is added after this check.
     async fn ensure_unused_in_history(
         &self,
         before: &FeatureSet,
@@ -176,6 +187,17 @@ mod tests {
 
     fn change(edition: Option<&str>, enable: &[&str], disable: &[&str]) -> FeatureChange {
         FeatureChange::parse(edition, enable, disable).unwrap()
+    }
+
+    /// A commit that changes nothing but what its builder asks for.
+    fn empty_commit() -> Transaction {
+        let operation = Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: Default::default(),
+        };
+        Transaction::new(1, operation, None)
     }
 
     fn batch() -> RecordBatch {
@@ -297,27 +319,37 @@ mod tests {
         assert_eq!(stale.features().to_string(), "16");
         assert_eq!(stale.count_rows(None).await.unwrap(), 6);
 
-        // A migration would miss the appended rows, so it is refused instead.
+        // A migration has to see the appended rows too.
         let mut stale = stale.checkout_version(1).await.unwrap();
-        let error = stale
+        stale
             .update_features(&change(None, &["stable_row_ids"], &[]))
             .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::RetryableCommitConflict { .. }
-                    | Error::CommitConflict { .. }
-                    | Error::TooMuchWriteContention { .. }
-            ),
-            "{error}"
-        );
+            .unwrap();
+        assert_eq!(stale.features().to_string(), "16 +stable_row_ids");
+        assert_eq!(stale.count_rows(None).await.unwrap(), 6);
+        stale.validate().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_outdated_handle_does_not_skip_the_change() {
+        let mut dataset = create(change(None, &["inline_deletions"], &[])).await;
+        let mut outdated = dataset.clone();
+        dataset
+            .update_features(&change(None, &[], &["inline_deletions"]))
+            .await
+            .unwrap();
+        outdated
+            .update_features(&change(None, &["inline_deletions"], &[]))
+            .await
+            .unwrap();
+        assert_eq!(outdated.version_id(), 3);
+        assert_eq!(outdated.features().to_string(), "14 +inline_deletions");
     }
 
     #[tokio::test]
     async fn test_disable_checks_the_version_it_lands_on() {
-        let mut dataset = create(change(Some("16"), &[], &[])).await;
-        let mut stale = dataset.clone();
+        let mut dataset = create(change(None, &["inline_deletions"], &[])).await;
+        let stale = dataset.clone();
         dataset
             .update_config([("lance.deletions.inline_max_bytes", "1024")])
             .await
@@ -332,8 +364,9 @@ mod tests {
         );
 
         // The handle does not see the inline deletions, but the commit does.
-        let error = stale
-            .update_features(&change(Some("14"), &["zone_write_seeds"], &[]))
+        let error = CommitBuilder::new(Arc::new(stale))
+            .with_feature_change(change(None, &[], &["inline_deletions"]))
+            .execute(empty_commit())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
@@ -369,6 +402,24 @@ mod tests {
             error.to_string().contains("because version 1 of the table"),
             "{error}"
         );
+        // Other commits cannot skip that check.
+        let error = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_feature_change(disable.clone())
+            .execute(empty_commit())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Use update_features"), "{error}");
+        // Neither can a check that missed a version.
+        let error = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_feature_change(disable.clone())
+            .with_feature_history_checked_through(1)
+            .execute(empty_commit())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
 
         MockClock::advance_system_time(std::time::Duration::from_secs(1));
         dataset
@@ -377,6 +428,116 @@ mod tests {
             .unwrap();
         dataset.update_features(&disable).await.unwrap();
         assert_eq!(dataset.features().to_string(), "14");
+    }
+
+    #[tokio::test]
+    async fn test_leaving_an_edition_keeps_what_cannot_be_disabled() {
+        let mut dataset = create(change(Some("16"), &[], &[])).await;
+        let error = dataset
+            .update_features(&change(Some("14"), &[], &[]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Keep it with enable=[\"zone_write_seeds\"]"),
+            "{error}"
+        );
+        dataset
+            .update_features(&change(Some("14"), &["zone_write_seeds"], &[]))
+            .await
+            .unwrap();
+        assert_eq!(dataset.features().to_string(), "14 +zone_write_seeds");
+    }
+
+    /// A refused request must not cost the caller a full write first.
+    #[tokio::test]
+    async fn test_refusals_come_before_the_data_is_written() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                ..Default::default()
+            })
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+        let files = || {
+            std::fs::read_dir(std::path::Path::new(dir.as_str()).join("data"))
+                .unwrap()
+                .count()
+        };
+        let before = files();
+        let mixed = "needs feature mixed_data_file_versions";
+        let overwrite = |features: FeatureChange| WriteParams {
+            mode: WriteMode::Overwrite,
+            features,
+            ..Default::default()
+        };
+
+        let table = Arc::new(dataset.clone());
+        let error = InsertBuilder::new(table.clone())
+            .with_params(&overwrite(change(None, &["stable_row_ids"], &[])))
+            .execute(vec![batch()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Use update_features"), "{error}");
+        let error = InsertBuilder::new(table.clone())
+            .with_params(&overwrite(change(Some("16"), &[], &[])))
+            .execute_uncommitted(vec![batch()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("with_feature_change"), "{error}");
+
+        let error = crate::dataset::UpdateBuilder::new(table)
+            .set("value", "0")
+            .unwrap()
+            .data_storage_version(LanceFileVersion::V2_2)
+            .build()
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(mixed), "{error}");
+        let options = crate::dataset::optimize::CompactionOptions {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let error = crate::dataset::optimize::compact_files(&mut dataset, options, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(mixed), "{error}");
+
+        let decimal = crate::dataset::NewColumnTransform::SqlExpressions(vec![(
+            "price".into(),
+            "arrow_cast(id, 'Decimal32(9, 2)')".into(),
+        )]);
+        let error = dataset.add_columns(decimal, None, None).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("needs feature decimal32_and_decimal64"),
+            "{error}"
+        );
+        assert_eq!(files(), before);
+
+        // The table accepts the same overwrite when the features can be enabled.
+        let dataset = InsertBuilder::new(Arc::new(dataset))
+            .with_params(&overwrite(change(Some("16"), &[], &[])))
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+        assert_eq!(dataset.features().to_string(), "16");
+    }
+
+    #[tokio::test]
+    async fn test_restore_does_not_change_features() {
+        let dataset = create(FeatureChange::default()).await;
+        let restore = Transaction::new(1, Operation::Restore { version: 1 }, None);
+        let error = CommitBuilder::new(Arc::new(dataset))
+            .with_feature_change(change(Some("16"), &[], &[]))
+            .execute(restore)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("a restore cannot"), "{error}");
     }
 
     #[tokio::test]

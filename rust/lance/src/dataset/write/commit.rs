@@ -128,6 +128,12 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Record that no version up to `version` uses a feature that the change disables.
+    pub(crate) fn with_feature_history_checked_through(mut self, version: u64) -> Self {
+        self.inner = self.inner.with_feature_history_checked_through(version);
+        self
+    }
+
     /// Pass the storage format to use for the dataset.
     ///
     /// On creation, this sets the default storage version. If omitted, the version

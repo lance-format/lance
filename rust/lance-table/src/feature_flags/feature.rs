@@ -248,9 +248,6 @@ pub enum DisableRule {
     /// When no retained version uses it. A client that does not know the feature
     /// could otherwise clean up files that an earlier version still needs.
     WhenUnusedInHistory,
-    /// While the table has no data files, because the manifest does not record
-    /// which files use it.
-    WhileEmpty,
     /// Never. Rewrite the table instead.
     Never,
 }
@@ -376,12 +373,13 @@ impl Feature {
             Self::StableRowIds
             | Self::NonReusableFieldIds
             | Self::IndexMinorVersions
-            | Self::TableUuid => DisableRule::Never,
+            | Self::TableUuid
+            // The manifest does not record which data files hold seeds.
+            | Self::ZoneWriteSeeds => DisableRule::Never,
             Self::FragmentReuseIndex
             | Self::ManagedBlobs
             | Self::DeletionFilePaths
             | Self::Decimal32AndDecimal64 => DisableRule::WhenUnusedInHistory,
-            Self::ZoneWriteSeeds => DisableRule::WhileEmpty,
             _ => DisableRule::WhenUnused,
         }
     }

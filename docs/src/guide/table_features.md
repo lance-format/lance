@@ -45,7 +45,8 @@ ds.update_features(disable=["mixed_data_file_versions"])
 
 Moving to another edition does not rewrite files, and it does not change the data file version
 that the table writes by default. To drop a feature that belongs to an edition, move the table
-to an older edition.
+to an older edition. `zone_write_seeds` can never be disabled, so leaving edition `16` means
+keeping it: `ds.update_features(edition="14", enable=["zone_write_seeds"])`.
 
 Enabling `stable_row_ids` or `non_reusable_field_ids` is permanent. Both are one commit, but
 it conflicts with every write that runs at the same time. If it fails, check out the latest

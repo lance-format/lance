@@ -428,13 +428,7 @@ impl MergeInsertBuilder {
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
-        versions::validate_write_version(
-            self.dataset
-                .manifest
-                .data_storage_format
-                .lance_file_format(),
-            write_version,
-        )?;
+        versions::validate_write_version(&self.dataset.manifest, write_version)?;
         if !self.params.insert_not_matched
             && self.params.when_matched == WhenMatched::DoNothing
             && self.params.delete_not_matched_by_source == WhenNotMatchedBySource::Keep

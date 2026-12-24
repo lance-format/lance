@@ -297,7 +297,7 @@ impl UpdateBuilder {
             .data_storage_version
             .map(LanceFileVersion::resolve)
             .unwrap_or(default_version);
-        super::super::versions::validate_write_version(default_version, write_version)?;
+        super::super::versions::validate_write_version(&self.dataset.manifest, write_version)?;
         if self.updates.is_empty() {
             return Err(Error::invalid_input("No updates provided"));
         }

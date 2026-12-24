@@ -831,14 +831,16 @@ pub fn is_feature_in_use(
     indices: &[IndexMetadata],
     feature: Feature,
 ) -> Result<bool> {
-    // Fragments do not record that a file holds seeds or a blob descriptor, so
-    // anything that might is counted.
+    // Fragments do not record that a file holds a blob descriptor, so any column
+    // that can is counted.
     Ok(match feature {
-        Feature::ManagedBlobs => manifest
-            .schema
-            .fields_pre_order()
-            .any(|field| field.is_blob_v2()),
-        Feature::ZoneWriteSeeds => !manifest.fragments.is_empty(),
+        Feature::ManagedBlobs => {
+            managed_blobs_enabled(&manifest.schema)?
+                || manifest
+                    .schema
+                    .fields_pre_order()
+                    .any(|field| field.is_blob_v2())
+        }
         Feature::MixedDataFileVersions => {
             let default = manifest.data_storage_format.lance_file_format();
             let mut files = manifest
@@ -859,11 +861,14 @@ pub fn is_feature_in_use(
 /// version is `current`, with its indices. `current` is `None` for a new table.
 ///
 /// The checks run against the version the commit lands on, so a concurrent write
-/// that starts to use a feature makes disabling it fail.
+/// that starts to use a feature makes disabling it fail. `history_checked_through` is
+/// the last version of the table that the caller checked, with every version before it,
+/// for features that [`DisableRule::WhenUnusedInHistory`] covers.
 pub(crate) fn apply_feature_change(
     manifest: &mut Manifest,
     change: &FeatureChange,
     current: Option<(&Manifest, &[IndexMetadata])>,
+    history_checked_through: Option<u64>,
 ) -> Result<()> {
     let before = manifest.feature_set;
     let mut after = change.apply(before)?;
@@ -893,8 +898,17 @@ pub(crate) fn apply_feature_change(
         for feature in before.known().filter(|f| !after.is_enabled(*f)) {
             let name = feature.name();
             if feature.disable_rule() == DisableRule::Never {
+                let hint = if Edition::ALL
+                    .iter()
+                    .any(|e| e.features().any(|f| f == feature))
+                {
+                    format!("Keep it with enable=[\"{name}\"], or copy")
+                } else {
+                    "Copy".to_string()
+                };
                 return Err(Error::invalid_input(format!(
-                    "Feature '{name}' cannot be disabled. Copy the data into a new table without it"
+                    "Feature '{name}' cannot be disabled. {hint} the data into a new table \
+                     without it"
                 )));
             }
             if is_feature_in_use(current, indices, feature)? {
@@ -903,10 +917,48 @@ pub(crate) fn apply_feature_change(
                      See {FEATURES_URL} for how to stop using it"
                 )));
             }
+            if feature.disable_rule() == DisableRule::WhenUnusedInHistory {
+                match history_checked_through {
+                    None => {
+                        return Err(Error::invalid_input(format!(
+                            "Disabling feature '{name}' has to check the earlier versions of the \
+                             table. Use update_features"
+                        )));
+                    }
+                    Some(checked) if checked < current.version => {
+                        return Err(Error::retryable_commit_conflict_source(
+                            current.version,
+                            format!(
+                                "the table changed while its versions were checked for feature \
+                                 '{name}'"
+                            )
+                            .into(),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
     manifest.feature_set = after;
     Ok(())
+}
+
+/// Check that a write which replaces `current` could make `change`, without making it.
+/// Writers call this before they write data; the commit checks again.
+///
+/// ```
+/// # use lance_table::feature_flags::{FeatureChange, validate_feature_change};
+/// # fn check(current: &lance_table::format::Manifest) -> lance_core::Result<()> {
+/// let none: &[&str] = &[];
+/// let change = FeatureChange::parse(None, &["stable_row_ids"], none)?;
+/// // Row ids have to be assigned first, so an overwrite cannot enable them.
+/// assert!(validate_feature_change(current, &change).is_err());
+/// # Ok(())
+/// # }
+/// ```
+pub fn validate_feature_change(current: &Manifest, change: &FeatureChange) -> Result<()> {
+    apply_feature_change(&mut current.clone(), change, Some((current, &[])), None)
 }
 
 /// Set both [`FLAG_DECIMAL32_AND_DECIMAL64`] bits when the schema holds a
@@ -2461,7 +2513,12 @@ mod tests {
             current.schema.clone(),
             current.fragments.clone(),
         );
-        let result = apply_feature_change(&mut next, &change, Some((&current, &[])));
+        let result = apply_feature_change(
+            &mut next,
+            &change,
+            Some((&current, &[])),
+            Some(current.version),
+        );
         match refusal {
             None => {
                 result.unwrap();
@@ -2488,8 +2545,38 @@ mod tests {
         current.feature_set = current.feature_set.with(enabled).unwrap();
         let mut next = current.clone();
         let change = FeatureChange::parse(None, enable, disable).unwrap();
-        let error = apply_feature_change(&mut next, &change, Some((&current, &[]))).unwrap_err();
+        let error = apply_feature_change(
+            &mut next,
+            &change,
+            Some((&current, &[])),
+            Some(current.version),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
+    }
+
+    /// The schema metadata alone makes every later write managed.
+    #[test]
+    fn test_managed_blobs_is_in_use_while_the_schema_asks_for_it() {
+        let mut current = empty_manifest();
+        current.feature_set = current.feature_set.with(&[Feature::ManagedBlobs]).unwrap();
+        current
+            .schema
+            .metadata
+            .insert("lance.blob.managed".into(), "true".into());
+        let change = FeatureChange::parse(None, &[] as &[&str], &["managed_blobs"]).unwrap();
+        let disable = |current: &Manifest| {
+            apply_feature_change(
+                &mut current.clone(),
+                &change,
+                Some((current, &[])),
+                Some(current.version),
+            )
+        };
+        let error = disable(&current).unwrap_err();
+        assert!(error.to_string().contains("managed_blobs"), "{error}");
+        current.schema.metadata.clear();
+        disable(&current).unwrap();
     }
 
     #[test]

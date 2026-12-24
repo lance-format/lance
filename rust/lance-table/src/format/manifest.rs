@@ -1016,6 +1016,7 @@ pub struct ManifestBuildConfig {
     /// Features to enable or disable in this commit. Like the definitions above,
     /// a commit-time input that is not part of the transaction.
     feature_change: Option<FeatureChange>,
+    feature_history_checked_through: Option<u64>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -1032,6 +1033,7 @@ impl Default for ManifestBuildConfig {
             verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
             feature_change: None,
+            feature_history_checked_through: None,
         }
     }
 }
@@ -1219,6 +1221,18 @@ impl ManifestBuildConfig {
     /// The change to the features of the table in this commit, if any.
     pub fn feature_change(&self) -> Option<&FeatureChange> {
         self.feature_change.as_ref()
+    }
+
+    /// Record that no version up to `version` uses a feature that the change disables.
+    /// Without this, a commit cannot disable a feature that earlier versions may need.
+    #[doc(hidden)]
+    pub fn with_feature_history_checked_through(mut self, version: u64) -> Self {
+        self.feature_history_checked_through = Some(version);
+        self
+    }
+
+    pub(crate) fn feature_history_checked_through(&self) -> Option<u64> {
+        self.feature_history_checked_through
     }
 
     /// Attach preloaded external row lineage sequences for fragments whose

@@ -51,7 +51,7 @@ dropped by moving the table to an older edition.
 | `independent_covering_fields` | 13 | | yes | when unused | An index declares the columns it is keyed on and the columns it carries separately. |
 | `managed_blobs` | 14 | 16 | yes | when no retained version uses it | Blob objects are stored independently of the data file that refers to them. |
 | `non_reusable_field_ids` | 15 | | migration | never | The ID of a dropped column is never given to another column. |
-| `zone_write_seeds` | 16 | 16 | yes | while the table is empty | Data files contain statistics that speed up building zone maps. |
+| `zone_write_seeds` | 16 | 16 | yes | never | Data files contain statistics that speed up building zone maps. |
 | `object_metadata` | 17 | 16 | yes | when unused | The table stores clustering definitions, or metadata on fragments and index segments. |
 | `row_addr_indices` | 18 | 14 | always | — | A table with stable row IDs has an index that stores row addresses. |
 | `inline_deletions` | 19 | 16 | yes | when unused | Small deletions are stored in the manifest. |

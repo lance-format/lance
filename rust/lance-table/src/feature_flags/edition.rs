@@ -390,7 +390,6 @@ mod tests {
                 _ if matches!(enable, "always" | "no") => "—",
                 DisableRule::WhenUnused => "when unused",
                 DisableRule::WhenUnusedInHistory => "when no retained version uses it",
-                DisableRule::WhileEmpty => "while the table is empty",
                 DisableRule::Never => "never",
             };
             let row = format!(
