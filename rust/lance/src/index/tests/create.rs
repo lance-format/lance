@@ -1156,6 +1156,7 @@ async fn test_create_empty_scalar_index(
     // Verify we can get index statistics
     let stats = dataset.index_statistics("index").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["index_type"], index_type.to_string());
     assert_eq!(
         stats["num_indexed_rows"], 0,
         "Empty index should have zero indexed rows"

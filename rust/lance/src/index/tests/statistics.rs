@@ -121,6 +121,7 @@ async fn test_statistics_for_a_definition_only_index() {
 
     let stats: serde_json::Value =
         serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+    assert_eq!(stats["index_type"], "IVF_PQ");
     assert_eq!(stats["num_indexed_rows"].as_u64(), Some(0));
     assert_eq!(stats["num_unindexed_rows"].as_u64(), Some(rows as u64));
     let scan = dataset

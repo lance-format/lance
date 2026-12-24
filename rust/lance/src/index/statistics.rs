@@ -26,7 +26,9 @@ use crate::index::api::{DatasetIndexExt, IndexSegmentStatistics};
 use crate::index::loading::{DatasetIndexInternalExt, find_frag_reuse_index_meta};
 use crate::index::scalar::{self, IndexDetails};
 use crate::index::segment::{current_minor_version, segment_has_vector_details, segment_is_behind};
-use crate::index::vector::details::{derive_vector_index_type, vector_details_as_json};
+use crate::index::vector::details::{
+    derive_vector_index_type, is_vector_details_type, vector_details_as_json,
+};
 use crate::index::vector::ivf::statistics::try_write_ivf_statistics_json;
 use crate::{Dataset, Error, Result};
 
@@ -77,17 +79,28 @@ fn type_name_from_uri(index_uri: &str) -> String {
     type_name.trim_end_matches("IndexDetails").to_string()
 }
 
-/// Legacy mapping from type URL to the old IndexType string for backwards compatibility.
-/// Legacy mapping from type URL to the old IndexType string for backwards compatibility.
-///
-/// If `index_type_hint` is provided (e.g. parsed from the index statistics of a concrete
-/// index instance), it takes precedence so callers can surface the exact index type even
-/// when the type URL alone is too generic (such as VectorIndexDetails).
-fn legacy_type_name(index_uri: &str, index_type_hint: Option<&str>) -> String {
+/// Prefer the concrete type reported by a segment over a generic type URL.
+fn legacy_type_name(
+    index_uri: Option<&str>,
+    index_type_hint: Option<&str>,
+    metadatas: &[IndexMetadata],
+) -> String {
     if let Some(hint) = index_type_hint {
         return hint.to_string();
     }
 
+    // Empty segments have no statistics or type URI, but the manifest still
+    // records the index definition, including the vector configuration.
+    let index_uri = if let Some(uri) = index_uri {
+        uri
+    } else if let Some(details) = metadatas.iter().find_map(|m| m.index_details.as_ref()) {
+        if is_vector_details_type(&details.type_url) {
+            return derive_vector_index_type(details);
+        }
+        &details.type_url
+    } else {
+        return "N/A".to_string();
+    };
     let base = type_name_from_uri(index_uri);
 
     match base.as_str() {
@@ -656,8 +669,11 @@ pub(super) async fn index_statistics_scalar(
     }
 
     let (segment_formats, num_segments_behind) = collect_segment_formats(ds, &metadatas).await?;
-    let index_uri = index_uri.unwrap_or_else(|| "unknown".to_string());
-    let index_type = legacy_type_name(&index_uri, first_index_type_hint.as_deref());
+    let index_type = legacy_type_name(
+        index_uri.as_deref(),
+        first_index_type_hint.as_deref(),
+        &metadatas,
+    );
 
     let Some((
         num_indexed_rows_per_delta,
@@ -747,13 +763,11 @@ pub(super) async fn serialize_regular_index_statistics(
         indices_stats.push(statistics.statistics);
     }
     let (segment_formats, num_segments_behind) = collect_segment_formats(ds, metadatas).await?;
-    let index_uri = index_uri.unwrap_or_else(|| "unknown".to_string());
-
     let index_type_hint = indices_stats
         .first()
         .and_then(|stats| stats.get("index_type"))
         .and_then(|v| v.as_str());
-    let index_type = legacy_type_name(&index_uri, index_type_hint);
+    let index_type = legacy_type_name(index_uri.as_deref(), index_type_hint, metadatas);
 
     let Some((
         num_indexed_rows_per_delta,
@@ -1100,12 +1114,11 @@ mod tests {
             }
             indices_stats.push(seg.statistics);
         }
-        let index_uri = index_uri.unwrap_or_else(|| "unknown".to_string());
         let index_type_hint = indices_stats
             .first()
             .and_then(|s| s.get("index_type"))
             .and_then(|v| v.as_str());
-        let index_type = legacy_type_name(&index_uri, index_type_hint);
+        let index_type = legacy_type_name(index_uri.as_deref(), index_type_hint, &metadatas);
         let (
             num_indexed_rows_per_delta,
             num_indexed_fragments,
