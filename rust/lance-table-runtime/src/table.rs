@@ -99,6 +99,22 @@ pub enum ManifestSource {
     View,
 }
 
+// Share the backend that issued the generation with the snapshot's cache scope.
+// Keep this off the inline TableState carried by dataset futures.
+struct SnapshotIdentity {
+    backend: lance_io::storage::BackendIdentity,
+    cache_scope: OnceLock<String>,
+}
+
+impl SnapshotIdentity {
+    fn new(storage: &Storage) -> Self {
+        Self {
+            backend: storage.backend_identity(),
+            cache_scope: OnceLock::new(),
+        }
+    }
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -109,15 +125,12 @@ pub struct TableState {
     pub base: Path,
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
-    // A replacement backend can issue the same ETag for different bytes at the same path.
-    snapshot_backend: lance_io::storage::BackendIdentity,
+    snapshot: Arc<SnapshotIdentity>,
     /// A cold cursor snapshot's manifest and table binding share one lease.
     pub(crate) _admitted_snapshot: Option<Arc<dyn Send + Sync>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
-    // Clones share the bound manifest's visibility fingerprint or private supplied scope.
-    cache_scope: Arc<OnceLock<String>>,
     pub(crate) manifest_source: ManifestSource,
     pub(crate) session: Arc<TableSession>,
     pub(crate) index_cache: LanceCache,
@@ -166,7 +179,7 @@ impl TableState {
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
         Self {
-            snapshot_backend: storage.backend_identity(),
+            snapshot: Arc::new(SnapshotIdentity::new(&storage)),
             storage,
             base,
             uri,
@@ -176,7 +189,6 @@ impl TableState {
             tagged_manifest: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
-            cache_scope: Default::default(),
             manifest_source: ManifestSource::Storage,
             session,
             index_cache,
@@ -209,6 +221,7 @@ impl TableState {
 
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
+        let session = self.session.preserve_storage_scope(session);
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
@@ -255,7 +268,8 @@ impl TableState {
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
         (self.manifest_source == ManifestSource::Supplied).then(|| {
-            self.cache_scope
+            self.snapshot
+                .cache_scope
                 .get_or_init(|| format!("supplied:{}", Uuid::new_v4()))
                 .as_str()
         })
@@ -270,7 +284,8 @@ impl TableState {
         self.manifest_source == ManifestSource::Storage
             && self.is_same_manifest(manifest)
             && self
-                .snapshot_backend
+                .snapshot
+                .backend
                 .ptr_eq(&self.storage.backend_identity())
     }
 
@@ -284,7 +299,6 @@ impl TableState {
         self.update_fragment_and_base_state(current, &manifest);
         *current = manifest;
         self.manifest_location = manifest_location;
-        self.snapshot_backend = self.storage.backend_identity();
         self.manifest_source = ManifestSource::Storage;
     }
 
@@ -296,8 +310,14 @@ impl TableState {
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
-        self.clear_loaded_index_metadata();
-        self.cache_scope = Default::default();
+        let snapshot = SnapshotIdentity::new(&self.storage);
+        if !self.snapshot.backend.ptr_eq(&snapshot.backend) {
+            // Adopt the checkout scope when advancing a rebound handle in place.
+            self.set_session(self.session.clone());
+        } else {
+            self.clear_loaded_index_metadata();
+        }
+        self.snapshot = Arc::new(snapshot);
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
@@ -373,7 +393,12 @@ impl TableState {
             format!("row-visibility:{}", hash.finalize().to_hex())
         };
         let fingerprint = if self.is_same_manifest(manifest) {
-            Cow::Borrowed(self.cache_scope.get_or_init(compute_fingerprint).as_str())
+            Cow::Borrowed(
+                self.snapshot
+                    .cache_scope
+                    .get_or_init(compute_fingerprint)
+                    .as_str(),
+            )
         } else {
             Cow::Owned(compute_fingerprint())
         };

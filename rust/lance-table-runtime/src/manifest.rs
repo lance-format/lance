@@ -1138,7 +1138,10 @@ impl Table {
                     read,
                 ))
                 .await?;
-                if sections.manifest.transaction_file.is_none()
+                // A manifest without a transaction still has the path-only V1
+                // cache contract. Only inline commits need this generation.
+                if sections.manifest.transaction_section.is_some()
+                    && sections.manifest.transaction_file.is_none()
                     && (sections.manifest.branch.is_some()
                         || sections.manifest.table_uuid.is_none())
                     && observed.e_tag.as_deref().is_some_and(strong_etag)
@@ -1433,6 +1436,7 @@ impl TableState {
         if Arc::ptr_eq(&self.session, &session) {
             return;
         }
+        let session = self.session.preserve_storage_scope(session);
         if let Some(snapshot) = self.selected_manifest(manifest) {
             let key = TransactionKey {
                 version: manifest.version,

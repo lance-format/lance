@@ -1508,8 +1508,22 @@ async fn write_inline_table(
     Ok(ds)
 }
 
+#[rstest]
 #[tokio::test]
-async fn retention_generation_is_local_to_the_backend() -> Result<()> {
+async fn retention_generation_is_local_to_the_backend(
+    #[values(false, true)] reconfigure: bool,
+    #[values(false, true)] redirect: bool,
+) -> Result<()> {
+    use lance_io::storage::{BackendWrapper, StorageBackend};
+
+    #[derive(Debug, Default)]
+    struct Redirect(std::sync::OnceLock<Arc<dyn StorageBackend>>);
+
+    impl BackendWrapper for Redirect {
+        fn wrap(&self, _: &str, backend: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.get_or_init(|| backend).clone()
+        }
+    }
     MockClock::set_system_time(Duration::from_secs(3600));
     let first = format!("shared-memory://{}/table", Uuid::new_v4());
     let second = format!("shared-memory://{}/table", Uuid::new_v4());
@@ -1525,7 +1539,21 @@ async fn retention_generation_is_local_to_the_backend() -> Result<()> {
     assert!(a.manifest_location().e_tag.is_some());
     assert_eq!(a.manifest_location().e_tag, b.manifest_location().e_tag);
 
-    let rebound = a.with_storage(b.table_state.storage.clone(), None);
+    let mut rebound = if redirect {
+        let wrapper: Arc<dyn BackendWrapper> = Arc::new(Redirect::default());
+        let _ = b.with_backend_wrappers([wrapper.clone()]);
+        a.with_backend_wrappers([wrapper])
+    } else {
+        a.with_storage(b.table_state.storage.clone(), None)
+    };
+    if reconfigure {
+        rebound = rebound
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                session: Some(a.session()),
+                ..Default::default()
+            })
+            .await?;
+    }
     assert!(matches!(
         rebound.cleanup(expire_below(2, false)).execute().await,
         Err(Error::Cleanup { .. })
