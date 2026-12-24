@@ -515,7 +515,7 @@ async fn abandoned_target_cleanup_includes_failed_writes_and_preserves_other_tar
     );
     assert_eq!(
         !store
-            .list(Some(blob_dir.clone()))
+            .list(Some(&blob_dir))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -529,7 +529,7 @@ async fn abandoned_target_cleanup_includes_failed_writes_and_preserves_other_tar
     restored.cleanup(&dataset).await.unwrap();
     assert!(
         store
-            .list(Some(staging))
+            .list(Some(&staging))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -538,7 +538,7 @@ async fn abandoned_target_cleanup_includes_failed_writes_and_preserves_other_tar
     let prefix = format!("{blob_dir}/");
     assert!(
         !store
-            .list(Some(blob_dir))
+            .list(Some(&blob_dir))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -665,7 +665,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
     let store = dataset.storage(base_id).await.unwrap();
     let blob_dir = data_dir.clone().join(target.data_file_key());
     let blobs_before = store
-        .list(Some(blob_dir.clone()))
+        .list(Some(&blob_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -679,7 +679,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
     assert_eq!(
         blobs_before,
         store
-            .list(Some(blob_dir))
+            .list(Some(&blob_dir))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -690,7 +690,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
     let staging_dir = data_dir.clone().join("_parts").join(target.0.file_name());
     assert!(
         store
-            .list(Some(staging_dir))
+            .list(Some(&staging_dir))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()

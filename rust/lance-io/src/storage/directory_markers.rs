@@ -321,7 +321,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::any};
 
     use super::*;
-    use crate::storage::{BackendWrapper, Path, StorageBackend};
+    use crate::storage::{BackendWrapper, ListOptions, Path, StorageBackend};
     use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
     use crate::utils::tracking_store::{IoStats, IoTrackingBackend};
 
@@ -506,7 +506,7 @@ mod tests {
         .await
         .unwrap();
         let files: Vec<_> = store
-            .list(Some(Path::from("dataset")))
+            .list(Some(&Path::from("dataset")))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await
@@ -518,15 +518,15 @@ mod tests {
                 Path::parse("dataset/run & 1/empty").unwrap()
             ]
         );
-        let files: Vec<_> = crate::storage::operations::objects(
-            store.inner.as_ref(),
-            Some(&Path::from("dataset")),
-            Some(&Path::from("dataset/data/empty")),
-        )
-        .map_ok(|meta| meta.location)
-        .try_collect()
-        .await
-        .unwrap();
+        let files: Vec<_> = store
+            .list_with_options(
+                Some(&Path::from("dataset")),
+                ListOptions::default().with_offset(Path::from("dataset/data/empty")),
+            )
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .unwrap();
         assert_eq!(files, [Path::parse("dataset/run & 1/empty").unwrap()]);
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(

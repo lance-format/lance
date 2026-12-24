@@ -1755,7 +1755,7 @@ mod tests {
                 // Exercise the backend directly. The native local writer maintains
                 // its own I/O counters independently of the registry.
                 store.put_payload(&path, "hello".into()).await.unwrap();
-                assert_eq!(store.read_range(&path, 0..5).await.unwrap(), "hello");
+                assert_eq!(store.read_range_raw(&path, 0..5).await.unwrap(), "hello");
                 let stats = store.io_stats_snapshot();
                 assert_eq!((stats.write_iops, stats.read_iops), (0, 0));
             }

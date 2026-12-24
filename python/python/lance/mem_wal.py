@@ -33,7 +33,7 @@ from .lance import (
     _ShardWriter,
 )
 from .query import FullTextQuery
-from .types import _coerce_reader
+from .types import _coerce_reader, _rebase_nested_structs
 
 if TYPE_CHECKING:
     from .dataset import LanceDataset
@@ -114,7 +114,7 @@ def evaluate_sharding_spec(
     if not isinstance(batch, pa.RecordBatch):
         raise TypeError(f"Expected pyarrow.RecordBatch, got {type(batch)!r}")
     return _evaluate_sharding_spec(
-        batch,
+        _rebase_nested_structs(batch),
         _sharding_spec_to_dict(spec),
         schema,
     )

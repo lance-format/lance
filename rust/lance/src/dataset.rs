@@ -1536,7 +1536,14 @@ impl Dataset {
     /// The returned operation can be explained without deleting files, or
     /// executed to re-evaluate the current dataset state and remove files.
     /// Both return an invalid-input error when this dataset is checked out at a
-    /// detached version.
+    /// detached version. The checked-out commit must still exist. Without a
+    /// transaction file, a main table UUID or a stored record identity, cleanup
+    /// requires a stored manifest with an unchanged strong ETag. Reopen
+    /// the dataset if the handle lacks that token. On stores without strong ETags,
+    /// run cleanup from a commit written with transaction files enabled.
+    ///
+    /// Serialize same-path drop and recreation with cleanup and version expiry.
+    /// Checking the snapshot cannot fence a replacement during deletion.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -4075,7 +4082,7 @@ impl Dataset {
                 let relative_blob_dir = format!("{DATA_DIR}/{data_file_key}");
                 let blob_dir = data_dir.join(data_file_key);
                 if blob_dirs.insert((data_file.base_id, blob_dir.clone())) {
-                    let mut stream = store.read_dir_all(&blob_dir, None);
+                    let mut stream = store.list(Some(&blob_dir));
                     while let Some(meta) = stream.next().await.transpose()? {
                         if let Some(filename) = meta.location.filename() {
                             file_paths.push((
@@ -4128,7 +4135,7 @@ impl Dataset {
             let index_dir = view.indice_files_dir(index)?;
             let index_root = index_dir.join(index.uuid.to_string());
             let store = view.storage(index.base_id).await?;
-            let mut stream = store.read_dir_all(&index_root, None);
+            let mut stream = store.list(Some(&index_root));
             while let Some(meta) = stream.next().await.transpose()? {
                 if let Some(filename) = meta.location.filename() {
                     file_paths.push((
@@ -4743,7 +4750,7 @@ pub async fn validate_dataset_root_for_drop(storage: &Storage, base: &Path) -> R
 /// Returns on the first manifest that reads, so a real dataset costs one listing plus one
 /// manifest read no matter how many versions it has.
 async fn holds_readable_manifest(storage: &Storage, base: &Path) -> Result<bool> {
-    let mut entries = storage.list(Some(base.clone().join(VERSIONS_DIR)));
+    let mut entries = storage.list(Some(&base.clone().join(VERSIONS_DIR)));
     loop {
         let meta = match entries.try_next().await {
             Ok(Some(meta)) => meta,

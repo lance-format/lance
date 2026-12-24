@@ -637,7 +637,7 @@ impl MockDatasetFixture {
         let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
             Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
-        let mut file_stream = os.read_dir_all(&path, None);
+        let mut file_stream = os.list(Some(&path));
         let mut file_count = FileCounts {
             num_data_files: 0,
             num_delete_files: 0,
@@ -664,7 +664,7 @@ impl MockDatasetFixture {
         let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
             Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
-        let mut file_stream = os.read_dir_all(&path, None);
+        let mut file_stream = os.list(Some(&path));
         let mut blob_count = 0usize;
         while let Some(path) = file_stream.try_next().await? {
             if path.location.extension() == Some("blob") {
@@ -804,9 +804,12 @@ struct IdentifiedStore {
     catalog_root: Option<Path>,
     rows: Mutex<HashMap<u64, (String, u64, String)>>,
     next_identity: std::sync::atomic::AtomicU64,
+    updates: AtomicUsize,
     /// Whether `list_versions` reports that the store cannot list its records,
     /// so the manifests are listed from the object store.
     is_unlisted: bool,
+    /// Model an external store whose staging records are repaired on checkout.
+    without_identity: bool,
     /// A version whose first lookup moves its record off the recorded copy, as
     /// finalizing the commit does: the copy is copied to the given canonical
     /// path, the record is repointed and the copy is deleted.
@@ -896,7 +899,7 @@ impl ExternalManifestStore for IdentifiedStore {
             size: Some(row.1),
             naming_scheme: ManifestNamingScheme::V2,
             e_tag: None,
-            identity: Some(row.2),
+            identity: (!self.without_identity).then_some(row.2),
             last_modified: None,
         })
     }
@@ -958,16 +961,20 @@ impl ExternalManifestStore for IdentifiedStore {
         let row = rows
             .get_mut(&version)
             .ok_or_else(|| Error::not_found(format!("@{version}")))?;
+        self.updates.fetch_add(1, Ordering::Relaxed);
         row.0 = path.to_string();
         row.1 = size;
         Ok(())
     }
 
     fn supports_predecessor_condition(&self) -> bool {
-        true
+        !self.without_identity
     }
 
     async fn get_identity(&self, _base_uri: &str, version: u64) -> Result<Option<String>> {
+        if self.without_identity {
+            return Ok(None);
+        }
         Ok(self
             .rows
             .lock()

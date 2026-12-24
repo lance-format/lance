@@ -580,7 +580,7 @@ mod s3 {
         let tailer = WalTailer::new(store.clone(), base, "", Uuid::new_v4());
         assert!(
             store
-                .try_read_dir_all_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
+                .try_list_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
                 .is_none()
         );
         for position in 1..=5 {
@@ -673,7 +673,7 @@ mod s3 {
         let listed: Vec<_> = wal
             .tailer
             .storage
-            .try_read_dir_all_with_first_page_limit(dir.clone(), NonZeroUsize::MIN)
+            .try_list_with_first_page_limit(dir.clone(), NonZeroUsize::MIN)
             .unwrap()
             .map_ok(|meta| meta.location)
             .try_collect()

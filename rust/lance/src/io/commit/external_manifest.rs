@@ -730,7 +730,7 @@ mod test {
         }
         // set the store back to dataset path with -{uuid} suffix
         let mut version_six = localfs
-            .list(Some(ds.table_state.base.clone()))
+            .list(Some(&ds.table_state.base))
             .try_filter(|p| {
                 let p = p.clone();
                 async move { p.location.filename().unwrap().starts_with("6.manifest-") }

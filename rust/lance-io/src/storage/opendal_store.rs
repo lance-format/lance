@@ -18,9 +18,9 @@ use object_store_opendal::OpendalStore as InnerOpendalStore;
 use opendal::{ErrorKind, Operator};
 
 use super::backend::object_store::Bridge;
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::{Arc, Mutex};
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
@@ -428,7 +428,7 @@ impl OSObjectStore for OpendalStore {
     }
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 impl super::Storage {
     /// Create a backend config backed by OpenDAL memory with strict path parts.
     #[doc(hidden)]
@@ -449,9 +449,16 @@ impl super::Storage {
                 Ok(())
             }),
         );
-        let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+        let backend = crate::storage::backend::object_store::ObjectStoreBackend::bridge(Arc::new(
             OpendalStore::new(operator),
-        ));
+        ))
+        .configured(
+            Default::default(),
+            true,
+            super::Pagination::Stream,
+            1,
+            false,
+        );
         let mut config = crate::storage::BackendConfig::new(
             Arc::new(ProxyBackend::new(backend, Arc::new(Mutex::new(policy)))),
             "memory",

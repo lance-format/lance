@@ -634,6 +634,12 @@ impl TableState {
 
     /// Replace the primary store and discard base stores derived from the previous binding.
     pub fn set_storage(&mut self, storage: Arc<Storage>, store_params: Option<StorageParams>) {
+        if !self.storage.same_backend(&storage) {
+            // Only future checkouts need a new scope. The held snapshot can
+            // still share portable index and file metadata across credential rotation.
+            let scope = format!("storage:{}", uuid::Uuid::new_v4());
+            self.session = self.session.with_storage_scope(scope.into());
+        }
         self.storage = storage;
         self.clear_base_stores();
         self.clear_loaded_index_metadata();
@@ -737,13 +743,11 @@ impl TableView<'_> {
         // Each wrapper application defines a new store lifetime. Keep base
         // stores alive within the derived dataset without sharing stateful
         // provider layers (such as an AIMD throttle) with other scopes.
-        cloned.state.clear_base_stores();
-        cloned.state.clear_loaded_index_metadata();
         let mut storage = self.state.storage.as_ref().clone();
         for wrapper in &wrappers {
             storage.apply_wrapper(wrapper.as_ref());
         }
-        cloned.state.storage = Arc::new(storage);
+        cloned.state.set_storage(Arc::new(storage), None);
         cloned.refs.rebind(
             cloned.state.storage.clone(),
             cloned.state.commit_handler.clone(),
@@ -831,7 +835,7 @@ pub fn log_unregistered_base_scoped_options(
 /// Whether anything at all lives under `prefix`. Stops at the first entry, so this stays
 /// cheap even on a storage root holding millions of objects.
 pub async fn has_any_entry(storage: &Storage, prefix: &Path) -> Result<bool> {
-    match storage.list(Some(prefix.clone())).try_next().await {
+    match storage.list(Some(prefix)).try_next().await {
         Ok(entry) => Ok(entry.is_some()),
         // Local filesystems report a missing directory as an error where object stores
         // return an empty listing. Neither has anything to protect.

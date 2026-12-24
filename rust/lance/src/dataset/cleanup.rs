@@ -380,23 +380,7 @@ fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
         return None;
     }
 
-    let filename = filename.as_ref();
-    let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
-    if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
-        return None;
-    }
-    let (Some(manifest_filename), Some(uuid_suffix)) =
-        (filename.get(..uuid_start - 1), filename.get(uuid_start..))
-    else {
-        return None;
-    };
-
-    if uuid::Uuid::parse_str(uuid_suffix).is_err() {
-        return None;
-    }
-    ManifestNamingScheme::parse_detached_version(manifest_filename).or_else(|| {
-        ManifestNamingScheme::detect_scheme(manifest_filename)?.parse_version(manifest_filename)
-    })
+    ManifestNamingScheme::parse_staging_version(filename.as_ref())
 }
 
 struct DeleteExecution {
@@ -485,6 +469,7 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Debug, Default)]
 struct CleanupInspection {
+    verified_read_version: bool,
     column_plan: managed_blobs::ColumnPlan,
     file_summaries: managed_blobs::FileSummaries,
     summary_hits: u64,
@@ -557,7 +542,7 @@ impl CleanupInspection {
         }
     }
 
-    /// Retained-manifest floor of the cutoff for `read_dir_all(..., unmodified_since)`.
+    /// Retained-manifest floor of the cutoff for `ListOptions::with_unmodified_since`.
     ///
     /// When every retained version is newer than every deleted one, the files of
     /// deleted versions are all at or below this floor. A tagged old version (or

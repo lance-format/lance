@@ -43,7 +43,8 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use lance_io::storage::{
-    Error as StorageError, Metadata, Path, ReadOptions, Result as StorageResult, WriteCondition,
+    Error as StorageError, ListOptions, Metadata, Path, ReadOptions, Result as StorageResult,
+    WriteCondition,
 };
 use tracing::{debug, info};
 use url::Url;
@@ -169,6 +170,26 @@ impl ManifestNamingScheme {
         }
     }
 
+    /// Parse the original version of a staging object named by the commit protocol.
+    #[doc(hidden)]
+    pub fn parse_staging_version(filename: &str) -> Option<u64> {
+        let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
+        if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
+            return None;
+        }
+        let (Some(manifest_filename), Some(uuid_suffix)) =
+            (filename.get(..uuid_start - 1), filename.get(uuid_start..))
+        else {
+            return None;
+        };
+
+        if uuid::Uuid::parse_str(uuid_suffix).is_err() {
+            return None;
+        }
+        Self::parse_detached_version(manifest_filename)
+            .or_else(|| Self::detect_scheme(manifest_filename)?.parse_version(manifest_filename))
+    }
+
     pub fn detect_scheme_staging(filename: &str) -> Self {
         // We shouldn't have to worry about detached versions here since there is no
         // such thing as "detached" and "staged" at the same time.
@@ -191,7 +212,7 @@ impl ManifestNamingScheme {
 /// And it should also run until completion before resuming other operations.
 pub async fn migrate_scheme_to_v2(storage: &Storage, dataset_base: &Path) -> Result<()> {
     storage
-        .list_objects(Some(&dataset_base.clone().join(VERSIONS_DIR)))
+        .list(Some(&dataset_base.clone().join(VERSIONS_DIR)))
         .try_filter(|res| {
             let res = if let Some(filename) = res.location.filename() {
                 ManifestNamingScheme::detect_scheme(filename) == Some(ManifestNamingScheme::V1)
@@ -656,8 +677,7 @@ async fn resolve_version_from_listing(storage: &Storage, base: &Path) -> Result<
     let versions_dir = base.clone().join(VERSIONS_DIR);
     let probe =
         storage.try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_FIRST_PAGE_LIMIT);
-    let mut manifests =
-        list_manifests_with_v2_probe(probe, || storage.list(Some(versions_dir.clone())));
+    let mut manifests = list_manifests_with_v2_probe(probe, || storage.list(Some(&versions_dir)));
     let mut latest = manifests
         .try_next()
         .await?
@@ -759,7 +779,7 @@ fn list_manifests<'a>(
     base_path: &Path,
     storage: &'a Storage,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    attached_manifest_locations(storage.read_dir_all(&base_path.clone().join(VERSIONS_DIR), None))
+    attached_manifest_locations(storage.list(Some(&base_path.clone().join(VERSIONS_DIR))))
 }
 
 fn attached_manifest_locations(
@@ -821,7 +841,10 @@ pub fn list_detached_manifests<'a>(
     // stores that support a start offset skip those on the server.
     let offset = versions_dir.clone().join(DETACHED_VERSION_PREFIX);
     storage
-        .list_with_offset(Some(&versions_dir), &offset)
+        .list_with_options(
+            Some(&versions_dir),
+            ListOptions::default().with_offset(offset),
+        )
         .map_err(Error::from)
         .filter_map(|obj_meta| {
             futures::future::ready(
@@ -938,12 +961,10 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     if !uses_version_hint(storage) {
         let versions_dir = base_path.clone().join(VERSIONS_DIR);
-        let probe = storage.try_read_dir_all_with_first_page_limit(
-            versions_dir.clone(),
-            MANIFEST_CATCH_UP_PAGE_LIMIT,
-        );
+        let probe = storage
+            .try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_CATCH_UP_PAGE_LIMIT);
         let manifests =
-            list_manifests_with_v2_probe(probe, move || storage.read_dir_all(&versions_dir, None));
+            list_manifests_with_v2_probe(probe, move || storage.list(Some(&versions_dir)));
         return latest_first(manifests, storage.capabilities().ordered_list)
             .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
             .boxed();
@@ -1062,6 +1083,22 @@ pub trait VersionTagResolver: Send + Sync {
 // Their maintenance inventories must still include noncanonical objects.
 macro_rules! storage_history {
     () => {
+        fn cleanup_manifest<'a>(
+            &'a self,
+            base: &'a Path,
+            listed: &'a ManifestLocation,
+            storage: &'a Storage,
+        ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+            Box::pin(async move {
+                // Numbered checkout prefers V2. Avoid an extra HEAD in the common case.
+                if listed.path == ManifestNamingScheme::V2.manifest_path(base, listed.version) {
+                    return Ok(Some(listed.clone()));
+                }
+                let resolved = default_resolve_version(base, listed.version, storage).await?;
+                Ok((resolved.path == listed.path).then_some(resolved))
+            })
+        }
+
         fn list_history_locations<'a>(
             &'a self,
             base: &'a Path,
@@ -1222,9 +1259,8 @@ pub trait CommitHandler: Debug + Send + Sync {
     /// Whether `path` is the handler's authoritative location for `version`.
     ///
     /// Cleanup uses this to revalidate staging-shaped manifest candidates that
-    /// may not appear in [`Self::list_manifest_locations`]. The default uses
-    /// the handler's version resolver; handlers whose resolver performs repair
-    /// should override this with a read-only authority lookup.
+    /// may not appear in [`Self::list_manifest_locations`]. The default checks
+    /// the path selected by [`Self::resolve_cleanup_location`].
     async fn is_manifest_path_authoritative(
         &self,
         base_path: &Path,
@@ -1233,7 +1269,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &Storage,
     ) -> Result<bool> {
         match self
-            .resolve_version_location(base_path, version, storage)
+            .resolve_cleanup_location(base_path, Some(version), storage)
             .await
         {
             Ok(location) => Ok(location.path == *path),
@@ -1251,6 +1287,51 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &'a Storage,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         list_detached_manifests(base_path, storage).boxed()
+    }
+
+    /// List attached snapshots for local retention, including registered staging
+    /// objects that ordinary version discovery can omit.
+    #[doc(hidden)]
+    fn list_cleanup_manifests<'a>(
+        &'a self,
+        base: &'a Path,
+        storage: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        self.list_manifest_locations(base, storage, false)
+    }
+
+    /// Locate an anchor, branch source or branch tip without publishing or
+    /// repairing a commit. Handlers with repairing checkout paths must override
+    /// this method. `None` selects the branch tip.
+    #[doc(hidden)]
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        match version {
+            Some(version) => self.resolve_version_location(base, version, storage).await,
+            None => self.resolve_latest_location(base, storage).await,
+        }
+    }
+
+    /// Return the record backing a listed cleanup snapshot, without repairing
+    /// or publishing a commit. A different path requires verifying both copies.
+    /// Non-authoritative inventory entries cannot establish ownership.
+    #[doc(hidden)]
+    fn cleanup_manifest<'a>(
+        &'a self,
+        base: &'a Path,
+        listed: &'a ManifestLocation,
+        storage: &'a Storage,
+    ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+        Box::pin(async move {
+            let authoritative = self
+                .is_manifest_path_authoritative(base, listed.version, &listed.path, storage)
+                .await?;
+            Ok(authoritative.then(|| listed.clone()))
+        })
     }
 
     /// Descending history for readers. Preserve custom handlers' authoritative
@@ -2729,7 +2810,7 @@ mod tests {
             versions_dir.clone().join("irrelevant"),
         ];
         let actual_files = storage
-            .list_objects(Some(&versions_dir))
+            .list(Some(&versions_dir))
             .map_ok(|res| res.location)
             .try_collect::<Vec<_>>()
             .await
@@ -3911,7 +3992,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let leftover: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4016,7 +4097,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let leftover: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4085,7 +4166,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let entries: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4138,7 +4219,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let entries: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();

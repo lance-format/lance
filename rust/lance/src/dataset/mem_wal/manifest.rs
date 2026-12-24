@@ -491,7 +491,7 @@ impl ShardManifestStore {
     /// version order.
     async fn list_version_times(&self) -> Result<Vec<(u64, DateTime<Utc>)>> {
         let mut versions = Vec::new();
-        let mut listing = self.storage.list_objects(Some(&self.manifest_dir));
+        let mut listing = self.storage.list(Some(&self.manifest_dir));
         while let Some(item) = listing.next().await {
             let meta = item.map_err(|e| {
                 Error::io(format!(

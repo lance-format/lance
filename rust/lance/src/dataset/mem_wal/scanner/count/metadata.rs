@@ -164,7 +164,7 @@ pub(super) async fn read_exact(
     if expected == 0 {
         return Ok(Bytes::new());
     }
-    let bytes = store.read_range(path, range).await?;
+    let bytes = store.read_range_raw(path, range).await?;
     budget.check_caller()?;
     if bytes.len() as u64 != expected {
         return Err(Error::corrupt_file(path.clone(), "short count file read"));

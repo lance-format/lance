@@ -314,7 +314,7 @@ mod tests {
         assert!(matches!(err, MarkerFileError::AlreadyExists { .. }));
         assert_eq!(err.to_string(), "table marker already exists");
         assert_eq!(store.read_one_all(&path).await.unwrap(), "reserved");
-        let objects: Vec<_> = store.list_objects(None).try_collect().await.unwrap();
+        let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
         assert_eq!(objects.len(), 1, "staging objects must be cleaned up");
         assert_eq!(objects[0].location, path);
         match behavior {
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(inner.copy_calls.load(Ordering::SeqCst), 0);
         assert!(
             store
-                .list_objects(None)
+                .list(None)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()

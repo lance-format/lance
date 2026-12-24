@@ -4285,7 +4285,7 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup(
         .clone()
         .join("_refs")
         .join("intents");
-    let mut intents = store.list(Some(directory));
+    let mut intents = store.list(Some(&directory));
     let marker = intents.try_next().await.unwrap().unwrap().location;
     assert!(intents.try_next().await.unwrap().is_none());
     store.delete(&marker).await.unwrap();
@@ -4400,7 +4400,7 @@ async fn test_branch_reservation_uses_replaced_storage() {
     .unwrap();
     let source = &original.table_state.storage;
     let replacement = Arc::new(Storage::memory());
-    let mut files = source.list(Some(original.table_state.base.clone()));
+    let mut files = source.list(Some(&original.table_state.base));
     while let Some(file) = files.try_next().await.unwrap() {
         let bytes = source.read_one_all(&file.location).await.unwrap();
         replacement.put(&file.location, &bytes).await.unwrap();
@@ -4466,7 +4466,7 @@ async fn test_reserve_branch_pins_source_until_completion() {
         dataset
             .table_state
             .storage
-            .list(Some(branch_path))
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -4752,7 +4752,7 @@ async fn test_complete_branch_rejects_a_removed_or_replaced_reservation() {
         dataset
             .table_state
             .storage
-            .list(Some(branch_path.clone()))
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -4768,7 +4768,7 @@ async fn test_complete_branch_rejects_a_removed_or_replaced_reservation() {
         dataset
             .table_state
             .storage
-            .list(Some(branch_path))
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -4975,7 +4975,9 @@ async fn test_create_branch_name_storage_limits(
             dataset
                 .table_state
                 .storage
-                .list(Some(base_branches_contents_path(&dataset.table_state.base)))
+                .list(Some(&base_branches_contents_path(
+                    &dataset.table_state.base
+                )))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -5100,7 +5102,7 @@ async fn test_existing_branch_above_creation_limit(
         dataset
             .table_state
             .storage
-            .list(Some(branch_path))
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5323,7 +5325,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
                 .table_state
                 .storage
                 .list(Some(
-                    dataset
+                    &dataset
                         .table_state
                         .base
                         .clone()
@@ -5441,7 +5443,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_storage:
         !dataset
             .table_state
             .storage
-            .list(Some(branch.table_state.base.clone()))
+            .list(Some(&branch.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5471,7 +5473,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_storage:
         dataset
             .table_state
             .storage
-            .list(Some(branch.table_state.base.clone()))
+            .list(Some(&branch.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5481,7 +5483,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_storage:
         dataset
             .table_state
             .storage
-            .list(Some(concurrent.table_state.base.clone()))
+            .list(Some(&concurrent.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5764,7 +5766,7 @@ async fn test_delete_branch_removes_all_of_its_storage(#[case] store: &str) {
         let store = object_store.clone();
         async move {
             store
-                .list(Some(prefix))
+                .list(Some(&prefix))
                 .map_ok(|file| file.location.to_string())
                 .try_collect::<Vec<_>>()
                 .await
@@ -5852,7 +5854,7 @@ async fn test_concurrent_branch_deletes_and_listing(#[case] use_storage: bool) {
     let files = dataset
         .table_state
         .storage
-        .list(Some(dataset.table_state.base.clone().join("tree")))
+        .list(Some(&dataset.table_state.base.clone().join("tree")))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -6046,7 +6048,7 @@ async fn test_delete_branch_with_shared_directory(
     let files = dataset
         .table_state
         .storage
-        .list(Some(deleted.table_state.base.clone()))
+        .list(Some(&deleted.table_state.base))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();

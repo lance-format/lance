@@ -776,7 +776,7 @@ impl Branches<'_> {
         // locations for the metadata reads so the adapter can reopen them.
         let branch_files = self
             .storage()
-            .list(Some(base_path.clone()))
+            .list(Some(&base_path))
             .try_collect::<Vec<_>>()
             .await?;
 
@@ -1630,7 +1630,7 @@ impl Branches<'_> {
         path: &Path,
         remaining_paths: &[RemainingBranchPath],
     ) -> Result<bool> {
-        let mut entries = self.storage().read_dir_all(path, None);
+        let mut entries = self.storage().list(Some(path));
         while let Some(entry) = entries.next().await {
             let entry = entry?;
             let Some(canonical_file) = self
