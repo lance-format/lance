@@ -4259,7 +4259,7 @@ impl Dataset {
         let change = FeatureChange::parse(edition, &enable, &disable).infer_error()?;
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.update_features(&change))?
-            .io_or_commit_conflict_error()?;
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }

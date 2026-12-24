@@ -4483,6 +4483,10 @@ def test_fts_fts(tmp_path, base_tokenizer):
     assert results.num_rows == 3
 
 
+# What a full-text index needs before it can store covering columns.
+FTS_COVERING_FEATURES = ["independent_covering_fields", "object_metadata"]
+
+
 def create_named_fts_dataset(tmp_path, indexed_rows=6, covering_index=None):
     data = pa.table(
         {
@@ -4495,7 +4499,10 @@ def create_named_fts_dataset(tmp_path, indexed_rows=6, covering_index=None):
         }
     )
     dataset = lance.write_dataset(
-        data.slice(0, indexed_rows), tmp_path, max_rows_per_file=2
+        data.slice(0, indexed_rows),
+        tmp_path,
+        max_rows_per_file=2,
+        features=FTS_COVERING_FEATURES,
     )
     for name, tokenizer in [("simple_idx", "simple"), ("raw_idx", "raw")]:
         dataset.create_scalar_index(
@@ -9264,7 +9271,7 @@ def test_fts_covering_projection_without_table_reads(tmp_path, cache_bytes):
             "extra": ["keep", "skip", "irrelevant"],
         }
     )
-    ds = lance.write_dataset(rows, tmp_path)
+    ds = lance.write_dataset(rows, tmp_path, features=FTS_COVERING_FEATURES)
     index_type = IndexConfig("inverted", {}) if cache_bytes == 0 else "FTS"
     ds.create_scalar_index("text", index_type, covering_columns=["id", "tenant"])
     query = MatchQuery("paired", "text")
@@ -9317,7 +9324,12 @@ def test_fts_covering_mixed_take_uses_literal_field(tmp_path, plain):
             literal: ["stored-0", "stored-1", "tail"],
         }
     )
-    ds = lance.write_dataset(rows.slice(0, 2), tmp_path, enable_stable_row_ids=True)
+    ds = lance.write_dataset(
+        rows.slice(0, 2),
+        tmp_path,
+        enable_stable_row_ids=True,
+        features=FTS_COVERING_FEATURES,
+    )
     ds.create_scalar_index("text", "FTS", covering_columns=[literal])
     ds = lance.write_dataset(rows.slice(2), tmp_path, mode="append")
     snapshot = lance.dataset(
@@ -9359,7 +9371,9 @@ def test_fts_covering_scalar_value_types(tmp_path, cache_bytes):
         }
     )
     fields = rows.column_names[1:]
-    ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=2)
+    ds = lance.write_dataset(
+        rows, tmp_path, max_rows_per_file=2, features=FTS_COVERING_FEATURES
+    )
     ds.create_scalar_index("text", "FTS", covering_columns=fields)
     ds = lance.dataset(
         tmp_path, session=lance.Session(index_cache_size_bytes=cache_bytes)
@@ -9423,7 +9437,9 @@ def test_fts_covering_element_like_business_field(tmp_path, business_values):
             "base_only": [0, 1, 2, 3],
         }
     )
-    ds = lance.write_dataset(source, tmp_path, max_rows_per_file=2)
+    ds = lance.write_dataset(
+        source, tmp_path, max_rows_per_file=2, features=FTS_COVERING_FEATURES
+    )
     ds.create_scalar_index("text", "FTS", covering_columns=[name])
     query = MatchQuery("agate", "text")
 
@@ -9499,7 +9515,11 @@ def test_fts_covering_preserves_real_element_coordinates(tmp_path):
 
 
 def test_fts_covering_untrained_index_optimization(tmp_path):
-    ds = lance.write_dataset(pa.table({"text": ["alpha"], "id": ["a"]}), tmp_path)
+    ds = lance.write_dataset(
+        pa.table({"text": ["alpha"], "id": ["a"]}),
+        tmp_path,
+        features=FTS_COVERING_FEATURES,
+    )
     ds.create_scalar_index("text", "FTS", covering_columns=["id"], train=False)
     assert ds.describe_indices()[0].segments[0].covering_fields
     ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
@@ -9515,6 +9535,7 @@ def test_fts_covering_declared_field_missing_from_older_partition(tmp_path):
         pa.table({"text": ["apple", "pear"], "id": ["a", "p"]}),
         tmp_path,
         max_rows_per_file=1,
+        features=FTS_COVERING_FEATURES,
     )
     f0, f1 = ds.get_fragments()
     covered = ds.create_index_uncommitted(
@@ -9540,7 +9561,11 @@ def test_fts_covering_docs_are_in_document_order(tmp_path, stable):
         }
     )
     ds = lance.write_dataset(
-        rows, tmp_path, max_rows_per_file=3, enable_stable_row_ids=stable
+        rows,
+        tmp_path,
+        max_rows_per_file=3,
+        enable_stable_row_ids=stable,
+        features=FTS_COVERING_FEATURES,
     )
     ds.delete("text = 'discard'")
     original = ds.to_table(
@@ -9624,7 +9649,11 @@ def test_fts_covering_lifecycle(tmp_path, stable):
         }
     )
     ds = lance.write_dataset(
-        data, tmp_path, enable_stable_row_ids=stable, max_rows_per_file=2
+        data,
+        tmp_path,
+        enable_stable_row_ids=stable,
+        max_rows_per_file=2,
+        features=FTS_COVERING_FEATURES,
     )
     ds.create_scalar_index("text", "INVERTED", covering_columns=["id", "allowed"])
     original = ds.version
@@ -9695,7 +9724,9 @@ def test_fts_covering_lifecycle(tmp_path, stable):
 
 def test_fts_covering_staged_build_racing_with_update(tmp_path):
     data = pa.table({"text": ["kiwifruit", "papaya"], "id": ["old", "other"]})
-    builder = lance.write_dataset(data, tmp_path, max_rows_per_file=1)
+    builder = lance.write_dataset(
+        data, tmp_path, max_rows_per_file=1, features=FTS_COVERING_FEATURES
+    )
     segment = builder.create_index_uncommitted(
         column="text",
         index_type="FTS",

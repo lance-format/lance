@@ -3655,7 +3655,7 @@ impl Dataset {
     /// This method is idempotent: if the table already uses stable row IDs,
     /// it returns `Ok(())` immediately.
     pub async fn migrate_to_stable_row_ids(&mut self) -> Result<()> {
-        self.update_features(&FeatureChange::enabling([Feature::StableRowIds]))
+        self.update_features_from_this_version(&FeatureChange::enabling([Feature::StableRowIds]))
             .await
     }
 
@@ -3680,8 +3680,10 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn migrate_to_non_reusable_field_ids(&mut self) -> Result<()> {
-        self.update_features(&FeatureChange::enabling([Feature::NonReusableFieldIds]))
-            .await
+        self.update_features_from_this_version(&FeatureChange::enabling([
+            Feature::NonReusableFieldIds,
+        ]))
+        .await
     }
 
     /// Shared clone-target preflight for `shallow_clone` and `deep_clone`:

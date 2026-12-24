@@ -8239,10 +8239,10 @@ def write_dataset(
         :meth:`LanceDataset.migrate_to_non_reusable_field_ids`.
     edition : str, optional
         The table edition to create or overwrite the dataset with, such as
-        ``"16"``. An edition is a set of features and a default data file version. Every version of Lance
-        from that number on can read and write the table. If you omit it, the library
-        default is used. Appending with an edition or features is an error; use
-        :meth:`LanceDataset.update_features`.
+        ``"16"``. An edition is a set of features and a default data file version.
+        Every version of Lance from that number on can read and write the table. If
+        you omit it, the library default is used. Appending with an edition or
+        features is an error; use :meth:`LanceDataset.update_features`.
     features : list of str, optional
         Features to enable when creating or overwriting the dataset, in addition
         to those of the edition, such as ``["stable_row_ids"]``.

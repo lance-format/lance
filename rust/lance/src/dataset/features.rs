@@ -63,12 +63,17 @@ impl Dataset {
         // An outdated handle does not know what the table has enabled.
         let mut latest = self.clone();
         latest.checkout_latest().await?;
-        latest.update_latest_features(change).await?;
+        latest.update_features_from_this_version(change).await?;
         *self = latest;
         Ok(())
     }
 
-    async fn update_latest_features(&mut self, change: &FeatureChange) -> Result<()> {
+    /// Like [`Self::update_features`], but preparing rows or the schema conflicts
+    /// with writes that this handle has not seen.
+    pub(super) async fn update_features_from_this_version(
+        &mut self,
+        change: &FeatureChange,
+    ) -> Result<()> {
         let before = *self.features();
         let after = change.apply(before)?;
         if after == before {

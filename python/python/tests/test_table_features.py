@@ -46,7 +46,7 @@ def test_create_with_unknown_names(tmp_path, table):
 
 def test_append_does_not_change_features(tmp_path, table):
     lance.write_dataset(table, tmp_path, edition="14")
-    with pytest.raises(ValueError, match="update_features"):
+    with pytest.raises(OSError, match="update_features"):
         lance.write_dataset(table, tmp_path, mode="append", edition="16")
     dataset = lance.write_dataset(table, tmp_path, mode="append")
     assert dataset.features == "14"
@@ -74,7 +74,7 @@ def test_update_features(tmp_path, table):
 def test_mixed_file_versions_are_opt_in(tmp_path, table):
     dataset = lance.write_dataset(table, tmp_path, edition="14")
     append = {"mode": "append", "data_storage_version": "2.2"}
-    with pytest.raises(ValueError, match="needs feature mixed_data_file_versions"):
+    with pytest.raises(OSError, match="needs feature mixed_data_file_versions"):
         lance.write_dataset(table, tmp_path, **append)
 
     dataset.update_features(enable=["mixed_data_file_versions"])
