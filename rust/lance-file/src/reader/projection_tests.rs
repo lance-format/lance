@@ -2576,8 +2576,14 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
 /// child a projected child reads either: neither giving only the renamed
 /// parent a new id, nor reassigning the ids of a projection of `s.b` (which
 /// gives `b` the stored id of `a`) or of `s.b, s.a`. The same holds when the
-/// schema is projected (and its ids possibly reassigned) before the reader
-/// projection is built from it.
+/// schema is projected before the reader projection is built from it.
+///
+/// When the names and ids in the schema the projection is built from point to
+/// different stored children, the read is an error rather than a guess:
+/// swapping the names of `s.a` and `s.b` (keeping their ids) before building
+/// the projection, and projecting the schema to `s.b` (or `s.b, s.a`) and
+/// reassigning its ids (which gives `b` the stored id of `a`) record the same
+/// name and id for different stored children.
 #[rstest]
 #[tokio::test]
 async fn test_project_packed_struct_after_swapping_child_names(
@@ -2600,7 +2606,10 @@ async fn test_project_packed_struct_after_swapping_child_names(
         "reassigned_reversed",
         "schema_first_only_b",
         "schema_first_reassigned_only_b",
-        "schema_first_reassigned_reversed"
+        "schema_first_reassigned_reversed",
+        "renamed_first",
+        "renamed_first_only_b",
+        "renamed_first_reversed"
     )]
     case: &str,
 ) {
@@ -2673,6 +2682,20 @@ async fn test_project_packed_struct_after_swapping_child_names(
             schema.try_reassign_field_ids(None).unwrap();
         }
         versions::reader_projection_from_column_names(version, &schema, columns).unwrap()
+    } else if let Some(variant) = case.strip_prefix("renamed_first") {
+        // Swap the child names (keeping their ids) and only then build the
+        // reader projection from the renamed schema.
+        let mut schema = reader.schema().as_ref().clone();
+        let fields = &mut schema.fields[0].children;
+        fields[0].name = "b".into();
+        fields[1].name = "a".into();
+        schema.validate().unwrap();
+        let columns: &[&str] = match variant {
+            "_only_b" => &["s.b"],
+            "_reversed" => &["s.a", "s.b"],
+            _ => &["s"],
+        };
+        versions::reader_projection_from_column_names(version, &schema, columns).unwrap()
     } else if case == "shifted_ids_only_a" {
         let mut schema = reader.schema().as_ref().clone();
         schema.try_reassign_field_ids(Some(0)).unwrap();
@@ -2707,14 +2730,17 @@ async fn test_project_packed_struct_after_swapping_child_names(
                     Some(projection),
                     FilterExpression::no_filter(),
                 )
-                .unwrap()
-                .collect::<ArrowResult<Vec<_>>>()
-                .unwrap()
+                .map_err(|err| err.to_string())
+                .and_then(|stream| {
+                    stream
+                        .collect::<ArrowResult<Vec<_>>>()
+                        .map_err(|err| err.to_string())
+                })
         })
         .await
         .unwrap()
     } else {
-        reader
+        match reader
             .read_stream_projected(
                 ReadBatchParams::RangeFull,
                 16,
@@ -2723,11 +2749,30 @@ async fn test_project_packed_struct_after_swapping_child_names(
                 FilterExpression::no_filter(),
             )
             .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
+        {
+            Ok(stream) => stream
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        }
     };
+    if matches!(
+        case,
+        "renamed_first"
+            | "renamed_first_only_b"
+            | "renamed_first_reversed"
+            | "schema_first_reassigned_only_b"
+            | "schema_first_reassigned_reversed"
+    ) {
+        let err = batches.expect_err("an ambiguous packed struct child must not be read");
+        assert!(
+            err.contains("do not match the children stored"),
+            "unexpected error: {err}"
+        );
+        return;
+    }
+    let batches = batches.unwrap();
     let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
     let actual = actual.column(0).as_struct();
     let values = |name: &str| {
@@ -2762,7 +2807,7 @@ async fn test_project_packed_struct_after_swapping_child_names(
             assert_eq!(names, ["a"]);
             assert_eq!(values("a"), [100, 101]);
         }
-        "reassigned_only_b" | "schema_first_only_b" | "schema_first_reassigned_only_b" => {
+        "reassigned_only_b" | "schema_first_only_b" => {
             assert_eq!(names, ["b"]);
             assert_eq!(values("b"), [200, 201]);
         }

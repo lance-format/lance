@@ -385,19 +385,26 @@ fn is_marked(child: &Field) -> bool {
 
 /// The stored child named by the marker on `child` (see
 /// [`PACKED_SOURCE_CHILD_KEY`]): the child of `stored` with the recorded name,
-/// or, when no stored child has that name, the one with the recorded id if the
-/// recorded parent id is `stored`'s. `None` when neither identifies a stored
-/// child, so the caller reports it instead of decoding by position.
+/// or the one with the recorded id if the recorded parent id is `stored`'s.
+/// `None` when neither identifies a stored child, or when the name and the id
+/// identify two different stored children, so the caller reports it instead of
+/// decoding by position. The marker alone cannot tell which of the two is
+/// meant: a schema whose child names were swapped before the projection was
+/// built and a projected schema whose ids were reassigned can record the same
+/// name and id for different stored children.
 fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field> {
     let mut parts = marker.splitn(3, ':');
     let parent_id = parts.next()?.parse::<i32>().ok()?;
     let id = parts.next()?.parse::<i32>().ok()?;
     let name = parts.next()?;
-    stored.child(name).or_else(|| {
-        (parent_id >= 0 && parent_id == stored.id && id >= 0)
-            .then(|| stored.children.iter().find(|source| source.id == id))
-            .flatten()
-    })
+    let by_name = stored.child(name);
+    let by_id = (parent_id >= 0 && parent_id == stored.id && id >= 0)
+        .then(|| stored.children.iter().find(|source| source.id == id))
+        .flatten();
+    match (by_name, by_id) {
+        (Some(by_name), Some(by_id)) if !std::ptr::eq(by_name, by_id) => None,
+        (by_name, by_id) => by_name.or(by_id),
+    }
 }
 
 /// Whether the children of `projected` and `stored` can be matched by field
@@ -719,7 +726,7 @@ impl ReaderProjection {
                         Some(stored) if needs_stored_children(field, stored) => {
                             field.children = stored_children_for(field, stored).ok_or_else(|| {
                                 Error::invalid_input(format!(
-                                    "Projected children of packed struct '{}' do not match the children stored in physical column {index}",
+                                    "Projected children of packed struct '{}' do not match the children stored in physical column {index} (a child is missing, has another type, or its name and field id refer to different stored children)",
                                     field.name
                                 ))
                             })?;
