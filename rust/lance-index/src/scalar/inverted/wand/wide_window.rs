@@ -15,19 +15,18 @@ use arrow_array::Array;
 use lance_core::Result;
 use smallvec::SmallVec;
 
-use crate::scalar::inverted::builder::ScoredDoc;
+use crate::scalar::inverted::PostingList;
 use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
-use crate::scalar::inverted::index::dequantize_doc_length;
 use crate::scalar::inverted::query::FtsSearchParams;
-use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
-use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
+use crate::scalar::inverted::scorer::Scorer;
+use crate::scalar::inverted::{DocInfo, RawDocInfo};
 
+use super::Wand;
 use super::bounds::{next_up_f64, score_sum_cannot_compete, score_sum_upper_bound_factor};
-use super::collector::TopKCollector;
+use super::bulk_conjunction::{BatchHits, prepare_logical_position_block};
 use super::doc_source::WandDocuments;
 use super::posting::{FREQ_LUT_BUCKETS, PackedDeltaSeek, PostingIterator, find_next_geq};
 use super::posting_reuse::PostingReuse;
-use super::{NormKCache, Wand};
 
 /// Widest span of one wide window, the `MAX_WINDOW_SIZE` of Lucene's
 /// `BlockMaxConjunctionBulkScorer`, so a very sparse lead block is split.
@@ -179,8 +178,6 @@ pub(super) struct WideState {
     fcur: SmallVec<[(usize, usize); 8]>,
     // Per clause `frequency_bound_lut`, built once a floor exists.
     lut: Vec<f32>,
-    lens: Vec<u32>,
-    norms: Vec<u8>,
 }
 
 impl WideState {
@@ -195,16 +192,13 @@ impl WideState {
             seeks: vec![None; if phrase { num_lists } else { 0 }],
             fcur: std::iter::repeat_n((usize::MAX, 0), num_lists).collect(),
             lut: Vec::new(),
-            lens: Vec::with_capacity(cap),
-            norms: Vec::with_capacity(cap),
         }
     }
 }
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
-    /// Intersect the wide window `[target, wide_end]` of lead block
-    /// `lead_block`, then score and collect its matches with the narrow path's
-    /// semantics. Returns the next target and whether the conjunction ended.
+    /// Intersect `[target, wide_end]` and materialize surviving frequencies.
+    /// Returns `(n, hints, next_target, done)` for the shared batch exit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_wide_window(
         &mut self,
@@ -212,14 +206,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         target: u64,
         wide_end: u64,
         lead_block: usize,
-        score_order: &[usize],
-        norm_k: &mut Option<NormKCache<'a>>,
-        norm_k_initialized: &mut bool,
-        candidates: &mut TopKCollector,
-        num_comparisons: &mut usize,
         params: &FtsSearchParams,
         reuse: Option<&PostingReuse>,
-    ) -> Result<(u64, bool)> {
+    ) -> Result<(usize, bool, u64, bool)> {
         let num_lists = self.lead.len();
         let cap = MAX_POSTING_BLOCK_SIZE;
         let factor = score_sum_upper_bound_factor(num_lists);
@@ -253,13 +242,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let lo = docs.partition_point(|&doc| doc < target32);
             let hi = lo + docs[lo..].partition_point(|&doc| doc <= wide_end32);
             if lo == hi {
+                // `docs` still holds the previous window's survivors. Clear it
+                // so a later `docs()` read cannot score those leftover ids.
+                st.docs.clear();
                 if hi < docs.len() {
-                    return Ok((u64::from(docs[hi]), false));
+                    return Ok((0, false, u64::from(docs[hi]), false));
                 }
                 if lead_block + 1 < list.blocks.len() {
-                    return Ok((u64::from(list.block_least_doc_id(lead_block + 1)), false));
+                    return Ok((
+                        0,
+                        false,
+                        u64::from(list.block_least_doc_id(lead_block + 1)),
+                        false,
+                    ));
                 }
-                return Ok((0, true));
+                return Ok((0, false, 0, true));
             }
             st.docs.clear();
             st.docs.extend_from_slice(&docs[lo..hi]);
@@ -299,7 +296,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
         if prunable {
             if score_sum_cannot_compete(0.0, suffix[0], floor, factor, mode) {
-                return Ok((wide_end + 1, wide_end >= u32::MAX as u64));
+                // Lead ids were copied into `docs` before this bound check.
+                // Drop them so an n==0 return cannot leave unfiltered candidates.
+                st.docs.clear();
+                return Ok((0, false, wide_end + 1, wide_end >= u32::MAX as u64));
             }
             if st.lut.is_empty() {
                 st.lut.reserve(num_lists * FREQ_LUT_BUCKETS);
@@ -566,9 +566,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
 
-        // (d) Score and collect in doc order: gather lengths first, then sum in
-        // query order with the narrow path's per-clause expression, so the f32
-        // total is bit-identical.
+        // (d) Materialize frequencies for the shared batch exit.
+        st.docs.truncate(n);
         if n > 0 {
             if !prunable {
                 self.resolve_lead_freqs(lead_block, &mut st.freq[..n]);
@@ -585,150 +584,18 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     }
                 }
             }
-            if !*norm_k_initialized {
-                *norm_k = self.norm_k_cache();
-                *norm_k_initialized = true;
-            }
-            let norm_k_ref = norm_k
-                .as_ref()
-                .map(|(norms, cache)| (*norms, cache.as_ref()));
-            st.lens.clear();
-            st.norms.clear();
-            match norm_k_ref {
-                Some((norms, _)) => st
-                    .norms
-                    .extend(st.docs[..n].iter().map(|&doc| norms[doc as usize])),
-                None => match self.documents.scoring_norms() {
-                    Some(norms) => st.lens.extend(
-                        st.docs[..n]
-                            .iter()
-                            .map(|&doc| dequantize_doc_length(norms[doc as usize])),
-                    ),
-                    None => st.lens.extend(
-                        st.docs[..n]
-                            .iter()
-                            .map(|&doc| self.documents.scoring_num_tokens(doc)),
-                    ),
-                },
-            }
-            for i in 0..n {
-                let doc = st.docs[i];
-                *num_comparisons += 1;
-                let Some(document_key) = self.documents.document_key_for_doc_id(doc) else {
-                    continue;
-                };
-                let (norm_addend, doc_length) = match norm_k_ref {
-                    Some((_, cache)) => {
-                        let code = st.norms[i];
-                        (Some(cache[code as usize]), dequantize_doc_length(code))
-                    }
-                    None => (None, st.lens[i]),
-                };
-                // As in the narrow path, score before the position check only
-                // when a floor can skip it; otherwise a candidate that fails
-                // the check never pays for its score.
-                let early_score = (self.threshold > 0.0).then(|| {
-                    self.wide_candidate_score(st, i, score_order, norm_addend, doc_length)
-                });
-                if let Some(slop) = params.phrase_slop {
-                    if early_score
-                        .is_some_and(|score| self.exclusive_score_cannot_beat_floor(score))
-                    {
-                        continue;
-                    }
-                    // The position check needs every clause parked on this
-                    // candidate.
-                    st.seeks.fill(None);
-                    for (c, posting) in self.lead.iter_mut().enumerate() {
-                        let index = st.pidx[c * cap + i] as usize;
-                        let frequency = st.freq[c * cap + i];
-                        posting.index = index;
-                        posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
-                            doc_id: doc,
-                            frequency,
-                        }));
-                        // The lead block stays decoded for the whole window.
-                        // Duplicate clauses keep their own compressed state:
-                        // a copied seek lets PackedDelta skip a second decode,
-                        // otherwise this iterator prepares its own block.
-                        if hints && c > 0 && st.phint[c * cap + i] != NO_POSITION_HINT {
-                            let hint = st.phint[c * cap + i];
-                            let start = (hint >> 32) as usize;
-                            st.seeks[c] = Some(PackedDeltaSeek {
-                                delta_start: start,
-                                delta_end: start + frequency as usize,
-                                total_deltas: (hint & u64::from(u32::MAX)) as usize,
-                            });
-                        } else if reuse.is_some_and(|reuse| !reuse.is_representative(c)) {
-                            Self::prepare_logical_position_block(posting);
-                        }
-                    }
-                    let matched = if slop == 0 {
-                        self.check_exact_positions_bulk_with_seeks(Some(&st.seeks))?
-                    } else {
-                        self.check_positions_with_seeks(slop, Some(&st.seeks))?
-                    };
-                    if !matched {
-                        continue;
-                    }
-                }
-                let score = early_score.unwrap_or_else(|| {
-                    self.wide_candidate_score(st, i, score_order, norm_addend, doc_length)
-                });
-                if candidates.insert(
-                    ScoredDoc::new(document_key, score),
-                    doc_length,
-                    u64::from(doc),
-                    (0..num_lists).map(|c| (self.lead[c].term_index(), st.freq[c * cap + i])),
-                )? && let Some(kth) = candidates.kth_score_if_full()
-                {
-                    self.update_threshold(kth, params.wand_factor);
-                }
-            }
         }
 
         // (e) The next target clears the window end and every follower's next
         // document: no conjunction can start below the latter.
         let next_target = (wide_end + 1).max(max_next);
         debug_assert!(next_target > target);
-        Ok((next_target, query_done || wide_end >= u32::MAX as u64))
-    }
-
-    /// The score of candidate row `row`, summed in query order with the narrow
-    /// path's per-clause expression, so the f32 total is bit-identical.
-    #[inline(always)]
-    fn wide_candidate_score(
-        &self,
-        st: &WideState,
-        row: usize,
-        score_order: &[usize],
-        norm_addend: Option<f32>,
-        doc_length: u32,
-    ) -> f32 {
-        let mut score = 0.0_f32;
-        for &c in score_order {
-            let freq = st.freq[c * MAX_POSTING_BLOCK_SIZE + row];
-            score += match norm_addend {
-                Some(addend) => self.lead[c].query_weight * bm25_doc_weight_with_norm(freq, addend),
-                None => self.lead[c].score(&self.scorer, freq, doc_length),
-            };
-        }
-        score
-    }
-
-    /// Decode this iterator's own compressed block for a phrase position read.
-    ///
-    /// Posting reuse may have decoded the same source only on the representative.
-    /// `position_cursor` reads this iterator's `CompressedState` and must not
-    /// observe an unprepared cell.
-    fn prepare_logical_position_block(posting: &PostingIterator) {
-        let PostingList::Compressed(ref list) = posting.list else {
-            return;
-        };
-        let block_idx = posting.index >> list.block_shift();
-        // This iterator owns its live state cell. The parked `index` selects
-        // the block; reuse does not share this cell with another clause.
-        posting.ensure_compressed_block_ptr(list, block_idx);
+        Ok((
+            n,
+            hints,
+            next_target,
+            query_done || wide_end >= u32::MAX as u64,
+        ))
     }
 
     /// Replace each lead block offset in `freqs` with that posting's frequency.
@@ -814,5 +681,65 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
         }
+    }
+}
+
+/// Surviving wide-window rows after intersection and frequency materialization.
+///
+/// `docs` is truncated to the survivor count, including the empty case, so
+/// scoring reads `state.docs` without a separate length.
+pub(super) struct WideHits<'a> {
+    pub(super) state: &'a mut WideState,
+    pub(super) hints: bool,
+}
+
+impl BatchHits for WideHits<'_> {
+    const COUNT_CANDIDATES: bool = false;
+
+    #[inline(always)]
+    fn docs(&self) -> &[u32] {
+        &self.state.docs
+    }
+
+    #[inline(always)]
+    fn freq(&self, row: usize, clause: usize) -> u32 {
+        self.state.freq[clause * MAX_POSTING_BLOCK_SIZE + row]
+    }
+
+    #[inline(always)]
+    fn park_phrase(
+        &mut self,
+        lead: &mut [Box<PostingIterator>],
+        reuse: Option<&PostingReuse>,
+        row: usize,
+        doc: u32,
+    ) -> Result<Option<&[Option<PackedDeltaSeek>]>> {
+        let cap = MAX_POSTING_BLOCK_SIZE;
+        self.state.seeks.fill(None);
+        for (clause, posting) in lead.iter_mut().enumerate() {
+            let frequency = self.state.freq[clause * cap + row];
+            posting.index = self.state.pidx[clause * cap + row] as usize;
+            posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
+                doc_id: doc,
+                frequency,
+            }));
+            // The lead block stays decoded for the whole window. Duplicate
+            // clauses keep their own compressed state: a copied seek lets
+            // PackedDelta skip a second decode, otherwise this iterator
+            // prepares its own block.
+            if self.hints && clause > 0 && self.state.phint[clause * cap + row] != NO_POSITION_HINT
+            {
+                let hint = self.state.phint[clause * cap + row];
+                let start = (hint >> 32) as usize;
+                self.state.seeks[clause] = Some(PackedDeltaSeek {
+                    delta_start: start,
+                    delta_end: start + frequency as usize,
+                    total_deltas: (hint & u64::from(u32::MAX)) as usize,
+                });
+            } else if reuse.is_some_and(|reuse| !reuse.is_representative(clause)) {
+                prepare_logical_position_block(posting);
+            }
+        }
+        Ok(Some(&self.state.seeks))
     }
 }

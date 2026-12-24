@@ -1339,6 +1339,84 @@ fn wide_and_pairwise_windows_share_one_query() {
     }
 }
 
+/// `"a b a"` Auto windows alternate a single-block fit and a multi-block wide
+/// window. Mixed positions, the repeated token and a top-10 floor still match
+/// classic ranked rows and score bits.
+#[test]
+fn phrase_windows_alternate_single_and_multi_block_and_match_classic() {
+    let dense_lead = 128u32;
+    let period = dense_lead + 8_192;
+    let num_docs = (2 * period) as usize;
+    let mut docs = DocSet::default();
+    for doc in 0..num_docs {
+        docs.append(doc as u64, 1 + doc as u32 % 17);
+    }
+    let in_dense = |doc: u32| doc % period < dense_lead;
+    let token_a = (0..num_docs as u32)
+        .filter(|&doc| in_dense(doc) || (doc % period - dense_lead).is_multiple_of(32))
+        .map(|doc| (doc, if doc % 3 == 0 { vec![1, 3] } else { vec![1, 4] }))
+        .collect::<Vec<_>>();
+    let token_b = (0..num_docs as u32)
+        .filter(|&doc| {
+            in_dense(doc) && doc.is_multiple_of(16) || !in_dense(doc) && !doc.is_multiple_of(7)
+        })
+        .map(|doc| (doc, vec![2]))
+        .collect::<Vec<_>>();
+    let list_of = |rows: &[(u32, Vec<u32>)], max_score| {
+        generate_posting_list_with_positions(
+            rows.iter().map(|&(doc, _)| doc).collect(),
+            rows.iter().map(|(_, pos)| pos.clone()).collect(),
+            max_score,
+            true,
+        )
+    };
+    let list_a = list_of(&token_a, 4.0);
+    let list_b = list_of(&token_b, 2.4);
+    let build = || {
+        vec![
+            PostingIterator::with_query_weight(
+                String::from("t0"),
+                0,
+                0,
+                1.0,
+                list_a.clone(),
+                num_docs,
+            ),
+            PostingIterator::with_query_weight(
+                String::from("t1"),
+                1,
+                1,
+                0.6,
+                list_b.clone(),
+                num_docs,
+            ),
+            PostingIterator::with_query_weight(
+                String::from("t0"),
+                0,
+                2,
+                1.0,
+                list_a.clone(),
+                num_docs,
+            ),
+        ]
+    };
+    let mut params = wide_params(10);
+    params.phrase_slop = Some(0);
+    let scorer = || VariedBm25ShapeScorer;
+    assert_wide_paths_agree(&build, &docs, &scorer, &params);
+    let auto = run_wide_path(
+        &build,
+        &docs,
+        &scorer,
+        &params,
+        BulkAndMode::On,
+        WideOverride::Auto,
+    );
+    assert!(auto.windows > 0 && auto.fit_windows > 0, "{auto:?}");
+    assert_eq!(auto.rows.len(), 10);
+    assert!(auto.rows.iter().all(|row| row.0 % 3 == 0));
+}
+
 /// The production default routes a conjunction of four or more clauses with
 /// impact data into the bulk path, for either block size, and opens the wide
 /// window once the gate allows it.
