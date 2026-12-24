@@ -166,6 +166,26 @@ impl ManifestNamingScheme {
         }
     }
 
+    /// Parse the original version of a staging object named by the commit protocol.
+    #[doc(hidden)]
+    pub fn parse_staging_version(filename: &str) -> Option<u64> {
+        let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
+        if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
+            return None;
+        }
+        let (Some(manifest_filename), Some(uuid_suffix)) =
+            (filename.get(..uuid_start - 1), filename.get(uuid_start..))
+        else {
+            return None;
+        };
+
+        if uuid::Uuid::parse_str(uuid_suffix).is_err() {
+            return None;
+        }
+        Self::parse_detached_version(manifest_filename)
+            .or_else(|| Self::detect_scheme(manifest_filename)?.parse_version(manifest_filename))
+    }
+
     pub fn detect_scheme_staging(filename: &str) -> Self {
         // We shouldn't have to worry about detached versions here since there is no
         // such thing as "detached" and "staged" at the same time.
@@ -1255,6 +1275,17 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &'a Storage,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         list_detached_manifests(base_path, storage).boxed()
+    }
+
+    /// List attached snapshots for local retention, including registered staging
+    /// objects that ordinary version discovery can omit.
+    #[doc(hidden)]
+    fn list_cleanup_manifests<'a>(
+        &'a self,
+        base: &'a Path,
+        storage: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        self.list_manifest_locations(base, storage, false)
     }
 
     /// Locate an anchor, branch source or branch tip without publishing or

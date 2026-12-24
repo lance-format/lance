@@ -380,23 +380,7 @@ fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
         return None;
     }
 
-    let filename = filename.as_ref();
-    let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
-    if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
-        return None;
-    }
-    let (Some(manifest_filename), Some(uuid_suffix)) =
-        (filename.get(..uuid_start - 1), filename.get(uuid_start..))
-    else {
-        return None;
-    };
-
-    if uuid::Uuid::parse_str(uuid_suffix).is_err() {
-        return None;
-    }
-    ManifestNamingScheme::parse_detached_version(manifest_filename).or_else(|| {
-        ManifestNamingScheme::detect_scheme(manifest_filename)?.parse_version(manifest_filename)
-    })
+    ManifestNamingScheme::parse_staging_version(filename.as_ref())
 }
 
 struct DeleteExecution {

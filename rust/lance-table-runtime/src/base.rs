@@ -634,9 +634,16 @@ impl TableState {
 
     /// Replace the primary store and discard base stores derived from the previous binding.
     pub fn set_storage(&mut self, storage: Arc<Storage>, store_params: Option<StorageParams>) {
+        if !self.storage.same_backend(&storage) {
+            // The URI is unchanged. A checkout must not promote a cached manifest
+            // from the old backend to a stored snapshot on the new one.
+            let scope = format!("storage:{}", uuid::Uuid::new_v4());
+            self.set_session(Arc::new(self.session.with_cache_identity(Some(&scope))));
+        } else {
+            self.clear_loaded_index_metadata();
+        }
         self.storage = storage;
         self.clear_base_stores();
-        self.clear_loaded_index_metadata();
         if let Some(store_params) = store_params {
             self.store_params = Some(Box::new(store_params));
         }

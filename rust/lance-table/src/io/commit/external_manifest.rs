@@ -747,6 +747,49 @@ impl CommitHandler for ExternalManifestCommitHandler {
         }
     }
 
+    fn list_cleanup_manifests<'a>(
+        &'a self,
+        base: &'a Path,
+        storage: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        let store = &self.external_manifest_store;
+        futures::stream::once(async move {
+            if let Some(rows) = store.list_versions(base.as_ref(), None).await? {
+                return Ok::<_, Error>(futures::stream::iter(rows.into_iter().map(Ok)).boxed());
+            }
+            // A failed COPY can leave the only live manifest at its staging key.
+            // Inspect those references in the same listing as canonical objects.
+            let versions = base.clone().join(super::VERSIONS_DIR);
+            Ok(storage
+                .read_dir_all(&versions, None)
+                .map_err(Error::from)
+                .try_filter_map(move |meta| async move {
+                    let Some(version) = meta
+                        .location
+                        .filename()
+                        .and_then(ManifestNamingScheme::parse_staging_version)
+                        .filter(|v| !is_detached_version(*v))
+                    else {
+                        return Ok(ManifestLocation::try_from(meta).ok());
+                    };
+                    match store.get_manifest_location(base.as_ref(), version).await {
+                        Ok(mut loc) if loc.path == meta.location => {
+                            loc.size = Some(meta.size);
+                            loc.last_modified = Some(meta.last_modified);
+                            loc.e_tag = meta.e_tag;
+                            Ok(Some(loc))
+                        }
+                        Ok(_) => Ok(None),
+                        Err(error) if error.is_not_found() => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                })
+                .boxed())
+        })
+        .try_flatten()
+        .boxed()
+    }
+
     async fn resolve_cleanup_location(
         &self,
         base: &Path,

@@ -739,13 +739,18 @@ async fn retirement_is_fenced_after_manifest_removal(
 }
 
 #[rstest]
-#[case::missing_authority_during_listing(false)]
-#[case::keep_one_with_canonical_copy(true)]
+#[case::missing_authority_during_listing(false, false)]
+#[case::keep_one_with_canonical_copy(true, false)]
+#[case::local_unlisted_hint(false, true)]
 #[tokio::test]
-async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: bool) -> Result<()> {
+async fn unlisted_attached_staging_manifest_keeps_older_data(
+    #[case] keep_one: bool,
+    #[case] local_hint: bool,
+) -> Result<()> {
     MockClock::set_system_time(Duration::ZERO);
     let store = Arc::new(IdentifiedStore {
         is_unlisted: true,
+        without_identity: local_hint,
         ..Default::default()
     });
     let handler = Arc::new(ExternalManifestCommitHandler {
@@ -766,12 +771,26 @@ async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: b
         .await?;
     let rows = ds.count_rows(None).await?;
     MockClock::advance_system_time(Duration::from_secs(4 * 86400));
-    let ds = Dataset::write(
+    let mut ds = Dataset::write(
         some_batch(),
         Arc::new(ds),
         Some(params(WriteMode::Overwrite)),
     )
     .await?;
+    if local_hint {
+        Arc::make_mut(&mut ds.table_state.storage).list_is_lexically_ordered = false;
+        ds.table_state
+            .storage
+            .put(
+                &ds.table_state
+                    .base
+                    .clone()
+                    .join("_versions")
+                    .join("latest_version_hint.json"),
+                br#"{"version":2}"#,
+            )
+            .await?;
+    }
     let objects = &ds.table_state.storage;
     let canonical = Path::parse(store.get("", 2).await?)?;
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
@@ -782,6 +801,19 @@ async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: b
     store
         .put_if_exists("", 2, staging.as_ref(), objects.size(&staging).await?, None)
         .await?;
+    if local_hint {
+        let writes = store.updates.load(Ordering::Relaxed);
+        ds.cleanup(expire_below(2, true))
+            .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?
+            .execute()
+            .await?;
+        assert_eq!(store.updates.load(Ordering::Relaxed), writes);
+        assert_eq!(store.get("", 2).await?, staging.as_ref());
+        assert!(!objects.exists(&canonical).await?);
+        let retained = ds.checkout_version(2).await?;
+        assert_eq!(retained.scan().try_into_batch().await?.num_rows(), rows);
+        return Ok(());
+    }
     let ready = if keep_one {
         let op = ds
             .cleanup(expire_below(3, true))
@@ -1469,6 +1501,16 @@ async fn retention_generation_is_local_to_the_backend() -> Result<()> {
         Err(Error::Cleanup { .. })
     ));
     assert_eq!(b.count_versions().await?, 2);
+    let numbered = rebound.checkout_version(2).await?;
+    let mut latest = rebound.clone();
+    latest.checkout_latest().await?;
+    for reopened in [numbered, latest] {
+        assert_eq!(reopened.manifest.fragments, b.manifest.fragments);
+        assert_eq!(
+            reopened.scan().try_into_batch().await?,
+            b.scan().try_into_batch().await?
+        );
+    }
     let same = b.with_storage(Arc::new(b.table_state.storage.as_ref().clone()), None);
     assert_eq!(
         same.cleanup(expire_below(2, false))

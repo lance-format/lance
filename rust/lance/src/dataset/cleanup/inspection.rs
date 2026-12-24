@@ -593,10 +593,13 @@ impl<'a> CleanupTask<'a> {
                         ..location
                     }))
             });
-        let listed = commit_handler
-            .list_manifest_locations(base, storage, false)
-            .chain(detached)
-            .boxed();
+        // Distributed discovery already reconciles the physical listing.
+        let attached = if matches!(self.action, super::CleanupAction::DistributedScan) {
+            commit_handler.list_manifest_locations(base, storage, false)
+        } else {
+            commit_handler.list_cleanup_manifests(base, storage)
+        };
+        let listed = attached.chain(detached).boxed();
         self.tags.include_manifests(branch, listed)
     }
 
@@ -715,7 +718,10 @@ impl<'a> CleanupTask<'a> {
                 return Ok(None);
             }
             Err(error)
-                if location.version < self.read_version && !tagged && error.is_not_found() =>
+                if location.version < self.read_version
+                    && location.path.extension() == Some("manifest")
+                    && !tagged
+                    && error.is_not_found() =>
             {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
