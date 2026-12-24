@@ -10808,6 +10808,111 @@ def test_nested_field_bitmap_index(tmp_path):
     assert results.num_rows == 51  # 34 + 17 from new data
 
 
+@pytest.mark.parametrize(
+    ("index_type", "values", "predicate", "expected"),
+    [
+        pytest.param("BLOOMFILTER", [1, 2, None, 2], "{} = 2", [1, 3], id="bloom_eq"),
+        pytest.param(
+            "BLOOMFILTER", [1, 2, None, 2], "{} IS NULL", [2, 4], id="bloom_is_null"
+        ),
+        pytest.param(
+            "LABEL_LIST",
+            [["a", "b"], [], None, ["b", None]],
+            "array_has({}, 'b')",
+            [0, 3],
+            id="label_list",
+        ),
+        pytest.param(
+            "NGRAM",
+            ["lance table", "", None, "a lance"],
+            "contains({}, 'lance')",
+            [0, 3],
+            id="ngram",
+        ),
+        pytest.param(
+            "FM",
+            ["lance table", "", None, "a lance"],
+            "contains({}, 'b')",
+            [0],
+            id="fm",
+        ),
+        pytest.param(
+            IndexConfig(index_type="listelement", parameters={"keys": ["label"]}),
+            [[{"label": "a"}, {"label": "b"}], [], None, [{"label": "b"}, None]],
+            "any_element({}, 'label = ''b''')",
+            [0, 3],
+            id="list_element",
+        ),
+    ],
+)
+def test_nested_field_index_types(tmp_path, index_type, values, predicate, expected):
+    """Filters on a nested field use its index and return the rows of a scan."""
+    predicate = predicate.format("meta.info.value")
+    # The last row of every fragment has a null struct above the field.
+    info = pa.array([{"value": value} for value in values] + [None])
+    num_rows = len(info)
+
+    def table(start):
+        meta = pa.StructArray.from_arrays([info], names=["info"])
+        return pa.table({"id": range(start, start + num_rows), "meta": meta})
+
+    ds = lance.write_dataset(table(0), tmp_path)
+    ds = lance.write_dataset(table(num_rows), tmp_path, mode="append")
+    ds.create_scalar_index("meta.info.value", index_type=index_type)
+
+    def check(num_fragments):
+        plan = ds.scanner(filter=predicate).explain_plan()
+        assert "ScalarIndexQuery" in plan
+        rows = [row + num_rows * i for i in range(num_fragments) for row in expected]
+        for use_scalar_index in [True, False]:
+            result = ds.to_table(
+                columns=["id"], filter=predicate, use_scalar_index=use_scalar_index
+            )
+            assert sorted(result["id"].to_pylist()) == rows
+
+    check(2)
+    ds = lance.write_dataset(table(2 * num_rows), tmp_path, mode="append")
+    check(3)
+    ds.optimize.optimize_indices()
+    check(3)
+
+
+@pytest.mark.parametrize("column", ["text", "doc.text"])
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_contains_tokens_without_indexed_fragments(
+    tmp_path, column, enable_stable_row_ids
+):
+    """An FTS index whose fragments were all rewritten leaves the filter to a scan."""
+    text = pa.array(["lance table", None, "a table"])
+    table = pa.table(
+        {
+            "id": range(3),
+            "text": text,
+            "doc": pa.StructArray.from_arrays([text], names=["text"]),
+        }
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, enable_stable_row_ids=enable_stable_row_ids
+    )
+    # contains_tokens only uses an index with these tokenizer settings.
+    ds.create_scalar_index(
+        column,
+        index_type="INVERTED",
+        base_tokenizer="simple",
+        max_token_length=None,
+        stem=False,
+        remove_stop_words=False,
+    )
+    predicate = f"contains_tokens({column}, 'table')"
+    assert "ScalarIndexQuery" in ds.scanner(filter=predicate).explain_plan()
+
+    ds.merge_insert("id").when_matched_update_all().execute(table)
+
+    assert "ScalarIndexQuery" not in ds.scanner(filter=predicate).explain_plan()
+    result = ds.to_table(columns=["id"], filter=predicate)
+    assert sorted(result["id"].to_pylist()) == [0, 2]
+
+
 @pytest.mark.parametrize("base_tokenizer", ["simple", "code"])
 @pytest.mark.parametrize(
     ("query", "expected_ids"),
