@@ -17,6 +17,7 @@ use std::{
 
 use super::deletion::{BULK_DELETE_BATCH_FILES, BULK_DELETE_MIN_FILES, expired_manifest_size};
 use super::locations::{may_be_same_location, remove_prefix};
+use super::test_util::{FAIL_CHILD_PLAN, FAIL_CHILD_SPILL, FULL_BLOB_CACHES};
 use super::*;
 use crate::blob::{BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
 use crate::dataset::TRANSACTIONS_DIR;
@@ -95,12 +96,6 @@ mod inventory;
 
 mod managed_blobs;
 mod mem_wal_blobs;
-
-tokio::task_local! {
-    pub(super) static FAIL_CHILD_SPILL: Arc<tokio::sync::Notify>;
-    pub(super) static FULL_BLOB_CACHES: ();
-    pub(super) static FAIL_CHILD_PLAN: Arc<tokio::sync::Notify>;
-}
 
 mod manifests;
 
@@ -756,11 +751,12 @@ async fn auto_cleanup_operation<'a>(
     dataset: &'a Dataset,
     manifest: &Manifest,
 ) -> Result<Option<CleanupOperation<'a>>> {
-    build_cleanup_operation(
+    CleanupOperation::from_auto_cleanup_config(
         dataset.table_view(),
         manifest,
         false,
         mem_wal_blob_protection(),
+        utc_now,
     )
     .await
 }

@@ -6,8 +6,6 @@
 use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
-use crate::dataset::TRANSACTIONS_DIR;
-use crate::dataset::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
@@ -25,10 +23,12 @@ use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
     read_manifest_indexes_selective,
 };
+use lance_table::paths::TRANSACTIONS_DIR;
 use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
 use lance_table_runtime::frag_reuse::{
     decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
+use lance_table_runtime::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
 use std::collections::HashSet;
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -296,7 +296,8 @@ impl RecordedReferences {
 
 /// Tagged FRI entries whose row-map references cleanup resolves.
 pub(super) fn is_tagged_frag_reuse_index(summary: &IndexSummary) -> bool {
-    summary.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && summary.index_version != 0
+    summary.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME
+        && summary.index_version != 0
 }
 
 /// Entries whose complete metadata cleanup needs later.

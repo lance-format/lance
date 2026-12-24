@@ -212,7 +212,7 @@ impl<'a> CleanupTask<'a> {
             let directory = if entry.base_id.is_some() {
                 snapshot.indice_files_dir(entry)?
             } else {
-                branch_root.clone().join(crate::dataset::INDICES_DIR)
+                branch_root.clone().join(lance_table::paths::INDICES_DIR)
             };
             let store = snapshot.storage(entry.base_id).await?;
             let path = directory
