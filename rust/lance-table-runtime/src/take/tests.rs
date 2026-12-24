@@ -31,6 +31,7 @@ use super::{
 use crate::Table;
 use crate::test_util::{publish_manifest, write_file};
 
+mod row_ids;
 mod scan;
 
 async fn number_table(

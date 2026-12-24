@@ -29,6 +29,7 @@ use lance_index::{
 };
 use lance_linalg::distance::MetricType;
 use lance_select::RowAddrTreeMap;
+use lance_table_runtime::TableBuilder;
 use rstest::rstest;
 
 fn rows(batch: &RecordBatch) -> Vec<(i32, i32)> {
@@ -200,6 +201,107 @@ async fn stable_row_id_lookup_after_mutation_compaction_and_cleanup() -> Result<
         })
     );
     Ok(())
+}
+
+/// Take every ID ever allocated, through the dataset and through a bare table, and compare
+/// both with a scan of the same version.
+async fn assert_takes_match_scan(dataset: &Dataset, step: &str) -> Result<()> {
+    let live = identities(dataset)
+        .await?
+        .into_iter()
+        .map(|(key, (id, _))| (id, key))
+        .collect::<BTreeMap<_, _>>();
+    let next = dataset.manifest().next_row_id;
+    // 7 is coprime to every allocation count here, so this visits each ID once, out of order.
+    assert_ne!(next % 7, 0, "{step}");
+    let mut batch = (0..next).map(|i| i * 7 % next).collect::<Vec<_>>();
+    batch.extend([batch[0], next, u64::MAX]);
+    let singles = [0, next / 2, next - 1, next].map(|id| vec![id]);
+
+    let table = TableBuilder::from_uri(dataset.uri())
+        .with_version(dataset.version_id())
+        .load()
+        .await?;
+    for ids in [vec![batch], singles.into()].concat() {
+        let expected = ids
+            .iter()
+            .filter_map(|id| live.get(id).copied())
+            .collect::<Vec<_>>();
+        for (reader, taken) in [
+            (
+                "dataset",
+                dataset.take_rows(&ids, dataset.schema().clone()).await?,
+            ),
+            ("table", table.take_rows(&ids, table.schema()).await?),
+        ] {
+            let keys = rows(&taken)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            assert_eq!(keys, expected, "{step}: {reader} take of {} IDs", ids.len());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dataset_and_table_takes_follow_rows_through_table_history() -> Result<()> {
+    let dir = TempStrDir::default();
+    let batch = |keys: std::ops::Range<i32>| {
+        let payload = keys.clone().map(|key| key * 10).collect::<Vec<_>>();
+        record_batch!(
+            ("key", Int32, keys.collect::<Vec<_>>()),
+            ("payload", Int32, payload)
+        )
+    };
+    let input = batch(0..40)?;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 8,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let first = dataset.version_id();
+    assert_takes_match_scan(&dataset, "write").await?;
+
+    dataset.delete("key % 5 = 1").await?;
+    let deleted = dataset.version_id();
+    assert_takes_match_scan(&dataset, "delete").await?;
+
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("key % 3 = 0")?
+        .set("payload", "payload + 1")?
+        .build()?
+        .execute()
+        .await?;
+    let mut dataset = (*updated.new_dataset).clone();
+    assert_takes_match_scan(&dataset, "update").await?;
+
+    let input = batch(40..53)?;
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+            None,
+        )
+        .await?;
+    assert_takes_match_scan(&dataset, "append").await?;
+
+    let metrics = compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    assert!(metrics.fragments_removed > 0, "{metrics:?}");
+    assert_takes_match_scan(&dataset, "compact").await?;
+
+    // The versions share a session, so an older one must not see newer cached answers.
+    for version in [first, deleted] {
+        let old = dataset.checkout_version(version).await?;
+        assert_takes_match_scan(&old, "checkout").await?;
+    }
+    let mut restored = dataset.checkout_version(deleted).await?;
+    restored.restore().await?;
+    assert_takes_match_scan(&restored, "restore").await
 }
 
 fn search_rows(start: i32, end: i32) -> impl RecordBatchReader + Send {
