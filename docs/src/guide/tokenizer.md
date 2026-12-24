@@ -84,7 +84,9 @@ equivalent and infers the same profile:
 ds.create_scalar_index("source", "INVERTED", analyzer="code")
 ```
 
-Indexes built with the code analyzer require FTS format v3.
+Indexes built with the code analyzer require FTS format v3. Older writers can
+remove them, so [upgrade every writer](migration.md#upgrade-writers-before-using-newer-indices)
+first.
 
 Identifiers start with a Unicode letter, number or `_` and may also contain
 combining marks. Other characters delimit identifiers. Punctuation such as
