@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema};
+use arrow_schema::DataType;
 use datafusion::common::{DFSchema, tree_node::TreeNode};
 use datafusion_expr::{Expr, ExprSchemable};
 use lance_datafusion::planner::Planner;
@@ -341,21 +341,6 @@ pub async fn evaluate_assigned_scalar_filter(
         return Ok(unknown_result());
     }
 
-    let data_type = field.data_type();
-    let mut key_type = &data_type;
-    while let DataType::Dictionary(_, values) = key_type {
-        key_type = values.as_ref();
-    }
-    // Float postings distinguish sign encodings that SQL considers equal.
-    // Reuse the same normalization as Scanner and the Python binding, while
-    // preserving other prepared predicates such as native exact-empty ranges.
-    let expr = if key_type.is_floating() {
-        let planner = Planner::new(Arc::new(Schema::from(dataset.schema())));
-        Cow::Owned(planner.optimize_expr(expr.clone())?)
-    } else {
-        Cow::Borrowed(expr)
-    };
-
     let mut ignored = ignored_scalar_index_names
         .iter()
         .cloned()
@@ -369,7 +354,7 @@ pub async fn evaluate_assigned_scalar_filter(
     let ignored = ignored.into_iter().collect::<Vec<_>>();
     let Ok((index_expr, scope)) = plan_exact_scalar_filter(
         dataset,
-        expr.as_ref(),
+        expr,
         Some(scope_fragments),
         &ignored,
         Some(&selected),
@@ -439,7 +424,9 @@ async fn plan_exact_scalar_filter(
         }
     }
 
-    let schema = Arc::new(Schema::from(dataset.schema()));
+    // Include system columns such as `_rowid` so preflight and residual
+    // fallback agree instead of failing type resolution before planning.
+    let schema = dataset.filterable_schema(&[])?;
     let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
     let has_float = expr.exists(|node| {
         let data_type = node.get_type(&df_schema)?;
