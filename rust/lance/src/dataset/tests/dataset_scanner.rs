@@ -1053,7 +1053,7 @@ async fn test_fts_json_postfilter_vector_search(#[case] projection: &[&str]) {
 
 /// A NULL JSON row is no document on either path, also with a tokenizer that
 /// reads the JSON as plain text: it would find `{}` in an empty object, and an
-/// empty token in empty text.
+/// empty token in empty text. Same for JSON inside a struct (`info.docs`).
 #[rstest]
 #[case::json("json", "t,str,x", &[0])]
 #[case::raw_text("text", "{}", &[0])]
@@ -1063,6 +1063,7 @@ async fn test_fts_json_postfilter_skips_null_rows(
     #[case] tokenizer: &str,
     #[case] text: &str,
     #[case] expected: &[i32],
+    #[values(false, true)] nested: bool,
 ) {
     let docs_field =
         ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
@@ -1078,6 +1079,14 @@ async fn test_fts_json_postfilter_skips_null_rows(
         None,
         Some(r#"{"t":"y"}"#),
     ]));
+    let (column, docs_field, docs) = if nested {
+        let fields = Fields::from(vec![docs_field]);
+        let info: ArrayRef = Arc::new(StructArray::new(fields.clone(), vec![docs], None));
+        let info_field = ArrowField::new("info", DataType::Struct(fields), true);
+        ("info.docs", info_field, info)
+    } else {
+        ("docs", docs_field, docs)
+    };
     let vectors = FixedSizeListArray::try_new_from_values(
         Float32Array::from_iter_values((0..3).flat_map(|i| [i as f32; 2])),
         2,
@@ -1111,14 +1120,14 @@ async fn test_fts_json_postfilter_skips_null_rows(
         params = params.base_tokenizer("raw".to_string());
     }
     dataset
-        .create_index(&["docs"], IndexType::Inverted, None, &params, true)
+        .create_index(&[column], IndexType::Inverted, None, &params, true)
         .await
         .unwrap();
 
     // The prefiltered search reads the index, which skips NULL rows; the
     // post-filter must agree with it.
     for prefilter in [true, false] {
-        let query = MatchQuery::new(text.to_owned()).with_column(Some("docs".to_owned()));
+        let query = MatchQuery::new(text.to_owned()).with_column(Some(column.to_owned()));
         let mut scanner = dataset.scan();
         scanner
             .project(&["id"])
@@ -1134,7 +1143,10 @@ async fn test_fts_json_postfilter_skips_null_rows(
         assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
         let result = scanner.try_into_batch().await.unwrap();
         let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
-        assert_eq!(ids, expected, "prefilter={prefilter}\n{plan}");
+        assert_eq!(
+            ids, expected,
+            "nested={nested} prefilter={prefilter}\n{plan}"
+        );
     }
 }
 

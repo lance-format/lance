@@ -308,7 +308,8 @@ impl ResolvedFtsField {
                 for row_index in 0..num_rows {
                     // A NULL JSON value is no document, as the index skips it.
                     // Empty text would still give some tokenizers an empty token.
-                    if matches!(self.traversal, FtsTraversal::Json) && column.is_null(row_index) {
+                    if missing_json_value(&self.traversal, column.as_ref(), row_index) == Some(true)
+                    {
                         continue;
                     }
                     let mut text = String::new();
@@ -379,6 +380,21 @@ fn json_value(array: &dyn Array, index: usize) -> Result<Option<Cow<'_, str>>> {
             array.as_binary::<i64>().value(index),
         )?))),
         _ => Ok(string_value(array, index)?.map(Cow::Borrowed)),
+    }
+}
+
+/// For a JSON path without lists (a top-level JSON column or JSON inside
+/// structs), whether the row has no JSON value: the value or a struct above it
+/// is NULL. `None` for other paths, whose rows always keep a document.
+fn missing_json_value(traversal: &FtsTraversal, array: &dyn Array, index: usize) -> Option<bool> {
+    match traversal {
+        FtsTraversal::Json => Some(array.is_null(index)),
+        FtsTraversal::Struct { child_index, child } => {
+            let structs = array.as_struct();
+            let missing = missing_json_value(child, structs.column(*child_index).as_ref(), index)?;
+            Some(missing || array.is_null(index))
+        }
+        FtsTraversal::Text | FtsTraversal::List { .. } => None,
     }
 }
 
