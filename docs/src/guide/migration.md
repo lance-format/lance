@@ -28,8 +28,8 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
-* The `simple` and `code` full-text tokenizers now keep Unicode combining marks
-  inside words. If your indexed text contains such marks, rebuild each affected
+* The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
+  marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
   fragments, so searches can miss older rows until the rebuild. For example,
   searching for `नमस्ते` now looks for one term where an older index stored two.
