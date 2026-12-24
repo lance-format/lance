@@ -184,6 +184,19 @@ impl FragmentReadContext {
         }
     }
 
+    /// The same context, reading through `schema` in place of the table's schema.
+    ///
+    /// A data file that is not committed yet holds fields the table's schema does
+    /// not have, and a reader only opens a file for fields its context knows.
+    pub(crate) fn with_schema(&self, schema: Arc<Schema>) -> Self {
+        let mut context = self.clone();
+        context.metadata = ReadMetadata::Standalone {
+            schema,
+            base_paths: Arc::new(self.base_paths().clone()),
+        };
+        context
+    }
+
     pub(crate) fn without_metadata_cache(&self) -> Self {
         let mut context = self.clone();
         Arc::make_mut(&mut context.storage).metadata_cache =

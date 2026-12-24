@@ -1536,7 +1536,14 @@ impl Dataset {
     /// The returned operation can be explained without deleting files, or
     /// executed to re-evaluate the current dataset state and remove files.
     /// Both return an invalid-input error when this dataset is checked out at a
-    /// detached version.
+    /// detached version. The checked-out commit must still exist. Without a
+    /// transaction file, a main table UUID or a stored record identity, cleanup
+    /// requires a stored manifest with an unchanged strong ETag. Reopen
+    /// the dataset if the handle lacks that token. On stores without strong ETags,
+    /// run cleanup from a commit written with transaction files enabled.
+    ///
+    /// Serialize same-path drop and recreation with cleanup and version expiry.
+    /// Checking the snapshot cannot fence a replacement during deletion.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -4187,6 +4194,13 @@ pub(crate) use lance_table_runtime::commit::TransactionReadSource;
 /// when no other write operations are being run.
 impl Dataset {
     /// Append new columns to the dataset.
+    ///
+    /// A reader, a UDF or a SQL expression can also add a child to a stored
+    /// `list<struct>` column. The new lists must have the same length as the
+    /// stored lists in every row. If all stored lists or all new lists of a
+    /// fragment are null, the others can have items only if the null side has no
+    /// required (non-nullable) field in them.
+    /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
