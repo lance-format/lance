@@ -76,12 +76,16 @@ pub struct ListMergeCheck {
     levels: BTreeMap<Vec<String>, ListLevel>,
 }
 
-/// Whether `data_type` has a variable-size list somewhere below it.
-fn holds_list(data_type: &DataType) -> bool {
+/// Whether `data_type` is or holds a list that the check compares: a
+/// variable-size list with a struct somewhere below it.
+fn holds_struct_list(data_type: &DataType) -> bool {
     match data_type {
-        DataType::List(_) | DataType::LargeList(_) => true,
-        DataType::Struct(fields) => fields.iter().any(|field| holds_list(field.data_type())),
-        DataType::FixedSizeList(item, _) => holds_list(item.data_type()),
+        DataType::List(item) | DataType::LargeList(item) => holds_struct(item.data_type()),
+        DataType::Struct(fields) => {
+            let mut types = fields.iter().map(|field| field.data_type());
+            types.any(holds_struct_list)
+        }
+        DataType::FixedSizeList(item, _) => holds_struct_list(item.data_type()),
         _ => false,
     }
 }
@@ -226,8 +230,8 @@ impl ListMergeCheck {
             }
             None => vec![(0, rows)],
         };
-        // The lengths are read from the offsets where they are, so a batch
-        // costs the same however many runs its deleted rows cut it into.
+        // The lengths are read from the offsets where they are: one pass over
+        // the rows, however many runs the deleted rows cut the batch into.
         let length = |offsets: &[T], row: usize| (offsets[row + 1] - offsets[row]).as_usize();
         let (left_offsets, right_offsets) = (left.value_offsets(), right.value_offsets());
         let mismatch = runs.iter().find_map(|&(start, end)| {
@@ -256,7 +260,7 @@ impl ListMergeCheck {
         };
         // Only a list further down has anything to record. The items of the
         // deleted rows differ between the sides, so each run is walked on its own.
-        if !holds_list(left_item.data_type()) || !holds_list(right_item.data_type()) {
+        if !holds_struct_list(left_item.data_type()) || !holds_struct_list(right_item.data_type()) {
             return;
         }
         for (start, end) in runs {
@@ -548,7 +552,7 @@ mod tests {
         let mut refused = 0;
         for seed in 0..4000 {
             let (left, right) = random_tables(seed);
-            let live = (0..left.len()).map(|row| mix(&[seed, 77, row as u64]) % 3 > 0);
+            let live = (0..left.len()).map(|row| mix(&[seed, 77, row as u64]) % 3 < 2);
             let live = NullBuffer::from(live.collect::<Vec<_>>());
             let deleted = NullBuffer::new_null(1);
 
@@ -582,42 +586,48 @@ mod tests {
         assert!((100..3900).contains(&refused), "{refused} refused");
     }
 
+    /// A list of structs with one int leaf, with the given lengths and validity.
+    fn lists(lengths: [usize; 2], valid: [bool; 2], leaf: &str) -> ArrayRef {
+        let items = Int32Array::from_iter_values(0..lengths.iter().sum::<usize>() as i32);
+        let structs = StructArray::new(
+            Fields::from(vec![Field::new(leaf, DataType::Int32, true)]),
+            vec![Arc::new(items)],
+            None,
+        );
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", structs.data_type().clone(), true)),
+            OffsetBuffer::<i32>::from_lengths(lengths),
+            Arc::new(structs),
+            Some(NullBuffer::from(valid.to_vec())),
+        ))
+    }
+
+    /// A table with `column` as its only column, `c`.
+    fn table_of(column: ArrayRef) -> RecordBatch {
+        let field = Field::new("c", column.data_type().clone(), true);
+        RecordBatch::from(StructArray::new(
+            Fields::from(vec![field]),
+            vec![column],
+            None,
+        ))
+    }
+
     #[test]
     fn test_list_merge_check_counts_deleted_rows_for_validity_only() {
-        let list = |lengths: [usize; 2], valid: [bool; 2], leaf: &str| {
-            let items = Int32Array::from_iter_values(0..lengths.iter().sum::<usize>() as i32);
-            let structs = StructArray::new(
-                Fields::from(vec![Field::new(leaf, DataType::Int32, true)]),
-                vec![Arc::new(items)],
-                None,
-            );
-            let list = ListArray::new(
-                Arc::new(Field::new("item", structs.data_type().clone(), true)),
-                OffsetBuffer::<i32>::from_lengths(lengths),
-                Arc::new(structs),
-                Some(NullBuffer::from(valid.to_vec())),
-            );
-            let field = Field::new("c", list.data_type().clone(), true);
-            RecordBatch::from(StructArray::new(
-                Fields::from(vec![field]),
-                vec![Arc::new(list)],
-                None,
-            ))
-        };
         // The left side is null wherever it is merged, so it takes the right
         // side's lengths.
         let mut check = ListMergeCheck::default();
         check.observe(
-            &list([0, 0], [false, false], "a"),
-            &list([1, 2], [true, true], "b"),
+            &table_of(lists([0, 0], [false, false], "a")),
+            &table_of(lists([1, 2], [true, true], "b")),
             None,
         );
         assert_eq!(check.mismatch(), None);
         // A deleted row with other lengths does not fail the merge, but its
         // valid left list ends the stand-in.
         check.observe(
-            &list([3, 0], [true, false], "a"),
-            &list([0, 0], [false, false], "b"),
+            &table_of(lists([3, 0], [true, false], "a")),
+            &table_of(lists([0, 0], [false, false], "b")),
             Some(&NullBuffer::new_null(2)),
         );
         assert_eq!(
@@ -628,5 +638,48 @@ mod tests {
                 right_len: 1,
             })
         );
+    }
+
+    #[test]
+    fn test_list_merge_check_hides_a_deleted_row_below_a_struct_one_side_lacks() {
+        let in_struct = |list: ArrayRef, valid: [bool; 2]| {
+            let fields = Fields::from(vec![Field::new("s", list.data_type().clone(), true)]);
+            let nulls = Some(NullBuffer::from(valid.to_vec()));
+            table_of(Arc::new(StructArray::new(fields, vec![list], nulls)))
+        };
+        // The left lists are null wherever they are merged.
+        let mut check = ListMergeCheck::default();
+        check.observe(
+            &in_struct(lists([0, 0], [false, false], "a"), [true, true]),
+            &in_struct(lists([1, 2], [true, true], "b"), [true, true]),
+            None,
+        );
+        assert_eq!(check.mismatch(), None);
+        // In a deleted row the reader nulls a struct that the right side lacks,
+        // and the left list in it, so the left side still stands in.
+        check.observe(
+            &in_struct(lists([3, 0], [true, false], "a"), [true, true]),
+            &in_struct(lists([0, 0], [false, false], "b"), [false, true]),
+            Some(&NullBuffer::new_null(2)),
+        );
+        assert_eq!(check.mismatch(), None);
+    }
+
+    #[test]
+    fn test_list_merge_check_skips_a_deleted_row_below_a_fixed_size_list() {
+        let in_fixed_size_list = |list: ArrayRef| {
+            let item = Arc::new(Field::new("item", list.data_type().clone(), true));
+            table_of(Arc::new(FixedSizeListArray::new(item, 1, list, None)))
+        };
+        let left = in_fixed_size_list(lists([3, 1], [true, true], "a"));
+        let right = in_fixed_size_list(lists([0, 1], [true, true], "b"));
+        // The lists differ in the first row only, which is deleted.
+        let mut check = ListMergeCheck::default();
+        check.observe(&left, &right, Some(&NullBuffer::from(vec![false, true])));
+        assert_eq!(check.mismatch(), None);
+        // As a live row it fails the merge.
+        let mut check = ListMergeCheck::default();
+        check.observe(&left, &right, None);
+        assert!(check.mismatch().is_some());
     }
 }

@@ -4442,8 +4442,9 @@ mod tests {
     }
 
     // The two sides are read back by two readers, which need not cut the rows into
-    // the same batches. A reader hands out a dictionary with more values than its
-    // keys can count a row at a time, and a byte target cuts wide values short.
+    // the same batches. A reader cuts a list over a dictionary with more values
+    // than its keys can count into small batches of its own, and a byte target
+    // cuts wide values short.
     // The deleted rows then fall anywhere in the batches of either side.
     #[rstest]
     #[case::same_lengths(1, true)]
