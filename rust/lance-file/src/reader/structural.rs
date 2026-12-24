@@ -333,22 +333,28 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
         .is_some_and(|source| source.data_type() == child.data_type())
 }
 
-/// Field metadata key that a projection built from a schema puts on every
-/// field inside a packed struct: the position, among its parent's children in
-/// that schema, of the stored child it reads. The marker travels with the child
-/// when a caller later renames, reorders or drops children or reassigns field
-/// ids, so the stored child does not depend on the output names or ids. The
-/// reader removes it before decoding; it never reaches the output schema.
+/// Field metadata key that a projection built from column names puts on every
+/// field inside a packed struct: the child's name, its field id and its
+/// parent's field id in the schema the projection was built from, written as
+/// `<parent id>:<id>:<name>`. The marker travels with the child when a caller
+/// later renames, reorders or drops children or reassigns field ids, so the
+/// stored child does not depend on the output names or ids. It names the stored
+/// child rather than giving a position, because the schema the projection is
+/// built from may already be projected and then its positions are not the
+/// stored ones. The reader removes it before decoding; it never reaches the
+/// output schema.
 pub const PACKED_SOURCE_CHILD_KEY: &str = "lance-file:packed-source-child";
 
-/// Record, on every field inside a non-Blob packed struct of `fields`, its
-/// position among its parent's children (see [`PACKED_SOURCE_CHILD_KEY`]).
+/// Record, on every field inside a non-Blob packed struct of `fields`, the
+/// child it selects (see [`PACKED_SOURCE_CHILD_KEY`]).
 pub fn mark_packed_child_sources(fields: &mut [Field]) {
     fn mark_children(field: &mut Field) {
-        for (position, child) in field.children.iter_mut().enumerate() {
-            child
-                .metadata
-                .insert(PACKED_SOURCE_CHILD_KEY.to_string(), position.to_string());
+        let parent_id = field.id;
+        for child in &mut field.children {
+            child.metadata.insert(
+                PACKED_SOURCE_CHILD_KEY.to_string(),
+                format!("{parent_id}:{}:{}", child.id, child.name),
+            );
             mark_children(child);
         }
     }
@@ -372,13 +378,26 @@ fn strip_packed_child_sources(fields: &mut [Field]) -> bool {
     stripped
 }
 
-/// The stored position recorded on `child` by [`mark_packed_child_sources`].
-/// `Some(None)` when the marker is present but not a position.
-fn marked_source(child: &Field) -> Option<Option<usize>> {
-    child
-        .metadata
-        .get(PACKED_SOURCE_CHILD_KEY)
-        .map(|position| position.parse().ok())
+/// Whether `child` carries a [`PACKED_SOURCE_CHILD_KEY`] marker.
+fn is_marked(child: &Field) -> bool {
+    child.metadata.contains_key(PACKED_SOURCE_CHILD_KEY)
+}
+
+/// The stored child named by the marker on `child` (see
+/// [`PACKED_SOURCE_CHILD_KEY`]): the child of `stored` with the recorded name,
+/// or, when no stored child has that name, the one with the recorded id if the
+/// recorded parent id is `stored`'s. `None` when neither identifies a stored
+/// child, so the caller reports it instead of decoding by position.
+fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field> {
+    let mut parts = marker.splitn(3, ':');
+    let parent_id = parts.next()?.parse::<i32>().ok()?;
+    let id = parts.next()?.parse::<i32>().ok()?;
+    let name = parts.next()?;
+    stored.child(name).or_else(|| {
+        (parent_id >= 0 && parent_id == stored.id && id >= 0)
+            .then(|| stored.children.iter().find(|source| source.id == id))
+            .flatten()
+    })
 }
 
 /// Whether the children of `projected` and `stored` can be matched by field
@@ -402,12 +421,12 @@ fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
             .all(|child| stored.children.iter().any(|source| source.id == child.id))
 }
 
-/// The stored child that `child` (a child of `projected`) reads: the one at the
-/// position recorded by [`mark_packed_child_sources`] when the child has it,
-/// otherwise the one matched as in [`children_match_by_id`].
+/// The stored child that `child` (a child of `projected`) reads: the one named
+/// by its marker (see [`marked_stored_child`]) when it has one, otherwise the
+/// one matched as in [`children_match_by_id`].
 fn stored_child<'a>(child: &Field, stored: &'a Field, by_id: bool) -> Option<&'a Field> {
-    if let Some(position) = marked_source(child) {
-        return position.and_then(|position| stored.children.get(position));
+    if let Some(marker) = child.metadata.get(PACKED_SOURCE_CHILD_KEY) {
+        return marked_stored_child(marker, stored);
     }
     if by_id {
         stored.children.iter().find(|source| source.id == child.id)
@@ -418,8 +437,8 @@ fn stored_child<'a>(child: &Field, stored: &'a Field, by_id: bool) -> Option<&'a
 
 /// Whether decoding `stored` by position would not give `projected`: it leaves
 /// out children that `stored` has, or asks for them in another order, at any
-/// depth. A child that carries a recorded position (see
-/// [`mark_packed_child_sources`]) reads the stored child at that position.
+/// depth. A child that carries a marker (see [`mark_packed_child_sources`])
+/// reads the stored child the marker names.
 /// Otherwise children are matched as in [`children_match_by_id`]; without ids,
 /// children that are all stored under their names are matched by name, and any
 /// others by position.
@@ -434,13 +453,10 @@ fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
         .map(|child| stored_child(child, stored, by_id))
         .collect::<Option<Vec<_>>>();
     let Some(sources) = sources else {
-        // A recorded position that the stored struct does not have must be
-        // reported, not decoded by position. Unmatched names or ids without a
-        // recorded position keep the positional read.
-        return projected
-            .children
-            .iter()
-            .any(|child| marked_source(child).is_some())
+        // A marker that names no stored child must be reported, not decoded
+        // by position. Unmatched names or ids without a marker keep the
+        // positional read.
+        return projected.children.iter().any(is_marked)
             || projected
                 .children
                 .iter()
@@ -760,7 +776,9 @@ impl ReaderProjection {
         if marked {
             strip_packed_child_sources(&mut Arc::make_mut(&mut self.schema).fields);
         }
-        Ok((expanded || marked).then_some(requested))
+        // Without expansion the decoder's schema (now without markers) is the
+        // output schema, so no projection after decoding is needed.
+        Ok(expanded.then_some(requested))
     }
 }
 
