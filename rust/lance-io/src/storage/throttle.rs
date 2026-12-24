@@ -1309,16 +1309,7 @@ impl AimdThrottledBackend {
     }
 }
 
-#[cfg(any(
-    feature = "aws",
-    feature = "azure",
-    feature = "gcp",
-    feature = "oss",
-    feature = "tencent",
-    feature = "tos",
-    feature = "goosefs",
-    test
-))]
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 pub(crate) fn with_backend_throttling(
     state: Option<AimdThrottleState>,
     native_http_throttling: bool,
@@ -1490,6 +1481,7 @@ mod tests {
         StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
         backend::object_store::from_object_store,
     };
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     use bytes::Bytes;
 
     fn memory_backend() -> Arc<dyn StorageBackend> {

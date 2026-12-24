@@ -769,8 +769,12 @@ mod sharded_counter_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use futures::TryStreamExt;
+
     use super::IOTracker;
-    use crate::storage::{BackendWrapper, Path, WritePayload};
+    use crate::storage::{
+        BackendWrapper, ListRequest, Path, ReadOptions, WriteCondition, WritePayload,
+    };
 
     #[test]
     fn test_concurrent_incremental_stats_never_tears_iops_and_bytes() {
@@ -862,7 +866,7 @@ mod sharded_counter_tests {
     }
 
     #[tokio::test]
-    async fn test_io_tracking_backend_counts_rw_and_skips_unsupported_pagination() {
+    async fn test_io_tracking_backend_counts_rw_and_unsupported_pagination() {
         let tracker = IOTracker::default();
         let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
             object_store::memory::InMemory::new(),
@@ -871,21 +875,31 @@ mod sharded_counter_tests {
         let path = Path::from("tracked/file.bin");
 
         wrapped
-            .put(&path, WritePayload::from_static(b"12345"))
+            .write(
+                &path,
+                WritePayload::from_static(b"12345"),
+                WriteCondition::Overwrite,
+            )
             .await
             .unwrap();
-        let bytes = wrapped.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(bytes.as_ref(), b"12345");
+        let response = wrapped.read(&path, ReadOptions::default()).await.unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"12345");
         let err = wrapped
-            .list_paginated(Some("tracked"), PaginatedListOptions::default())
+            .list(ListRequest {
+                prefix: Some("tracked".into()),
+                limit: std::num::NonZeroU64::new(1),
+                ..Default::default()
+            })
+            .try_next()
             .await
             .unwrap_err();
         assert!(matches!(err, crate::storage::Error::NotSupported { .. }));
+        assert!(err.to_string().contains("pagination"), "{err}");
 
         let stats = tracker.stats();
         assert_eq!(stats.write_iops, 1);
         assert_eq!(stats.written_bytes, 5);
-        assert_eq!(stats.read_iops, 1);
+        assert_eq!(stats.read_iops, 2);
         assert_eq!(stats.read_bytes, 5);
     }
 }

@@ -834,8 +834,10 @@ impl StorageOptionsAccessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     use crate::storage::StorageOptions;
     use mock_instant::thread_local::MockClock;
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     use rstest::rstest;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::{Notify, Semaphore};
