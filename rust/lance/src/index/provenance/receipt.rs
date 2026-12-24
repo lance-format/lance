@@ -280,25 +280,30 @@ impl FragmentInputs {
         if ids.len() != self.digests.len() || self.context != Self::context(dataset, indexed)? {
             return Ok(verified);
         }
-        let fragments = normalized_fragments(dataset, ids).await?;
-        for ((&id, expected), fragment) in ids.iter().zip(&self.digests).zip(fragments) {
-            let Some(mut fragment) = fragment else {
-                continue;
-            };
-            // Reconstruct the overlay set at the build. A restore that removed
-            // an indexed overlay must still fail the fingerprint comparison.
-            if refreshable.is_some_and(|live| live.contains(id)) {
-                fragment
-                    .overlays
-                    .retain(|overlay| overlay.committed_version <= self.dataset_version);
-            }
-            // A build with no deletions contains every row a later deletion
-            // can leave live. Different deletion files can also mean a restore.
-            if Self::fingerprint(dataset, &fragment, indexed)? == *expected
-                || (fragment.deletion_file.take().is_some()
-                    && Self::fingerprint(dataset, &fragment, indexed)? == *expected)
-            {
-                verified.insert(id);
+        // Bound temporary fragment metadata when recovering a whole index.
+        // Missing slots must stay paired with their own digests.
+        const BATCH_SIZE: usize = 1024;
+        for (ids, digests) in ids.chunks(BATCH_SIZE).zip(self.digests.chunks(BATCH_SIZE)) {
+            let fragments = normalized_fragments(dataset, ids).await?;
+            for ((&id, expected), fragment) in ids.iter().zip(digests).zip(fragments) {
+                let Some(mut fragment) = fragment else {
+                    continue;
+                };
+                // Reconstruct the overlay set at the build. A restore that removed
+                // an indexed overlay must still fail the fingerprint comparison.
+                if refreshable.is_some_and(|live| live.contains(id)) {
+                    fragment
+                        .overlays
+                        .retain(|overlay| overlay.committed_version <= self.dataset_version);
+                }
+                // A build with no deletions contains every row a later deletion
+                // can leave live. Different deletion files can also mean a restore.
+                if Self::fingerprint(dataset, &fragment, indexed)? == *expected
+                    || (fragment.deletion_file.take().is_some()
+                        && Self::fingerprint(dataset, &fragment, indexed)? == *expected)
+                {
+                    verified.insert(id);
+                }
             }
         }
         Ok(verified)

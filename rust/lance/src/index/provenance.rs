@@ -592,6 +592,7 @@ impl<'a, T: TableVersion> History<'a, T> {
         &mut self,
         segment: &IndexMetadata,
         reuse: &CompactFragReuseIndex,
+        refreshable: Option<&RoaringBitmap>,
     ) -> Result<Option<(Arc<Snapshot<T>>, RoaringBitmap)>> {
         let Some(claimed) = &segment.fragment_bitmap else {
             return Ok(None);
@@ -638,10 +639,13 @@ impl<'a, T: TableVersion> History<'a, T> {
         for id in staged_v0::destinations_since(reuse, segment.dataset_version) {
             physical.remove(id);
         }
+        // Only live rows can be refreshed. Compaction may already have folded
+        // a newer overlay into a retired input's replacement.
+        let live = refreshable.map(|ids| &physical & ids).unwrap_or_default();
         physical = without_newer_overlays(segment, &reference.manifest().schema, physical, |id| {
             reference.fragment(id)
         });
-        Ok(Some((reference, physical)))
+        Ok(Some((reference, physical | live)))
     }
 
     /// Check one version at a time. Callers keep fragment IDs and versions,
@@ -2120,7 +2124,7 @@ async fn build_provenance<T: TableVersion>(
         let mut registered = None;
         if built_at.is_none()
             && let Some((snapshot, physical)) = history
-                .registered_snapshot(segment, frag_reuse_index)
+                .registered_snapshot(segment, frag_reuse_index, None)
                 .await?
         {
             version = snapshot.manifest().version;
@@ -2686,7 +2690,7 @@ async fn merge_fragment_claims<T: TableVersion>(
             let (snapshot, physical) = if let Some(built) = &built {
                 (built.clone(), None)
             } else if let Some((snapshot, physical)) = history
-                .registered_snapshot(segment, frag_reuse_index)
+                .registered_snapshot(segment, frag_reuse_index, Some(candidates))
                 .await?
             {
                 (snapshot, Some(physical))

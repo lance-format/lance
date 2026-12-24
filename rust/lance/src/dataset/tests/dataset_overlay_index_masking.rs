@@ -4084,6 +4084,20 @@ async fn test_remapping_merge_reads_only_overlaid_rows(#[values(false, true)] ap
     }
 }
 
+async fn clean_index_build(dataset: &Dataset, version: u64) {
+    let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+        .versions(vec![version])
+        .unwrap()
+        .build();
+    dataset.cleanup_with_policy(policy).await.unwrap();
+    assert!(matches!(
+        dataset.checkout_version(version).await,
+        Err(crate::Error::DatasetNotFound { .. }
+            | crate::Error::NotFound { .. }
+            | crate::Error::VersionNotFound { .. })
+    ));
+}
+
 #[rstest]
 #[case::btree(IndexType::BTree, false, 0)]
 #[case::bitmap(IndexType::Bitmap, false, 0)]
@@ -4099,6 +4113,7 @@ async fn test_scalar_physical_merge_refreshes_overlay(
     #[case] expected_minor: u32,
     #[values(false, true)] stable_ids: bool,
     #[values(false, true)] optimize: bool,
+    #[values(false, true)] clean_build: bool,
 ) {
     let mut dataset = create_base_dataset_with(stable_ids).await;
     dataset.start_tracking_index_minor_versions().await.unwrap();
@@ -4145,6 +4160,9 @@ async fn test_scalar_physical_merge_refreshes_overlay(
     }
     if refresh_both {
         dataset = overlay_age(dataset, "refresh_second", 1, &[(2, Some(888))]).await;
+    }
+    if clean_build {
+        clean_index_build(&dataset, sources[0].dataset_version).await;
     }
     // Only sources that supply old entries contribute their generation.
     crate::index::segment::test_minor_version::set(2);
@@ -6859,13 +6877,15 @@ async fn fast_fts_ids(dataset: &Dataset, query: FullTextSearchQuery) -> Vec<i32>
 }
 
 #[rstest]
-#[case::explicit(true, true)]
-#[case::optimize(false, true)]
-#[case::already_indexed(true, false)]
+#[case::explicit(true, true, false)]
+#[case::optimize(false, true, false)]
+#[case::already_indexed(true, false, false)]
+#[case::after_build_cleanup(true, true, true)]
 #[tokio::test]
 async fn test_fts_merge_refreshes_overlay(
     #[case] explicit: bool,
     #[case] refresh_old: bool,
+    #[case] clean_build: bool,
     #[values(false, true)] stable_row_ids: bool,
 ) {
     let mut dataset = create_text_dataset(stable_row_ids).await;
@@ -6903,6 +6923,9 @@ async fn test_fts_merge_refreshes_overlay(
         .await
         .unwrap();
 
+    if clean_build {
+        clean_index_build(&dataset, old.dataset_version).await;
+    }
     if explicit {
         let inputs = [&old, &fresh].map(|s| (s.uuid, s.file_size_map()["metadata.lance"]));
         dataset.table_state.storage.io_stats_incremental();
@@ -7359,12 +7382,7 @@ async fn test_fts_overlay_distributed_merge_after_cleanup() {
         vec![Arc::new(StringArray::from(vec!["guava"]))],
     )
     .await;
-    let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
-        .versions(vec![build_version])
-        .unwrap()
-        .build();
-    dataset.cleanup_with_policy(policy).await.unwrap();
-    assert!(dataset.checkout_version(build_version).await.is_err());
+    clean_index_build(&dataset, build_version).await;
     assert_eq!(
         fast_fts_ids(&dataset, FullTextSearchQuery::new("mango".into())).await,
         [6]

@@ -204,8 +204,11 @@ async fn btree_merge_and_commit(
 }
 
 /// A restore removes an overlay the segments indexed: coverage is dropped.
+#[rstest]
 #[tokio::test]
-async fn test_btree_merge_drops_coverage_a_restore_took_an_overlay_from() {
+async fn test_btree_merge_drops_coverage_a_restore_took_an_overlay_from(
+    #[values(false, true)] clean_build: bool,
+) {
     let mut dataset = create_base_dataset_with(false).await;
     dataset
         .create_index(
@@ -245,6 +248,9 @@ async fn test_btree_merge_drops_coverage_a_restore_took_an_overlay_from() {
 
     let mut dataset = dataset.checkout_version(before_overlay).await.unwrap();
     dataset.restore().await.unwrap();
+    if clean_build {
+        clean_up(&dataset, vec![staged[0].dataset_version]).await;
+    }
     let dataset = Box::pin(btree_merge_and_commit(dataset, staged)).await;
 
     assert_eq!(
@@ -712,8 +718,11 @@ async fn test_rtree_merge_keeps_coverage_when_a_materialized_overlay_is_on_anoth
 }
 
 /// The same rule for BTree: an overlay folded in by compaction drops coverage.
+#[rstest]
 #[tokio::test]
-async fn test_btree_merge_drops_a_fragment_a_compaction_materialized_an_overlay_into() {
+async fn test_btree_merge_drops_a_fragment_a_compaction_materialized_an_overlay_into(
+    #[values(false, true)] clean_build: bool,
+) {
     let (dataset, staged) = btree_staged().await;
     let source = dataset.get_fragments()[0].id() as u64;
     let mut dataset = commit_overlay(
@@ -726,6 +735,9 @@ async fn test_btree_merge_drops_a_fragment_a_compaction_materialized_an_overlay_
     )
     .await;
     btree_compact(&mut dataset).await;
+    if clean_build {
+        clean_up(&dataset, vec![staged[0].dataset_version]).await;
+    }
     assert!(
         dataset
             .get_fragments()
@@ -1555,11 +1567,31 @@ async fn test_merge_keeps_the_direct_source_through_a_later_shared_destination()
 }
 
 /// Refreshing a live fragment beside a compaction preserves coverage of both groups.
+#[rstest]
+#[case::retained(false, false)]
+#[case::cleaned(true, false)]
+#[case::mixed_segment(true, true)]
 #[tokio::test]
-async fn test_btree_merge_refreshes_an_overlaid_fragment_beside_a_compaction() {
+async fn test_btree_merge_refreshes_an_overlaid_fragment_beside_a_compaction(
+    #[case] clean_build: bool,
+    #[case] single_segment: bool,
+) {
     let dir = TempStrDir::default();
-    let dataset = val_table(dir.as_str(), 3).await;
-    let staged = stage_val(&dataset, vec![0, 1, 2]).await;
+    let mut dataset = val_table(dir.as_str(), 3).await;
+    let built = dataset.version_id();
+    let staged = if single_segment {
+        vec![
+            dataset
+                .create_index_builder(&["val"], IndexType::BTree, &ScalarIndexParams::default())
+                .name("val_idx".into())
+                .fragments(vec![0, 1, 2])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        ]
+    } else {
+        stage_val(&dataset, vec![0, 1, 2]).await
+    };
     let val = dataset.schema().field("val").unwrap().id;
     let mut dataset = commit_overlay(
         dataset,
@@ -1577,6 +1609,10 @@ async fn test_btree_merge_refreshes_an_overlaid_fragment_beside_a_compaction() {
         ..Default::default()
     };
     compact_files(&mut dataset, options, None).await.unwrap();
+    if clean_build {
+        clean_up(&dataset, vec![built]).await;
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
     let compacted = fragment_ids(&dataset)
         .into_iter()
         .find(|id| *id != 2)
