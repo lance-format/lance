@@ -894,6 +894,27 @@ snapshot. It also rejects a slice that ends past its fragment when the
 manifest has a trusted physical row count for it, which needs a writer
 version; otherwise the worker does.
 
+To set a worker's batch size, readahead, I/O buffer, late
+materialization or statistics callback, pass `PartialScanOptions` to
+`scan_partial_state_with_options`. These options are never encoded in the
+bytes, so workers can read the same state with different settings. Late
+materialization columns are named and resolved against the encoded
+snapshot.
+
+```rust
+use lance::dataset::scanner::{PartialScanOptions, scan_partial_state_with_options};
+
+let read_options = PartialScanOptions { batch_size: Some(1024), ..Default::default() };
+let stream = scan_partial_state_with_options(
+    DatasetBuilder::from_uri(uri).with_storage_options(options),
+    &state,
+    &["image"],
+    Some("label = 2"),
+    &read_options,
+)
+.await?;
+```
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
