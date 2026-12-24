@@ -1139,7 +1139,7 @@ notes above for provider-specific caveats.
 
 ## Rust storage API
 
-Use [`lance_io::storage`](https://docs.rs/lance-io/latest/lance_io/storage/)
+Use [`lance_io::storage`](https://github.com/lance-format/lance/blob/main/rust/lance-io/src/storage.rs)
 to open a `Storage` handle or register a custom `StorageProvider`. To use an
 Apache Arrow `object_store::ObjectStore` implementation, including one supplied
 by [`object_store_opendal`](https://docs.rs/object_store_opendal/latest/object_store_opendal/),
