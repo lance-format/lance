@@ -126,8 +126,8 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// Evaluate a resolved predicate over assigned segments of one logical scalar index.
 ///
 /// The returned pair contains full-predicate bounds and the fragments for which
-/// evaluation coverage was established. Initially only single-key B-tree is
-/// supported.
+/// evaluation coverage was established. Single-key B-tree and Bitmap indices
+/// are supported when the complete predicate has an exact native index plan.
 /// Keep `scope_fragments` as explicit caller context: it is not included in the
 /// native result or its serialized evaluation-coverage column.
 ///
@@ -268,12 +268,12 @@ pub async fn evaluate_assigned_scalar_filter(
             )));
         }
         let plugin = details.get_plugin()?;
-        if !plugin
-            .name()
-            .eq_ignore_ascii_case(BuiltinIndexType::BTree.as_str())
+        if ![BuiltinIndexType::BTree, BuiltinIndexType::Bitmap]
+            .iter()
+            .any(|family| plugin.name().eq_ignore_ascii_case(family.as_str()))
         {
             return Err(Error::not_supported(format!(
-                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree",
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree and Bitmap",
                 plugin.name()
             )));
         }
