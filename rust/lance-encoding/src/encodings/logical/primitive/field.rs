@@ -1152,6 +1152,15 @@ impl StructuralPrimitiveFieldScheduler {
                     .iter()
                     .map(|l| EncodingUtils::try_repdef_layer_to_def_interp(*l))
                     .collect::<Result<Vec<_>>>()?;
+                // Older writers accepted blobs inside a list but dropped the repetition
+                // levels, so nothing in the page says which row a blob belongs to.
+                if def_meaning.iter().any(DefinitionInterpretation::is_list) {
+                    return Err(Error::corrupt_file_named(
+                        &target_field.name,
+                        "the blobs of this field are inside a list, but the file does not record \
+                         which row each blob belongs to, so the lists cannot be read",
+                    ));
+                }
                 if matches!(target_field.data_type(), DataType::Struct(_)) {
                     // User wants to decode blob into struct
                     let mut scheduler =
@@ -4807,6 +4816,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(cache.size().await, 0);
+    }
+
+    /// Older writers stored lists of blobs without their repetition levels. Such a
+    /// page must be an error, both as binary data and as blob descriptions.
+    #[rstest::rstest]
+    #[case::list(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefAllValidList], true)]
+    #[case::nullable_list(&[metadata::RepDefLayer::RepdefAllValidItem, metadata::RepDefLayer::RepdefNullableList], true)]
+    #[case::emptyable_list(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefEmptyableList], true)]
+    #[case::null_and_empty_list(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefNullAndEmptyList], true)]
+    #[case::struct_field(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefNullableItem], false)]
+    #[case::top_level(&[metadata::RepDefLayer::RepdefNullableItem], false)]
+    fn blob_page_inside_a_list_is_refused(
+        #[case] layers: &[metadata::RepDefLayer],
+        #[case] refused: bool,
+        #[values(DataType::LargeBinary, lance_core::datatypes::BLOB_DESC_TYPE.clone())]
+        read_as: DataType,
+    ) {
+        use crate::compression::DefaultDecompressionStrategy;
+        use crate::decoder::{ColumnInfo, PageEncoding, PageInfo};
+        use crate::format::pb;
+        use lance_core::datatypes::Field;
+
+        let inner_layout = metadata::PageLayout {
+            layout: Some(metadata::page_layout::Layout::ConstantLayout(
+                metadata::ConstantLayout {
+                    layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],
+                    ..Default::default()
+                },
+            )),
+        };
+        let page = PageInfo {
+            num_rows: 3,
+            priority: 0,
+            encoding: PageEncoding::from(metadata::PageLayout {
+                layout: Some(metadata::page_layout::Layout::BlobLayout(Box::new(
+                    metadata::BlobLayout {
+                        inner_layout: Some(Box::new(inner_layout)),
+                        layers: layers.iter().map(|layer| *layer as i32).collect(),
+                    },
+                ))),
+            }),
+            buffer_offsets_and_sizes: Arc::new([]),
+        };
+        let column_info = ColumnInfo::new(
+            0,
+            Arc::from([page]),
+            Vec::new(),
+            pb::ColumnEncoding::default(),
+        );
+        let field = Field::try_from(&ArrowField::new("item", read_as, true)).unwrap();
+        #[allow(deprecated)]
+        let scheduler = StructuralPrimitiveFieldScheduler::try_new(
+            &column_info,
+            &DefaultDecompressionStrategy {},
+            false,
+            &field,
+        );
+        match scheduler {
+            Err(error) => {
+                assert!(refused, "{error}");
+                assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+                assert!(
+                    error.to_string().contains("which row each blob belongs to"),
+                    "{error}"
+                );
+            }
+            Ok(_) => assert!(!refused, "a blob page inside a list was accepted"),
+        }
     }
 
     #[tokio::test]
