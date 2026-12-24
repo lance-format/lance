@@ -24,7 +24,9 @@ use crate::index::frag_reuse_with_stable_row_ids::{
     has_frag_reuse_with_stable_row_ids, validate_stable_row_id_user_indices,
 };
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
+use crate::index::provenance::{
+    StagedCoverageMode, unverified_coverage_at_commit, validate_srid_fri_staged_coverage,
+};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::{PrevalidatedVectorContracts, validate_committed_vector_segments};
@@ -170,6 +172,7 @@ impl CommitIndexHook for LanceCommitHook {
                         registered,
                         published_v0,
                         &self.local_built_indices,
+                        StagedCoverageMode::Commit,
                     )
                     .await
                 {
@@ -196,6 +199,7 @@ impl CommitIndexHook for LanceCommitHook {
                             &read_registered,
                             read_published_v0,
                             &self.local_built_indices,
+                            StagedCoverageMode::Commit,
                         )
                         .await?;
                         if unverified_coverage_at_commit(

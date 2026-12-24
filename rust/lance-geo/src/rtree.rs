@@ -855,7 +855,10 @@ impl RTreeIndex {
         let mut null_map = RowAddrTreeMap::new();
 
         for (source, filter) in source_indices.iter().zip(old_data_filters) {
-            if filter_keeps_nothing(filter) {
+            if filter
+                .as_ref()
+                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
+            {
                 continue;
             }
             let (data, source_nulls) = source.retained_data(filter.as_ref()).await?;
@@ -1089,17 +1092,6 @@ async fn remap_null_map(
         for row_addr in mapping.remap_row_addrs(&slice).await?.into_iter().flatten() {
             remapped.insert(row_addr);
         }
-    }
-}
-
-fn filter_keeps_nothing(filter: &Option<OldIndexDataFilter>) -> bool {
-    match filter {
-        Some(
-            OldIndexDataFilter::Fragments { to_keep, .. }
-            | OldIndexDataFilter::RowAddresses { to_keep, .. },
-        ) => to_keep.is_empty(),
-        Some(OldIndexDataFilter::RowIds(valid)) => valid.is_empty(),
-        None => false,
     }
 }
 
