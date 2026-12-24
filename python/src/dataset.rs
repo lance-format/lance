@@ -1326,19 +1326,32 @@ impl Dataset {
         py: Python,
         addrs: PyArrowType<ArrayData>,
     ) -> PyResult<Option<PyArrowType<ArrayData>>> {
-        use lance_index::metrics::NoOpMetricsCollector;
-
         let array = make_array(addrs.0);
-        let frag_reuse_index = rt()
-            .block_on(
-                Some(py),
-                self.ds.open_frag_reuse_index(&NoOpMetricsCollector),
-            )?
-            .map_err(|err| {
-                PyIOError::new_err(format!("failed to open fragment reuse index: {err}"))
+        let addrs = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "row addresses must be uint64, got {}",
+                    array.data_type()
+                ))
             })?;
-
-        Ok(frag_reuse_index.map(|fri| PyArrowType(fri.remap_row_ids_array(array).to_data())))
+        if rt()
+            .block_on(Some(py), self.ds.frag_reuse_index_uuid())?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let valid: Vec<u64> = addrs.iter().flatten().collect();
+        let mut remapped = rt()
+            .block_on(Some(py), self.ds.remap_row_addrs(&valid))?
+            .infer_error()?
+            .into_iter();
+        let result: UInt64Array = addrs
+            .iter()
+            .map(|addr| addr.and_then(|_| remapped.next().flatten()))
+            .collect();
+        Ok(Some(PyArrowType(result.to_data())))
     }
 
     /// Look up the current row address of each row id. Null ids and ids that
