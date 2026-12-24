@@ -912,8 +912,9 @@ pub(in crate::encodings::logical::primitive) fn encode(
         }
     };
     // Avoid materializing wide tensor pages for a probe with too few valid rows.
-    let probe_vectors =
-        is_fsl && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
+    let probe_vectors = compression.allows_dictionary()
+        && is_fsl
+        && positions.len() >= PrimitiveStructuralEncoder::dictionary_min_values();
     let has_omitted_slots = positions.len() < plan.num_visible_items;
     let data = if (wide_fixed && !probe_vectors) || scalar.is_some() || positions.is_empty() {
         None
@@ -936,7 +937,9 @@ pub(in crate::encodings::logical::primitive) fn encode(
         }
     };
 
-    let dictionary = if let Some(data) = &data {
+    let dictionary = if compression.allows_dictionary()
+        && let Some(data) = &data
+    {
         PrimitiveStructuralEncoder::try_dictionary_encode(
             data,
             &ctx.field,

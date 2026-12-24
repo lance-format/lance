@@ -3378,13 +3378,17 @@ impl PrimitiveStructuralEncoder {
         // Keep a speculative dictionary's slot until its raw indices and values
         // have passed through the ordinary page encoder.
         let mut probe_permit = None;
-        let dict_result = Self::try_dictionary_encode(
-            &data_block,
-            &field,
-            dictionary_policy,
-            num_values,
-            &mut probe_permit,
-        )?;
+        let dict_result = if compression_strategy.allows_dictionary() {
+            Self::try_dictionary_encode(
+                &data_block,
+                &field,
+                dictionary_policy,
+                num_values,
+                &mut probe_permit,
+            )?
+        } else {
+            None
+        };
 
         if let Some((indices_data_block, dictionary_data_block)) = dict_result {
             return Self::prepare_or_encode_miniblock(

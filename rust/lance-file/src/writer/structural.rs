@@ -23,7 +23,10 @@ use futures::{
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
-    utils::{bit::pad_bytes, tokio::get_num_compute_intensive_cpus},
+    utils::{
+        bit::pad_bytes,
+        tokio::{cpu_work_owner, get_num_compute_intensive_cpus, with_cpu_work_owner},
+    },
 };
 use lance_encoding::{
     decoder::PageEncoding,
@@ -35,7 +38,11 @@ use lance_encoding::{
     repdef::RepDefBuilder,
 };
 use lance_io::storage::Path;
-use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
+use lance_io::{
+    spill::{SpillResources, SpillStore},
+    storage::Storage,
+    traits::Writer as ObjectWriter,
+};
 use log::{debug, warn};
 use prost::Message;
 use prost_types::Any;
@@ -50,6 +57,8 @@ use crate::{
         PAGE_BUFFER_ALIGNMENT,
     },
 };
+
+use super::page_metadata::{MetadataSpill, ResourceMetadata, resident_page_bytes};
 
 mod page_buffer_tail;
 
@@ -342,6 +351,7 @@ pub struct StructuralFileSink {
     active_gbo_stream: Option<ActiveGboStream>,
     page_spill: Option<PageSpillState>,
     page_buffer_tail: Option<PageBufferTail>,
+    resource_metadata: Option<ResourceMetadata>,
 }
 
 impl StructuralFileSink {
@@ -356,7 +366,33 @@ impl StructuralFileSink {
             active_gbo_stream: None,
             page_spill: None,
             page_buffer_tail: None,
+            resource_metadata: None,
         }
+    }
+
+    pub fn set_resources(
+        &mut self,
+        resources: Arc<dyn SpillResources>,
+        scratch: Option<Arc<dyn SpillStore>>,
+    ) {
+        self.page_buffer_tail = None;
+        self.resource_metadata = Some(ResourceMetadata {
+            resources,
+            leases: Vec::new(),
+            spill: scratch.map(MetadataSpill::new),
+        });
+    }
+
+    pub fn has_resources(&self) -> bool {
+        self.resource_metadata.is_some()
+    }
+
+    fn reserve_global_buffer_entry(&mut self) -> Result<()> {
+        if let Some(metadata) = &mut self.resource_metadata {
+            // Placement, Vec capacity growth and both final offset tables.
+            metadata.retain("global buffer metadata", 256)?;
+        }
+        Ok(())
     }
 
     pub fn check_no_active_gbo_stream(&self) -> Result<()> {
@@ -423,6 +459,13 @@ impl StructuralFileSink {
     pub fn initialize_columns(&mut self, num_columns: u32) {
         self.num_columns = num_columns;
         self.column_metadata = vec![initial_column_metadata(); num_columns as usize];
+        if let Some(spill) = self
+            .resource_metadata
+            .as_mut()
+            .and_then(|m| m.spill.as_mut())
+        {
+            spill.initialize(num_columns as usize);
+        }
     }
 
     pub fn initialize_with_external_metadata(
@@ -539,6 +582,19 @@ impl StructuralFileSink {
             priority: encoded_page.row_number,
         };
         let column_index = encoded_page.column_idx as usize;
+        if let Some(metadata) = &mut self.resource_metadata {
+            if let Some(spill) = &mut metadata.spill {
+                return spill
+                    .append(
+                        column_index,
+                        &page,
+                        &metadata.resources,
+                        &mut metadata.leases,
+                    )
+                    .await;
+            }
+            metadata.retain("resident page metadata", resident_page_bytes(&page)?)?;
+        }
         if matches!(&self.page_spill, Some(PageSpillState::Pending(..))) {
             let Some(PageSpillState::Pending(store, path)) = self.page_spill.take() else {
                 unreachable!()
@@ -611,6 +667,7 @@ impl StructuralFileSink {
 
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         let position = self.align_to_64().await?;
         let len = buffer.len() as u64;
         self.write_aligned_buffer(&buffer).await?;
@@ -622,6 +679,7 @@ impl StructuralFileSink {
     pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.check_not_poisoned()?;
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         self.global_buffers
             .push(GlobalBufferPlacement::TailPending(buffer));
         Ok(self.global_buffers.len() as u32)
@@ -630,6 +688,7 @@ impl StructuralFileSink {
     pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
         self.check_not_poisoned()?;
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         let start = self.align_to_64().await?;
         self.active_gbo_stream = Some(ActiveGboStream { start, len: 0 });
         Ok(start)
@@ -725,6 +784,9 @@ impl StructuralFileSink {
     }
 
     pub async fn write_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        if self.has_resources() {
+            return self.write_charged_column_metadatas().await;
+        }
         const METADATA_FLUSH_THRESHOLD: usize = 256 * 1024;
         let guard = self.arm_poison_guard()?;
         let metadatas = std::mem::take(&mut self.column_metadata);
@@ -773,6 +835,35 @@ impl StructuralFileSink {
         self.page_buffer_tail = None;
         guard.disarm();
         Ok(metadata_positions)
+    }
+
+    async fn write_charged_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        let guard = self.arm_poison_guard()?;
+        let mut position = self.current_position().await?;
+        let pages = match self
+            .resource_metadata
+            .as_mut()
+            .and_then(|metadata| metadata.spill.as_mut())
+        {
+            Some(spill) => spill.seal().await?,
+            None => None,
+        };
+        let columns = std::mem::take(&mut self.column_metadata);
+        let mut offsets = Vec::with_capacity(columns.len());
+        for (index, column) in columns.into_iter().enumerate() {
+            let header = column.encode_to_vec();
+            self.writer.write_all(&header).await?;
+            let mut len = header.len() as u64;
+            drop(header);
+            if let Some(pages) = &pages {
+                len += pages.copy_column(index, self.writer.as_mut()).await?;
+            }
+            offsets.push((position, len));
+            position += len;
+        }
+        self.position = Some(position);
+        guard.disarm();
+        Ok(offsets)
     }
 
     pub async fn write_offset_table(&mut self, offsets: &[(u64, u64)]) -> Result<u64> {
@@ -1223,6 +1314,11 @@ impl EncodingPipeline {
             .check_and_resolve_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
+            if sink.has_resources()
+                && let Some(expected_types) = &mut self.expected_types
+            {
+                expected_types.clear_batch();
+            }
             return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
@@ -1237,6 +1333,12 @@ impl EncodingPipeline {
         // exactly what the encoder writes.
         let field_arrays = Self::field_arrays_from_indices(schema, batch, resolved_indices)?;
         self.verify_nullability(&field_arrays)?;
+        if sink.has_resources() {
+            if let Some(expected_types) = &mut self.expected_types {
+                expected_types.clear_batch();
+            }
+            self.prepare_for_flush();
+        }
 
         if flush_tail_before_write {
             sink.flush_page_buffer_tail().await?;
@@ -1259,11 +1361,26 @@ impl EncodingPipeline {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
         let encoded_pages = if eager {
-            encoding_tasks
+            let owner = cpu_work_owner();
+            let tasks = encoding_tasks
                 .into_iter()
                 .flatten()
-                .map(spawn_eagerly)
-                .collect::<FuturesOrdered<_>>()
+                .map(|task| {
+                    let task = match &owner {
+                        Some(owner) => with_cpu_work_owner(owner.clone(), task).boxed(),
+                        None => task,
+                    };
+                    spawn_eagerly(task)
+                })
+                .collect::<FuturesOrdered<_>>();
+            // The async jobs own their workspace while encoding. Keep a second
+            // reference across the output handoff so completed pages waiting
+            // for their turn at the sink stay charged too.
+            tasks
+                .map(move |page| {
+                    let _owner = &owner;
+                    page
+                })
                 .boxed()
         } else {
             encode_in_order(encoding_tasks)
