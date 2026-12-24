@@ -270,13 +270,24 @@ where
     T::Native: Normalizable,
 {
     let v = arr.as_primitive::<T>();
-    let (iter, l2_norm) = normalize(v.values());
+    if v.null_count() == 0 {
+        let (iter, l2_norm) = normalize(v.values());
+        return Ok((
+            Arc::new(PrimitiveArray::<T>::from_iter_values(iter)) as ArrayRef,
+            l2_norm,
+        ));
+    }
+    let zeroed: Vec<T::Native> = v.iter().map(Option::unwrap_or_default).collect();
+    let (iter, l2_norm) = normalize(&zeroed);
     Ok((
         Arc::new(PrimitiveArray::<T>::from_iter_values(iter)) as ArrayRef,
         l2_norm,
     ))
 }
 
+/// L2 normalize a float Arrow array.
+///
+/// Null elements in input vectors count as zero.
 pub fn normalize_arrow(v: &dyn Array) -> Result<(ArrayRef, f32)> {
     match v.data_type() {
         DataType::Float16 => do_normalize_arrow::<Float16Type>(v),
@@ -303,14 +314,22 @@ where
             "cannot normalize zero-width vectors".to_string(),
         ));
     }
-    let values = fsl.values().as_primitive::<T>().values();
-    let mut normalized = vec![T::Native::default(); values.len()];
-    normalize_rows_into(values, &mut normalized, dim);
+    let primitive = fsl.values().as_primitive::<T>();
+    let normalized = if primitive.null_count() == 0 {
+        let values = primitive.values();
+        let mut out = vec![T::Native::default(); values.len()];
+        normalize_rows_into(values, &mut out, dim);
+        out
+    } else {
+        let mut zeroed: Vec<T::Native> = primitive.iter().map(Option::unwrap_or_default).collect();
+        normalize_rows(&mut zeroed, dim);
+        zeroed
+    };
     // `normalize_fsl` has always dropped component nulls, and callers such as
     // coverage statistics depend on that. `normalize_fsl_owned` keeps them so
     // IVF training can still filter out vectors with a null component.
     let value_nulls = keep_value_nulls
-        .then(|| fsl.values().nulls().cloned())
+        .then(|| primitive.nulls().cloned())
         .flatten();
     let norm_arr = PrimitiveArray::<T>::new(normalized.into(), value_nulls);
 
@@ -330,6 +349,8 @@ where
 }
 
 /// L2 normalize a [FixedSizeListArray] (of vectors).
+///
+/// Null elements in input vectors count as zero.
 pub fn normalize_fsl(fsl: &FixedSizeListArray) -> Result<FixedSizeListArray> {
     match fsl.value_type() {
         DataType::Float16 => do_normalize_fsl::<Float16Type>(fsl, false),
@@ -461,6 +482,8 @@ where
 /// If the underlying buffer is uniquely owned, normalization is performed in-place
 /// to avoid allocating a second copy. Otherwise falls back to the copy path used
 /// by [`normalize_fsl`].
+///
+/// Null elements in input vectors count as zero.
 pub fn normalize_fsl_owned(fsl: FixedSizeListArray) -> Result<FixedSizeListArray> {
     match fsl.value_type() {
         DataType::Float16 => do_normalize_fsl_inplace::<Float16Type>(fsl),
@@ -1295,5 +1318,205 @@ mod tests {
         let normalized = normalize_fsl_owned(fsl).unwrap();
         assert_eq!(normalized.values().null_count(), 1);
         assert!(normalized.values().is_null(1));
+    }
+
+    #[test]
+    fn test_normalize_arrow_treats_element_nulls_as_zero() {
+        let f16_valid = Float16Array::new(
+            vec![
+                f16::from_f32(1.0),
+                f16::from_f32(100.0),
+                f16::from_f32(0.0),
+                f16::from_f32(0.0),
+            ]
+            .into(),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let (norm, l2) = normalize_arrow(&f16_valid).unwrap();
+        assert_relative_eq!(l2, 1.0, epsilon = 1e-3);
+        let vals = norm.as_primitive::<Float16Type>().values();
+        assert_eq!(
+            vals.as_ref(),
+            &[
+                f16::from_f32(1.0),
+                f16::from_f32(0.0),
+                f16::from_f32(0.0),
+                f16::from_f32(0.0)
+            ]
+        );
+
+        let f32_zero = Float32Array::new(
+            vec![0.0, 100.0, 0.0, 0.0].into(),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let (norm, l2) = normalize_arrow(&f32_zero).unwrap();
+        assert_eq!(l2, 0.0);
+        assert!(
+            norm.as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_nan())
+        );
+
+        let f32_nan = Float32Array::new(
+            vec![1.0, f32::NAN, 0.0, 0.0].into(),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let (norm, l2) = normalize_arrow(&f32_nan).unwrap();
+        assert_relative_eq!(l2, 1.0, epsilon = 1e-6);
+        assert_eq!(
+            norm.as_primitive::<Float32Type>().values().as_ref(),
+            &[1.0, 0.0, 0.0, 0.0]
+        );
+
+        let f64_valid = Float64Array::new(
+            vec![3.0, -1000.0, 4.0, 0.0].into(),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let (norm, l2) = normalize_arrow(&f64_valid).unwrap();
+        assert_relative_eq!(l2, 5.0, epsilon = 1e-6);
+        let vals = norm.as_primitive::<Float64Type>().values();
+        assert_relative_eq!(vals[0], 0.6, epsilon = 1e-12);
+        assert_eq!(vals[1], 0.0);
+        assert_relative_eq!(vals[2], 0.8, epsilon = 1e-12);
+        assert_eq!(vals[3], 0.0);
+    }
+
+    #[test]
+    fn test_normalize_fsl_treats_element_nulls_as_zero() {
+        let validity = NullBuffer::from(vec![
+            true, false, true, true, // [0.0, null(100.0), 0.0, 0.0]
+            true, false, true, true, // [1.0, null(100.0), 0.0, 0.0]
+            true, false, true, false, // [1.0, null(NaN), 0.0, null(inf)]
+            true, false, true, true, // [3.0, null(-1000.0), 4.0, 0.0]
+        ]);
+        let check = |name: &str, out: &FixedSizeListArray, expect_nulls: usize| {
+            assert_eq!(out.values().null_count(), expect_nulls, "{name}");
+            let vals: Vec<f64> = match out.value_type() {
+                DataType::Float16 => out
+                    .values()
+                    .as_primitive::<Float16Type>()
+                    .values()
+                    .iter()
+                    .map(|v| v.to_f64())
+                    .collect(),
+                DataType::Float32 => out
+                    .values()
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .map(|&v| v as f64)
+                    .collect(),
+                DataType::Float64 => out.values().as_primitive::<Float64Type>().values().to_vec(),
+                other => unreachable!("{other}"),
+            };
+            assert!(vals[..4].iter().all(|v| v.is_nan()), "{name}: {vals:?}");
+            assert_eq!(&vals[4..8], &[1.0, 0.0, 0.0, 0.0], "{name}");
+            assert_eq!(&vals[8..12], &[1.0, 0.0, 0.0, 0.0], "{name}");
+            assert_relative_eq!(vals[12], 0.6, epsilon = 1e-3);
+            assert_eq!(vals[13], 0.0, "{name}");
+            assert_relative_eq!(vals[14], 0.8, epsilon = 1e-3);
+            assert_eq!(vals[15], 0.0, "{name}");
+        };
+
+        let raw_f32 = vec![
+            0.0f32,
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            f32::NAN,
+            0.0,
+            f32::INFINITY,
+            3.0,
+            -1000.0,
+            4.0,
+            0.0,
+        ];
+        let f16_child = Float16Array::new(
+            raw_f32.iter().map(|&v| f16::from_f32(v)).collect(),
+            Some(validity.clone()),
+        );
+        let f16_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float16, true)),
+            4,
+            Arc::new(f16_child),
+            None,
+        )
+        .unwrap();
+        check("f16_ref", &normalize_fsl(&f16_fsl).unwrap(), 0);
+        check("f16_owned", &normalize_fsl_owned(f16_fsl).unwrap(), 5);
+
+        let f32_child = Float32Array::new(raw_f32.clone().into(), Some(validity.clone()));
+        let f32_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            4,
+            Arc::new(f32_child),
+            None,
+        )
+        .unwrap();
+        check("f32_ref", &normalize_fsl(&f32_fsl).unwrap(), 0);
+        check("f32_owned", &normalize_fsl_owned(f32_fsl).unwrap(), 5);
+
+        let f64_child =
+            Float64Array::new(raw_f32.iter().map(|&v| v as f64).collect(), Some(validity));
+        let f64_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float64, true)),
+            4,
+            Arc::new(f64_child),
+            None,
+        )
+        .unwrap();
+        check("f64_ref", &normalize_fsl(&f64_fsl).unwrap(), 0);
+        check("f64_owned", &normalize_fsl_owned(f64_fsl).unwrap(), 5);
+    }
+
+    #[test]
+    fn test_normalize_fsl_sliced_odd_offset_element_nulls() {
+        // dim = 3, slice(1, 2) starts at child bit offset 3 (non-byte-aligned).
+        let child = Float32Array::new(
+            vec![
+                1.0,
+                1.0,
+                1.0, // skipped row 0
+                0.0,
+                100.0,
+                0.0, // row 1: logical zero
+                3.0,
+                f32::NAN,
+                4.0, // row 2: logical [3, 0, 4]
+                9.0,
+                9.0,
+                f32::INFINITY, // skipped row 3
+            ]
+            .into(),
+            Some(NullBuffer::from(vec![
+                true, true, true, true, false, true, true, false, true, true, true, false,
+            ])),
+        );
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            3,
+            Arc::new(child),
+            None,
+        )
+        .unwrap()
+        .slice(1, 2);
+
+        for (name, out, expect_nulls) in [
+            ("ref", normalize_fsl(&fsl).unwrap(), 0),
+            ("owned", normalize_fsl_owned(fsl).unwrap(), 2),
+        ] {
+            assert_eq!(out.values().null_count(), expect_nulls, "{name}");
+            let vals = out.values().as_primitive::<Float32Type>().values();
+            assert!(vals[..3].iter().all(|v| v.is_nan()), "{name}: {vals:?}");
+            assert_relative_eq!(vals[3], 0.6, epsilon = 1e-6);
+            assert_eq!(vals[4], 0.0, "{name}");
+            assert_relative_eq!(vals[5], 0.8, epsilon = 1e-6);
+        }
     }
 }
