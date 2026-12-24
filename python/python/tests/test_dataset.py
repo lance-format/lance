@@ -3768,19 +3768,29 @@ def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan
         pytest.param("slice", [4], id="slice"),
         pytest.param("empty-fragments", [], id="empty-fragments"),
         pytest.param("empty-slices", [], id="empty-slices"),
+        pytest.param("allowlist", [1, 4], id="allowlist"),
+        pytest.param("empty-allowlist", [], id="empty-allowlist"),
+        pytest.param("blocklist", [2, 3, 5], id="blocklist"),
+        pytest.param("allowlist-in-fragment", [4], id="allowlist-in-fragment"),
     ],
 )
-def test_count_rows_with_saved_fragment_scope(tmp_path, scope, expected_ids):
+def test_count_rows_with_saved_row_scope(tmp_path, scope, expected_ids):
     dataset = lance.write_dataset(
         pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
     )
     last = dataset.get_fragments()[-1]
+    addrs = dataset.to_table(columns=["_rowaddr"])["_rowaddr"].to_pylist()
+    chosen = lance.serialize_row_addrs([addrs[0], addrs[1], addrs[4]])
     defaults = {
         "unscoped": {},
         "fragment": {"fragments": [last]},
         "slice": {"fragment_slices": [lance.FragmentSlice(last.fragment_id, 1, 1)]},
         "empty-fragments": {"fragments": []},
         "empty-slices": {"fragment_slices": []},
+        "allowlist": {"row_addr_allowlist": chosen},
+        "empty-allowlist": {"row_addr_allowlist": lance.serialize_row_addrs([])},
+        "blocklist": {"row_addr_blocklist": chosen},
+        "allowlist-in-fragment": {"fragments": [last], "row_addr_allowlist": chosen},
     }[scope]
     scoped = lance.dataset(tmp_path, default_scan_options=defaults)
     sql = "id >= 1"
