@@ -1814,6 +1814,152 @@ async fn test_vector_merge_preserves_indexed_overlays(
     assert!(!vector_query_ids(&dataset, 3, true).await.contains(&40));
 }
 
+#[rstest]
+#[case::default_append(OptimizeOptions::default(), 1, 128, std::cmp::Ordering::Equal)]
+#[case::rebalancing_append(OptimizeOptions::append().with_partition_rebalancing(), 1, 128, std::cmp::Ordering::Equal)]
+#[case::fixed_merge(OptimizeOptions::merge(1), 1, 128, std::cmp::Ordering::Equal)]
+#[case::default_split(OptimizeOptions::default(), 1, 16, std::cmp::Ordering::Greater)]
+#[case::rebalancing_split(OptimizeOptions::append().with_partition_rebalancing(), 1, 16, std::cmp::Ordering::Greater)]
+#[case::default_join(OptimizeOptions::default(), 8, 64, std::cmp::Ordering::Less)]
+#[case::rebalancing_join(OptimizeOptions::append().with_partition_rebalancing(), 8, 64, std::cmp::Ordering::Less)]
+#[tokio::test]
+async fn test_vector_overlay_optimize_preserves_append_and_rebalancing(
+    #[case] options: OptimizeOptions,
+    #[case] num_partitions: usize,
+    #[case] target_partition_size: usize,
+    #[case] expected_partition_change: std::cmp::Ordering,
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] overlay_on_new_fragment: bool,
+) {
+    let mut dataset = create_vector_index_dataset(stable_row_ids).await;
+    dataset.drop_index("vec_idx").await.unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        MetricType::L2,
+        lance_index::vector::ivf::IvfBuildParams {
+            num_partitions: Some(num_partitions),
+            max_iters: 2,
+            sample_rate: 2,
+            target_partition_size: Some(target_partition_size),
+            ..Default::default()
+        },
+    );
+    dataset
+        .create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let original = dataset.load_indices_by_name("vec_idx").await.unwrap()[0].clone();
+    if !overlay_on_new_fragment {
+        let far = vec![0.0_f32, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        dataset = commit_overlay(
+            dataset,
+            "append_overlay",
+            1,
+            &[1],
+            OverlayCoverage::dense([3, 8].into_iter().collect()),
+            vec![fsl(vec![far, vec_query()], VEC_DIM)],
+        )
+        .await;
+    }
+    let appended_vectors = (64..80)
+        .map(|id| vec![id as f32; VEC_DIM as usize])
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::from(dataset.schema())),
+        vec![
+            Arc::new(Int32Array::from((64..80).collect::<Vec<_>>())),
+            fsl(appended_vectors, VEC_DIM),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let appended_query = vec![if overlay_on_new_fragment { 123.5 } else { 64.0 }; VEC_DIM as usize];
+    if overlay_on_new_fragment {
+        dataset = commit_overlay(
+            dataset,
+            "new_fragment_overlay",
+            2,
+            &[1],
+            OverlayCoverage::dense([0].into_iter().collect()),
+            vec![fsl(vec![appended_query.clone()], VEC_DIM)],
+        )
+        .await;
+    }
+    let merge_version = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    let logical = dataset
+        .open_logical_vector_index("vec", "vec_idx")
+        .await
+        .unwrap();
+    let ivf = logical.as_ivf().unwrap();
+    let row_counts = logical.num_rows_per_segment();
+    let partitions = ivf.num_partitions_per_segment();
+    if expected_partition_change != std::cmp::Ordering::Equal
+        || options.num_indices_to_merge.is_some_and(|count| count > 0)
+    {
+        assert_eq!(segments.len(), 1);
+        assert_eq!(row_counts[0].1, 80);
+        assert_eq!(
+            partitions[0].1.cmp(&num_partitions),
+            expected_partition_change
+        );
+        assert_eq!(segments[0].dataset_version, merge_version);
+        let (query, expected_id) = if overlay_on_new_fragment {
+            (appended_query.clone(), 64)
+        } else {
+            (vec_query(), 40)
+        };
+        let mut scan = dataset.scan();
+        let found = scan
+            .nearest("vec", &arrow_array::Float32Array::from(query), 1)
+            .unwrap()
+            .minimum_nprobes(partitions[0].1)
+            .fast_search()
+            .project(&["id"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            found["id"].as_primitive::<Int32Type>().value(0),
+            expected_id
+        );
+    } else {
+        assert_eq!(
+            segments.len(),
+            2,
+            "an append must retain the existing segment"
+        );
+        assert_eq!(segments[0].uuid, original.uuid);
+        assert_eq!(segments[0].dataset_version, original.dataset_version);
+        assert_eq!(
+            row_counts.iter().map(|(_, rows)| *rows).collect::<Vec<_>>(),
+            vec![64, 16]
+        );
+        assert!(partitions.iter().all(|(_, count)| *count == 1));
+    }
+    // Probe every partition of the FLAT index: the appended exact neighbor has recall 1.
+    let mut scan = dataset.scan();
+    let found = scan
+        .nearest("vec", &arrow_array::Float32Array::from(appended_query), 1)
+        .unwrap()
+        .minimum_nprobes(partitions.iter().map(|(_, count)| *count).max().unwrap())
+        .fast_search()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(found["id"].as_primitive::<Int32Type>().value(0), 64);
+}
+
 /// A vector index masks overlays: a row whose vector was moved (by a newer overlay) away
 /// from the query is dropped from results, and a row moved *onto* the query is found by
 /// re-scoring its current vector on the flat path — even though the index never saw it.

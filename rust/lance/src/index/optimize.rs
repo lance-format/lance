@@ -1885,11 +1885,18 @@ async fn merge_vector_segments(
         pairs.push((metadata.clone(), index));
     }
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
-    let (uuid, merged_count, files) = optimize_vector_indices(
+    let super::vector::ivf::VectorIndexOptimizeResult {
+        uuid,
+        indices_merged: merged_count,
+        files,
+        refreshed_at,
+    } = optimize_vector_indices(
         dataset.clone(),
         Option::<
-            lance_io::stream::RecordBatchStreamAdapter<
-                futures::stream::Empty<Result<arrow_array::RecordBatch>>,
+            super::vector::ivf::VectorIndexInput<
+                lance_io::stream::RecordBatchStreamAdapter<
+                    futures::stream::Empty<Result<arrow_array::RecordBatch>>,
+                >,
             >,
         >::None,
         &field_path,
@@ -1909,11 +1916,13 @@ async fn merge_vector_segments(
         name: last.name.clone(),
         fields: last.fields.clone(),
         covering_fields: last.covering_fields.clone(),
-        dataset_version: inputs
-            .iter()
-            .map(|metadata| metadata.dataset_version)
-            .min()
-            .unwrap_or(dataset.manifest.version),
+        dataset_version: refreshed_at.unwrap_or_else(|| {
+            inputs
+                .iter()
+                .map(|metadata| metadata.dataset_version)
+                .min()
+                .unwrap_or(dataset.manifest.version)
+        }),
         // Split plans exclude legacy writers and tagged histories. The writer
         // drops postings from fragments retired at the plan's read version.
         fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),

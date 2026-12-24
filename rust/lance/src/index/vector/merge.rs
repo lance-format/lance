@@ -14,6 +14,30 @@ use crate::index::append::append_vector_segment;
 use crate::index::frag_reuse::{self, OpenPurpose};
 use crate::{Dataset, Error, Result};
 
+/// Whether collapsing these sources' watermarks requires current vector values.
+pub(in crate::index) fn needs_overlay_refresh(
+    dataset: &Dataset,
+    sources: &[IndexMetadata],
+    coverage: &RoaringBitmap,
+) -> bool {
+    let Some(reference) = sources.last() else {
+        return false;
+    };
+    let oldest = sources
+        .iter()
+        .map(|source| source.dataset_version)
+        .min()
+        .unwrap_or(dataset.version_id());
+    let fields = reference.dependency_fields();
+    dataset.manifest.fragments.iter().any(|fragment| {
+        coverage.contains(fragment.id as u32)
+            && fragment
+                .overlays
+                .iter()
+                .any(|overlay| overlay_affects_index(overlay, &fields, oldest, dataset.schema()))
+    })
+}
+
 /// Re-encode current vectors with the source model when keeping the oldest
 /// watermark would mask an overlay already incorporated by another source.
 ///
@@ -29,19 +53,7 @@ pub(in crate::index) async fn refresh_merge(
     let reference = sources.last().ok_or_else(|| {
         Error::invalid_input("Vector overlay merge requires at least one source".to_string())
     })?;
-    let oldest = sources
-        .iter()
-        .map(|source| source.dataset_version)
-        .min()
-        .unwrap_or(dataset.version_id());
-    let fields = reference.dependency_fields();
-    if !dataset.manifest.fragments.iter().any(|fragment| {
-        coverage.contains(fragment.id as u32)
-            && fragment
-                .overlays
-                .iter()
-                .any(|overlay| overlay_affects_index(overlay, &fields, oldest, dataset.schema()))
-    }) {
+    if !needs_overlay_refresh(dataset, sources, coverage) {
         return Ok(None);
     }
     if let Some(aliased) = sources
