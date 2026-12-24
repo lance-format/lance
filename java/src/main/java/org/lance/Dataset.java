@@ -71,16 +71,21 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.Text;
 
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
@@ -2825,11 +2830,58 @@ public class Dataset implements Closeable {
         columnName != null && !columnName.isEmpty(), "columnName cannot be null or empty");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return nativeGetZonemapStats(columnName);
+      try (BufferAllocator zoneAllocator = new RootAllocator();
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(zoneAllocator)) {
+        nativeGetZonemapStats(columnName, stream.memoryAddress());
+        return readZoneStats(zoneAllocator, stream);
+      }
     }
   }
 
-  private native List<ZoneStats> nativeGetZonemapStats(String columnName);
+  private native void nativeGetZonemapStats(String columnName, long streamAddress);
+
+  /**
+   * Builds the zones from the Arrow columns they cross JNI in. Creating them on the native side
+   * takes several JNI calls per zone, which dominates the read of a large index.
+   *
+   * <p>The allocator must have no limit: an import that fails on one leaks the native zones.
+   */
+  private static List<ZoneStats> readZoneStats(
+      BufferAllocator zoneAllocator, ArrowArrayStream stream) {
+    List<ZoneStats> stats = new ArrayList<>();
+    try (ArrowReader reader = Data.importArrayStream(zoneAllocator, stream)) {
+      VectorSchemaRoot zones = reader.getVectorSchemaRoot();
+      while (reader.loadNextBatch()) {
+        BigIntVector fragmentIds = (BigIntVector) zones.getVector("fragment_id");
+        BigIntVector zoneStarts = (BigIntVector) zones.getVector("zone_start");
+        BigIntVector zoneLengths = (BigIntVector) zones.getVector("zone_length");
+        FieldVector mins = zones.getVector("min");
+        FieldVector maxs = zones.getVector("max");
+        BigIntVector nullCounts = (BigIntVector) zones.getVector("null_count");
+        BigIntVector nanCounts = (BigIntVector) zones.getVector("nan_count");
+        for (int i = 0; i < zones.getRowCount(); i++) {
+          stats.add(
+              new ZoneStats(
+                  (int) fragmentIds.get(i),
+                  zoneStarts.get(i),
+                  zoneLengths.get(i),
+                  zoneBound(mins, i),
+                  zoneBound(maxs, i),
+                  nullCounts.get(i),
+                  nanCounts.get(i)));
+        }
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to read zonemap statistics", e);
+    }
+    return stats;
+  }
+
+  private static Comparable<?> zoneBound(FieldVector bounds, int zone) {
+    // getObject returns an empty string for a null when Arrow's null check is turned off.
+    Object bound = bounds.isNull(zone) ? null : bounds.getObject(zone);
+    return bound instanceof Text ? bound.toString() : (Comparable<?>) bound;
+  }
 
   /**
    * Get the table config of the dataset.

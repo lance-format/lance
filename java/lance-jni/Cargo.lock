@@ -4488,7 +4488,6 @@ dependencies = [
  "bytes",
  "chrono",
  "datafusion",
- "datafusion-common",
  "env_logger",
  "flatbuffers",
  "futures",
