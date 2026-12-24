@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -53,13 +53,10 @@ pub(super) async fn pending_pk_flush_observable() -> (
 ) {
     let (_store, _base_path, base_uri, temp) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let (writer, handler, message, temp) =
         pending_pk_flush_with(store, base_path, base_uri, temp, Some(params)).await;
     (writer, handler, message, temp, controls)
@@ -67,11 +64,11 @@ pub(super) async fn pending_pk_flush_observable() -> (
 
 #[cfg_attr(coverage, coverage(off))]
 async fn pending_pk_flush_with(
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base_path: Path,
     base_uri: String,
     temp: TempDir,
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
 ) -> (
     ShardWriter,
     MemTableFlushHandler,

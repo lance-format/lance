@@ -13,11 +13,9 @@ use lance_core::{
     datatypes::{Projectable, Schema},
 };
 use lance_file::reader::FileReaderOptions;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor,
-};
 use lance_io::storage::BackendWrapper;
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptions, StorageOptionsAccessor, StorageParams};
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
@@ -33,7 +31,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
+use crate::base::{BaseStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -105,7 +103,7 @@ pub enum ManifestSource {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct TableState {
-    pub object_store: Arc<ObjectStore>,
+    pub storage: Arc<Storage>,
     pub commit_handler: Arc<dyn CommitHandler>,
     pub uri: String,
     pub base: Path,
@@ -126,10 +124,10 @@ pub struct TableState {
     pub fragment_bitmap: Arc<RoaringBitmap>,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
-    pub store_params: Option<Box<ObjectStoreParams>>,
-    pub base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    pub store_params: Option<Box<StorageParams>>,
+    pub base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     pub allow_external_blob_outside_bases: bool,
-    pub(crate) base_object_stores: BaseObjectStores,
+    pub(crate) base_stores: BaseStores,
 }
 
 pub enum SnapshotTransaction {
@@ -151,7 +149,7 @@ impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base: Path,
         uri: String,
         manifest: &Manifest,
@@ -161,12 +159,12 @@ impl TableState {
         commit_handler: Arc<dyn CommitHandler>,
         branch_identifier: Arc<BranchIdentifier>,
         file_reader_options: Option<FileReaderOptions>,
-        store_params: Option<ObjectStoreParams>,
-        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
         Self {
-            object_store,
+            storage,
             base,
             uri,
             manifest_location,
@@ -187,7 +185,7 @@ impl TableState {
             store_params: store_params.map(Box::new),
             base_store_params,
             allow_external_blob_outside_bases: false,
-            base_object_stores: Default::default(),
+            base_stores: Default::default(),
         }
     }
 
@@ -237,7 +235,7 @@ impl TableState {
         let snapshot = SnapshotIndexMetadata {
             wrapper_epoch,
             backend_epoch,
-            store_ptr: Arc::as_ptr(&self.object_store) as usize,
+            store_ptr: Arc::as_ptr(&self.storage) as usize,
             indices,
         };
         *self
@@ -283,7 +281,7 @@ impl TableState {
 
     fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Arc<Manifest>) {
         if new.base_paths != current.base_paths {
-            self.clear_base_object_stores();
+            self.clear_base_stores();
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
@@ -338,7 +336,7 @@ impl TableState {
                 hash.update(&(bytes.len() as u64).to_le_bytes());
                 hash.update(bytes);
             };
-            write_bytes(self.object_store.store_prefix.as_bytes());
+            write_bytes(self.storage.store_prefix.as_bytes());
             write_bytes(self.base.as_ref().as_bytes());
             write_bytes(&manifest.timestamp_nanos.to_le_bytes());
             write_bytes(
@@ -475,16 +473,12 @@ impl<'a> TableView<'a> {
         let mut manifest_location = if let Some(version_number) = version_number {
             self.state
                 .commit_handler
-                .resolve_version_location(
-                    &new_location.path,
-                    version_number,
-                    &self.state.object_store,
-                )
+                .resolve_version_location(&new_location.path, version_number, &self.state.storage)
                 .await?
         } else {
             self.state
                 .commit_handler
-                .resolve_latest_location(&new_location.path, &self.state.object_store)
+                .resolve_latest_location(&new_location.path, &self.state.storage)
                 .await?
         };
 
@@ -509,7 +503,7 @@ impl<'a> TableView<'a> {
 
         let (manifest, transaction) = if tagged_branch {
             Table::load_tagged_manifest(
-                &self.state.object_store,
+                &self.state.storage,
                 &mut manifest_location,
                 &new_location.uri,
                 &self.state.session,
@@ -517,7 +511,7 @@ impl<'a> TableView<'a> {
             .await?
         } else {
             let (manifest, _) = Table::get_manifest_with_tail(
-                &self.state.object_store,
+                &self.state.storage,
                 &mut manifest_location.clone(),
                 &new_location.uri,
                 &self.state.session,
@@ -576,7 +570,7 @@ impl<'a> TableView<'a> {
             .branch_location()
             .find_branch(manifest.branch.as_deref())?;
         Table::checkout_manifest(
-            self.state.object_store.clone(),
+            self.state.storage.clone(),
             branch.path,
             branch.uri,
             manifest,
@@ -660,7 +654,7 @@ impl<'a> TableView<'a> {
         let location = self
             .state
             .commit_handler
-            .resolve_latest_location(&self.state.base, &self.state.object_store)
+            .resolve_latest_location(&self.state.base, &self.state.storage)
             .await?;
 
         if self.already_checked_out(&location, self.manifest.branch.as_deref()) {
@@ -669,7 +663,7 @@ impl<'a> TableView<'a> {
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
         let manifest = Table::get_manifest(
-            &self.state.object_store,
+            &self.state.storage,
             &location,
             &self.state.uri,
             &self.state.session,
@@ -767,7 +761,7 @@ impl<'a> TableView<'a> {
                     transaction_properties,
                 })
             })
-            .buffered(self.state.object_store.io_parallelism())
+            .buffered(self.state.storage.io_parallelism())
             .boxed()
             .try_collect()
             .await?;
@@ -829,7 +823,7 @@ impl<'a> TableView<'a> {
             .version_exists(
                 &self.state.base,
                 next_version,
-                self.state.object_store.as_ref(),
+                self.state.storage.as_ref(),
                 self.state.manifest_location.naming_scheme,
             )
             .await?;
@@ -918,7 +912,7 @@ impl<'a> TableView<'a> {
                 let read_ctx = read_ctx.clone();
                 async move { read_ctx.count_deletions(&fragment).await }
             })
-            .buffer_unordered(self.state.object_store.io_parallelism())
+            .buffer_unordered(self.state.storage.io_parallelism())
             .try_fold(deleted_rows, |total, count| {
                 futures::future::ready(Ok(total + count))
             })
@@ -970,7 +964,7 @@ impl<'a> TableView<'a> {
                     let version_number = self
                         .state
                         .commit_handler
-                        .resolve_latest_location(&branch_location.path, &self.state.object_store)
+                        .resolve_latest_location(&branch_location.path, &self.state.storage)
                         .await?
                         .version;
                     Ok((branch, version_number))
@@ -1059,7 +1053,7 @@ impl TableState {
                     .registered_timestamps(
                         &self.base,
                         &self.uri,
-                        &self.object_store,
+                        &self.storage,
                         self.session.store_registry(),
                         self.store_params.as_deref(),
                     )
@@ -1081,13 +1075,13 @@ impl TableState {
             if managed
                 && location.naming_scheme == ManifestNamingScheme::V1
                 && self
-                    .object_store
+                    .storage
                     .exists(&ManifestNamingScheme::V2.manifest_path(&self.base, location.version))
                     .await?
             {
                 return Ok(None);
             }
-            match read_manifest(&self.object_store, &location.path, location.size).await {
+            match read_manifest(&self.storage, &location.path, location.size).await {
                 Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
                     Err(Error::corrupt_file(
                         location.path,
@@ -1124,10 +1118,10 @@ impl TableState {
                 let locations = physical.get_or_insert_with(|| {
                     let mut upper = u64::MAX;
                     if managed {
-                        list_canonical_manifests(&self.base, &self.object_store, before)
+                        list_canonical_manifests(&self.base, &self.storage, before)
                     } else {
                         self.commit_handler
-                            .list_history_locations(&self.base, &self.object_store)
+                            .list_history_locations(&self.base, &self.storage)
                     }
                     // History lists the numbered checkout target first (V2 before
                     // V1). A shadow copy must never supply its timestamp.
@@ -1158,7 +1152,7 @@ impl TableState {
                     .take(RECENT_VERSIONS)
                     .try_collect()
                     .await?;
-                let window = self.object_store.io_parallelism();
+                let window = self.storage.io_parallelism();
                 // Keep the original listing cursor even if cleanup removes versions from the recent page.
                 let mut candidates = stream::iter(recent.into_iter().map(Ok))
                     .map(read)
@@ -1221,7 +1215,7 @@ impl TableState {
         let locations: Vec<ManifestLocation> = if descending {
             let mut stream =
                 self.commit_handler
-                    .list_manifest_locations(&self.base, &self.object_store, true);
+                    .list_manifest_locations(&self.base, &self.storage, true);
             let mut skipped = 0;
             let mut page = Vec::new();
             while page.len() < limit {
@@ -1238,7 +1232,7 @@ impl TableState {
         } else {
             let mut all: Vec<ManifestLocation> = self
                 .commit_handler
-                .list_manifest_locations(&self.base, &self.object_store, false)
+                .list_manifest_locations(&self.base, &self.storage, false)
                 .try_collect()
                 .await?;
             all.sort_unstable_by_key(|location| location.version);
@@ -1248,13 +1242,12 @@ impl TableState {
         stream::iter(locations)
             .map(|location| async move {
                 let manifest_size = location.size;
-                let manifest =
-                    read_manifest(&self.object_store, &location.path, manifest_size).await?;
+                let manifest = read_manifest(&self.storage, &location.path, manifest_size).await?;
                 let mut version = Version::from(&manifest);
                 version.manifest_size = manifest_size;
                 Ok::<_, Error>(version)
             })
-            .buffered(self.object_store.io_parallelism())
+            .buffered(self.storage.io_parallelism())
             .try_collect()
             .await
     }
@@ -1268,7 +1261,7 @@ impl TableState {
                     .registered_pages(
                         &self.base,
                         &self.uri,
-                        &self.object_store,
+                        &self.storage,
                         self.session.store_registry(),
                         self.store_params.as_deref(),
                     )
@@ -1289,10 +1282,10 @@ impl TableState {
             if (seen_head || next.is_none()) && lower < upper - 1 {
                 let locations = physical.get_or_insert_with(|| {
                     if managed {
-                        list_canonical_manifests(&self.base, &self.object_store, Some(upper))
+                        list_canonical_manifests(&self.base, &self.storage, Some(upper))
                     } else {
                         self.commit_handler
-                            .list_history_locations(&self.base, &self.object_store)
+                            .list_history_locations(&self.base, &self.storage)
                     }
                     .peekable()
                 });
@@ -1335,8 +1328,7 @@ impl TableState {
                 let (location, manifest) = match entry {
                     HistoryEntry::Physical(location) => {
                         let manifest =
-                            read_manifest(&self.object_store, &location.path, location.size)
-                                .await?;
+                            read_manifest(&self.storage, &location.path, location.size).await?;
                         (location, manifest)
                     }
                     HistoryEntry::Registered(read) => read.await?,
@@ -1346,7 +1338,7 @@ impl TableState {
                 version.manifest_size = location.size;
                 Ok::<_, Error>(version)
             })
-            .buffered(self.object_store.io_parallelism())
+            .buffered(self.storage.io_parallelism())
             .boxed()
             .try_collect()
             .await
@@ -1358,7 +1350,7 @@ impl TableState {
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
         self.commit_handler
-            .list_manifest_locations(&self.base, &self.object_store, false)
+            .list_manifest_locations(&self.base, &self.storage, false)
             .try_fold(0_u64, |count, _| async move { Ok(count + 1) })
             .await
     }
@@ -1373,7 +1365,7 @@ impl TableState {
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
         let mut versions: Vec<_> = self
             .commit_handler
-            .list_manifest_locations(&self.base, &self.object_store, false)
+            .list_manifest_locations(&self.base, &self.storage, false)
             .map_ok(|location| VersionRef {
                 version: location.version,
             })
@@ -1390,7 +1382,7 @@ impl TableState {
     ///
     pub async fn list_detached_manifests(&self) -> Result<Vec<ManifestLocation>> {
         self.commit_handler
-            .list_detached_manifest_locations(&self.base, &self.object_store)
+            .list_detached_manifest_locations(&self.base, &self.storage)
             .try_collect()
             .await
     }
@@ -1401,7 +1393,7 @@ impl TableState {
     pub async fn latest_version_id(&self) -> Result<u64> {
         Ok(self
             .commit_handler
-            .resolve_latest_location(&self.base, &self.object_store)
+            .resolve_latest_location(&self.base, &self.storage)
             .await?
             .version)
     }
@@ -1645,7 +1637,7 @@ impl Table {
     }
 
     /// Resolve the parameters for an additional base or the primary store.
-    pub fn store_params_for_base(&self, base: Option<&BasePath>) -> ObjectStoreParams {
+    pub fn store_params_for_base(&self, base: Option<&BasePath>) -> StorageParams {
         self.state.store_params_for_base(base)
     }
 
@@ -1658,7 +1650,7 @@ impl Table {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn checkout_manifest(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         uri: String,
         manifest: Arc<Manifest>,
@@ -1666,12 +1658,12 @@ impl Table {
         session: Arc<TableSession>,
         commit_handler: Arc<dyn CommitHandler>,
         file_reader_options: Option<FileReaderOptions>,
-        store_params: Option<ObjectStoreParams>,
-        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
         allow_external_blob_outside_bases: bool,
     ) -> Result<Self> {
         let refs = Refs::new(
-            object_store.clone(),
+            storage.clone(),
             commit_handler.clone(),
             BranchLocation {
                 path: base_path.clone(),
@@ -1691,7 +1683,7 @@ impl Table {
         );
         let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
         let mut state = TableState::new(
-            object_store,
+            storage,
             base_path,
             uri,
             &manifest,
@@ -2086,8 +2078,8 @@ impl Table {
     ///
     /// Pass `None` to get the primary dataset object store. Pass `Some(base_id)`
     /// when resolving a file whose metadata references an additional base.
-    pub async fn object_store(&self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
-        self.view().object_store(base_id).await
+    pub async fn storage(&self, base_id: Option<u32>) -> Result<Arc<Storage>> {
+        self.view().storage(base_id).await
     }
 
     /// Clone this dataset with extra object store wrappers applied to all read stores.
@@ -2095,11 +2087,11 @@ impl Table {
     /// The returned dataset uses the wrappers for the already-open primary object
     /// store and appends the same wrappers to the dataset-level and base-specific
     /// object store params used when additional base stores are opened later.
-    pub fn with_object_store_wrappers(
+    pub fn with_backend_wrappers(
         &self,
         wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Self {
-        self.view().with_object_store_wrappers(wrappers)
+        self.view().with_backend_wrappers(wrappers)
     }
 
     /// Returns the initial storage options without triggering any refresh.
@@ -2112,7 +2104,7 @@ impl Table {
     /// Returns the storage options provider used when opening this dataset, if any.
     pub fn storage_options_provider(
         &self,
-    ) -> Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>> {
+    ) -> Option<Arc<dyn lance_io::storage::StorageOptionsProvider>> {
         self.state.storage_options_provider()
     }
 
@@ -2171,7 +2163,7 @@ impl Table {
     }
 
     /// The runtime parameters used to open the primary store.
-    pub fn store_params(&self) -> Option<&ObjectStoreParams> {
+    pub fn store_params(&self) -> Option<&StorageParams> {
         self.state.store_params.as_deref()
     }
 

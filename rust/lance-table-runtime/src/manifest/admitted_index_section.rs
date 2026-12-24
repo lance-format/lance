@@ -11,7 +11,7 @@ use prost::Message;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use uuid::Uuid;
 
-use super::{GetOptions, MAGIC, Manifest, ManifestLocation, ObjectStore, strong_etag};
+use super::{GetOptions, MAGIC, Manifest, ManifestLocation, Storage, strong_etag};
 
 const FOOTER_BYTES: u64 = 16;
 const LENGTH_BYTES: u64 = 4;
@@ -21,7 +21,7 @@ const LENGTH_BYTES: u64 = 4;
 /// resulting table, including its fragment and schema bindings.
 #[doc(hidden)]
 pub async fn read_admitted_manifest(
-    store: &ObjectStore,
+    store: &Storage,
     location: &ManifestLocation,
     budget: &dyn PayloadReadBudget,
 ) -> Result<(Manifest, Box<dyn Send + Sync>)> {
@@ -111,7 +111,7 @@ impl AdmittedIndexSection {
     /// Read a manifest section whose offset was obtained from the pinned
     /// manifest. Each range must return the same strong object generation.
     pub async fn open(
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
         position: usize,
         budget: &dyn PayloadReadBudget,
@@ -424,7 +424,7 @@ fn visit_fields<'a>(
 }
 
 async fn read_exact(
-    store: &ObjectStore,
+    store: &Storage,
     location: &ManifestLocation,
     range: Range<u64>,
     size: u64,
@@ -506,7 +506,7 @@ mod tests {
     }
 
     async fn put_section(
-        store: &ObjectStore,
+        store: &Storage,
         indices: Vec<pb::IndexMetadata>,
     ) -> Result<ManifestLocation> {
         let section = pb::IndexSection { indices }.encode_to_vec();
@@ -534,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_listing_is_generation_bound_and_refuses_fragment_reuse() -> Result<()> {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let budget = Budget::default();
         let id = Uuid::new_v4();
         let selected = pb::IndexMetadata {

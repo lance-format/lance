@@ -9,9 +9,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{Fragment, Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -338,7 +338,7 @@ fn physical_column(file: &lance_table::format::DataFile, slot: usize, id: i32) -
 // A store prefix can identify several endpoints. Keep the opened store alive
 // so its address cannot be reused by another scan in this inspection.
 #[derive(Clone, Debug)]
-pub(super) struct DescriptorStore(Arc<ObjectStore>);
+pub(super) struct DescriptorStore(Arc<Storage>);
 
 type FileSummary = Arc<tokio::sync::OnceCell<lance_file::blob_ref_summary::PhysicalBlobRefSummary>>;
 pub(super) type FileSummaries = HashMap<(DescriptorStore, Path), FileSummary>;
@@ -395,7 +395,7 @@ impl BlobDescriptorFiles {
             .map(|file| {
                 file.base_id
                     .is_none()
-                    .then(|| file.path_in(dataset.data_dir(), &dataset.table_state.object_store))
+                    .then(|| file.path_in(dataset.data_dir(), &dataset.table_state.storage))
             })
             .collect();
         Self { data }
@@ -404,7 +404,7 @@ impl BlobDescriptorFiles {
     /// Whether the descriptors are gone: every data file holding a blob field is
     /// missing. A file in another base counts as present. A missing deletion file
     /// does not count, since the data files still hold the descriptors.
-    pub(super) async fn removed(&self, store: &ObjectStore) -> Result<bool> {
+    pub(super) async fn removed(&self, store: &Storage) -> Result<bool> {
         if self.data.is_empty() {
             return Ok(false);
         }
@@ -448,7 +448,7 @@ impl std::error::Error for DetachedBlobScanError {
 
 /// Compare physical keys using the adapter that reads or lists this path.
 pub(in crate::dataset) async fn payload_key(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
 ) -> Result<Option<String>> {
     if super::locations::is_local_scheme(store.scheme()) {
@@ -566,7 +566,7 @@ impl<'a> CleanupTask<'a> {
             }
             let first = &group[0];
             let (location, result) = super::inspection::read_listed_manifest(
-                &self.dataset.table_state.object_store,
+                &self.dataset.table_state.storage,
                 first.location.clone(),
                 &first.key.root,
                 false,
@@ -1040,7 +1040,7 @@ impl<'a> CleanupTask<'a> {
             Err(error) if error.is_not_found() => match detached_manifest {
                 Some(_)
                     if BlobDescriptorFiles::new(dataset, fragment.metadata(), field_ids)
-                        .removed(&dataset.table_state.object_store)
+                        .removed(&dataset.table_state.storage)
                         .await? =>
                 {
                     warn!(target: "lance::dataset::cleanup",

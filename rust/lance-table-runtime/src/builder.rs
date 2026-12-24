@@ -11,11 +11,11 @@ use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tracing::{DATASET_LOADING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStore, ObjectStoreParams, StorageOptionsAccessor,
-};
 use lance_io::scheduler::PayloadReadBudget;
 use lance_io::storage::Path;
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, Storage, StorageOptionsAccessor, StorageParams,
+};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
 use lance_table::{
@@ -58,20 +58,20 @@ pub struct TableBuilder {
     manifest: Option<Manifest>,
     session: Option<Arc<TableSession>>,
     commit_handler: Option<Arc<dyn CommitHandler>>,
-    options: ObjectStoreParams,
+    options: StorageParams,
     version: Option<Ref>,
     table_uri: String,
     file_reader_options: Option<FileReaderOptions>,
     /// Storage options that override user-provided options (e.g., from namespace client)
     storage_options_override: Option<HashMap<String, String>>,
     /// Runtime-only object store bindings keyed by base path URI or URI prefix.
-    base_store_params: HashMap<String, ObjectStoreParams>,
+    base_store_params: HashMap<String, StorageParams>,
     /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
     /// cross-store registered bases for trusted legacy tables.
     allow_external_blob_outside_bases: bool,
     /// Namespace-managed table info `(client, table_id)`, set by `from_namespace`
     /// when the table uses managed versioning. The commit handler is built in
-    /// `build_object_store`, rooted at the resolved table path; the branch a
+    /// `build_storage`, rooted at the resolved table path; the branch a
     /// namespace request targets is derived per call from the base path the
     /// handler is handed.
     namespace_managed: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
@@ -105,7 +105,7 @@ impl TableBuilder {
     pub fn from_uri<T: AsRef<str>>(table_uri: T) -> Self {
         Self {
             table_uri: table_uri.as_ref().to_string(),
-            options: ObjectStoreParams::default(),
+            options: StorageParams::default(),
             commit_handler: None,
             session: None,
             version: None,
@@ -168,7 +168,7 @@ impl TableBuilder {
         builder.storage_options_override = namespace_storage_options.clone();
 
         if let Some(initial_opts) = namespace_storage_options {
-            let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+            let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                 LanceNamespaceStorageOptionsProvider::new(namespace_client, table_id),
             );
             builder.options.storage_options_accessor = Some(Arc::new(
@@ -326,7 +326,7 @@ impl TableBuilder {
     ///     .await?;
     pub fn with_storage_options_provider(
         mut self,
-        provider: Arc<dyn lance_io::object_store::StorageOptionsProvider>,
+        provider: Arc<dyn lance_io::storage::StorageOptionsProvider>,
     ) -> Self {
         // Preserve existing storage options if any
         if let Some(existing) = self.options.storage_options_accessor.take() {
@@ -369,7 +369,7 @@ impl TableBuilder {
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.base_store_params
             .insert(base_path.as_ref().to_string(), store_params);
@@ -401,30 +401,28 @@ impl TableBuilder {
     }
 
     /// Set exact object store params used as the dataset-level default binding.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.options = store_params;
         self
     }
 
     /// Build a lance object store for the given config
-    pub async fn build_object_store(
-        mut self,
-    ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
+    pub async fn build_storage(mut self) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
         let namespace_options = self.storage_options_override.take().unwrap_or_default();
-        self.resolve_object_store(&namespace_options).await
+        self.resolve_storage(&namespace_options).await
     }
 
-    async fn resolve_object_store(
+    async fn resolve_storage(
         &mut self,
         namespace_options: &HashMap<String, String>,
-    ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
+    ) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
         let store_registry = self
             .session
             .as_ref()
             .map(|s| s.store_registry())
             .unwrap_or_default();
 
-        let (object_store, base_path) = ObjectStore::from_uri_and_params_for_authorized_read(
+        let (storage, base_path) = Storage::from_uri_and_params_for_authorized_read(
             store_registry,
             &self.table_uri,
             &self.options,
@@ -465,12 +463,12 @@ impl TableBuilder {
                 commit_handler_from_url_and_store(
                     &self.table_uri,
                     &Some(self.options.clone()),
-                    &object_store,
+                    &storage,
                 )
                 .await?
             };
 
-        Ok((object_store, base_path, commit_handler))
+        Ok((storage, base_path, commit_handler))
     }
 
     /// List manifest locations without reading the manifest contents.
@@ -496,9 +494,9 @@ impl TableBuilder {
             ));
         }
         self.apply_storage_options_override();
-        let (object_store, base_path, commit_handler) = self.build_object_store().await?;
+        let (storage, base_path, commit_handler) = self.build_storage().await?;
         commit_handler
-            .list_manifest_locations(&base_path, object_store.as_ref(), false)
+            .list_manifest_locations(&base_path, storage.as_ref(), false)
             .try_collect()
             .await
     }
@@ -510,7 +508,7 @@ impl TableBuilder {
     }
 
     /// Open with a session supplied by the embedding builder. Only an explicit
-    /// builder session is used to resolve stores during build_object_store.
+    /// builder session is used to resolve stores during build_storage.
     #[doc(hidden)]
     #[instrument(skip_all)]
     pub async fn load_with_session(self, session: Arc<TableSession>) -> Result<Table> {
@@ -583,7 +581,7 @@ impl TableBuilder {
             || self.commit_handler.is_some()
             || self.table_uri.starts_with("s3+ddb:")
             || !self.base_store_params.is_empty()
-            || expected_etag.is_some_and(|etag| !lance_io::object_store::strong_etag(etag))
+            || expected_etag.is_some_and(|etag| !lance_io::storage::strong_etag(etag))
         {
             return Err(Error::backpressure(
                 "admitted FTS requires a committed snapshot and a strong manifest generation",
@@ -640,14 +638,13 @@ impl TableBuilder {
     ) -> Result<Table> {
         self.session = Some(session.clone());
         let namespace_options = self.apply_storage_options_override();
-        let (object_store, base_path, commit_handler) =
-            self.resolve_object_store(&namespace_options).await?;
+        let (storage, base_path, commit_handler) = self.resolve_storage(&namespace_options).await?;
         let mut location = if let Some(version) = version {
             commit_handler
-                .resolve_version_location(&base_path, version, &object_store)
+                .resolve_version_location(&base_path, version, &storage)
                 .await?
         } else {
-            if object_store.scheme() != "s3" || !object_store.list_is_lexically_ordered {
+            if storage.scheme() != "s3" || !storage.list_is_lexically_ordered {
                 return Err(Error::backpressure(
                     "admitted FTS latest snapshot discovery requires ordered S3 listing",
                 ));
@@ -657,13 +654,13 @@ impl TableBuilder {
             // and its XML body while converting it to object metadata.
             let listing = budget.reserve(4 << 20)?;
             let location = commit_handler
-                .resolve_latest_location(&base_path, &object_store)
+                .resolve_latest_location(&base_path, &storage)
                 .await?;
             drop(listing);
             location
         };
         if location.size.is_none() || location.e_tag.is_none() {
-            let meta = object_store.stat(&location.path).await?;
+            let meta = storage.stat(&location.path).await?;
             location.size = Some(meta.size);
             location.e_tag = meta.e_tag;
         }
@@ -677,18 +674,18 @@ impl TableBuilder {
         if location
             .e_tag
             .as_deref()
-            .is_none_or(|etag| !lance_io::object_store::strong_etag(etag))
+            .is_none_or(|etag| !lance_io::storage::strong_etag(etag))
         {
             return Err(Error::backpressure(
                 "FTS snapshot requires a strong manifest generation",
             ));
         }
         let (mut manifest, manifest_memory) =
-            crate::manifest::read_admitted_manifest(&object_store, &location, budget).await?;
+            crate::manifest::read_admitted_manifest(&storage, &location, budget).await?;
         ensure_can_read_manifest(&manifest)?;
         check_manifest_storage_version(&mut manifest)?;
         let mut table = Table::checkout_manifest(
-            object_store,
+            storage,
             base_path,
             self.table_uri,
             Arc::new(manifest),
@@ -706,12 +703,12 @@ impl TableBuilder {
     }
 
     // Runtime per-base overrides are supplied as storage options, but the dataset
-    // ultimately resolves object stores from ObjectStoreParams. Normalize once in
+    // ultimately resolves object stores from StorageParams. Normalize once in
     // the builder so reads only need to look up the prepared params by base path.
     fn merge_store_params_with_storage_options(
-        params: &ObjectStoreParams,
+        params: &StorageParams,
         override_options: &HashMap<String, String>,
-    ) -> ObjectStoreParams {
+    ) -> StorageParams {
         if override_options.is_empty() {
             return params.clone();
         }
@@ -749,7 +746,7 @@ impl TableBuilder {
         name: &str,
         managed: bool,
         session: Arc<TableSession>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         commit_handler: Arc<dyn CommitHandler>,
     ) -> Result<Table> {
@@ -758,22 +755,17 @@ impl TableBuilder {
             uri: self.table_uri,
             branch: None,
         };
-        let mut refs = Refs::new(
-            object_store.clone(),
-            commit_handler.clone(),
-            attachment.clone(),
-        );
+        let mut refs = Refs::new(storage.clone(), commit_handler.clone(), attachment.clone());
         let mut target = refs.tags().get(name).await;
         let load = async |base: &BranchLocation, version: u64| {
             let mut location = commit_handler
-                .resolve_version_location(&base.path, version, &object_store)
+                .resolve_version_location(&base.path, version, &storage)
                 .await?;
             let (manifest, transaction) = if base.branch.is_some() {
-                Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session)
-                    .await?
+                Table::load_tagged_manifest(&storage, &mut location, &base.uri, &session).await?
             } else {
                 (
-                    Table::get_manifest(&object_store, &location, &base.uri, &session).await?,
+                    Table::get_manifest(&storage, &location, &base.uri, &session).await?,
                     None,
                 )
             };
@@ -807,7 +799,7 @@ impl TableBuilder {
             }
             if selected.is_none() {
                 let head = commit_handler
-                    .resolve_latest_location(&attachment.path, &object_store)
+                    .resolve_latest_location(&attachment.path, &storage)
                     .await
                     .map_err(|error| match error {
                         Error::NotFound { .. } => {
@@ -817,12 +809,9 @@ impl TableBuilder {
                     })?;
                 // The attached head supplies only the branch name. Its reader
                 // feature flags do not govern opening the tagged version.
-                let header = lance_table::io::manifest::read_manifest_proto(
-                    &object_store,
-                    &head.path,
-                    head.size,
-                )
-                .await?;
+                let header =
+                    lance_table::io::manifest::read_manifest_proto(&storage, &head.path, head.size)
+                        .await?;
                 if header.version == 0 || header.version != head.version {
                     return Err(Error::corrupt_file(
                         head.path,
@@ -834,11 +823,7 @@ impl TableBuilder {
                 }
                 if header.branch.is_some() {
                     attachment.branch = header.branch;
-                    refs = Refs::new(
-                        object_store.clone(),
-                        commit_handler.clone(),
-                        attachment.clone(),
-                    );
+                    refs = Refs::new(storage.clone(), commit_handler.clone(), attachment.clone());
                     target = refs.tags().get(name).await;
                 }
             }
@@ -861,7 +846,7 @@ impl TableBuilder {
             None => load(&base, target.version).await?,
         };
         let mut table = Table::checkout_manifest(
-            object_store,
+            storage,
             base.path,
             base.uri,
             manifest,
@@ -885,8 +870,7 @@ impl TableBuilder {
     async fn load_impl(mut self, session: Arc<TableSession>) -> Result<Table> {
         let namespace_options = self.apply_storage_options_override();
         let managed_store_active = self.namespace_managed.is_some();
-        let (object_store, base_path, commit_handler) =
-            self.resolve_object_store(&namespace_options).await?;
+        let (storage, base_path, commit_handler) = self.resolve_storage(&namespace_options).await?;
         let (branch, version_number) = match self.version.take() {
             Some(Ref::Tag(name)) => {
                 return self
@@ -894,7 +878,7 @@ impl TableBuilder {
                         &name,
                         managed_store_active,
                         session,
-                        object_store,
+                        storage,
                         base_path,
                         commit_handler,
                     )
@@ -946,7 +930,7 @@ impl TableBuilder {
             self.file_reader_options,
             table_uri,
             load_version,
-            object_store,
+            storage,
             base_path,
             commit_handler,
             Some(self.options),
@@ -998,11 +982,11 @@ impl TableBuilder {
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         commit_handler: Arc<dyn CommitHandler>,
-        store_params: Option<ObjectStoreParams>,
-        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
         allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
@@ -1011,10 +995,10 @@ impl TableBuilder {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
             let location = commit_handler
-                .resolve_version_location(&base_path, manifest.version, &object_store)
+                .resolve_version_location(&base_path, manifest.version, &storage)
                 .await?;
             if manifest.schema.has_dictionary_types() {
-                let reader = object_store.open(&location.path).await?;
+                let reader = storage.open(&location.path).await?;
                 populate_manifest_schema_dictionaries(&mut manifest, reader.as_ref()).await?;
             }
             (Arc::new(manifest), location, None)
@@ -1029,7 +1013,7 @@ impl TableBuilder {
                         .resolve_version_location_with_tail(
                             &base_path,
                             version,
-                            &object_store,
+                            &storage,
                             should_fetch_tail(version),
                         )
                         .await;
@@ -1043,7 +1027,7 @@ impl TableBuilder {
                                 commit_handler
                                     .resolve_latest_location_with_tail(
                                         &base_path,
-                                        &object_store,
+                                        &storage,
                                         &should_fetch_tail,
                                     )
                                     .await?
@@ -1054,11 +1038,7 @@ impl TableBuilder {
                     }
                 }
                 None => commit_handler
-                    .resolve_latest_location_with_tail(
-                        &base_path,
-                        &object_store,
-                        &should_fetch_tail,
-                    )
+                    .resolve_latest_location_with_tail(&base_path, &storage, &should_fetch_tail)
                     .await
                     .map_err(|e| match &e {
                         Error::NotFound { .. } => {
@@ -1069,7 +1049,7 @@ impl TableBuilder {
             };
 
             let (manifest, prefetched_indices) = Table::get_manifest_with_tail(
-                &object_store,
+                &storage,
                 &mut manifest_location,
                 &table_uri,
                 session.as_ref(),
@@ -1081,7 +1061,7 @@ impl TableBuilder {
         };
 
         let mut table = Table::checkout_manifest(
-            object_store,
+            storage,
             base_path,
             table_uri,
             manifest,
@@ -1128,9 +1108,9 @@ mod tests {
     use crate::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 
     use lance_derive::async_trait;
-    use lance_io::object_store::providers::memory::MemoryStoreProvider;
-    use lance_io::object_store::{
-        CommitHandlerType, ObjectStoreProvider, ObjectStoreRegistry, StorageOptionsProvider,
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{
+        CommitHandlerType, StorageOptionsProvider, StorageProvider, StorageRegistry,
     };
     use lance_table::io::commit::UnsafeCommitHandler;
 
@@ -1143,7 +1123,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let builder = TableBuilder::from_uri(uri);
-        let (store, base, _) = builder.clone().build_object_store().await.unwrap();
+        let (store, base, _) = builder.clone().build_storage().await.unwrap();
 
         let batch = record_batch!(("id", Int32, [10, 20])).unwrap();
         let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
@@ -1264,7 +1244,7 @@ mod tests {
 
         let session = table.session();
         let metadata_cache = session.metadata_cache().for_dataset(uri);
-        let store = table.object_store(None).await.unwrap();
+        let store = table.storage(None).await.unwrap();
         let location = table
             .state
             .commit_handler
@@ -1339,7 +1319,7 @@ mod tests {
             ("caller-only".to_string(), "caller-value".to_string()),
         ]);
         let provider: Arc<dyn StorageOptionsProvider> = Arc::new(TestStorageOptionsProvider);
-        let options = ObjectStoreParams {
+        let options = StorageParams {
             storage_options_accessor: Some(Arc::new(
                 StorageOptionsAccessor::with_initial_and_provider(caller_options, provider),
             )),
@@ -1397,11 +1377,11 @@ mod tests {
     struct CommitPolicyMemoryProvider(Option<CommitHandlerType>);
 
     #[async_trait]
-    impl ObjectStoreProvider for CommitPolicyMemoryProvider {
+    impl StorageProvider for CommitPolicyMemoryProvider {
         async fn new_backend(
             &self,
             uri: url::Url,
-            params: &ObjectStoreParams,
+            params: &StorageParams,
         ) -> Result<lance_io::storage::BackendConfig> {
             MemoryStoreProvider.new_backend(uri, params).await
         }
@@ -1425,7 +1405,7 @@ mod tests {
         #[case] policy: Option<CommitHandlerType>,
         #[case] expected_handler: &str,
     ) {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert(scheme, Arc::new(CommitPolicyMemoryProvider(policy)));
         let session = Arc::new(TableSession::with_caches(
             LanceCache::no_cache(),

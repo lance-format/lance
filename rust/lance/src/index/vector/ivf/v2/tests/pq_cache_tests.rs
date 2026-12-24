@@ -259,7 +259,7 @@ async fn pq_cache_serializing_restart(
             let session = Arc::new(Session::with_index_cache_backend(
                 backend,
                 128 << 20,
-                Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+                Arc::new(lance_io::storage::StorageRegistry::default()),
             ));
             crate::DatasetBuilder::from_uri(&uri)
                 .with_session(session)
@@ -349,7 +349,7 @@ async fn pq_cache_respects_read_budget(
     let session = Arc::new(Session::with_index_cache_backend(
         backend,
         128 << 20,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = crate::DatasetBuilder::from_uri(dir.as_str())
         .with_session(session)

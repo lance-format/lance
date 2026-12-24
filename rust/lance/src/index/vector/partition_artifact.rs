@@ -26,11 +26,9 @@ use lance_index::vector::v3::shuffler::{
 };
 use lance_index::vector::{PART_ID_COLUMN, PQ_CODE_COLUMN};
 use lance_io::ReadBatchParams;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
-};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_io::utils::CachedFileSize;
 use serde::{Deserialize, Serialize};
@@ -113,16 +111,18 @@ fn bucket_path(bucket_id: usize) -> Path {
 }
 
 async fn resolve_store(
-    registry: Arc<ObjectStoreRegistry>,
+    registry: Arc<StorageRegistry>,
     uri: &str,
     storage_options: Option<&HashMap<String, String>>,
-) -> Result<(Arc<ObjectStore>, Path)> {
-    let params = ObjectStoreParams {
+) -> Result<(Arc<Storage>, Path)> {
+    let params = StorageParams {
         storage_options_accessor: storage_options
             .map(|options| Arc::new(StorageOptionsAccessor::with_static_options(options.clone()))),
         ..Default::default()
     };
-    ObjectStore::from_uri_and_params(registry, uri, &params).await
+    Storage::from_uri_and_params(registry, uri, &params)
+        .await
+        .map_err(Into::into)
 }
 
 /// Write backend-encoded IVF partitions for Lance to consume during index creation.
@@ -164,12 +164,8 @@ impl PartitionArtifactBuilder {
         pq_code_width: usize,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<Self> {
-        let (store, root) = resolve_store(
-            Arc::new(ObjectStoreRegistry::default()),
-            uri,
-            storage_options,
-        )
-        .await?;
+        let (store, root) =
+            resolve_store(Arc::new(StorageRegistry::default()), uri, storage_options).await?;
         Self::try_new_with_store(store, root, num_partitions, pq_code_width)
     }
 
@@ -177,7 +173,7 @@ impl PartitionArtifactBuilder {
     /// Partition identifiers range from `0` to `num_partitions - 1`. Both the
     /// partition count and the number of encoded bytes per row must be positive.
     pub fn try_new_with_store(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         root: Path,
         num_partitions: usize,
         pq_code_width: usize,
@@ -478,7 +474,7 @@ impl<'a> InputColumns<'a> {
 }
 
 struct WriteContext {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     root: Path,
     num_partitions: usize,
     code_width: i32,
@@ -749,7 +745,7 @@ struct BucketFile {
 
 impl PartitionArtifactShuffleReader {
     pub(super) async fn try_open(
-        registry: Arc<ObjectStoreRegistry>,
+        registry: Arc<StorageRegistry>,
         uri: &str,
         storage_options: Option<&HashMap<String, String>>,
         expected_partitions: usize,
@@ -760,7 +756,7 @@ impl PartitionArtifactShuffleReader {
     }
 
     async fn open(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         root: Path,
         expected_partitions: usize,
         code_width: i32,
@@ -1269,7 +1265,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partition_artifact_flush_order_and_bytes_are_deterministic() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let serial = Path::from("serial");
         let parallel = Path::from("parallel");
         let row_ids = (0..(2 * BUCKET_BUFFER_ROWS + 8) as u64).collect::<Vec<_>>();
@@ -1368,7 +1364,7 @@ mod tests {
 
     #[tokio::test]
     async fn partition_artifact_plans_lazy_singleton_windows() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("window-test");
         let mut builder =
             PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 3, 2)
@@ -1454,7 +1450,7 @@ mod tests {
         #[case] second: u32,
         #[case] next_bucket: u32,
     ) {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         for grouped in [false, true] {
             let root = Path::from(if grouped { "grouped" } else { "striped" });
             let mut writer = PartitionArtifactBuilder::try_new_with_store(
@@ -1569,7 +1565,7 @@ mod tests {
 
     #[tokio::test]
     async fn grouped_window_charges_shared_decoded_batch_once() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("shared-page");
         let mut writer =
             PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 257, 2)
@@ -1614,7 +1610,7 @@ mod tests {
         #[case] expected_bytes: Option<u64>,
     ) {
         let writer = PartitionArtifactBuilder::try_new_with_store(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("grouped-cache"),
             num_partitions,
             64,
@@ -1631,7 +1627,7 @@ mod tests {
     #[tokio::test]
     async fn grouped_layout_cannot_change_after_append() {
         let mut writer = PartitionArtifactBuilder::try_new_with_store(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("late-config"),
             513,
             2,
@@ -1649,7 +1645,7 @@ mod tests {
 
     #[tokio::test]
     async fn partition_artifact_rejects_invalid_batch_before_appending_its_rows() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("invalid-batch");
         let mut builder =
             PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 2, 2)
@@ -1693,13 +1689,9 @@ mod tests {
         // A file where the bucket directory should be makes the actual writer fail.
         std::fs::write(dir.path().join(BUCKET_DIR), []).unwrap();
         let root = Path::from_filesystem_path(dir.path()).unwrap();
-        let mut builder = PartitionArtifactBuilder::try_new_with_store(
-            Arc::new(ObjectStore::local()),
-            root,
-            2,
-            2,
-        )
-        .unwrap();
+        let mut builder =
+            PartitionArtifactBuilder::try_new_with_store(Arc::new(Storage::local()), root, 2, 2)
+                .unwrap();
         let batch = encoded_batch(vec![10], vec![0]);
         builder.append_batch(&batch).await.unwrap();
         let error = builder.finish("metadata.json", None).await.unwrap_err();
@@ -1737,7 +1729,7 @@ mod tests {
 
     #[tokio::test]
     async fn partition_artifact_rejects_underreported_row_count() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let root = Path::from("underreported-rows");
         let manifest = serde_json::json!({
             "version": MANIFEST_VERSION,
@@ -2098,7 +2090,7 @@ mod tests {
         builder.finish("metadata.json", None).await.unwrap();
 
         let reader = PartitionArtifactShuffleReader::try_open(
-            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+            Arc::new(lance_io::storage::StorageRegistry::default()),
             uri,
             None,
             1,

@@ -31,9 +31,9 @@ use lance_file::testing::test_cache;
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::create_writer;
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -93,7 +93,7 @@ fn integer_vectors() -> (ArrayRef, u64) {
     (Arc::new(vectors), (ROWS * DIM * size_of::<i16>()) as u64)
 }
 
-async fn write_file(store: &ObjectStore, path: &Path, batch: &RecordBatch) -> u64 {
+async fn write_file(store: &Storage, path: &Path, batch: &RecordBatch) -> u64 {
     let mut writer = create_writer(
         ConcreteFileVersion::V2_3,
         store.create(path).await.unwrap(),
@@ -105,7 +105,7 @@ async fn write_file(store: &ObjectStore, path: &Path, batch: &RecordBatch) -> u6
     writer.finish().await.unwrap().size_bytes
 }
 
-async fn verify_encoding(store: Arc<ObjectStore>, path: &Path, level: i32, size: u64) {
+async fn verify_encoding(store: Arc<Storage>, path: &Path, level: i32, size: u64) {
     let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
@@ -145,7 +145,7 @@ async fn verify_encoding(store: Arc<ObjectStore>, path: &Path, level: i32, size:
 
 fn bench_per_value_zstd(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let store = Arc::new(ObjectStore::memory());
+    let store = Arc::new(Storage::memory());
     let path = Path::from("benchmark.lance");
     for (name, (values, input_bytes)) in [
         ("json_38kib", json_documents(38 * 1024)),

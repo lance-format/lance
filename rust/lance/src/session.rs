@@ -14,9 +14,9 @@ use lance_core::cache::{
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
-use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::SpillStore;
+use lance_io::storage::StorageRegistry;
 
 pub use lance_core::utils::request_planner::{
     RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
@@ -214,7 +214,7 @@ impl Session {
     pub fn new(
         index_cache_size: usize,
         metadata_cache_size: usize,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         Self::with_cache_backends(
             CacheSpec::Size(index_cache_size),
@@ -230,7 +230,7 @@ impl Session {
     pub fn with_index_cache_backend(
         index_cache_backend: Arc<dyn CacheBackend>,
         metadata_cache_size: usize,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         Self::with_cache_backends(
             CacheSpec::Backend(index_cache_backend),
@@ -562,7 +562,7 @@ impl Session {
     pub fn with_cache_backends(
         index_cache: CacheSpec,
         metadata_cache: CacheSpec,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         let metadata_cache_is_shared = matches!(metadata_cache, CacheSpec::Backend(_));
         let index_cache = Self::build_cache(
@@ -681,7 +681,7 @@ impl Session {
     }
 
     /// Get the object store registry.
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    pub fn store_registry(&self) -> Arc<StorageRegistry> {
         self.table_session.store_registry()
     }
 
@@ -822,7 +822,7 @@ impl Default for Session {
         Self::new(
             DEFAULT_INDEX_CACHE_SIZE,
             DEFAULT_METADATA_CACHE_SIZE,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         )
     }
 }

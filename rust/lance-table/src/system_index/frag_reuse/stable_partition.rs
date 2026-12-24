@@ -13,8 +13,8 @@ use lance_core::utils::fragment_reuse::MappingReader;
 use lance_core::utils::stable_partition::CountsMatrix;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ impl StablePartitionMapping {
     /// The file is opened when the first valid, nonempty request arrives.
     /// With `block_cache`, label reads can reuse cached decoded chunks.
     pub fn try_from_file(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         path: Path,
         file_size: u64,
         metadata_cache: LanceCache,
@@ -324,7 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn opens_the_bound_lance_file_on_first_translation() {
-        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, directory) = Storage::from_uri("memory://").await.unwrap();
         let path = directory.join(MAPPING_FILE);
         let metadata_cache = LanceCache::with_capacity(1024 * 1024);
         let mapping = StablePartitionMapping::try_from_file(
@@ -366,7 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn block_labels_rejects_blocks_on_an_empty_row_map() {
-        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, directory) = Storage::from_uri("memory://").await.unwrap();
         let path = directory.join(MAPPING_FILE);
         let size = write_labels(&store, &path, vec![], 8).await;
         let cache = LanceCache::with_capacity(1024 * 1024);
@@ -434,7 +434,7 @@ mod tests {
     }
 
     async fn write_labels(
-        store: &ObjectStore,
+        store: &Storage,
         path: &Path,
         labels: Vec<Option<u16>>,
         block_rows: u32,
@@ -468,7 +468,7 @@ mod tests {
     }
 
     async fn counted_file(labels: Vec<Option<u16>>, block_rows: u32) -> Arc<CountingReader> {
-        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, directory) = Storage::from_uri("memory://").await.unwrap();
         let path = directory.join(MAPPING_FILE);
         let size = write_labels(&store, &path, labels, block_rows).await;
         let file = open_file(

@@ -17,7 +17,7 @@ async fn test_offset_mapping_reuses_deletions_read_for_missing_count() {
     for fragment in Arc::make_mut(&mut manifest.fragments) {
         fragment.deletion_file.as_mut().unwrap().num_deleted_rows = None;
     }
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
 
     let addresses = row_offsets_to_row_addresses(&table.get_fragments(), &[5, 0, 5, 6])
         .await

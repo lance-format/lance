@@ -31,13 +31,13 @@ impl FilteredReadStream {
         let default_batch_size = options.batch_size.unwrap_or_else(|| {
             get_default_batch_size().unwrap_or_else(|| {
                 std::cmp::max(
-                    dataset.table_state.object_store.as_ref().block_size() / 4,
+                    dataset.table_state.storage.as_ref().block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             }) as u32
         });
         let projection = Arc::new(options.projection.clone());
-        let block_bytes = dataset.table_state.object_store.block_size();
+        let block_bytes = dataset.table_state.storage.block_size();
         let vector_row_bytes = options.vector_row_bytes();
         let mut scoped_fragments = Vec::new();
         // Preserve vector read coalescing for small manifests with no deletes.

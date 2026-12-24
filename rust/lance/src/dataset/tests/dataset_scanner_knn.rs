@@ -1318,7 +1318,7 @@ async fn test_batch_knn_indexed_shares_unindexed_vector_reads(#[case] index: Ind
 
     let file = &ds.fragments().last().unwrap().files[0];
     let file_size = file.file_size_bytes.get().unwrap().get();
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     let mut tail_bytes = Vec::new();
     for count in [1, 8, 32] {
         let queries = FixedSizeListArray::try_new_from_values(
@@ -4985,7 +4985,7 @@ async fn test_batch_knn_quantized_refinement_routes_spread_queries(
         assert_eq!(indices.len(), 1);
         broken
             .table_state
-            .object_store
+            .storage
             .delete(
                 &broken
                     .indices_dir()
@@ -5178,7 +5178,7 @@ async fn test_batch_knn_quantized_refinement_shares_partition_reads() {
             fixture
                 .dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
                 .await
                 .unwrap();
@@ -6541,7 +6541,7 @@ async fn test_quantized_refinement_cache_saves_scoring_without_vector_reads(
             fixture
                 .dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
                 .await
                 .unwrap();
@@ -6600,7 +6600,7 @@ async fn test_quantized_refinement_cache_saves_scoring_without_vector_reads(
         fixture
             .dataset
             .table_state
-            .object_store
+            .storage
             .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
             .await
             .unwrap();
@@ -7349,7 +7349,7 @@ async fn test_sq_explicit_remap_persists_compact_storage(#[case] quantized: bool
     assert_ne!(original.uuid, replacement.uuid);
     // Open the replacement files directly, with no FRI or partition cache.
     let raw = IvfHnswSqIndex::try_new(
-        fresh.object_store(None).await.unwrap(),
+        fresh.storage(None).await.unwrap(),
         fresh.indices_dir(),
         replacement.uuid,
         None,
@@ -7426,7 +7426,7 @@ async fn test_sq_explicit_remap_persists_compact_storage(#[case] quantized: bool
         let cached = assert_refinement_cache(&fresh, false).await;
         assert_eq!(assert_refinement_cache(&fresh, true).await, cached);
         fresh
-            .object_store(None)
+            .storage(None)
             .await
             .unwrap()
             .delete(

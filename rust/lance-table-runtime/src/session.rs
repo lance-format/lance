@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
-use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::{LocalSpillStore, SpillStore};
+use lance_io::storage::StorageRegistry;
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
@@ -48,7 +48,7 @@ pub struct TableSession {
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
     index_cache: LanceCache,
-    store_registry: Arc<ObjectStoreRegistry>,
+    store_registry: Arc<StorageRegistry>,
     spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
@@ -66,7 +66,7 @@ impl TableSession {
     pub fn with_caches(
         index_cache: LanceCache,
         metadata_cache: LanceCache,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         let initial_epoch = metadata_cache.clear_epoch();
         Self {
@@ -252,7 +252,7 @@ impl TableSession {
     }
 
     /// The registry used to resolve primary and additional object stores.
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    pub fn store_registry(&self) -> Arc<StorageRegistry> {
         self.store_registry.clone()
     }
 

@@ -1753,7 +1753,7 @@ async fn test_partial_compound_hybrid_prunes_same_path_different_base_rewrite() 
         .unwrap()
         .join(relative_path.as_str());
     let object_writer = dataset
-        .object_store(Some(2))
+        .storage(Some(2))
         .await
         .unwrap()
         .create(&replacement_path)

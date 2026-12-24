@@ -280,7 +280,7 @@ async fn delete_orphaned_lineage_files(dataset: &Table, completed: Vec<(usize, P
     for (_, placed) in completed {
         if let Some(file) = placed.file {
             let path = data_dir.clone().join(file.path.as_str());
-            if let Err(err) = dataset.state.object_store.delete(&path).await {
+            if let Err(err) = dataset.state.storage.delete(&path).await {
                 log::warn!(
                     "Failed to remove orphaned row-lineage file '{}': {}",
                     path,
@@ -315,7 +315,7 @@ pub(super) async fn place_row_lineages_with_policy(
     let parallelism = if constrained_policy.is_some() {
         1
     } else {
-        dataset.state.object_store.io_parallelism().max(1)
+        dataset.state.storage.io_parallelism().max(1)
     };
     let window = parallelism.clamp(1, MAX_LINEAGE_SPILL_CONCURRENCY);
     let permits = Semaphore::new(window);

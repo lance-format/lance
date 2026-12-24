@@ -1210,7 +1210,7 @@ impl Updater {
             base_id,
         ));
         cleanup_data_fragments(
-            &self.table().state.object_store,
+            &self.table().state.storage,
             &self.table().state.base,
             self.target_base.as_ref().map(std::slice::from_ref),
             &[fragment],

@@ -6,10 +6,9 @@ use crate::commit::{CommitDecision, CommitLifecycleHook, ManifestPublication, Pr
 use crate::paths::TRANSACTIONS_DIR;
 use crate::refs::branch_contents_path;
 use crate::{InsertBuilder, WriteParams};
-use lance_io::object_store::providers::memory::MemoryStoreProvider;
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider};
-use lance_io::storage::BackendWrapper;
-use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestObjectStoreProvider};
+use lance_io::storage::providers::memory::MemoryStoreProvider;
+use lance_io::storage::{BackendWrapper, StorageParams, StorageProvider};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::is_detached_version;
 use lance_table::io::commit::VERSIONS_DIR;
@@ -55,7 +54,7 @@ impl CommitLifecycleHook for PauseNewHistory {
     async fn copy_managed_blobs(
         &self,
         _source: Table,
-        _destination_store: &ObjectStore,
+        _destination_store: &Storage,
         _destination_base: &Path,
         _destination_uri: &str,
         _manifest: &mut Manifest,
@@ -169,7 +168,7 @@ impl CommitHandler for SlowCommitHandler {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: ManifestWriter,
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -204,7 +203,7 @@ impl CommitLifecycleHook for FailManagedBlobCopy {
     async fn copy_managed_blobs(
         &self,
         _source: Table,
-        destination_store: &ObjectStore,
+        destination_store: &Storage,
         destination_base: &Path,
         _destination_uri: &str,
         _manifest: &mut Manifest,
@@ -224,20 +223,17 @@ impl CommitLifecycleHook for FailManagedBlobCopy {
 #[tokio::test]
 async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     let session = Arc::new(crate::TableSession::default());
-    let (store, base) = ObjectStore::from_uri_and_params(
-        session.store_registry(),
-        "memory:///",
-        &Default::default(),
-    )
-    .await
-    .unwrap();
+    let (store, base) =
+        Storage::from_uri_and_params(session.store_registry(), "memory:///", &Default::default())
+            .await
+            .unwrap();
     let arrow_schema = ArrowSchema::new_with_metadata(
         vec![ArrowField::new("a", DataType::Int32, false)],
         HashMap::from([(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned())]),
     );
     let source = CommitBuilder::new("memory:///source")
         .with_session(session.clone())
-        .with_object_store(store.clone())
+        .with_storage(store.clone())
         .execute(Transaction::new_from_version(
             0,
             Operation::Overwrite {
@@ -264,7 +260,7 @@ async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     let mut publication = ManifestPublication::NotPublished;
     let error = CommitBuilder::new("memory:///target")
         .with_session(session)
-        .with_object_store(store.clone())
+        .with_storage(store.clone())
         .with_source_store(store.clone())
         .with_deep_clone_files_copied()
         .execute_with_publication(clone, Some(&FailManagedBlobCopy), Some(&mut publication))
@@ -308,7 +304,7 @@ impl CommitHandler for AmbiguousMissingHandler {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: ManifestWriter,
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -324,7 +320,7 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
     use crate::commit::CommitArtifacts;
 
     let table = test_commit_table(2, 1).await;
-    let store = table.state.object_store.clone();
+    let store = table.state.storage.clone();
     let base = table.state.base.clone();
 
     // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data, patch, deletion & index dir.
@@ -469,7 +465,7 @@ async fn retry_pinned_decision_on_conflict_and_handle_noop() {
     assert!(
         !table
             .state
-            .object_store
+            .storage
             .exists(&table.state.base.join("data").join("pinned.lance"))
             .await
             .unwrap(),
@@ -758,16 +754,13 @@ async fn shared_memory_main_table() -> Table {
     // CommitDestination::Uri still see the same table and branch files.
     let session = Arc::new(crate::TableSession::default());
     let config = MemoryStoreProvider
-        .new_backend(
-            Url::parse("memory:///").unwrap(),
-            &ObjectStoreParams::default(),
-        )
+        .new_backend(Url::parse("memory:///").unwrap(), &StorageParams::default())
         .await
         .unwrap();
     session
         .store_registry()
-        .insert("memory", Arc::new(TestObjectStoreProvider(config)));
-    let (store, base) = ObjectStore::from_uri_and_params(
+        .insert("memory", Arc::new(TestStorageProvider(config)));
+    let (store, base) = Storage::from_uri_and_params(
         session.store_registry(),
         "memory:///table",
         &Default::default(),
@@ -800,7 +793,7 @@ async fn shared_memory_main_table() -> Table {
     };
     CommitBuilder::new("memory:///table")
         .with_session(session)
-        .with_object_store(store)
+        .with_storage(store)
         .execute(Transaction::new(0, operation, None))
         .await
         .unwrap()
@@ -811,8 +804,8 @@ async fn create_test_branch(source: &Table, name: &str) -> Table {
     let location = source.branch_location().find_branch(Some(name)).unwrap();
     let destination = CommitBuilder::new(&location.uri)
         .with_session(source.session())
-        .with_object_store(source.state.object_store.clone())
-        .with_source_store(source.state.object_store.clone());
+        .with_storage(source.state.storage.clone())
+        .with_source_store(source.state.storage.clone());
     source
         .branches()
         .complete_reservation(&reservation, destination, None)
@@ -829,7 +822,7 @@ impl CommitLifecycleHook for ArmFaultAfterCommit {
     async fn copy_managed_blobs(
         &self,
         _source: Table,
-        _destination_store: &ObjectStore,
+        _destination_store: &Storage,
         _destination_base: &Path,
         _destination_uri: &str,
         _manifest: &mut Manifest,
@@ -939,7 +932,7 @@ async fn branch_commit_status_transient_read_after_publish(#[case] case: BranchP
     let mut publication = ManifestPublication::NotPublished;
     let error = match case {
         BranchPostPublishRead::UriExistingBranch => {
-            let params = ObjectStoreParams {
+            let params = StorageParams {
                 backend_wrappers: vec![wrapper],
                 ..Default::default()
             };
@@ -951,7 +944,7 @@ async fn branch_commit_status_transient_read_after_publish(#[case] case: BranchP
                 .expect_err("transient branch read failure after publish must fail")
         }
         _ => {
-            let faulty_branch = branch.with_object_store_wrappers([wrapper]);
+            let faulty_branch = branch.with_backend_wrappers([wrapper]);
             let mut builder = CommitBuilder::new(Arc::new(faulty_branch));
             match case {
                 BranchPostPublishRead::VerifiedReadbackAfterConflict
@@ -1019,7 +1012,7 @@ async fn branch_commit_status_transient_read_after_publish(#[case] case: BranchP
         BranchPostPublishRead::DetachedAfterPut | BranchPostPublishRead::DetachedAfterUnknown => {
             let manifests = main
                 .state
-                .object_store
+                .storage
                 .list(Some(branch.state.base.join(VERSIONS_DIR)))
                 .try_collect::<Vec<_>>()
                 .await
@@ -1048,12 +1041,12 @@ async fn branch_commit_status_transient_read_after_new_branch_publish() {
     let branch_file = branch_contents_path(&main.state.base, "dev");
     let (wrapper, injected_failures) = fail_branch_read_after_manifest_put(branch_file, 0, None);
 
-    let mut wrapped_store = main.state.object_store.as_ref().clone();
+    let mut wrapped_store = main.state.storage.as_ref().clone();
     wrapped_store.apply_wrapper(wrapper.as_ref());
     let destination = CommitBuilder::new(&location.uri)
         .with_session(main.session())
-        .with_object_store(Arc::new(wrapped_store))
-        .with_source_store(main.state.object_store.clone());
+        .with_storage(Arc::new(wrapped_store))
+        .with_source_store(main.state.storage.clone());
 
     let error = main
         .branches()
@@ -1095,7 +1088,7 @@ impl CommitLifecycleHook for DeleteBranchAfterCommit {
     async fn copy_managed_blobs(
         &self,
         _source: Table,
-        _destination_store: &ObjectStore,
+        _destination_store: &Storage,
         _destination_base: &Path,
         _destination_uri: &str,
         _manifest: &mut Manifest,

@@ -85,8 +85,8 @@ use lance_index::{
         sq::builder::SQBuildParams,
     },
 };
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageParams,
 };
 use lance_linalg::distance::MetricType;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
@@ -95,7 +95,7 @@ use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
 
 use crate::error::{PythonErrorExt, io_or_commit_conflict};
-use crate::file::object_store_from_uri_or_path;
+use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
@@ -806,9 +806,9 @@ impl Dataset {
         }
         // Set up store options (block size)
         if let Some(block_size) = block_size {
-            let mut store_params = params.store_options.take().unwrap_or_default();
+            let mut store_params = params.store_params.take().unwrap_or_default();
             store_params.block_size = Some(block_size);
-            params.store_options = Some(store_params);
+            params.store_params = Some(store_params);
         }
         if let Some(commit_handler) = commit_handler {
             let py_commit_lock = PyCommitLock::new(commit_handler);
@@ -865,7 +865,7 @@ impl Dataset {
             // Auto-create storage options provider from namespace client
             // when storage_options are present (meaning credentials came from namespace.describe_table)
             if initial_storage_options.is_some() {
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client.clone(), tid.clone()),
                 );
                 // Create accessor with initial options and provider for credential refresh
@@ -901,7 +901,7 @@ impl Dataset {
         if let Some(base_store_params) = base_store_params {
             for (base_path, opts) in base_store_params {
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
+                let store_params = StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 };
@@ -983,7 +983,7 @@ impl Dataset {
             // Mirror the open path: create a refreshable accessor only when the
             // caller supplied initial storage options.
             if let Some(storage_options) = storage_options.as_ref() {
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client.clone(), tid.clone()),
                 );
                 config.storage_options_accessor =
@@ -1010,7 +1010,7 @@ impl Dataset {
             for (base_path, opts) in base_store_params {
                 config.base_store_params.insert(
                     base_path,
-                    ObjectStoreParams {
+                    StorageParams {
                         storage_options_accessor: Some(Arc::new(
                             StorageOptionsAccessor::with_static_options(opts),
                         )),
@@ -2757,7 +2757,7 @@ impl Dataset {
         // Perform a shallow clone of the dataset into the target path.
         // `version` can be a version number or a tag name.
         // `storage_options` will be forwarded to the object store params for the new dataset.
-        let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
+        let store_params = storage_options.as_ref().map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts.clone()),
             )),
@@ -2792,7 +2792,7 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         resume: bool,
     ) -> PyResult<Self> {
-        let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
+        let store_params = storage_options.as_ref().map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts.clone()),
             )),
@@ -3157,7 +3157,7 @@ impl Dataset {
     ) -> PyResult<Self> {
         let mut new_self = self.ds.as_ref().clone();
         let reference = self.transform_ref(reference)?;
-        let store_params = storage_options.map(|opts| ObjectStoreParams {
+        let store_params = storage_options.map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts),
             )),
@@ -3881,17 +3881,16 @@ impl Dataset {
         ignore_not_found: Option<bool>,
     ) -> PyResult<()> {
         rt().spawn(None, async move {
-            let (object_store, path) =
-                object_store_from_uri_or_path(&dest, storage_options).await?;
-            validate_dataset_root_for_drop(&object_store, &path)
+            let (storage, path) = storage_from_uri_or_path(&dest, storage_options).await?;
+            validate_dataset_root_for_drop(&storage, &path)
                 .await
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            let result = object_store.remove_dir_all(path).await;
+            let result = storage.remove_dir_all(path).await;
 
             match result {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    let is_not_found = matches!(&e, lance_core::Error::NotFound { .. });
+                    let is_not_found = matches!(&e, lance_io::storage::Error::NotFound { .. });
 
                     if let Some(true) = ignore_not_found {
                         if is_not_found {
@@ -3999,8 +3998,8 @@ impl Dataset {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
-        let object_store_params = if accessor.is_some() {
-            Some(ObjectStoreParams {
+        let storage_params = if accessor.is_some() {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             })
@@ -4049,7 +4048,7 @@ impl Dataset {
                     PyWriteDest::Uri(uri) => {
                         let mut builder =
                             DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
-                                store_options: object_store_params.clone(),
+                                store_params: storage_params.clone(),
                                 commit_handler: commit_handler.clone(),
                                 ..Default::default()
                             });
@@ -4136,7 +4135,7 @@ impl Dataset {
             builder = builder.use_stable_row_ids(enable);
         }
 
-        if let Some(store_params) = object_store_params {
+        if let Some(store_params) = storage_params {
             builder = builder.with_store_params(store_params);
         }
 
@@ -4176,8 +4175,8 @@ impl Dataset {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
-        let object_store_params = if accessor.is_some() {
-            Some(ObjectStoreParams {
+        let storage_params = if accessor.is_some() {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             })
@@ -4202,7 +4201,7 @@ impl Dataset {
                 base_store_params,
             ));
 
-        if let Some(store_params) = object_store_params {
+        if let Some(store_params) = storage_params {
             builder = builder.with_store_params(store_params);
         }
 
