@@ -669,20 +669,8 @@ def test_assigned_scalar_custom_sequence(assigned_scalar_dataset):
 def test_assigned_scalar_unadmitted_family(tmp_path, family):
     ds = lance.write_dataset(pa.table({"value": [0, 1, None]}), tmp_path)
     ds.create_scalar_index("value", family, name="value_idx")
-    with pytest.raises(NotImplementedError, match="B-tree"):
+    with pytest.raises(NotImplementedError, match="B-tree, Bitmap, and LabelList"):
         _assigned_scalar(ds)
-
-
-@pytest.mark.parametrize("empty_scope", [False, True])
-def test_assigned_bitmap_label_list_still_rejected(tmp_path, empty_scope):
-    ds = lance.write_dataset(pa.table({"value": [[1], [2], None]}), tmp_path)
-    ds.create_scalar_index("value", "LABEL_LIST", name="value_idx")
-    with pytest.raises(NotImplementedError, match="B-tree and Bitmap"):
-        _assigned_scalar(
-            ds,
-            "array_has(value, 1)",
-            scope_fragments=[] if empty_scope else ds.fragment_ids(),
-        )
 
 
 @pytest.mark.parametrize("stable", [False, True])
@@ -892,6 +880,170 @@ def test_assigned_bitmap_updated_rows(tmp_path, stable):
     }
     if stable:
         assert rows["_rowid"].to_pylist() != oracle
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("array_has(labels, 'a')", [0, 4, 6]),
+        ("array_contains(labels, 'a')", [0, 4, 6]),
+        ("array_has(labels, 'missing')", []),
+        ("array_has_any(labels, ['a', 'c'])", [0, 4, 6]),
+        ("array_has_all(labels, ['a', 'b'])", [0]),
+        ("NOT array_has(labels, 'a')", [1, 2, 5]),
+        ("NOT array_has_any(labels, ['a', 'b'])", [2, 5]),
+        ("NOT (array_has(labels, 'a') OR array_has(labels, 'b'))", [2, 5]),
+    ],
+)
+def test_assigned_label_list_predicates(tmp_path, stable, sql, expected):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(7),
+                "labels": [
+                    ["a", "b"],
+                    ["b"],
+                    [],
+                    None,
+                    ["a", None],
+                    [None],
+                    ["a", "a"],
+                ],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=3,
+        enable_stable_row_ids=stable,
+    )
+    ds = _commit_segmented_scalar_index(ds, "labels", "labels_idx", "LABEL_LIST")
+    segments = next(d for d in ds.describe_indices() if d.name == "labels_idx").segments
+    assert all(s.index_version == (2 if stable else 1) for s in segments)
+    result = _assigned_scalar(
+        ds, sql, index_name="labels_idx", assigned_segments=[s.uuid for s in segments]
+    )
+    assert result.bounds_are_exact and not result.requires_residual
+    assert result.evaluated_fragments == ds.fragment_ids()
+    addresses = _assigned_addresses(result, 2)
+    assert (
+        addresses
+        == _assigned_oracle(ds, sql)
+        == _assigned_oracle(ds, sql, indexed=True)
+    )
+    rows = ds.take_row_addrs(addresses, columns=["id"], missing_row_policy="error")
+    assert rows["id"].to_pylist() == expected
+    batch = result.to_arrow()
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    restored = pa.ipc.open_stream(sink.getvalue()).read_next_batch()
+    assert restored.equals(batch, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "array_has(labels, NULL)",
+        "array_has_any(labels, [])",
+        "array_has_all(labels, [])",
+        "array_has_any(labels, ['a', NULL])",
+        "array_has_all(labels, NULL)",
+        "labels IS NULL",
+        "labels IS NOT NULL",
+        "array_has(labels, 'a') AND id > 1",
+    ],
+)
+def test_assigned_label_list_unknown(tmp_path, sql):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(4),
+                "labels": [["a"], ["b", None], [], None],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds = _commit_segmented_scalar_index(ds, "labels", "labels_idx", "LABEL_LIST")
+    segments = next(d for d in ds.describe_indices() if d.name == "labels_idx").segments
+    result = _assigned_scalar(
+        ds, sql, index_name="labels_idx", assigned_segments=[s.uuid for s in segments]
+    )
+    assert result.requires_residual and not result.bounds_are_exact
+    assert not result.evaluated_fragments
+    assert result.scope_fragments == ds.fragment_ids()
+    with pytest.raises(ValueError, match="exact"):
+        result.iter_row_addresses()
+
+
+def test_assigned_label_list_partial_snapshot_and_isolation(tmp_path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(4),
+                "labels": [["a"], ["b"], ["a", None], None],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds = _commit_segmented_scalar_index(ds, "labels", "labels_idx", "LABEL_LIST")
+    segments = next(d for d in ds.describe_indices() if d.name == "labels_idx").segments
+    seg0 = next(s for s in segments if 0 in s.fragment_ids)
+    seg1 = next(s for s in segments if 1 in s.fragment_ids)
+
+    # Partial assignment over full scope remains conservative unknown.
+    partial = _assigned_scalar(
+        ds,
+        "NOT array_has(labels, 'a')",
+        index_name="labels_idx",
+        assigned_segments=[seg0.uuid],
+    )
+    assert partial.requires_residual and not partial.evaluated_fragments
+
+    # Duplicate and foreign UUIDs rejected.
+    with pytest.raises(ValueError, match="duplicate"):
+        _assigned_scalar(
+            ds,
+            "array_has(labels, 'a')",
+            index_name="labels_idx",
+            assigned_segments=[seg0.uuid, seg0.uuid],
+        )
+    with pytest.raises(ValueError, match="not committed"):
+        _assigned_scalar(
+            ds,
+            "array_has(labels, 'a')",
+            index_name="labels_idx",
+            assigned_segments=["00000000-0000-0000-0000-000000000000"],
+        )
+
+    # Disjoint payload isolation: hide seg1 directory and reopen.
+    with _assigned_hidden_payloads(tmp_path / "_indices", tmp_path) as hide:
+        hide(seg1.uuid)
+        reopened = lance.dataset(tmp_path, version=ds.version)
+        res = _assigned_scalar(
+            reopened,
+            "array_has(labels, 'a')",
+            index_name="labels_idx",
+            scope_fragments=[0],
+            assigned_segments=[seg0.uuid],
+        )
+        assert res.bounds_are_exact and not res.requires_residual
+        assert _assigned_addresses(res) == _assigned_oracle(
+            reopened, "array_has(labels, 'a')", scope=[0]
+        )
+
+    # Snapshot replacement invalidates old segment UUIDs.
+    old_identity = ds.snapshot_identity
+    ds.create_scalar_index("labels", "LABEL_LIST", name="labels_idx", replace=True)
+    assert ds.snapshot_identity != old_identity
+    with pytest.raises(ValueError, match="not committed"):
+        _assigned_scalar(
+            ds,
+            "array_has(labels, 'a')",
+            index_name="labels_idx",
+            assigned_segments=[seg0.uuid],
+        )
 
 
 @pytest.mark.parametrize("family", ["BTREE", "BITMAP"])

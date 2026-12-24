@@ -2202,7 +2202,7 @@ native reconstruction checks, not total heap, candidate batches or tie replay.
 
 External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree and Bitmap, for predicates with a complete exact native
+families are B-tree, Bitmap, and LabelList, for predicates with a complete exact native
 index plan. Segment assignment and output fragment scope are
 separate: disjoint UUID lists do not establish disjoint row ownership, and every
 contributor to an evaluated fragment may be required.
@@ -2283,7 +2283,53 @@ Scalar equality, ranges, non-NULL literal `IN`, NULL tests and fully indexable
 Boolean combinations reuse the native planner. Unsupported expressions, partial
 coverage and omitted contributors require external residual completion; a
 missing match in a fully evaluated scope is instead an exact-empty result.
-LabelList and conservative scalar families remain unsupported by this operation.
+
+LabelList uses the same API and exact-result contract for supported membership
+predicates over compatible segments (format version 1 or newer, which carry
+list-null metadata; legacy version 0 segments are rejected):
+
+```python
+import tempfile
+import lance
+import pyarrow as pa
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({
+            "id": range(6),
+            "labels": [["a", "b"], ["b"], [], None, ["a", None], [None]],
+        }),
+        uri, max_rows_per_file=2,
+    )
+    ds.create_scalar_index("labels", "LABEL_LIST", name="labels_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    identity = pinned.snapshot_identity
+    assert identity is not None
+    description = next(d for d in pinned.describe_indices() if d.name == "labels_idx")
+    result = pinned.evaluate_assigned_scalar_filter(
+        "NOT array_has(labels, 'a')", index_name="labels_idx",
+        expected_snapshot_identity=identity,
+        scope_fragments=pinned.fragment_ids(),
+        assigned_segments=[s.uuid for s in description.segments],
+    )
+    assert result.bounds_are_exact and not result.requires_residual
+    assert result.evaluated_fragments == result.scope_fragments
+    ids = []
+    for addresses in result.iter_row_addresses(batch_size=2):
+        rows = pinned.take_row_addrs(
+            addresses, columns=["id"], missing_row_policy="error"
+        )
+        ids.extend(rows["id"].to_pylist())
+    assert ids == [1, 2, 5]
+```
+
+Supported LabelList predicates are non-empty, non-NULL literal `array_has`
+(including `array_contains`), `array_has_any`, `array_has_all`, and exact
+Boolean combinations (`AND`, `OR`, `NOT`) over non-nested `List` or
+`LargeList` item types. Whole-list equality, NULL literals, empty query arrays,
+and unsupported expressions return conservative unknown bounds requiring
+residual evaluation. Partial contributor assignments likewise remain unknown.
+Conservative scalar families remain unsupported by this operation.
 
 `ScalarIndexEvaluation` retains native lower/upper membership bounds and index
 evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW
