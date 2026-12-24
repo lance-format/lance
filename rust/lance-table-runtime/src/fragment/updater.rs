@@ -1275,12 +1275,12 @@ impl Updater {
         // from it.
         let stored_projection = project(self.fragment.schema(), &stored_leaf_ids);
         let added_projection = project(&read_schema, &leaf_ids);
-        // The table's schema does not have the new fields yet, and a reader opens a
-        // data file only for the fields its context knows.
-        let context = self
-            .fragment
-            .read_context()
-            .with_schema(Arc::new(read_schema));
+        // Each side is read through the schema its fields come from, because a
+        // reader opens a data file only for the fields its context knows. The
+        // table's schema does not have the new fields yet. The schema to publish
+        // can lack a stored one: a cast writes a child again under a new id.
+        let stored_context = self.fragment.read_context();
+        let added_context = stored_context.with_schema(Arc::new(read_schema));
         // Compare the data files themselves. A read merges them before it applies
         // any overlay, so an overlay must not stand in for either side here.
         let mut stored = self.fragment.metadata().clone();
@@ -1293,8 +1293,9 @@ impl Updater {
             .with_make_deletions_null(true);
         let batch_size = self.deletion_restorer.max_output_rows.get();
         let stored =
-            FragmentReader::open(&context, &stored, &stored_projection, config.clone()).await?;
-        let added = FragmentReader::open(&context, &added, &added_projection, config).await?;
+            FragmentReader::open(stored_context, &stored, &stored_projection, config.clone())
+                .await?;
+        let added = FragmentReader::open(&added_context, &added, &added_projection, config).await?;
         let mut stored = stored.read_all_tasks(batch_size).await?;
         let mut added = added.read_all_tasks(batch_size).await?;
 
@@ -3998,12 +3999,21 @@ mod tests {
 
     /// An updater of fragment 0 that reads `batch_size` rows at a time.
     async fn list_updater(table: &Table, batch_size: u32) -> Updater {
+        list_updater_with_schemas(table, batch_size, None).await
+    }
+
+    /// The same, for a write that names the schema to write and the one to publish.
+    async fn list_updater_with_schemas(
+        table: &Table,
+        batch_size: u32,
+        schemas: Option<(LanceSchema, LanceSchema)>,
+    ) -> Updater {
         let fragment = table.get_fragment(0).unwrap();
         let version = table.manifest().data_storage_format.lance_file_format();
         fragment
             .updater_with_version::<&str>(
                 None,
-                None,
+                schemas,
                 Some(batch_size),
                 None,
                 version,
@@ -4021,7 +4031,15 @@ mod tests {
         new_values: RecordBatch,
         batch_size: u32,
     ) -> (Updater, lance_core::Result<Fragment>) {
-        let mut updater = list_updater(table, batch_size).await;
+        let updater = list_updater(table, batch_size).await;
+        finish_updater(updater, new_values).await
+    }
+
+    /// Hands `new_values` to `updater`, a batch of live rows at a time, and finishes it.
+    async fn finish_updater(
+        mut updater: Updater,
+        new_values: RecordBatch,
+    ) -> (Updater, lance_core::Result<Fragment>) {
         let mut written = 0;
         while let Some(batch) = updater.next().await.unwrap() {
             let live_rows = batch.num_rows();
@@ -4344,6 +4362,55 @@ mod tests {
         let items = StructArray::new(fields, vec![values], None);
         let new_values = list_batch(Arc::new(items), &[2, 1, 0], &[true, true, false]);
         check_added_child(&table, new_values, true).await;
+    }
+
+    // A cast writes a child again under a new field id, and the schema it then
+    // publishes no longer has the old one. The stored lists are still the ones to
+    // line up with. A stored side that is read without the old child goes wrong
+    // in two ways: beside a sibling in the same file a required child cannot be
+    // merged, and alone it reads as null in every row, which lines up with anything.
+    #[rstest]
+    #[case::same_lengths(&[2, 0], true)]
+    #[case::other_lengths(&[1, 1], false)]
+    #[tokio::test]
+    async fn test_finish_checks_a_child_written_again_under_a_new_id(
+        #[case] new_lengths: &[usize],
+        #[case] lines_up: bool,
+        #[values(false, true)] with_sibling: bool,
+        #[values(1, 4)] batch_size: u32,
+    ) {
+        let lists_of_required = |children: &[&str], lengths: &[usize]| {
+            let items = lengths.iter().sum::<usize>() as i32;
+            let (fields, values): (Vec<_>, Vec<_>) = children
+                .iter()
+                .map(|child| {
+                    let values = Arc::new(Int32Array::from_iter_values(0..items)) as ArrayRef;
+                    (Field::new(*child, DataType::Int32, false), values)
+                })
+                .unzip();
+            let items = StructArray::new(Fields::from(fields), values, None);
+            list_batch(Arc::new(items), lengths, &vec![true; lengths.len()])
+        };
+        // The stored lists have 2, 1 and 0 items, and the row in the middle is deleted.
+        let stored_children: &[&str] = if with_sibling { &["p", "q"] } else { &["p"] };
+        let stored = lists_of_required(stored_children, &[2, 1, 0]);
+        let table = table_with_deletions(stored, &[1], LanceFileVersion::V2_2, 1024).await;
+
+        let mut final_schema = table.schema().clone();
+        let old_id = final_schema.field("s.item.p").unwrap().id;
+        let new_id = final_schema.max_field_id().unwrap() + 1;
+        final_schema.mut_field_by_id(old_id).unwrap().id = new_id;
+        let write_schema = final_schema.project_by_ids(&[new_id], true);
+
+        let schemas = Some((write_schema, final_schema));
+        let updater = list_updater_with_schemas(&table, batch_size, schemas).await;
+        let new_values = lists_of_required(&["p"], new_lengths);
+        let (_, result) = finish_updater(updater, new_values).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+        } else {
+            assert_lists_do_not_line_up(result);
+        }
     }
 
     // `s` is in the schema and in no data file, so its first child has no stored
