@@ -1187,6 +1187,27 @@ def test_add_columns_list_child_that_is_not_nullable(tmp_path):
     assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], None, []]
 
 
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_add_columns_sql_list_child(tmp_path, batch_size):
+    stored_type = pa.list_(pa.struct([("p", pa.int64())]))
+    stored = pa.table({"id": [0, 1], "s": pa.array([[{"p": 1}], None], stored_type)})
+    dataset = lance.write_dataset(stored, tmp_path)
+    one_struct = "make_array(named_struct('z', id))"
+
+    # The expression gives a list of one struct where the stored list is null.
+    with pytest.raises(
+        (OSError, ValueError),
+        match="column `s` do not line up with the lists stored in fragment 0",
+    ):
+        dataset.add_columns({"s": one_struct}, batch_size=batch_size)
+    assert lance.dataset(tmp_path).version == 1
+
+    lined_up = f"CASE WHEN id = 1 THEN NULL ELSE {one_struct} END"
+    dataset.add_columns({"s": lined_up}, batch_size=batch_size)
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [[{"p": 1, "z": 0}], None]
+
+
 def test_add_columns_list_child_from_sliced_batches(tmp_path):
     stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
     dataset = lance.write_dataset(stored, tmp_path)
