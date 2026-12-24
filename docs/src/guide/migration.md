@@ -387,10 +387,14 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
 
 ## 8.0.0
 
-* Upgrade readers before creating or rewriting a multi-bit `IVF_RQ` index
-  (`num_bits >= 2`). Older readers cannot open the new blocked codes.
-  Existing indices remain readable by Lance 8. One-bit indices are unaffected.
-  In Rust `Query` literals, set `approx_mode: ApproxMode::Normal` for the
+* Upgrade readers to Lance 8 or later before creating or rewriting an
+  `IVF_RQ` index, including a one-bit index. New indices use a raw-query
+  distance estimator at every bit width. An older reader can return an
+  incorrect ranking even when the query succeeds. Multi-bit indices
+  (`num_bits >= 2`) also use a new blocked code layout. Lance 8 can still
+  read existing one-bit indices that use the residual-query estimator.
+
+* In Rust `Query` literals, set `approx_mode: ApproxMode::Normal` for the
   default search mode. Regenerate ANN protobuf bindings to include the
   new `approx_mode` field.
 
@@ -412,7 +416,8 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
 * Rust file writers now return a summary. Replace
   `let rows = writer.finish().await?;` with
   `let rows = writer.finish().await?.num_rows;`. Python's
-  `LanceFileWriter.finish` still returns the row count. Custom Rust
+  `lance.file.LanceFileWriter.close()` still returns the row count on the
+  first call. Subsequent calls return `None`. Custom Rust
   `IndexWriter` implementations must return an `IndexFile` from both
   `finish` and `finish_with_metadata`.
 
