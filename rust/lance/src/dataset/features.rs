@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_table::feature_flags::{
-    DisableRule, FEATURES_URL, Feature, FeatureChange, FeatureSet, is_feature_in_use,
+    DisableRule, FEATURES_URL, Feature, FeatureChange, FeatureSet, TableFeatures, changes_table,
+    is_feature_in_use,
 };
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::transaction::{Operation, Transaction, UpdateMap};
@@ -26,8 +27,8 @@ impl Dataset {
     /// assert_eq!(dataset.features().min_lance_version().as_deref(), Some("15.0"));
     /// # }
     /// ```
-    pub fn features(&self) -> &FeatureSet {
-        self.manifest.feature_set()
+    pub fn features(&self) -> TableFeatures {
+        self.manifest.table_features()
     }
 
     /// Move the table to another edition, or enable and disable single features.
@@ -39,8 +40,12 @@ impl Dataset {
     /// [`WriteParams::features`]: crate::dataset::WriteParams::features
     ///
     /// Enabling a feature can stop older versions of Lance from reading or writing
-    /// the table; see [`FeatureSet::min_lance_version`]. Upgrade every client
-    /// first. Moving to an edition does not change the table's data file version.
+    /// the table; see [`TableFeatures::min_lance_version`]. Upgrade every client
+    /// first.
+    ///
+    /// Moving to an edition also changes the data file version of new files, unless the
+    /// table already writes a newer one. Existing files are never rewritten, so a table
+    /// with older files needs `mixed_data_file_versions`, which edition 12 and later have.
     ///
     /// Features that the rows or the schema have to be prepared for, such as
     /// `stable_row_ids`, conflict with every concurrent write. This does not retry;
@@ -74,9 +79,9 @@ impl Dataset {
         &mut self,
         change: &FeatureChange,
     ) -> Result<()> {
-        let before = *self.features();
+        let before = *self.manifest.feature_set();
         let after = change.apply(before)?;
-        if after == before {
+        if !changes_table(&self.manifest, change)? {
             return Ok(());
         }
         self.ensure_unused_in_history(&before, &after).await?;
@@ -185,8 +190,9 @@ impl Dataset {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{RecordBatch, record_batch};
-    use lance_file::version::LanceFileVersion;
+    use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchIterator, record_batch};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
     use lance_index::{IndexType, scalar::InvertedIndexParams};
     use mock_instant::thread_local::MockClock;
     use rstest::rstest;
@@ -227,7 +233,9 @@ mod tests {
 
     #[rstest]
     #[case::default(None, &[], "12", LanceFileVersion::Stable)]
-    #[case::oldest(Some("12"), &[], "12", LanceFileVersion::V2_1)]
+    #[case::oldest(Some("1"), &[], "1", LanceFileVersion::V2_0)]
+    #[case::newer_files(Some("6"), &[], "6", LanceFileVersion::V2_1)]
+    #[case::same_as_default(Some("12"), &[], "12", LanceFileVersion::V2_2)]
     #[case::newer(Some("15"), &[], "15", LanceFileVersion::V2_2)]
     #[case::extras(
         Some("15"),
@@ -259,6 +267,36 @@ mod tests {
         dataset.validate().await.unwrap();
     }
 
+    /// File version 2.2 refuses legacy blob columns, so plain appends would fail.
+    #[tokio::test]
+    async fn test_legacy_blob_table_keeps_its_file_version_in_newer_editions() {
+        let blob = ArrowField::new("blob", DataType::LargeBinary, true)
+            .with_metadata([(lance_arrow::BLOB_META_KEY.to_string(), "true".to_string())].into());
+        let schema = Arc::new(ArrowSchema::new(vec![blob]));
+        let values = Arc::new(LargeBinaryArray::from(vec![Some(b"a".as_slice())]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
+        let rows = || RecordBatchIterator::new([Ok(batch.clone())], schema.clone());
+        let params = WriteParams {
+            features: change(Some("6"), &[], &[]),
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(rows(), "memory://", Some(params))
+            .await
+            .unwrap();
+
+        dataset
+            .update_features(&change(Some("12"), &[], &[]))
+            .await
+            .unwrap();
+        assert_eq!(dataset.features().to_string(), "12");
+        dataset.append(rows(), None).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+        assert_eq!(
+            dataset.manifest().data_storage_format.lance_file_format(),
+            ConcreteFileVersion::V2_1
+        );
+    }
+
     #[tokio::test]
     async fn test_explicit_file_version_overrides_edition() {
         let dataset = InsertBuilder::new("memory://")
@@ -280,7 +318,7 @@ mod tests {
     #[rstest]
     #[case::newer_edition(Some("15"), &[], "15")]
     #[case::metadata(None, &["inline_deletions"], "12 +inline_deletions")]
-    #[case::row_ids(None, &["stable_row_ids"], "12 +stable_row_ids")]
+    #[case::row_ids(None, &["stable_row_ids"], "12 +stable_row_ids +row_addr_indices")]
     #[case::field_ids(None, &["non_reusable_field_ids"], "12 +non_reusable_field_ids")]
     #[case::everything(
         Some("15"),
@@ -465,7 +503,7 @@ mod tests {
         let dir = lance_core::utils::tempfile::TempStrDir::default();
         let mut dataset = InsertBuilder::new(dir.as_str())
             .with_params(&WriteParams {
-                data_storage_version: Some(LanceFileVersion::V2_1),
+                features: change(Some("6"), &[], &[]),
                 ..Default::default()
             })
             .execute(vec![batch()])
@@ -535,10 +573,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dataset.features().to_string(), "15");
+        assert_eq!(
+            dataset.manifest.data_storage_format.lance_file_format(),
+            LanceFileVersion::V2_2.resolve()
+        );
     }
 
-    /// Only edition 12 with file version 2.2 can tell who decides: the edition or the
-    /// file version.
+    /// Edition 12 can store blobs but lacks the feature, so naming it differs from
+    /// leaving the edition out.
     #[tokio::test]
     async fn test_named_edition_decides_whether_blobs_are_managed() {
         let schema = Arc::new(arrow_schema::Schema::new(vec![crate::blob::blob_field(
@@ -562,30 +604,79 @@ mod tests {
         }
     }
 
-    /// Baseline bits follow the restored content, so older clients can read it again.
+    /// Stable row IDs from before editions come without `row_addr_indices`.
     #[tokio::test]
-    async fn test_restore_drops_bits_of_indices_it_leaves_behind() {
-        let mut dataset = create(change(None, &["stable_row_ids"], &[])).await;
+    async fn test_older_stable_row_id_table_needs_row_addr_indices_for_new_indices() {
+        let mut dataset = create(change(None, &["stable_row_ids"], &["row_addr_indices"])).await;
+        assert_eq!(dataset.features().to_string(), "12 +stable_row_ids");
+        let params = lance_index::scalar::ScalarIndexParams::default();
+        let mut index = dataset.create_index_builder(&["id"], IndexType::BTree, &params);
+        let error = index.execute_uncommitted().await.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "Creating a BTree index on a table with stable row IDs needs feature \
+                 row_addr_indices"
+            ),
+            "{error}"
+        );
         dataset
-            .create_index(
-                &["id"],
-                IndexType::ZoneMap,
-                None,
-                &lance_index::scalar::ScalarIndexParams::default(),
-                true,
-            )
+            .update_features(&change(None, &["row_addr_indices"], &[]))
             .await
             .unwrap();
-        assert!(dataset.features().contains(Feature::RowAddrIndices));
         dataset
-            .checkout_version(1)
-            .await
-            .unwrap()
-            .restore()
+            .create_index(&["id"], IndexType::BTree, None, &params, false)
             .await
             .unwrap();
-        dataset.checkout_latest().await.unwrap();
-        assert!(!dataset.features().contains(Feature::RowAddrIndices));
+        let error = dataset
+            .update_features(&change(None, &[], &["row_addr_indices"]))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("because the table uses it"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_moving_editions_changes_the_version_of_new_files() {
+        let mut dataset = create(change(Some("1"), &[], &[])).await;
+        let error = dataset
+            .update_features(&change(Some("6"), &[], &[]))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Move to edition 12 or later"),
+            "{error}"
+        );
+        assert_eq!(dataset.version_id(), 1);
+
+        dataset
+            .update_features(&change(Some("12"), &[], &[]))
+            .await
+            .unwrap();
+        let dataset = InsertBuilder::new(Arc::new(dataset))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+        let versions: Vec<_> = dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.files[0].file_version().unwrap())
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                LanceFileVersion::V2_0.resolve(),
+                LanceFileVersion::V2_2.resolve()
+            ]
+        );
+        assert_eq!(dataset.features().to_string(), "12");
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 6);
+        dataset.validate().await.unwrap();
     }
 
     #[tokio::test]
@@ -602,7 +693,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_append_does_not_change_features() {
-        let dataset = Arc::new(create(FeatureChange::default()).await);
+        let dataset = Arc::new(create(change(Some("1"), &[], &[])).await);
         let append = |params: WriteParams| {
             let dataset = dataset.clone();
             async move {

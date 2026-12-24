@@ -21,6 +21,8 @@ increments the shared major version number.
     | Operation | Feature to enable |
     |-----------|-------------------|
     | Writing data files of another version than the table's default | `mixed_data_file_versions` |
+    | Creating an index with covering columns | `covered_index_metadata` |
+    | Creating most scalar and full-text indexes on a table with stable row IDs | `row_addr_indices` |
     | Adding a `decimal32` or `decimal64` column to an existing table | `decimal32_and_decimal64` |
     | Setting metadata on a fragment or an index segment | `object_metadata` |
     | Creating a full-text index with covering columns | `object_metadata` and `independent_covering_fields` |
@@ -31,6 +33,10 @@ increments the shared major version number.
     ```python
     ds.update_features(enable=["mixed_data_file_versions"])
     ```
+
+    New tables get edition 12, which has `mixed_data_file_versions` and
+    `covered_index_metadata`. Versions of Lance before 12.0 cannot open them. Create
+    a table with `edition="1"` or `edition="6"` to keep older versions working.
 
     A table that has `lance.deletions.inline_max_bytes` or `lance.row_lineage.spill`
     set but has not used it yet now ignores the setting without an error. Set it again,

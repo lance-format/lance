@@ -711,6 +711,18 @@ async fn optimization_unavailable_reason(
     tagged_history: Option<&IndexMetadata>,
     requires_local_tokenizer: bool,
 ) -> Result<Option<String>> {
+    if segments
+        .iter()
+        .any(|segment| rebuild_changes_index_version(&dataset.manifest, segment))
+        && !scalar::allows_row_addr_indices(dataset).await?
+    {
+        // A scan covers the rows that the index does not.
+        return Ok(Some(
+            "rebuilding it on this table with stable row IDs needs feature row_addr_indices. \
+             Enable it with update_features(enable=[\"row_addr_indices\"])"
+                .to_string(),
+        ));
+    }
     for segment in segments {
         if let Some(history) = tagged_history {
             let cannot_translate = match segment_coverage_reason(dataset, segment).await? {

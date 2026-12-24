@@ -17,9 +17,11 @@ these rules:
 - Only an explicit request enables or disables a feature. All other commits, including restores,
   keep the flags of the version they replace.
 - A clone starts with the flags of its source.
-- `FLAG_DELETION_FILES`, `FLAG_TABLE_CONFIG`, `FLAG_BASE_PATHS`, `FLAG_COVERED_INDEX_METADATA` and
-  `FLAG_ROW_ADDR_INDICES` belong to the oldest edition, so they are enabled in every table. A
-  writer sets their flags in every version that uses them, and clears them in the others.
+- `FLAG_DELETION_FILES`, `FLAG_TABLE_CONFIG` and `FLAG_BASE_PATHS` belong to edition 1, the
+  baseline, so they are enabled in every table. A writer sets their flags in every version that
+  uses them, and clears them in the others.
+- Older writers could use a feature without setting its flag. If a table already uses a feature
+  whose flag is missing, the next commit sets the flag.
 - A feature may only be disabled when no data that the table keeps depends on it.
 
 Writers that predate these rules recompute the flags from the content of the table. They can

@@ -420,8 +420,7 @@ impl Feature {
     }
 
     /// The first Lance major version that can use a table with the feature.
-    /// `None` when no release can. Versions before the oldest edition are not told
-    /// apart.
+    /// `None` when no release can. `1` means 1 or earlier.
     pub(super) const fn min_lance_major(self) -> Option<u32> {
         match self {
             Self::UnstableDataOverlayFiles
@@ -441,21 +440,21 @@ impl Feature {
             Self::FragReuseWithStableRowIds | Self::TableUuid | Self::PinnedFeatures => Some(17),
             Self::SpilledRowLineage | Self::ManagedBlobs | Self::NonReusableFieldIds => Some(14),
             Self::FragmentReuseIndex => Some(13),
+            Self::MixedDataFileVersions => Some(12),
+            Self::CoveredIndexMetadata => Some(11),
             Self::DeletionFiles
             | Self::StableRowIds
             | Self::UseV2FormatDeprecated
             | Self::TableConfig
             | Self::BasePaths
-            | Self::DisableTransactionFile
-            | Self::CoveredIndexMetadata
-            | Self::MixedDataFileVersions => Some(12),
+            | Self::DisableTransactionFile => Some(1),
         }
     }
 
     /// Whether every table has the feature without asking for it. Its bits are
     /// written only while the table uses it, so older clients see no change.
     pub(crate) fn is_baseline(self) -> bool {
-        Edition::OLDEST.adds.contains(&self)
+        Edition::BASELINE.adds.contains(&self)
     }
 
     /// Whether the feature follows what a manifest holds instead of what the user
@@ -708,17 +707,10 @@ impl FeatureSet {
 
     /// This set minus the features every commit derives again from the content of
     /// the new manifest. The rest are the user's choice and stay until disabled.
-    ///
-    /// Keeping a feature keeps what it requires, so the result is always valid.
     pub(crate) fn without_derived(self) -> Self {
         let derived = Feature::KNOWN
             .iter()
             .filter(|feature| feature.is_derived())
-            .filter(|derived| {
-                !self
-                    .known()
-                    .any(|kept| !kept.is_derived() && kept.requires().contains(derived))
-            })
             .fold(0, |bits, feature| bits | feature.mask());
         Self {
             reader: self.reader & !derived,
@@ -844,21 +836,14 @@ mod tests {
         let all = FeatureSet::default().with(Feature::KNOWN).unwrap();
         let kept = all.without_derived();
         for &feature in Feature::KNOWN {
-            // Required by independent_covering_fields, which is enabled.
-            let is_required = feature == Feature::CoveredIndexMetadata;
             assert_eq!(
                 kept.contains(feature),
-                !feature.is_derived() || is_required,
+                !feature.is_derived(),
                 "{}",
                 feature.name()
             );
         }
         FeatureSet::parse(kept.reader, kept.writer).unwrap();
-
-        let covered = FeatureSet::default()
-            .with(&[Feature::CoveredIndexMetadata])
-            .unwrap();
-        assert_eq!(covered.without_derived(), FeatureSet::default());
     }
 
     #[test]

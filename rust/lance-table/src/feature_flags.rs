@@ -18,10 +18,13 @@ mod edition;
 mod feature;
 mod usage;
 
-pub use edition::{Edition, FeatureChange};
+pub use edition::{Edition, FeatureChange, TableFeatures};
 pub use feature::{DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags};
-pub(crate) use usage::{apply_feature_change, ensure_features_enabled};
-pub use usage::{is_feature_in_use, validate_feature_change};
+pub(crate) use usage::{
+    apply_feature_change, change_default_file_version, enable_features_already_in_use,
+    ensure_features_enabled,
+};
+pub use usage::{changes_table, is_feature_in_use, validate_feature_change};
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
@@ -582,7 +585,7 @@ pub fn finalize_feature_flags(
 ) -> Result<()> {
     let stable_row_ids = manifest.uses_stable_row_ids();
     derive_feature_flags(manifest, stable_row_ids, disable_transaction_file)?;
-    derive_index_feature_flags(manifest, indices)?;
+    record_index_features(manifest, indices)?;
     ensure_features_enabled(manifest, indices)
 }
 
@@ -614,16 +617,7 @@ pub(crate) fn derive_feature_flags(
     }
     validate_non_reusable_field_id_flags(manifest)?;
 
-    // A Manifest only points at its index section, so keep the derived features
-    // that depend on it.
-    let index_features: Vec<_> = [Feature::CoveredIndexMetadata, Feature::RowAddrIndices]
-        .into_iter()
-        .filter(|feature| manifest.feature_set.contains(*feature))
-        .collect();
-    let kept = manifest
-        .feature_set
-        .without_derived()
-        .with(&index_features)?;
+    let kept = manifest.feature_set.without_derived();
 
     if manifest
         .fragments
@@ -690,26 +684,28 @@ pub(crate) fn derive_feature_flags(
     Ok(())
 }
 
-/// Record the features that follow from the index section of `manifest`. Like
-/// [`derive_feature_flags`], does not check the others.
-pub(crate) fn derive_index_feature_flags(
-    manifest: &mut Manifest,
-    indices: &[IndexMetadata],
-) -> Result<()> {
+/// Record the features that releases before editions derived from the index section.
+///
+/// A commit that adds such an index was refused before this if the table has not enabled
+/// the feature. What is left is a restored or copied version that an older release wrote
+/// without the flag.
+fn record_index_features(manifest: &mut Manifest, indices: &[IndexMetadata]) -> Result<()> {
     // Both words: a reader that selects a vector index by membership of `fields`
     // would answer a query on a merely carried column with an index keyed on
     // another one, and a writer that treats every entry of `fields` as keyed would
     // mismaintain it.
-    let is_covered = manifest
-        .feature_set
-        .contains(Feature::IndependentCoveringFields)
-        || indices
-            .iter()
-            .any(|index| !index.covering_fields.is_empty());
-    set_or_clear(manifest, Feature::CoveredIndexMetadata, is_covered)?;
-    let has_row_addrs =
-        manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs);
-    set_or_clear(manifest, Feature::RowAddrIndices, has_row_addrs)
+    let mut features = Vec::new();
+    if indices
+        .iter()
+        .any(|index| !index.covering_fields.is_empty())
+    {
+        features.push(Feature::CoveredIndexMetadata);
+    }
+    if manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs) {
+        features.push(Feature::RowAddrIndices);
+    }
+    manifest.feature_set = manifest.feature_set.with(&features)?;
+    Ok(())
 }
 
 /// Set both [`FLAG_DECIMAL32_AND_DECIMAL64`] bits when the schema holds a
@@ -755,15 +751,6 @@ pub fn apply_frag_reuse_with_stable_row_ids_flag(
             .feature_set
             .with(&[Feature::FragReuseWithStableRowIds])?;
     }
-    Ok(())
-}
-
-fn set_or_clear(manifest: &mut Manifest, feature: Feature, present: bool) -> Result<()> {
-    manifest.feature_set = if present {
-        manifest.feature_set.with(&[feature])?
-    } else {
-        manifest.feature_set.without(&[feature])?
-    };
     Ok(())
 }
 

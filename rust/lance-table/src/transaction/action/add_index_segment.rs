@@ -936,7 +936,7 @@ mod tests {
     #[test]
     fn test_a_disjoint_covering_declaration_lowers_to_the_legacy_form() {
         let (next, indices) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::CoveredIndexMetadata]),
             vec![
                 Action::AddField(AddField::new(0, added_field("carried"))),
                 Action::AddIndexSegment(
@@ -1682,7 +1682,7 @@ mod tests {
         let uuid = action.parts().uuid;
 
         let result = apply_with_indices(
-            &table(3, true),
+            &with_features(table(3, true), &[Feature::RowAddrIndices]),
             vec![Action::AddIndexSegment(action)],
             vec![tagged_history()],
         );

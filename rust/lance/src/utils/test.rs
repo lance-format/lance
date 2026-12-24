@@ -24,9 +24,15 @@ use rand::{Rng, SeedableRng};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::Dataset;
-use crate::dataset::WriteParams;
 use crate::dataset::fragment::write::FragmentCreateBuilder;
 use crate::dataset::transaction::Operation;
+use crate::dataset::{FeatureChange, WriteParams};
+
+/// Create a table with `edition`, or move one there.
+pub fn to_edition(edition: &str) -> FeatureChange {
+    let none: &[&str] = &[];
+    FeatureChange::parse(Some(edition), none, none).unwrap()
+}
 
 pub mod captured_warnings;
 pub mod covering;

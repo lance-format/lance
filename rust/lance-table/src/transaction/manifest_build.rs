@@ -14,12 +14,12 @@ use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, Edition, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
     ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
     apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
-    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions, derive_feature_flags,
-    derive_index_feature_flags, enable_managed_blobs_for_new_table, ensure_can_read_manifest,
-    ensure_can_write_manifest, ensure_features_enabled, managed_blobs_enabled,
-    settings_with_prefix, validate_auto_cleanup_config, validate_feature_state,
-    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions,
+    change_default_file_version, derive_feature_flags, enable_features_already_in_use,
+    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
+    ensure_features_enabled, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_feature_state, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -1982,8 +1982,6 @@ impl Transaction {
                 }
             }
         }
-        drop(original_indices);
-
         let cleaned_fragment_ids = Self::normalize_fragments(&mut final_fragments)?;
         Self::check_row_lineage_carriers(&final_fragments).map_err(|(_, error)| error)?;
         let changed_fragment_ids = self.changed_fragment_ids().map(|mut ids| {
@@ -2278,8 +2276,14 @@ impl Transaction {
         }
 
         if current_manifest.is_none() {
+            let version = manifest.data_storage_format.lance_file_format();
+            // Later editions allow mixing file versions, which V1 files do not support.
+            let edition = match version {
+                ConcreteFileVersion::V1 => Edition::BASELINE,
+                _ => Edition::DEFAULT,
+            };
             // The features of every table are recorded only while in use.
-            let default_features: Vec<_> = Edition::DEFAULT
+            let default_features: Vec<_> = edition
                 .features()
                 .filter(|feature| !feature.is_baseline())
                 .collect();
@@ -2289,7 +2293,6 @@ impl Transaction {
             {
                 manifest.feature_set = manifest.feature_set.with(&default_features)?;
             }
-            let version = manifest.data_storage_format.lance_file_format();
             if config
                 .feature_change()
                 .map_or(Ok(true), FeatureChange::manages_new_blobs)?
@@ -2315,6 +2318,14 @@ impl Transaction {
 
         validate_non_reusable_field_id_flags(&manifest)?;
         if config.auto_set_feature_flags() {
+            if let Some(current) = current_manifest {
+                enable_features_already_in_use(
+                    &mut manifest,
+                    &final_indices,
+                    current,
+                    &original_indices,
+                )?;
+            }
             ensure_features_enabled(&manifest, &final_indices)?;
         }
         Ok(Ok((manifest, final_indices)))
@@ -2540,17 +2551,33 @@ impl Transaction {
             }
         }
 
+        // The row ids were assigned above, so a change may name the feature. It may also
+        // disable the one that every index on such a table needs.
+        let had_stable_row_ids = current_manifest.is_some_and(Manifest::uses_stable_row_ids);
+        if config.use_stable_row_ids() && !had_stable_row_ids {
+            manifest.feature_set = manifest
+                .feature_set
+                .with(&[Feature::StableRowIds, Feature::RowAddrIndices])?;
+        }
+
         if let Some(change) = config.feature_change() {
-            // The row ids were assigned above, so the change may name the feature.
-            if config.use_stable_row_ids() {
-                manifest.feature_set = manifest.feature_set.with(&[Feature::StableRowIds])?;
-            }
             apply_feature_change(
                 &mut manifest,
                 change,
                 current_manifest.map(|current| (current, indices)),
                 config.feature_history_checked_through(),
             )?;
+            // An overwrite already took the file version of the new files.
+            let is_replaced = overwrite_storage_format && user_requested_version.is_some();
+            if let (Some(edition), Some(current), false) =
+                (change.edition(), current_manifest, is_replaced)
+            {
+                change_default_file_version(
+                    &mut manifest,
+                    current.table_features().edition(),
+                    edition,
+                )?;
+            }
         }
 
         if current_manifest.is_none() {
@@ -2571,7 +2598,6 @@ impl Transaction {
             )?;
         }
 
-        derive_index_feature_flags(&mut manifest, indices)?;
         // Deferring a remap on such a table is the request for the feature.
         apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, indices)?;
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
@@ -4451,10 +4477,19 @@ mod tests {
             },
             None,
         );
-        let (manifest, indices) = transaction
-            .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
-            .unwrap();
-        let flag = crate::feature_flags::Feature::RowAddrIndices.mask();
+        let flag = Feature::RowAddrIndices.mask();
+        let build = |manifest: &Manifest| {
+            transaction.build_manifest(Some(manifest), vec![], "txn", &default_build_config())
+        };
+        if needs_fence {
+            let error = build(&manifest).unwrap_err();
+            assert!(
+                error.to_string().contains("needs feature row_addr_indices"),
+                "{error}"
+            );
+            manifest = with_features(manifest, &[Feature::RowAddrIndices]);
+        }
+        let (manifest, indices) = build(&manifest).unwrap();
         assert_eq!(manifest.reader_feature_word() & flag, 0);
         assert_eq!(manifest.writer_feature_word() & flag != 0, needs_fence);
         assert_eq!(
@@ -4498,11 +4533,49 @@ mod tests {
             .build_manifest(Some(&manifest), indices, "txn", &default_build_config())
             .unwrap();
         assert!(indices.is_empty());
-        assert_eq!(manifest.writer_feature_word() & flag, 0);
+        assert_eq!(manifest.writer_feature_word() & flag != 0, needs_fence);
         assert_eq!(
             manifest.feature_set.contains(Feature::ObjectMetadata),
             has_object_metadata
         );
+    }
+
+    /// Older releases could store such an index without setting the flag. The next
+    /// commit sets it, whichever way it is built.
+    #[rstest]
+    fn an_unflagged_row_addr_index_gets_its_flag_on_the_next_commit(
+        #[values(false, true)] as_actions: bool,
+    ) {
+        use crate::transaction::action::{
+            Action, CompositeOperation, ReserveFragmentIds, UserStep,
+        };
+        let mut manifest = sample_manifest_with_fragments(0..1);
+        for fragment in Arc::make_mut(&mut manifest.fragments) {
+            fragment.row_id_meta = Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(0..1)).into(),
+            ));
+        }
+        apply_feature_flags(&mut manifest, true, false).unwrap();
+        manifest.next_row_id = 1;
+        let mut index = sample_index_metadata("id_idx");
+        index.index_version = 1;
+        index.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.index.pb.BTreeIndexDetails".into(),
+            value: vec![],
+        }));
+        let operation = if as_actions {
+            let reserve = Action::ReserveFragmentIds(ReserveFragmentIds::new(1));
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "step",
+                vec![reserve],
+            )]))
+        } else {
+            Operation::Append { fragments: vec![] }
+        };
+        let (built, _) = Transaction::new(manifest.version, operation, None)
+            .build_manifest(Some(&manifest), vec![index], "txn", &default_build_config())
+            .unwrap();
+        assert!(built.feature_set.is_enabled(Feature::RowAddrIndices));
     }
 
     #[rstest]
@@ -4851,27 +4924,25 @@ mod tests {
         }
     }
 
-    /// A suffix-layout entry needs only the covering bit, which every table can
-    /// use. The independent layout is a feature the table enables first.
+    /// A suffix-layout entry needs only the covering bit. The independent layout is
+    /// a feature of its own.
     #[rstest]
     #[case::uncovered(vec![], 0)]
     #[case::suffix_only(vec![(vec![0, 1], vec![1])], Feature::CoveredIndexMetadata.mask())]
     #[case::independent(vec![(vec![0], vec![0, 1])], Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
     #[case::mixed(vec![(vec![0, 1], vec![1]), (vec![0], vec![1])], Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
-    fn build_manifest_derives_the_covering_bits(
+    fn build_manifest_keeps_the_covering_bits(
         #[case] declarations: Vec<(Vec<i32>, Vec<i32>)>,
         #[case] expected: u64,
     ) {
-        let mut manifest = sample_manifest();
-        if expected & Feature::IndependentCoveringFields.mask() != 0 {
-            manifest = with_features(
-                manifest,
-                &[
-                    Feature::CoveredIndexMetadata,
-                    Feature::IndependentCoveringFields,
-                ],
-            );
-        }
+        let features: Vec<_> = [
+            Feature::CoveredIndexMetadata,
+            Feature::IndependentCoveringFields,
+        ]
+        .into_iter()
+        .filter(|feature| expected & feature.mask() != 0)
+        .collect();
+        let manifest = with_features(sample_manifest(), &features);
         let new_indices = declarations
             .into_iter()
             .enumerate()
