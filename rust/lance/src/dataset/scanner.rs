@@ -36,6 +36,7 @@ mod total_order;
 mod vector;
 
 pub(crate) use filter_schema::TableFilterSchema;
+pub(crate) use sort_view::bound_sort_input;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use aggregate_split::AggregateSplitPlan;
