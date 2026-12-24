@@ -98,7 +98,13 @@ impl ListMergeCheck {
     /// a deleted row where its files disagree, and nulls a struct or a fixed
     /// size list that only some of them have. Such a row cannot fail the merge,
     /// but a valid list in it still keeps its side from standing in as all
-    /// null. Without `live` every row is merged as it is.
+    /// null. That covers the lists of the row down to the first list on each
+    /// path. The items of a deleted row's list are not read, so the lists
+    /// inside them are not counted. The caller therefore has to pass rows in
+    /// which such a list is empty or null on both sides, or has another length
+    /// on each side, which is what a fragment holds after an update: no items
+    /// of a deleted row then reach the merge. Without `live` every row is
+    /// merged as it is.
     pub fn observe(&mut self, left: &RecordBatch, right: &RecordBatch, live: Option<&NullBuffer>) {
         debug_assert_eq!(left.num_rows(), right.num_rows());
         debug_assert!(live.is_none_or(|live| live.len() == left.num_rows()));
