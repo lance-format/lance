@@ -1162,7 +1162,8 @@ class LanceDataset(pa.dataset.Dataset):
             to null.  All other columns will reflect the value stored on disk and may
             not be null.  A cast that rewrites part of a list of structs stores no
             items for rows that were already deleted, so those rows have an empty
-            list in that column.
+            list in that column.  If a child was added, cast or updated after the rows
+            were deleted, they can also have an empty list or a null struct.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
@@ -1859,7 +1860,8 @@ class LanceDataset(pa.dataset.Dataset):
             to null.  All other columns will reflect the value stored on disk and may
             not be null.  A cast that rewrites part of a list of structs stores no
             items for rows that were already deleted, so those rows have an empty
-            list in that column.
+            list in that column.  If a child was added, cast or updated after the rows
+            were deleted, they can also have an empty list or a null struct.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
