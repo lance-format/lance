@@ -252,6 +252,54 @@ def test_lsm_scanner_to_reader_json_column(tmp_path):
     assert reader.read_all().sort_by("id") == expected
 
 
+def test_lsm_planner_plans_json_column(tmp_path):
+    """Point lookup and vector search plans return a JSON column as Arrow
+    JSON, the same as Dataset.to_table, not as Lance's stored JSONB bytes."""
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("doc", pa.json_(pa.utf8())),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "doc": pa.array(['{"a": 1}', '{"b": 2}'], pa.json_(pa.utf8())),
+            "vector": pa.array([[0.0, 0.0], [1.0, 1.0]], pa.list_(pa.float32(), 2)),
+        },
+        schema=schema,
+    )
+    base_ds = lance.write_dataset(data, str(tmp_path / "base"), schema=schema)
+    base_ds.initialize_mem_wal()
+    snap = ShardSnapshot(str(uuid.uuid4())).with_current_generation(1)
+
+    expected = base_ds.to_table(columns=["id", "doc"]).sort_by("id")
+    assert expected.schema.field("doc").type == pa.json_(pa.utf8())
+
+    def lookup():
+        return LsmPointLookupPlanner(base_ds, [snap]).plan_lookup(
+            pa.array([1], type=pa.int64())
+        )
+
+    def search():
+        return LsmVectorSearchPlanner(base_ds, [snap], "vector").plan_search(
+            pa.array([1.0, 1.0], pa.float32()), k=2
+        )
+
+    for make_plan, ids in [(lookup, [1]), (search, [1, 2])]:
+        want = expected.filter(pc.is_in(expected["id"], pa.array(ids, pa.int64())))
+        schema = make_plan().schema
+        assert schema.field("doc").type == pa.json_(pa.utf8())
+        for table in [
+            make_plan().to_table(),
+            pa.Table.from_batches(make_plan().to_batches(), schema=schema),
+            make_plan().to_reader().read_all(),
+        ]:
+            assert table.schema.field("doc").type == pa.json_(pa.utf8())
+            assert table.select(["id", "doc"]).sort_by("id") == want
+
+
 def test_lsm_scanner_with_memtables(tmp_path):
     """
     Full-scan via LsmScanner.from_snapshots deduplicates rows across LSM
