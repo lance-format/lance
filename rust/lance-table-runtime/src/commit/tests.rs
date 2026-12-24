@@ -24,7 +24,7 @@ use lance_io::storage::{
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
-use lance_io::utils::testing::TestBackendWrapper;
+use lance_io::utils::testing::{DelayConfig, DelayedBackend, TestBackendWrapper};
 use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
@@ -350,6 +350,10 @@ impl CommitHandler for OvertakenHandler {
         true
     }
 
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     async fn resolve_version_location(
         &self,
         base_path: &Path,
@@ -422,6 +426,41 @@ async fn a_retried_row_change_does_not_reload_the_version_it_was_rebased_on() {
     assert_eq!(committed.version_id(), 5);
     assert_eq!(committed.count_fragments(), 4);
     assert_eq!(*handler.looked_up.lock().unwrap(), [2, 3, 4]);
+}
+
+/// Deleting the transaction file of a lost race is not part of the attempt, so a
+/// slow delete does not stretch the backoff slots.
+#[tokio::test(start_paused = true)]
+async fn a_slow_cleanup_does_not_widen_the_backoff() {
+    const DELETE: Duration = Duration::from_secs(1);
+    const LOSSES: usize = 4;
+    let table = test_commit_table(4, 2).await;
+    let rival = table.clone();
+    let mut table = table.with_backend_wrappers([Arc::new(TestBackendWrapper::new(|inner| {
+        Arc::new(DelayedBackend::new(
+            inner,
+            DelayConfig {
+                wait_delete_per_call: DELETE,
+                ..Default::default()
+            },
+        )) as Arc<dyn StorageBackend>
+    })) as _]);
+    table.state.commit_handler = Arc::new(OvertakenHandler {
+        rival,
+        losses: LOSSES,
+        attempts: AtomicU32::new(0),
+        looked_up: Default::default(),
+    });
+    let staged = append_transaction(&table, "staged.lance", &[2]).await;
+    let start = tokio::time::Instant::now();
+    let committed = CommitBuilder::new(Arc::new(table))
+        .execute(staged)
+        .await
+        .unwrap();
+    // Each lost race spends DELETE on cleanup. With cleanup counted in the unit,
+    // any slot other than the first would add at least another DELETE.
+    assert!(start.elapsed() < DELETE * (LOSSES as u32 + 1));
+    assert_eq!(committed.version_id(), LOSSES as u64 + 2);
 }
 
 const CONFLICT_LOG_CHILD: &str = "LANCE_MANIFEST_COMMIT_LOG_TEST_CHILD";
