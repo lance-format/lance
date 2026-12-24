@@ -5,14 +5,172 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Int32Array, RecordBatch, StringArray};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+    StructArray,
+};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use lance_arrow::ARROW_EXT_META_KEY;
+use lance_arrow::json::{encode_json, json_field, lance_json_to_arrow_json};
 use lance_core::Error;
 use uuid::Uuid;
 
 use super::super::test_support::*;
 use super::super::{ShardWriter, ShardWriterConfig};
+use crate::Dataset;
 use crate::dataset::mem_wal::index::MemIndexSpec;
+use crate::dataset::mem_wal::wal::WalTailer;
+use crate::dataset::mem_wal::{DatasetMemWalExt, LsmScanner};
+use crate::dataset::scanner::ColumnOrdering;
+
+#[tokio::test]
+async fn test_put_arrow_json_replay_and_flush() {
+    let json = |name: &str| lance_json_to_arrow_json(&json_field(name, true));
+    // PyArrow sends one more key with a JSON field than `json_field` has.
+    let pyarrow_json = |name: &str| {
+        let mut field = lance_json_to_arrow_json(&json_field(name, true));
+        field
+            .metadata_mut()
+            .insert(ARROW_EXT_META_KEY.to_string(), String::new());
+        field
+    };
+    // JSON at the top level, in a struct, in a list and in a list of structs.
+    let rows = |json: &dyn Fn(&str) -> Field, note: Field| {
+        let docs: ArrayRef = Arc::new(StringArray::from(vec![Some("0"), Some(r#"{"a":1}"#), None]));
+        let payload = StructArray::new(vec![json("doc")].into(), vec![docs.clone()], None);
+        let items = ListArray::new(
+            Arc::new(json("item")),
+            OffsetBuffer::from_lengths([1, 2, 0]),
+            docs.clone(),
+            None,
+        );
+        let events = ListArray::new(
+            Arc::new(Field::new("item", payload.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 2, 0]),
+            Arc::new(payload.clone()),
+            None,
+        );
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                create_pk_test_schema().field(0).clone(),
+                json("doc"),
+                Field::new("payload", payload.data_type().clone(), true),
+                Field::new("items", items.data_type().clone(), true),
+                Field::new("events", events.data_type().clone(), true),
+                note,
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                docs,
+                Arc::new(payload),
+                Arc::new(items),
+                Arc::new(events),
+                Arc::new(StringArray::from(vec!["a", "not json", "c"])),
+            ],
+        )
+        .unwrap()
+    };
+    let expected = rows(&json, Field::new("note", DataType::Utf8, true));
+    // A caller may mark a string column as JSON. The table says it is not,
+    // so its text is stored as it is and never parsed.
+    let sent = rows(&pyarrow_json, pyarrow_json("note"));
+    let base = RecordBatchIterator::new([Ok(expected.slice(0, 1))], expected.schema());
+    let temp = tempfile::tempdir().unwrap();
+    let mut dataset = Dataset::write(base, temp.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    dataset.initialize_mem_wal().execute().await.unwrap();
+    let dataset = Arc::new(dataset);
+    let shard = Uuid::new_v4();
+    let open = || {
+        dataset
+            .mem_wal_writer_builder(shard)
+            .with_durable_write(true)
+            .with_max_wal_buffer_size(1)
+            .open()
+    };
+    let scan = async |writer: Option<&ShardWriter>| {
+        let mut scanner = LsmScanner::latest(dataset.clone()).await.unwrap();
+        if let Some(writer) = writer {
+            scanner =
+                scanner.with_active_memtable(shard, writer.active_memtable_ref().await.unwrap());
+        }
+        scanner
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first("id".into())]))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap()
+    };
+
+    let writer = open().await.unwrap();
+    writer.put(vec![sent.slice(1, 2)]).await.unwrap();
+    assert_eq!(scan(Some(&writer)).await, expected);
+
+    // Drop without closing so the new writer must recover both rows from the WAL.
+    drop(writer);
+    let reopened = open().await.unwrap();
+    assert_eq!(scan(Some(&reopened)).await, expected);
+    reopened.close().await.unwrap();
+    assert_eq!(scan(None).await, expected);
+}
+
+#[tokio::test]
+async fn test_wal_only_put_arrow_json() {
+    let (store, path, uri, _temp) = create_local_store().await;
+    let shard = Uuid::new_v4();
+    let doc = json_field("doc", true);
+    let writer = ShardWriter::open(
+        store.clone(),
+        path.clone(),
+        uri,
+        wal_only_config(shard),
+        Arc::new(ArrowSchema::new(vec![doc.clone()])),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let batch = |value: &str| {
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![lance_json_to_arrow_json(&doc)])),
+            vec![Arc::new(StringArray::from(vec![value]))],
+        )
+        .unwrap()
+    };
+    let plain = arrow_array::record_batch!(("doc", Utf8, ["1"])).unwrap();
+    let error = writer.put(vec![plain]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("expected LargeBinary but found Utf8")
+    );
+    let error = writer.put(vec![batch("1"), batch("{")]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("batch 1"));
+    assert!(
+        error
+            .to_string()
+            .contains("field 'doc' at input batch row 0")
+    );
+
+    writer.put(vec![batch("2")]).await.unwrap();
+    writer.close().await.unwrap();
+    let entry = WalTailer::new(store, path, "", shard)
+        .read_entry(1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.batches.len(), 1);
+    let stored = &entry.batches[0];
+    assert_eq!(stored.schema().field(0), &doc);
+    assert_eq!(
+        stored["doc"].as_binary::<i64>().value(0),
+        encode_json("2").unwrap().as_slice()
+    );
+}
 
 /// Two same-typed columns handed over swapped pass every positional check
 /// downstream, so the logical-schema gate has to catch them by name.

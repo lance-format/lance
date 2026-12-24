@@ -370,7 +370,7 @@ fn test_build_tombstone_batch_rejects_null_primary_key() {
     );
 
     let schema = WriterSchema::try_new(&create_strict_pk_test_schema(), vec![]).unwrap();
-    let incoming = Incoming::Tombstones(vec![id_only_keys(&[1]), keys]);
+    let mut incoming = Incoming::Tombstones(vec![id_only_keys(&[1]), keys]);
     let error = incoming.validate_before_freeze(&schema).unwrap_err();
     assert!(error.to_string().contains("non-nullable"));
 }
