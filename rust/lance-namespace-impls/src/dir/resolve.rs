@@ -20,7 +20,14 @@ use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
 
+use super::marker::{MarkerFileError, put_marker_file_atomic};
 use super::{DirectoryNamespace, TableStatus, manifest};
+
+pub(super) enum ListedRootTableState {
+    None,
+    MissingFromManifest(String),
+    Deregistered(String),
+}
 
 impl DirectoryNamespace {
     pub(super) fn manifest_ns_for_read(&self) -> Option<&Arc<manifest::ManifestNamespace>> {
@@ -524,37 +531,95 @@ impl DirectoryNamespace {
         .await
     }
 
-    /// The name of root table `id` when reads find it by directory listing but
-    /// the manifest does not have it, such as one written without the namespace.
-    /// The manifest alone would treat that name as free.
-    pub(super) async fn listed_table_missing_from_manifest(
+    pub(super) fn deregistered_table_already_exists_error(table_name: &str) -> Error {
+        NamespaceError::TableAlreadyExists {
+            message: format!("{} (location holds a deregistered table)", table_name),
+        }
+        .into()
+    }
+
+    pub(super) async fn write_deregistered_marker(
+        &self,
+        table_name: &str,
+        ignore_already_exists: bool,
+    ) -> Result<()> {
+        let deregistered_path = self.table_deregistered_file_path(table_name);
+        match put_marker_file_atomic(
+            &self.storage,
+            &deregistered_path,
+            &format!("deregistration marker for table {}", table_name),
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(MarkerFileError::AlreadyExists { .. }) if ignore_already_exists => Ok(()),
+            Err(MarkerFileError::AlreadyExists { .. }) => Err(NamespaceError::InvalidTableState {
+                message: format!("Table is already deregistered: {}", table_name),
+            }
+            .into()),
+            Err(MarkerFileError::Other { message }) => {
+                Err(NamespaceError::Internal { message }.into())
+            }
+        }
+    }
+
+    pub(super) async fn remove_deregistered_markers(&self, table_name: &str) -> Result<()> {
+        let mut paths = vec![self.table_deregistered_file_path(table_name)];
+        if let Some(legacy) = self.legacy_marker_dir(table_name) {
+            paths.push(legacy.join(".lance-deregistered"));
+        }
+        for path in paths {
+            match self.storage.delete(&path).await {
+                Ok(()) | Err(StorageError::NotFound { .. }) => {}
+                Err(e) => return Err(Self::classify_storage_error(e.into())),
+            }
+        }
+        Ok(())
+    }
+
+    /// The state of root table `id` when directory listing applies and the
+    /// directory either holds a deregistered table or holds data missing from
+    /// the manifest. In `ManifestFirst`, an existing manifest row means the
+    /// table is live, so this returns `ListedRootTableState::None` even if a
+    /// `.lance-deregistered` marker exists on disk.
+    pub(super) async fn listed_root_table_state(
         &self,
         manifest_ns: &manifest::ManifestNamespace,
         id: &Option<Vec<String>>,
-    ) -> Result<Option<String>> {
+    ) -> Result<ListedRootTableState> {
         if !self.table_discovery_mode.has_directory_listing()
             || id.as_ref().is_none_or(|id| id.len() != 1)
         {
-            return Ok(None);
+            return Ok(ListedRootTableState::None);
         }
         // The manifest accepts names that no listed directory can have.
         let Ok(table_name) = Self::table_name_from_id(id) else {
-            return Ok(None);
+            return Ok(ListedRootTableState::None);
         };
         let status = self.check_table_status(&table_name).await?;
-        if !status.exists
-            || status.is_deregistered
-            || !self.table_has_actual_manifests(&table_name).await?
-        {
-            return Ok(None);
+        if status.is_deregistered {
+            if self.table_discovery_mode.uses_manifest_for_root()
+                && manifest_ns
+                    .table_storage_path(id.as_deref().unwrap_or(&[]))
+                    .await?
+                    .is_some()
+            {
+                return Ok(ListedRootTableState::None);
+            }
+            return Ok(ListedRootTableState::Deregistered(table_name));
+        }
+        if !status.exists || !self.table_has_actual_manifests(&table_name).await? {
+            return Ok(ListedRootTableState::None);
         }
         let request = TableExistsRequest {
             id: id.clone(),
             ..Default::default()
         };
         match manifest_ns.table_exists(request).await {
-            Ok(()) => Ok(None),
-            Err(e) if Self::is_manifest_table_absent_error(&e) => Ok(Some(table_name)),
+            Ok(()) => Ok(ListedRootTableState::None),
+            Err(e) if Self::is_manifest_table_absent_error(&e) => {
+                Ok(ListedRootTableState::MissingFromManifest(table_name))
+            }
             Err(e) => Err(e),
         }
     }

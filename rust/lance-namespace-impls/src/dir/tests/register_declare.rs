@@ -1205,6 +1205,858 @@ async fn test_create_table_v1_rejects_deregistered_table_in_every_mode() {
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_deregister_root_table_hides_and_protects_data(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    for name in ["t1", "t2"] {
+        let mut create_req = CreateTableRequest::new();
+        create_req.id = Some(vec![name.to_string()]);
+        namespace
+            .create_table(
+                create_req,
+                bytes::Bytes::from(create_non_empty_test_ipc_data()),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut deregister_req = DeregisterTableRequest::new();
+    deregister_req.id = Some(vec!["t1".to_string()]);
+    namespace
+        .deregister_table(deregister_req.clone())
+        .await
+        .unwrap();
+
+    let mut list_req = ListTablesRequest::new();
+    list_req.id = Some(vec![]);
+    assert_eq!(
+        namespace
+            .list_tables(list_req.clone())
+            .await
+            .unwrap()
+            .tables,
+        vec!["t2".to_string()]
+    );
+    assert_eq!(
+        namespace.list_all_tables(list_req).await.unwrap().tables,
+        vec!["t2".to_string()]
+    );
+
+    let mut exists_req = TableExistsRequest::new();
+    exists_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.table_exists(exists_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let mut describe_req = DescribeTableRequest::new();
+    describe_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.describe_table(describe_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let mut drop_req = DropTableRequest::new();
+    drop_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let table_uri = temp_dir.join("t1.lance");
+    let table_uri = table_uri.to_str().unwrap();
+    let dataset = Dataset::open(table_uri).await.unwrap();
+    assert_eq!(dataset.version().version, 1);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+
+    let err = namespace
+        .deregister_table(deregister_req)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableNotFound);
+    assert!(msg.contains("already deregistered"), "{msg}");
+
+    for mode in [None, Some("create"), Some("exist_ok"), Some("overwrite")] {
+        let mut create_req = CreateTableRequest::new();
+        create_req.id = Some(vec!["t1".to_string()]);
+        create_req.mode = mode.map(str::to_string);
+        let err = namespace
+            .create_table(
+                create_req,
+                bytes::Bytes::from(create_single_row_test_ipc_data()),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(
+            mutation_error_code(err),
+            ErrorCode::TableAlreadyExists,
+            "{mode:?}"
+        );
+        assert!(msg.contains("deregistered"), "{mode:?}: {msg}");
+
+        let dataset = Dataset::open(table_uri).await.unwrap();
+        assert_eq!(dataset.version().version, 1, "{mode:?}");
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2, "{mode:?}");
+    }
+
+    let mut invalid_mode_req = CreateTableRequest::new();
+    invalid_mode_req.id = Some(vec!["t1".to_string()]);
+    invalid_mode_req.mode = Some("invalid_mode".to_string());
+    assert_eq!(
+        mutation_error_code(
+            namespace
+                .create_table(
+                    invalid_mode_req,
+                    bytes::Bytes::from(create_single_row_test_ipc_data()),
+                )
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::InvalidInput
+    );
+
+    let mut declare_req = DeclareTableRequest::new();
+    declare_req.id = Some(vec!["t1".to_string()]);
+    let err = namespace.declare_table(declare_req).await.unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableAlreadyExists);
+    assert!(msg.contains("deregistered"), "{msg}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_reregister_deregistered_root_table(#[values(false, true)] migration_enabled: bool) {
+    use lance_namespace::models::{
+        CreateNamespaceRequest, CreateTableRequest, DeregisterTableRequest,
+    };
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let mut create_req = CreateTableRequest::new();
+    create_req.id = Some(vec!["t1".to_string()]);
+    namespace
+        .create_table(
+            create_req,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+
+    let mut create_other = CreateTableRequest::new();
+    create_other.id = Some(vec!["other".to_string()]);
+    namespace
+        .create_table(
+            create_other,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+
+    let mut create_ns = CreateNamespaceRequest::new();
+    create_ns.id = Some(vec!["ns".to_string()]);
+    namespace.create_namespace(create_ns).await.unwrap();
+
+    let mut deregister_req = DeregisterTableRequest::new();
+    deregister_req.id = Some(vec!["t1".to_string()]);
+    namespace
+        .deregister_table(deregister_req.clone())
+        .await
+        .unwrap();
+
+    let mut exists_req = TableExistsRequest::new();
+    exists_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(
+            namespace
+                .table_exists(exists_req.clone())
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::TableNotFound
+    );
+
+    // Registering a different root name at t1.lance must not clear t1's marker.
+    namespace
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t2".to_string()]),
+            ..RegisterTableRequest::new("t1.lance".to_string())
+        })
+        .await
+        .unwrap();
+    assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
+    assert_eq!(
+        mutation_error_code(
+            namespace
+                .table_exists(exists_req.clone())
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::TableNotFound
+    );
+
+    // Registering t1 at a different path must not clear t1.lance's marker.
+    namespace
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t1".to_string()]),
+            ..RegisterTableRequest::new("other.lance".to_string())
+        })
+        .await
+        .unwrap();
+    assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
+    if migration_enabled {
+        // In ManifestFirst, a manifest row makes t1 live even with a marker on t1.lance.
+        let mut exist_ok_other = CreateTableRequest::new();
+        exist_ok_other.id = Some(vec!["t1".to_string()]);
+        exist_ok_other.mode = Some("exist_ok".to_string());
+        namespace
+            .create_table(
+                exist_ok_other,
+                bytes::Bytes::from(create_non_empty_test_ipc_data()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            open_dataset(&namespace, "t1")
+                .await
+                .count_rows(None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
+    } else {
+        assert_eq!(
+            mutation_error_code(
+                namespace
+                    .table_exists(exists_req.clone())
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::TableNotFound
+        );
+        assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
+    }
+    namespace
+        .deregister_table(deregister_req.clone())
+        .await
+        .unwrap();
+    assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
+    assert_eq!(
+        open_dataset(&namespace, "other")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Registering a child alias at t1.lance after deregister must not clear t1's marker.
+    namespace
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["ns".to_string(), "t1".to_string()]),
+            ..RegisterTableRequest::new("t1.lance".to_string())
+        })
+        .await
+        .unwrap();
+    assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
+    assert_eq!(
+        mutation_error_code(
+            namespace
+                .table_exists(exists_req.clone())
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::TableNotFound
+    );
+
+    // Re-registering t1 at its own path clears the marker and restores full access.
+    namespace
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t1".to_string()]),
+            ..RegisterTableRequest::new("t1.lance".to_string())
+        })
+        .await
+        .unwrap();
+    assert!(!temp_dir.join("t1.lance/.lance-deregistered").exists());
+    namespace.table_exists(exists_req.clone()).await.unwrap();
+
+    let mut list_req = ListTablesRequest::new();
+    list_req.id = Some(vec![]);
+    assert!(
+        namespace
+            .list_tables(list_req)
+            .await
+            .unwrap()
+            .tables
+            .contains(&"t1".to_string())
+    );
+    assert_eq!(
+        open_dataset(&namespace, "t1")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+
+    let mut exist_ok = CreateTableRequest::new();
+    exist_ok.id = Some(vec!["t1".to_string()]);
+    exist_ok.mode = Some("exist_ok".to_string());
+    namespace
+        .create_table(
+            exist_ok,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        open_dataset(&namespace, "t1")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+
+    let mut overwrite = CreateTableRequest::new();
+    overwrite.id = Some(vec!["t1".to_string()]);
+    overwrite.mode = Some("overwrite".to_string());
+    namespace
+        .create_table(
+            overwrite,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        open_dataset(&namespace, "t1")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+
+    namespace.deregister_table(deregister_req).await.unwrap();
+    assert_eq!(
+        mutation_error_code(namespace.table_exists(exists_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+    let mut drop_req = DropTableRequest::new();
+    drop_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+    let table_uri = temp_dir.join("t1.lance");
+    assert_eq!(
+        Dataset::open(table_uri.to_str().unwrap())
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_deregister_root_table_missing_from_manifest(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        create_table_missing_from_manifest(temp_dir.to_str().unwrap(), migration_enabled).await;
+
+    let mut deregister_req = DeregisterTableRequest::new();
+    deregister_req.id = Some(vec!["test_table".to_string()]);
+    namespace.deregister_table(deregister_req).await.unwrap();
+
+    let mut list_req = ListTablesRequest::new();
+    list_req.id = Some(vec![]);
+    assert!(
+        namespace
+            .list_tables(list_req)
+            .await
+            .unwrap()
+            .tables
+            .is_empty()
+    );
+
+    let mut exists_req = TableExistsRequest::new();
+    exists_req.id = Some(vec!["test_table".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.table_exists(exists_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let mut drop_req = DropTableRequest::new();
+    drop_req.id = Some(vec!["test_table".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let table_uri = temp_dir.join("test_table.lance");
+    let dataset = Dataset::open(table_uri.to_str().unwrap()).await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+
+    let mut create_req = CreateTableRequest::new();
+    create_req.id = Some(vec!["test_table".to_string()]);
+    create_req.mode = Some("overwrite".to_string());
+    let err = namespace
+        .create_table(
+            create_req,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableAlreadyExists);
+    assert!(msg.contains("deregistered"), "{msg}");
+
+    let mut declare_req = DeclareTableRequest::new();
+    declare_req.id = Some(vec!["test_table".to_string()]);
+    let err = namespace.declare_table(declare_req).await.unwrap_err();
+    let msg = err.to_string();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableAlreadyExists);
+    assert!(msg.contains("deregistered"), "{msg}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_deregister_root_table_declared_only(#[values(false, true)] migration_enabled: bool) {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let mut declare_req = DeclareTableRequest::new();
+    declare_req.id = Some(vec!["t1".to_string()]);
+    namespace.declare_table(declare_req.clone()).await.unwrap();
+
+    let mut deregister_req = DeregisterTableRequest::new();
+    deregister_req.id = Some(vec!["t1".to_string()]);
+    namespace.deregister_table(deregister_req).await.unwrap();
+
+    let mut list_req = ListTablesRequest::new();
+    list_req.id = Some(vec![]);
+    list_req.include_declared = Some(true);
+    assert!(
+        namespace
+            .list_tables(list_req)
+            .await
+            .unwrap()
+            .tables
+            .is_empty()
+    );
+
+    let mut exists_req = TableExistsRequest::new();
+    exists_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.table_exists(exists_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let mut drop_req = DropTableRequest::new();
+    drop_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    assert_eq!(
+        mutation_error_code(namespace.declare_table(declare_req).await.unwrap_err()),
+        ErrorCode::TableAlreadyExists
+    );
+
+    let mut create_req = CreateTableRequest::new();
+    create_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(
+            namespace
+                .create_table(
+                    create_req,
+                    bytes::Bytes::from(create_single_row_test_ipc_data()),
+                )
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::TableAlreadyExists
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_deregister_root_table_keeps_child_alias_readable(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let mut create_ns_req = CreateNamespaceRequest::new();
+    create_ns_req.id = Some(vec!["ns1".to_string()]);
+    namespace.create_namespace(create_ns_req).await.unwrap();
+
+    let mut create_req = CreateTableRequest::new();
+    create_req.id = Some(vec!["t1".to_string()]);
+    namespace
+        .create_table(
+            create_req,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+
+    namespace
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["ns1".to_string(), "alias".to_string()]),
+            ..RegisterTableRequest::new("t1.lance".to_string())
+        })
+        .await
+        .unwrap();
+
+    let mut deregister_req = DeregisterTableRequest::new();
+    deregister_req.id = Some(vec!["t1".to_string()]);
+    namespace.deregister_table(deregister_req).await.unwrap();
+
+    let mut exists_req = TableExistsRequest::new();
+    exists_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.table_exists(exists_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let mut drop_req = DropTableRequest::new();
+    drop_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+
+    let mut describe_req = DescribeTableRequest::new();
+    describe_req.id = Some(vec!["ns1".to_string(), "alias".to_string()]);
+    let described = namespace.describe_table(describe_req).await.unwrap();
+    let alias_uri = described.table_uri.unwrap();
+    let dataset = Dataset::open(&alias_uri).await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn test_deregister_root_table_custom_location_leaves_other_dirs_unmarked() {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest};
+
+    // Migration mode: registered t1 points to other.lance while unmigrated t1.lance exists.
+    let migration_dir = TempStdDir::default();
+    let migration_root = migration_dir.to_str().unwrap();
+    let v1 = DirectoryNamespaceBuilder::new(migration_root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let mut create_t1 = CreateTableRequest::new();
+    create_t1.id = Some(vec!["t1".to_string()]);
+    v1.create_table(
+        create_t1,
+        bytes::Bytes::from(create_single_row_test_ipc_data()),
+    )
+    .await
+    .unwrap();
+
+    let migration_ns = DirectoryNamespaceBuilder::new(migration_root)
+        .dir_listing_to_manifest_migration_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    let mut create_other = CreateTableRequest::new();
+    create_other.id = Some(vec!["other".to_string()]);
+    migration_ns
+        .create_table(
+            create_other,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    migration_ns
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t1".to_string()]),
+            ..RegisterTableRequest::new("other.lance".to_string())
+        })
+        .await
+        .unwrap();
+
+    let mut deregister_req = DeregisterTableRequest::new();
+    deregister_req.id = Some(vec!["t1".to_string()]);
+    migration_ns
+        .deregister_table(deregister_req.clone())
+        .await
+        .unwrap();
+    assert!(!migration_dir.join("t1.lance/.lance-deregistered").exists());
+    assert!(
+        !migration_dir
+            .join("other.lance/.lance-deregistered")
+            .exists()
+    );
+    assert_eq!(
+        open_dataset(&migration_ns, "other")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+    let mut describe_req = DescribeTableRequest::new();
+    describe_req.id = Some(vec!["t1".to_string()]);
+    let t1_uri = migration_ns
+        .describe_table(describe_req)
+        .await
+        .unwrap()
+        .table_uri
+        .unwrap();
+    assert!(t1_uri.ends_with("t1.lance"), "{t1_uri}");
+    assert_eq!(
+        Dataset::open(&t1_uri)
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Default mode: registered t1 points to other.lance with no t1.lance directory on disk.
+    let default_dir = TempStdDir::default();
+    let default_ns = DirectoryNamespaceBuilder::new(default_dir.to_str().unwrap())
+        .dir_listing_to_manifest_migration_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let mut create_other = CreateTableRequest::new();
+    create_other.id = Some(vec!["other".to_string()]);
+    default_ns
+        .create_table(
+            create_other,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    default_ns
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t1".to_string()]),
+            ..RegisterTableRequest::new("other.lance".to_string())
+        })
+        .await
+        .unwrap();
+
+    default_ns
+        .deregister_table(deregister_req.clone())
+        .await
+        .unwrap();
+    assert!(!default_dir.join("t1.lance").exists());
+    assert!(!default_dir.join("other.lance/.lance-deregistered").exists());
+    assert_eq!(
+        open_dataset(&default_ns, "other")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Default mode with both unmigrated t1.lance and unmigrated other.lance on disk,
+    // plus registered t1 -> other.lance: deregister must remove the manifest row so a
+    // subsequent drop_table(t1) cannot delete other.lance.
+    let b2_dir = TempStdDir::default();
+    let b2_root = b2_dir.to_str().unwrap();
+    let b2_v1 = DirectoryNamespaceBuilder::new(b2_root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let mut create_t1 = CreateTableRequest::new();
+    create_t1.id = Some(vec!["t1".to_string()]);
+    b2_v1
+        .create_table(
+            create_t1,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    let mut create_other = CreateTableRequest::new();
+    create_other.id = Some(vec!["other".to_string()]);
+    b2_v1
+        .create_table(
+            create_other,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+
+    let b2_ns = DirectoryNamespaceBuilder::new(b2_root)
+        .dir_listing_to_manifest_migration_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    b2_ns
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t1".to_string()]),
+            ..RegisterTableRequest::new("other.lance".to_string())
+        })
+        .await
+        .unwrap();
+
+    let b2_resp = b2_ns.deregister_table(deregister_req).await.unwrap();
+    let b2_location = b2_resp.location.unwrap();
+    assert!(b2_location.ends_with("t1.lance"), "{b2_location}");
+    assert!(b2_dir.join("t1.lance/.lance-deregistered").exists());
+    assert!(!b2_dir.join("other.lance/.lance-deregistered").exists());
+    let mut exists_req = TableExistsRequest::new();
+    exists_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(b2_ns.table_exists(exists_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+    let mut drop_req = DropTableRequest::new();
+    drop_req.id = Some(vec!["t1".to_string()]);
+    assert_eq!(
+        mutation_error_code(b2_ns.drop_table(drop_req).await.unwrap_err()),
+        ErrorCode::TableNotFound
+    );
+    let other_uri = b2_dir.join("other.lance");
+    assert_eq!(
+        Dataset::open(other_uri.to_str().unwrap())
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_deregister_root_table_special_chars(#[values(false, true)] migration_enabled: bool) {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    for name in ["team$people", "t[1]"] {
+        let mut create_req = CreateTableRequest::new();
+        create_req.id = Some(vec![name.to_string()]);
+        namespace
+            .create_table(
+                create_req,
+                bytes::Bytes::from(create_non_empty_test_ipc_data()),
+            )
+            .await
+            .unwrap();
+
+        let mut deregister_req = DeregisterTableRequest::new();
+        deregister_req.id = Some(vec![name.to_string()]);
+        let response = namespace.deregister_table(deregister_req).await.unwrap();
+        let location = response.location.unwrap();
+
+        let mut exists_req = TableExistsRequest::new();
+        exists_req.id = Some(vec![name.to_string()]);
+        assert_eq!(
+            mutation_error_code(
+                namespace
+                    .table_exists(exists_req.clone())
+                    .await
+                    .unwrap_err()
+            ),
+            ErrorCode::TableNotFound,
+            "{name}"
+        );
+
+        let mut list_req = ListTablesRequest::new();
+        list_req.id = Some(vec![]);
+        assert!(
+            !namespace
+                .list_tables(list_req)
+                .await
+                .unwrap()
+                .tables
+                .contains(&name.to_string()),
+            "{name}"
+        );
+
+        let mut drop_req = DropTableRequest::new();
+        drop_req.id = Some(vec![name.to_string()]);
+        assert_eq!(
+            mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+            ErrorCode::TableNotFound,
+            "{name}"
+        );
+
+        let dataset = Dataset::open(&location).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2, "{name}");
+
+        if name == "t[1]" {
+            std::fs::remove_file(temp_dir.join("t[1].lance/.lance-deregistered")).unwrap();
+            let legacy_dir = temp_dir.join("t%5B1%5D.lance");
+            std::fs::create_dir_all(&legacy_dir).unwrap();
+            let legacy_marker = legacy_dir.join(".lance-deregistered");
+            std::fs::write(&legacy_marker, b"").unwrap();
+            assert_eq!(
+                mutation_error_code(
+                    namespace
+                        .table_exists(exists_req.clone())
+                        .await
+                        .unwrap_err()
+                ),
+                ErrorCode::TableNotFound
+            );
+            namespace
+                .register_table(RegisterTableRequest {
+                    id: Some(vec!["t[1]".to_string()]),
+                    ..RegisterTableRequest::new("t[1].lance".to_string())
+                })
+                .await
+                .unwrap();
+            assert!(!legacy_marker.exists());
+            namespace.table_exists(exists_req).await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_merge_insert_into_declared_table_v1_mode_creates_table() {
     use lance_namespace::models::{

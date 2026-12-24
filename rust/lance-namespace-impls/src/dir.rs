@@ -221,6 +221,10 @@ impl TableDiscoveryMode {
 /// `dir_listing_to_manifest_migration_enabled=true` to make the manifest authoritative for
 /// root-level tables while directory listing supplies tables that have not been migrated yet.
 ///
+/// A deregistered root table stays hidden and keeps its data. Creating or declaring
+/// the same name returns `TableAlreadyExists`. Register it at its own location to
+/// restore it.
+///
 /// ## Credential Vending
 ///
 /// When credential vendor properties are configured, `describe_table` will vend temporary
