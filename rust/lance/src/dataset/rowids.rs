@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-pub(crate) mod bitmap_builder;
 pub(crate) mod cache;
 pub(crate) mod group;
 pub(crate) mod resolve;
@@ -22,7 +21,8 @@ use lance_select::{
 use lance_table::{
     format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
     rowids::{
-        RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
+        RowIdIndex, RowIdSequence, bitmap_builder, read_row_ids, segment::U64Segment,
+        version::SpilledRowLineage,
     },
 };
 use std::sync::{Arc, OnceLock};

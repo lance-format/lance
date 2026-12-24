@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use lance_core::utils::address::RowAddress;
 use lance_select::{RowAddrMask, RowAddrSelection};
+use lance_table::rowids::bitmap_builder::PortableRoaring;
 use roaring::RoaringBitmap;
-
-use crate::dataset::rowids::bitmap_builder::PortableRoaring;
 
 const MAX_DENSE_EXPANSION: u64 = 16;
 const MAX_SMALL_DENSE_BYTES: u64 = 128 * 1024;
