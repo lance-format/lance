@@ -10,7 +10,7 @@ use roaring::RoaringTreemap;
 
 /// Immutable configuration shared by the stages. Models and prepared data are
 /// separate inputs, so an append can reuse a model without merging its source.
-pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantization> {
+pub(in crate::index::vector) struct BuildOptions<S: IvfSubIndex, Q: Quantization> {
     pub dataset: Option<Dataset>,
     pub column: String,
     pub store: Storage,
@@ -19,7 +19,8 @@ pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantiza
     /// Automatic updates may omit this until the final partition count is known.
     pub shuffler: Option<Arc<dyn Shuffler>>,
     pub ivf_params: Option<IvfBuildParams>,
-    pub quantizer_params: Option<&'a Q::BuildParams>,
+    /// A running CPU training job can outlive the build future that dispatched it.
+    pub quantizer_params: Option<Arc<Q::BuildParams>>,
     pub sub_index_params: Option<S::BuildParams>,
     pub fragment_filter: Option<Vec<u32>>,
     pub format_version: ConcreteFileVersion,
@@ -38,7 +39,7 @@ pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantiza
     pub address_domain: bool,
 }
 
-impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
+impl<S: IvfSubIndex, Q: Quantization> BuildOptions<S, Q> {
     /// Whether the segment this build writes is stamped from
     /// `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward, which is exactly when the
     /// auxiliary file names its identity column `_rowaddr`.
@@ -80,7 +81,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         distance_type: DistanceType,
         shuffler: Option<Box<dyn Shuffler>>,
         ivf_params: Option<IvfBuildParams>,
-        quantizer_params: Option<&'a Q::BuildParams>,
+        quantizer_params: Option<Q::BuildParams>,
         sub_index_params: S::BuildParams,
         frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     ) -> Self {
@@ -96,7 +97,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
             distance_type,
             shuffler: shuffler.map(Arc::from),
             ivf_params,
-            quantizer_params,
+            quantizer_params: quantizer_params.map(Arc::new),
             sub_index_params: Some(sub_index_params),
             frag_reuse_index,
             fragment_filter: None,
@@ -199,7 +200,7 @@ pub(in crate::index::vector) async fn prepare_ivf_model<
     S: IvfSubIndex + 'static,
     Q: Quantization + 'static,
 >(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     input: &mut BuildInput<Q>,
     existing_sources: &[ExistingIndex],
 ) -> Result<()> {
@@ -274,7 +275,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
     S: IvfSubIndex + 'static,
     Q: Quantization + 'static,
 >(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     input: &mut BuildInput<Q>,
     existing_sources: Vec<ExistingIndex>,
 ) -> Result<VectorIndexBuildSummary> {
@@ -410,7 +411,7 @@ pub(in crate::index::vector) async fn refresh_merge_input<
     S: IvfSubIndex + 'static,
     Q: Quantization + 'static,
 >(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     input: &mut BuildInput<Q>,
     coverage: &RoaringBitmap,
 ) -> Result<()> {
@@ -432,7 +433,7 @@ pub(in crate::index::vector) async fn refresh_merge_input<
 }
 
 pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     input: &mut VectorInput,
 ) -> Result<RawVectorSource> {
     if matches!(input, VectorInput::Stream(_)) {
@@ -498,7 +499,7 @@ enum ShuffleInput {
 /// Select new and reassigned vectors, applying any capacity constraints before
 /// the common quantization stage. Prepared data already belongs to this model.
 async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
     input: &mut VectorInput,
@@ -738,7 +739,7 @@ pub(super) fn select_vectors(
 /// The exclusion applies to old codes and graph nodes in every partition before
 /// adding newly quantized records, including rows reassigned to the same centroid.
 async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
     reader: PreparedShuffle,
@@ -878,7 +879,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
 }
 
 pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
     shuffle_loss: Option<f64>,
@@ -918,7 +919,7 @@ pub(super) fn build_l2<S: IvfSubIndex, Q: Quantization>(metric: DistanceType) ->
 }
 
 pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
 ) -> Result<IvfModel> {
     let Some(dataset) = options.dataset.as_ref() else {
         return Err(Error::invalid_input(
@@ -1155,7 +1156,7 @@ fn compute_residual_owned(
 
 #[instrument(name = "load_or_build_quantizer", level = "debug", skip_all)]
 pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
 ) -> Result<Q> {
     let Some(dataset) = options.dataset.as_ref() else {
@@ -1227,39 +1228,45 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         start.elapsed().as_secs_f32()
     );
 
-    let training_data =
-        utils::prepare_quantizer_training_data(training_data, options.distance_type)?;
-
-    let training_data = if Q::use_residual(options.distance_type) {
-        let centroids = ivf
-            .centroids
-            .as_ref()
-            .ok_or_else(|| Error::invalid_input("missing IVF centroids for residual training"))?;
-        span!(Level::INFO, "compute residual for PQ training")
-            .in_scope(|| compute_residual_owned(centroids, training_data, DistanceType::L2))?
-    } else {
-        training_data
-    };
-
-    info!("Start to train quantizer");
-    let start = std::time::Instant::now();
     let quantizer_params = options
         .quantizer_params
-        .as_ref()
+        .clone()
         .ok_or(Error::invalid_input("quantizer build params not set"))?;
-    let quantizer = Q::build(&training_data, DistanceType::L2, quantizer_params)?;
-    info!(
-        "Trained quantizer in {:02} seconds",
-        start.elapsed().as_secs_f32()
-    );
-    Ok(quantizer)
+    let distance_type = options.distance_type;
+    let centroids = ivf.centroids.clone();
+    let residual_span = span!(Level::INFO, "compute residual for PQ training");
+    let training_span = span!(Level::INFO, "train quantizer");
+    spawn_cpu(move || {
+        let training_data = utils::prepare_quantizer_training_data(training_data, distance_type)?;
+        let training_data = if Q::use_residual(distance_type) {
+            let centroids = centroids.as_ref().ok_or_else(|| {
+                Error::invalid_input("missing IVF centroids for residual training")
+            })?;
+            residual_span
+                .in_scope(|| compute_residual_owned(centroids, training_data, DistanceType::L2))?
+        } else {
+            training_data
+        };
+
+        training_span.in_scope(|| {
+            info!("Start to train quantizer");
+            let start = std::time::Instant::now();
+            let quantizer = Q::build(&training_data, DistanceType::L2, &quantizer_params)?;
+            info!(
+                "Trained quantizer in {:02} seconds",
+                start.elapsed().as_secs_f32()
+            );
+            Ok(quantizer)
+        })
+    })
+    .await
 }
 
 pub(super) async fn open_precomputed_partition_artifact<
     S: IvfSubIndex + 'static,
     Q: Quantization + 'static,
 >(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
     has_input_stream: bool,
@@ -1318,7 +1325,7 @@ pub(super) async fn open_precomputed_partition_artifact<
 }
 
 pub(super) async fn num_rows_to_shuffle<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
 ) -> Result<Option<u64>> {
     let Some(dataset) = options.dataset.as_ref() else {
         return Ok(None);
@@ -1334,7 +1341,7 @@ pub(super) async fn num_rows_to_shuffle<S: IvfSubIndex + 'static, Q: Quantizatio
 }
 
 pub(super) async fn dataset_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
 ) -> Result<BatchStream> {
     let Some(dataset) = options.dataset.as_ref() else {
         return Err(Error::invalid_input("dataset not set before shuffling"));
@@ -1456,7 +1463,7 @@ pub(super) async fn scan_dataset_vectors(
 /// Quantize selected raw vectors under the final model and shuffle them once.
 /// Preassigned partition ids are preserved, regardless of how they were chosen.
 pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    options: &BuildOptions<'_, S, Q>,
+    options: &BuildOptions<S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
     data: BatchStream,
@@ -2012,7 +2019,7 @@ pub(in crate::index::vector) mod tests {
         dataset: &Dataset,
         id: Uuid,
         params: S::BuildParams,
-    ) -> BuildOptions<'_, S, FlatQuantizer> {
+    ) -> BuildOptions<S, FlatQuantizer> {
         BuildOptions::new(
             dataset.clone(),
             "vec".into(),
@@ -4083,7 +4090,7 @@ pub(in crate::index::vector) mod tests {
             DistanceType::L2,
             None,
             None,
-            Some(&pq_params),
+            Some(pq_params),
             (),
             None,
         );
@@ -4119,7 +4126,7 @@ pub(in crate::index::vector) mod tests {
             DistanceType::Cosine,
             None,
             None,
-            Some(&params),
+            Some(params),
             (),
             None,
         );

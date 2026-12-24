@@ -53,6 +53,7 @@ use futures::{
 use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{
     Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
@@ -3660,31 +3661,40 @@ where
         .with_balance_factor(1.0)
         .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
-    let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
-        data,
-        kmeans_params,
-        dimension,
-        params.num_partitions.unwrap_or(32),
-        params.sample_rate,
-        training.f32_l2(),
-    );
+    let data = data.clone();
+    let num_partitions = params.num_partitions.unwrap_or(32);
+    let sample_rate = params.sample_rate;
+    let training_span = tracing::info_span!("train IVF kmeans");
+    let model = spawn_cpu(move || {
+        training_span.in_scope(|| {
+            let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
+                &data,
+                kmeans_params,
+                dimension,
+                num_partitions,
+                sample_rate,
+                training.f32_l2(),
+            )?;
+            let loss = match training {
+                IvfTraining::Standalone => {
+                    let training_data = FixedSizeListArray::try_new_from_values(
+                        Arc::new(data) as ArrayRef,
+                        dimension as i32,
+                    )?;
+                    Some(kmeans.compute_loss(&training_data)?)
+                }
+                IvfTraining::IndexBuild(_) => None,
+            };
+            Ok(IvfModel::new(
+                FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
+                loss,
+            ))
+        })
+    })
+    .await;
     drop(progress_tx);
     progress_worker.await??;
-    let kmeans = kmeans?;
-    let loss = match training {
-        IvfTraining::Standalone => {
-            let training_data = FixedSizeListArray::try_new_from_values(
-                Arc::new(data.clone()) as ArrayRef,
-                dimension as i32,
-            )?;
-            Some(kmeans.compute_loss(&training_data)?)
-        }
-        IvfTraining::IndexBuild(_) => None,
-    };
-    Ok(IvfModel::new(
-        FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
-        loss,
-    ))
+    model
 }
 
 /// Given `drawn_offsets`, the chunk takes only rows absent from that set and
@@ -6302,7 +6312,8 @@ mod tests {
     use std::f32::consts::TAU;
     use std::iter::repeat_n;
     use std::ops::Range;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread::{ThreadId, current};
     use std::time::Duration;
 
     use arrow_array::types::UInt64Type;
@@ -6332,6 +6343,8 @@ mod tests {
     use rand::{rng, seq::SliceRandom};
     use rstest::rstest;
     use tokio::sync::Notify;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
 
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::prefilter::DatasetPreFilter;
@@ -7672,6 +7685,108 @@ mod tests {
                 .as_ref(),
             expected.as_slice()
         );
+    }
+
+    struct TrainingThreadCheck {
+        async_thread: ThreadId,
+        stages: Arc<AtomicUsize>,
+    }
+
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TrainingThreadCheck {
+        fn on_enter(&self, id: &tracing::span::Id, ctx: Context<'_, S>) {
+            let span = ctx.span(id).unwrap();
+            let stage = match span.name() {
+                "train IVF kmeans" => 1,
+                "compute residual for PQ training" => 2,
+                "train quantizer" => 4,
+                _ => return,
+            };
+            assert_ne!(
+                current().id(),
+                self.async_thread,
+                "{} must not block the thread polling index creation",
+                span.name(),
+            );
+            self.stages.fetch_or(stage, Ordering::Relaxed);
+        }
+    }
+
+    #[rstest]
+    #[case::l2(MetricType::L2, 7)]
+    #[case::cosine(MetricType::Cosine, 7)]
+    #[case::dot(MetricType::Dot, 5)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_ivf_pq_training_runs_off_async_thread(
+        #[case] metric: MetricType,
+        #[case] expected_stages: usize,
+    ) {
+        let data = gen_batch()
+            .col("id", array::step::<UInt64Type>())
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_batch_rows(RowCount::from(16))
+            .unwrap();
+        let query = data["vector"].as_fixed_size_list().value(0);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let expected = dataset
+            .scan()
+            .nearest("vector", &query, 4)
+            .unwrap()
+            .distance_metric(metric)
+            .try_into_batch()
+            .await
+            .unwrap();
+
+        let mut ivf = IvfBuildParams::new(2);
+        ivf.max_iters = 2;
+        ivf.sample_rate = 8;
+        let pq = PQBuildParams {
+            num_sub_vectors: 2,
+            num_bits: 4,
+            max_iters: 2,
+            sample_rate: 1,
+            ..Default::default()
+        };
+        let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
+        let stages = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(TrainingThreadCheck {
+            async_thread: current().id(),
+            stages: stages.clone(),
+        });
+        // Check the actual execution threads, without a large fixture or timing thresholds.
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert_eq!(stages.load(Ordering::Relaxed), expected_stages);
+
+        let found = dataset
+            .scan()
+            .nearest("vector", &query, 4)
+            .unwrap()
+            .distance_metric(metric)
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_ids = expected["id"].as_primitive::<UInt64Type>().values();
+        let found_ids = found["id"].as_primitive::<UInt64Type>().values();
+        let recall = expected_ids
+            .iter()
+            .filter(|id| found_ids.contains(id))
+            .count() as f64
+            / expected_ids.len() as f64;
+        assert_eq!(recall, 1.0);
     }
 
     #[tokio::test]
