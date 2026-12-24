@@ -185,6 +185,29 @@ def test_float_column_comparison_filter(tmp_path):
         assert sorted(result["id"].to_pylist()) == expected, where
 
 
+def test_float_column_comparison_filter_keeps_session_config(tmp_path):
+    pytest.importorskip("datafusion")
+    from datafusion import SessionConfig, SessionContext
+
+    # Midnight in the session's -05:00 time zone is 18000 seconds after the
+    # epoch. The float comparison must not drop that setting for the rest of
+    # the filter.
+    dataset = lance.write_dataset(
+        pa.table({"id": [1], "a": [2.0], "b": [1.0], "s": ["1970-01-01T00:00:00"]}),
+        tmp_path,
+    )
+    config = SessionConfig().set("datafusion.execution.time_zone", "-05:00")
+    ctx = SessionContext(config)
+    ctx.register_table("t", FFILanceTableProvider(dataset))
+
+    def ids(where):
+        result = ctx.sql(f"SELECT id FROM t WHERE {where}").to_arrow_table()
+        return result["id"].to_pylist()
+
+    assert ids("to_unixtime(s) = 18000") == [1]
+    assert ids("to_unixtime(s) = 18000 AND a > b") == [1]
+
+
 @pytest.fixture
 def annotated_blob_dataset(tmp_path):
     field = lance.blob_field("payload").with_metadata({b"fixture": b"nested-blob"})

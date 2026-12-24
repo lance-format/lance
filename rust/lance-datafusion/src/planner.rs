@@ -1697,7 +1697,7 @@ impl Planner {
     /// A session behind the DataFusion FFI receives the expression by function
     /// name, so it cannot plan functions it has not registered, such as the
     /// ones [`Self::optimize_expr`] adds to compare floats. Such expressions are
-    /// planned here with the session's execution properties.
+    /// planned here with the session's execution properties and configuration.
     pub fn create_physical_expr_with_session(
         &self,
         expr: &Expr,
@@ -1712,10 +1712,15 @@ impl Planner {
             ))
         })?;
         if has_unregistered_function {
+            // A session behind the FFI returns default execution properties, so
+            // take the configuration (such as the time zone) from the session
+            // itself; the other functions in the filter must see it too.
+            let mut props = session.execution_props().clone();
+            props.config_options = Some(Arc::new(session.config_options().clone()));
             return Ok(datafusion::physical_expr::create_physical_expr(
                 expr,
                 &df_schema,
-                session.execution_props(),
+                &props,
                 &PhysicalPlanningContext::default(),
             )?);
         }
