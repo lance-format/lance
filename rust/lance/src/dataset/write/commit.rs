@@ -128,9 +128,14 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    /// Record that no version up to `version` uses a feature that the change disables.
-    pub(crate) fn with_feature_history_checked_through(mut self, version: u64) -> Self {
-        self.inner = self.inner.with_feature_history_checked_through(version);
+    /// Like [`Self::with_feature_change`], after checking that no version up to `version`
+    /// uses a feature that `change` disables.
+    pub(crate) fn with_checked_feature_change(
+        mut self,
+        change: FeatureChange,
+        version: u64,
+    ) -> Self {
+        self.inner = self.inner.with_checked_feature_change(change, version);
         self
     }
 

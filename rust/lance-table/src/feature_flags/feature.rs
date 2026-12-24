@@ -363,7 +363,25 @@ impl Feature {
             | Self::FragmentTree
             | Self::BtreeKeyLayout
             | Self::IndexFeatureFlags => EnableRule::NotSelectable,
-            _ => EnableRule::Metadata,
+            Self::DeletionFiles
+            | Self::TableConfig
+            | Self::BasePaths
+            | Self::CoveredIndexMetadata
+            | Self::MixedDataFileVersions
+            | Self::FragReuseWithStableRowIds
+            | Self::FragmentReuseIndex
+            | Self::SpilledRowLineage
+            | Self::IndependentCoveringFields
+            | Self::ManagedBlobs
+            | Self::ZoneWriteSeeds
+            | Self::ObjectMetadata
+            | Self::RowAddrIndices
+            | Self::InlineDeletions
+            | Self::LocalFragmentAliases
+            | Self::DeletionFilePaths
+            | Self::Decimal32AndDecimal64
+            | Self::IndexMinorVersions
+            | Self::PinnedFeatures => EnableRule::Metadata,
         }
     }
 
@@ -380,7 +398,25 @@ impl Feature {
             | Self::ManagedBlobs
             | Self::DeletionFilePaths
             | Self::Decimal32AndDecimal64 => DisableRule::WhenUnusedInHistory,
-            _ => DisableRule::WhenUnused,
+            Self::DeletionFiles
+            | Self::UseV2FormatDeprecated
+            | Self::TableConfig
+            | Self::BasePaths
+            | Self::DisableTransactionFile
+            | Self::UnstableDataOverlayFiles
+            | Self::CoveredIndexMetadata
+            | Self::MixedDataFileVersions
+            | Self::FragReuseWithStableRowIds
+            | Self::SpilledRowLineage
+            | Self::FragmentTree
+            | Self::IndependentCoveringFields
+            | Self::ObjectMetadata
+            | Self::RowAddrIndices
+            | Self::InlineDeletions
+            | Self::LocalFragmentAliases
+            | Self::BtreeKeyLayout
+            | Self::IndexFeatureFlags
+            | Self::PinnedFeatures => DisableRule::WhenUnused,
         }
     }
 
@@ -404,7 +440,18 @@ impl Feature {
             }
             // Bit 9 was behind an environment variable until 17.
             Self::FragReuseWithStableRowIds | Self::TableUuid | Self::PinnedFeatures => Some(17),
-            _ => Some(14),
+            Self::DeletionFiles
+            | Self::StableRowIds
+            | Self::UseV2FormatDeprecated
+            | Self::TableConfig
+            | Self::BasePaths
+            | Self::DisableTransactionFile
+            | Self::CoveredIndexMetadata
+            | Self::MixedDataFileVersions
+            | Self::FragmentReuseIndex
+            | Self::SpilledRowLineage
+            | Self::ManagedBlobs
+            | Self::NonReusableFieldIds => Some(14),
         }
     }
 

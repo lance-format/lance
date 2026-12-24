@@ -13,12 +13,13 @@
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
     ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
-    apply_decimal32_and_decimal64_feature_flag, apply_feature_change, apply_index_minor_versions,
-    derive_feature_flags, derive_index_feature_flags, enable_managed_blobs_for_new_table,
-    ensure_can_read_manifest, ensure_can_write_manifest, ensure_features_enabled,
-    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
-    validate_feature_state, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
+    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions, derive_feature_flags,
+    derive_index_feature_flags, enable_managed_blobs_for_new_table, ensure_can_read_manifest,
+    ensure_can_write_manifest, ensure_features_enabled, managed_blobs_enabled,
+    settings_with_prefix, validate_auto_cleanup_config, validate_feature_state,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -2278,10 +2279,10 @@ impl Transaction {
 
         if current_manifest.is_none() {
             let version = manifest.data_storage_format.lance_file_format();
-            // An edition that a user names says what the table has. Without one,
-            // new tables keep the storage they always had.
-            let edition = config.feature_change().and_then(FeatureChange::edition);
-            if edition.is_none() || manifest.feature_set.is_enabled(Feature::ManagedBlobs) {
+            if config
+                .feature_change()
+                .map_or(Ok(true), FeatureChange::manages_new_blobs)?
+            {
                 enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
             }
         }
@@ -2560,6 +2561,8 @@ impl Transaction {
         }
 
         derive_index_feature_flags(&mut manifest, indices)?;
+        // Deferring a remap on such a table is the request for the feature.
+        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, indices)?;
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
         for index in indices {
             index.validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)?;

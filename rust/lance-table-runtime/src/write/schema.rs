@@ -166,7 +166,9 @@ pub(super) fn prepare_write_schema(
     let schema = if dataset.is_none() {
         let mut schema = normalized_converted_schema;
         assign_new_table_field_ids(&mut schema, inherited_field_ids)?;
-        enable_managed_blobs_for_new_table(&mut schema, version)?;
+        if params.features.manages_new_blobs()? {
+            enable_managed_blobs_for_new_table(&mut schema, version)?;
+        }
         schema
     } else if let Some(dataset) = dataset
         && matches!(params.mode, WriteMode::Append | WriteMode::Create)

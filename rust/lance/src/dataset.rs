@@ -182,9 +182,9 @@ pub use write::merge_insert::{
     WhenNotMatched, WhenNotMatchedBySource,
 };
 
-#[allow(deprecated)]
 pub use lance_table::feature_flags::{Edition, Feature, FeatureChange, FeatureSet};
 pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResult};
+#[allow(deprecated)]
 pub use write::{
     AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
     ExternalBlobMode, InsertBuilder, ReadSnapshot, UncommittedDelete, WriteDestination, WriteMode,

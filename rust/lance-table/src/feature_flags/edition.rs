@@ -186,6 +186,25 @@ pub struct FeatureChange {
 }
 
 impl FeatureChange {
+    /// Whether a new table with these features stores Blob v2 values in managed files
+    /// unless its schema says otherwise. An edition that a user names says what the table
+    /// has; without one, new tables keep the storage they always had.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::FeatureChange;
+    ///
+    /// assert!(FeatureChange::default().manages_new_blobs()?);
+    /// let named = FeatureChange::parse(Some("14"), &[] as &[&str], &[] as &[&str])?;
+    /// assert!(!named.manages_new_blobs()?);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn manages_new_blobs(&self) -> Result<bool> {
+        Ok(self.edition().is_none()
+            || self
+                .apply(FeatureSet::default())?
+                .is_enabled(Feature::ManagedBlobs))
+    }
+
     /// Parse the names a user gave, refusing features that cannot be chosen.
     pub fn parse(
         edition: Option<&str>,

@@ -540,13 +540,18 @@ async fn publish_manifest(
         apply_index_minor_versions(manifest, indices.as_deref_mut().unwrap_or_default(), false)?;
         finalize_feature_flags(
             manifest,
-            indices.as_deref(),
+            indices.as_deref().unwrap_or_default(),
             config.disable_transaction_file(),
         )?;
     } else {
         // The schema spec requires both bits on every commit whose schema holds
         // such a field.
         lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest)?;
+        // The index section decides this one too, whoever sets the other flags.
+        apply_frag_reuse_with_stable_row_ids_flag(
+            manifest,
+            indices.as_deref().unwrap_or_default(),
+        )?;
     }
     if let Some(indices) = &indices {
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
@@ -559,9 +564,6 @@ async fn publish_manifest(
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
-    // The final index section determines this compatibility fence even when
-    // the caller supplies the other manifest feature flags.
-    apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata)?;
     if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;

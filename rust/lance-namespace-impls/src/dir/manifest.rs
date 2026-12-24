@@ -2165,7 +2165,8 @@ impl ManifestNamespace {
         transaction: Transaction,
     ) -> std::result::Result<(), CommitError> {
         ensure_can_write_manifest(manifest).map_err(CommitError::from)?;
-        finalize_feature_flags(manifest, indices.as_deref(), false).map_err(CommitError::from)?;
+        finalize_feature_flags(manifest, indices.as_deref().unwrap_or_default(), false)
+            .map_err(CommitError::from)?;
         let timestamp_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())

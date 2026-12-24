@@ -16,9 +16,12 @@ use lance_file::version::ConcreteFileVersion;
 
 mod edition;
 mod feature;
+mod usage;
 
 pub use edition::{Edition, FeatureChange};
 pub use feature::{DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags};
+pub(crate) use usage::{apply_feature_change, ensure_features_enabled};
+pub use usage::{is_feature_in_use, validate_feature_change};
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
@@ -560,33 +563,31 @@ pub fn write_v1_zone_write_seeds(manifest: &Manifest) -> bool {
 /// has not enabled.
 ///
 /// Every path that writes a manifest calls this last, because the check covers the
-/// whole table. `indices` is the index section written with the manifest, or `None`
-/// to leave the features that depend on it as they are.
+/// whole table. `indices` is the index section written with the manifest, empty if
+/// there is none.
 ///
 /// ```
 /// # use lance_table::format::{IndexMetadata, Manifest};
 /// # use lance_table::feature_flags::finalize_feature_flags;
 /// # fn publish(manifest: &mut Manifest, indices: &[IndexMetadata]) -> lance_core::Result<()> {
-/// finalize_feature_flags(manifest, Some(indices), false)?;
+/// finalize_feature_flags(manifest, indices, false)?;
 /// // Write the manifest.
 /// # Ok(())
 /// # }
 /// ```
 pub fn finalize_feature_flags(
     manifest: &mut Manifest,
-    indices: Option<&[IndexMetadata]>,
+    indices: &[IndexMetadata],
     disable_transaction_file: bool,
 ) -> Result<()> {
     let stable_row_ids = manifest.uses_stable_row_ids();
     derive_feature_flags(manifest, stable_row_ids, disable_transaction_file)?;
-    if let Some(indices) = indices {
-        derive_index_feature_flags(manifest, indices)?;
-    }
-    ensure_features_enabled(manifest, indices.unwrap_or_default())
+    derive_index_feature_flags(manifest, indices)?;
+    ensure_features_enabled(manifest, indices)
 }
 
-/// Like [`finalize_feature_flags`] for a manifest without its index section.
-/// `enable_stable_row_id` turns on stable row IDs, which every fragment must have.
+/// Like [`finalize_feature_flags`] for a caller without the index section: the features
+/// that depend on it stay as they are, and are not checked. `enable_stable_row_id` turns on stable row IDs, which every fragment must have.
 pub fn apply_feature_flags(
     manifest: &mut Manifest,
     enable_stable_row_id: bool,
@@ -706,259 +707,7 @@ pub(crate) fn derive_index_feature_flags(
     set_or_clear(manifest, Feature::CoveredIndexMetadata, is_covered)?;
     let has_row_addrs =
         manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs);
-    set_or_clear(manifest, Feature::RowAddrIndices, has_row_addrs)?;
-    apply_frag_reuse_with_stable_row_ids_flag(manifest, indices)
-}
-
-/// The features a table has to enable that `manifest` and its `indices` use, each
-/// with the operation that uses it, for error messages.
-fn features_in_use(
-    manifest: &Manifest,
-    indices: &[IndexMetadata],
-) -> Result<Vec<(Feature, &'static str)>> {
-    let mut in_use = Vec::new();
-    let mut note = |is_used: bool, feature, operation| {
-        if is_used {
-            in_use.push((feature, operation));
-        }
-    };
-    let fragments = || manifest.fragments.iter();
-    let deletion_files = || fragments().filter_map(|frag| frag.deletion_file.as_ref());
-
-    note(
-        deletion_files().any(|file| file.is_inline()),
-        Feature::InlineDeletions,
-        "Storing deletions in the manifest",
-    );
-    note(
-        deletion_files().any(|file| file.path.is_some()),
-        Feature::DeletionFilePaths,
-        "Recording the path of a deletion file",
-    );
-    note(
-        first_decimal32_or_decimal64_field(&manifest.schema).is_some(),
-        Feature::Decimal32AndDecimal64,
-        "Adding a decimal32 or decimal64 column",
-    );
-    note(
-        fragments().any(|frag| frag.has_spilled_row_lineage()),
-        Feature::SpilledRowLineage,
-        "Storing row lineage in data files",
-    );
-    note(
-        manifest.max_clustering_id != 0
-            || !manifest.clustering.is_empty()
-            || fragments().any(|frag| frag.clustering_id.is_some() || !frag.metadata.is_empty())
-            || indices
-                .iter()
-                .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty()),
-        Feature::ObjectMetadata,
-        "Adding clustering or metadata to a fragment or index",
-    );
-    note(
-        indices
-            .iter()
-            .any(IndexMetadata::stores_fts_fragment_membership),
-        Feature::ObjectMetadata,
-        "Creating a full-text index with covering columns",
-    );
-    note(
-        managed_blobs_enabled(&manifest.schema)?,
-        Feature::ManagedBlobs,
-        "Storing managed blobs",
-    );
-    note(
-        indices
-            .iter()
-            .any(IndexMetadata::requires_independent_contract),
-        Feature::IndependentCoveringFields,
-        "Creating an index with these covering columns",
-    );
-    note(
-        indices
-            .iter()
-            .any(|index| !index.local_fragment_aliases.is_empty()),
-        Feature::LocalFragmentAliases,
-        "Adding an index segment that translates fragment IDs",
-    );
-    note(
-        indices
-            .iter()
-            .any(crate::system_index::frag_reuse::metadata::is_tagged),
-        Feature::FragmentReuseIndex,
-        "Deferring index remapping",
-    );
-    note(
-        has_frag_reuse_with_stable_row_ids(manifest, indices),
-        Feature::FragReuseWithStableRowIds,
-        "Deferring index remapping on a table with stable row IDs",
-    );
-    Ok(in_use)
-}
-
-/// Refuse a manifest whose content needs a feature the table has not enabled.
-pub(crate) fn ensure_features_enabled(
-    manifest: &Manifest,
-    indices: &[IndexMetadata],
-) -> Result<()> {
-    let in_use = features_in_use(manifest, indices)?;
-    let is_missing = |(feature, _): &&(Feature, &str)| !manifest.feature_set.is_enabled(*feature);
-    let Some((_, operation)) = in_use.iter().find(is_missing) else {
-        return Ok(());
-    };
-    // One object can need several features, so name everything that is missing.
-    let features: Vec<_> = Feature::KNOWN
-        .iter()
-        .copied()
-        .filter(|feature| in_use.iter().any(|(used, _)| used == feature))
-        .collect();
-    manifest.feature_set.ensure_enabled(&features, operation)
-}
-
-/// Whether `manifest` or its `indices` use `feature`, as far as they record it.
-///
-/// ```
-/// # use lance_table::{feature_flags::{Feature, is_feature_in_use}, format::Manifest};
-/// # fn check(manifest: &Manifest) -> lance_core::Result<()> {
-/// if !is_feature_in_use(manifest, &[], Feature::InlineDeletions)? {
-///     // No deletion vector is stored in this version of the table.
-/// }
-/// # Ok(())
-/// # }
-/// ```
-pub fn is_feature_in_use(
-    manifest: &Manifest,
-    indices: &[IndexMetadata],
-    feature: Feature,
-) -> Result<bool> {
-    // Fragments do not record that a file holds a blob descriptor, so any column
-    // that can is counted.
-    Ok(match feature {
-        Feature::ManagedBlobs => {
-            managed_blobs_enabled(&manifest.schema)?
-                || manifest
-                    .schema
-                    .fields_pre_order()
-                    .any(|field| field.is_blob_v2())
-        }
-        Feature::MixedDataFileVersions => {
-            let default = manifest.data_storage_format.lance_file_format();
-            let mut files = manifest
-                .fragments
-                .iter()
-                .flat_map(|frag| frag.referenced_lance_files());
-            files.try_fold(false, |mixed, file| {
-                Ok::<_, Error>(mixed || file.file_version()? != default)
-            })?
-        }
-        _ => features_in_use(manifest, indices)?
-            .iter()
-            .any(|(used, _)| *used == feature),
-    })
-}
-
-/// Apply a user's request to `manifest`, the next version of a table whose current
-/// version is `current`, with its indices. `current` is `None` for a new table.
-///
-/// The checks run against the version the commit lands on, so a concurrent write
-/// that starts to use a feature makes disabling it fail. `history_checked_through` is
-/// the last version of the table that the caller checked, with every version before it,
-/// for features that [`DisableRule::WhenUnusedInHistory`] covers.
-pub(crate) fn apply_feature_change(
-    manifest: &mut Manifest,
-    change: &FeatureChange,
-    current: Option<(&Manifest, &[IndexMetadata])>,
-    history_checked_through: Option<u64>,
-) -> Result<()> {
-    let before = manifest.feature_set;
-    let mut after = change.apply(before)?;
-    if current.is_none() && manifest.table_uuid.is_none() {
-        // The commit records the feature together with the UUID that it assigns.
-        after = after.without(&[Feature::TableUuid])?;
-    }
-    if let Some(feature) = after
-        .known()
-        .find(|f| f.enable_rule() == EnableRule::Migration && !before.is_enabled(*f))
-    {
-        return Err(Error::invalid_input(format!(
-            "Enabling feature '{}' has to migrate the table. Use update_features",
-            feature.name()
-        )));
-    }
-    if let Some((current, indices)) = current {
-        if let Some(feature) = after
-            .known()
-            .find(|f| f.enable_rule() == EnableRule::AtCreation && !before.is_enabled(*f))
-        {
-            return Err(Error::invalid_input(format!(
-                "Feature '{}' can only be enabled when a table is created",
-                feature.name()
-            )));
-        }
-        for feature in before.known().filter(|f| !after.is_enabled(*f)) {
-            let name = feature.name();
-            if feature.disable_rule() == DisableRule::Never {
-                let hint = if Edition::ALL
-                    .iter()
-                    .any(|e| e.features().any(|f| f == feature))
-                {
-                    format!("Keep it with enable=[\"{name}\"], or copy")
-                } else {
-                    "Copy".to_string()
-                };
-                return Err(Error::invalid_input(format!(
-                    "Feature '{name}' cannot be disabled. {hint} the data into a new table \
-                     without it"
-                )));
-            }
-            if is_feature_in_use(current, indices, feature)? {
-                return Err(Error::invalid_input(format!(
-                    "Feature '{name}' cannot be disabled because the table uses it. \
-                     See {FEATURES_URL} for how to stop using it"
-                )));
-            }
-            if feature.disable_rule() == DisableRule::WhenUnusedInHistory {
-                match history_checked_through {
-                    None => {
-                        return Err(Error::invalid_input(format!(
-                            "Disabling feature '{name}' has to check the earlier versions of the \
-                             table. Use update_features"
-                        )));
-                    }
-                    Some(checked) if checked < current.version => {
-                        return Err(Error::retryable_commit_conflict_source(
-                            current.version,
-                            format!(
-                                "the table changed while its versions were checked for feature \
-                                 '{name}'"
-                            )
-                            .into(),
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-    }
-    manifest.feature_set = after;
-    Ok(())
-}
-
-/// Check that a write which replaces `current` could make `change`, without making it.
-/// Writers call this before they write data; the commit checks again.
-///
-/// ```
-/// # use lance_table::feature_flags::{FeatureChange, validate_feature_change};
-/// # fn check(current: &lance_table::format::Manifest) -> lance_core::Result<()> {
-/// let none: &[&str] = &[];
-/// let change = FeatureChange::parse(None, &["stable_row_ids"], none)?;
-/// // Row ids have to be assigned first, so an overwrite cannot enable them.
-/// assert!(validate_feature_change(current, &change).is_err());
-/// # Ok(())
-/// # }
-/// ```
-pub fn validate_feature_change(current: &Manifest, change: &FeatureChange) -> Result<()> {
-    apply_feature_change(&mut current.clone(), change, Some((current, &[])), None)
+    set_or_clear(manifest, Feature::RowAddrIndices, has_row_addrs)
 }
 
 /// Set both [`FLAG_DECIMAL32_AND_DECIMAL64`] bits when the schema holds a
@@ -1729,19 +1478,19 @@ mod tests {
         add_content(&mut manifest);
         assert!(is_feature_in_use(&manifest, &[], feature).unwrap());
 
-        let error = finalize_feature_flags(&mut manifest, None, false).unwrap_err();
+        let error = finalize_feature_flags(&mut manifest, &[], false).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         let fix = format!("update_features(enable=[\"{}\"])", feature.name());
         assert!(error.to_string().contains(&fix), "{error}");
 
         manifest.feature_set = manifest.feature_set.with(&[feature]).unwrap();
-        finalize_feature_flags(&mut manifest, None, false).unwrap();
+        finalize_feature_flags(&mut manifest, &[], false).unwrap();
         assert!(manifest.feature_set.contains(feature));
 
         // It stays enabled when the content that used it is gone.
         let mut emptied = empty_manifest();
         emptied.feature_set = manifest.feature_set;
-        finalize_feature_flags(&mut emptied, Some(&[]), false).unwrap();
+        finalize_feature_flags(&mut emptied, &[], false).unwrap();
         assert!(emptied.feature_set.contains(feature));
     }
 
@@ -1754,9 +1503,9 @@ mod tests {
         }));
         index.index_version = 4;
         let mut manifest = empty_manifest();
-        finalize_feature_flags(&mut manifest, Some(std::slice::from_ref(&index)), false).unwrap();
+        finalize_feature_flags(&mut manifest, std::slice::from_ref(&index), false).unwrap();
         index.covering_fields.push(1);
-        let error = finalize_feature_flags(&mut manifest, Some(&[index]), false).unwrap_err();
+        let error = finalize_feature_flags(&mut manifest, &[index], false).unwrap_err();
         assert!(error.to_string().contains("object_metadata"), "{error}");
     }
 
@@ -2167,7 +1916,7 @@ mod tests {
             0
         );
         // Enabled is not the same as used: losing the last aliased segment keeps it.
-        finalize_feature_flags(&mut manifest, Some(&[]), false).unwrap();
+        finalize_feature_flags(&mut manifest, &[], false).unwrap();
         assert!(manifest.feature_set.contains(Feature::LocalFragmentAliases));
     }
 
@@ -2466,120 +2215,6 @@ mod tests {
     }
 
     #[test]
-    fn test_derived_manifests_keep_enabled_features() {
-        let mut source = empty_manifest();
-        source.activate_non_reusable_field_ids();
-        let enabled = [
-            Feature::NonReusableFieldIds,
-            Feature::MixedDataFileVersions,
-            Feature::InlineDeletions,
-        ];
-        source.feature_set = source
-            .feature_set
-            .with(&enabled)
-            .and_then(|set| set.with(&[Feature::DeletionFiles]))
-            .unwrap();
-        let mut next =
-            Manifest::new_from_previous(&source, source.schema.clone(), Default::default());
-        finalize_feature_flags(&mut next, Some(&[]), false).unwrap();
-        // Deletion files are part of every table, so their bit follows the content.
-        assert_eq!(
-            next.feature_set,
-            FeatureSet::default().with(&enabled).unwrap()
-        );
-    }
-
-    #[rstest::rstest]
-    #[case::unused(&[], None)]
-    #[case::used(&["a/b.bin"], Some("because the table uses it"))]
-    fn test_disabling_is_refused_while_in_use(
-        #[case] paths: &[&'static str],
-        #[case] refusal: Option<&str>,
-    ) {
-        let mut current = empty_manifest();
-        current.feature_set = current
-            .feature_set
-            .with(&[Feature::DeletionFilePaths])
-            .unwrap();
-        current.fragments = std::sync::Arc::new(
-            paths
-                .iter()
-                .map(|path| fragment_with_deletion_path(Some(path)))
-                .collect(),
-        );
-        let change = FeatureChange::parse(None, &[] as &[&str], &["deletion_file_paths"]).unwrap();
-        let mut next = Manifest::new_from_previous(
-            &current,
-            current.schema.clone(),
-            current.fragments.clone(),
-        );
-        let result = apply_feature_change(
-            &mut next,
-            &change,
-            Some((&current, &[])),
-            Some(current.version),
-        );
-        match refusal {
-            None => {
-                result.unwrap();
-                assert!(!next.feature_set.is_enabled(Feature::DeletionFilePaths));
-            }
-            Some(message) => {
-                let error = result.unwrap_err();
-                assert!(matches!(error, Error::InvalidInput { .. }));
-                assert!(error.to_string().contains(message), "{error}");
-            }
-        }
-    }
-
-    #[rstest::rstest]
-    #[case::permanent(&[Feature::StableRowIds], &[], &["stable_row_ids"], "cannot be disabled")]
-    #[case::creation_only(&[], &["table_uuid"], &[], "only be enabled when a table is created")]
-    fn test_changes_that_an_existing_table_refuses(
-        #[case] enabled: &[Feature],
-        #[case] enable: &[&str],
-        #[case] disable: &[&str],
-        #[case] message: &str,
-    ) {
-        let mut current = empty_manifest();
-        current.feature_set = current.feature_set.with(enabled).unwrap();
-        let mut next = current.clone();
-        let change = FeatureChange::parse(None, enable, disable).unwrap();
-        let error = apply_feature_change(
-            &mut next,
-            &change,
-            Some((&current, &[])),
-            Some(current.version),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
-    }
-
-    /// The schema metadata alone makes every later write managed.
-    #[test]
-    fn test_managed_blobs_is_in_use_while_the_schema_asks_for_it() {
-        let mut current = empty_manifest();
-        current.feature_set = current.feature_set.with(&[Feature::ManagedBlobs]).unwrap();
-        current
-            .schema
-            .metadata
-            .insert("lance.blob.managed".into(), "true".into());
-        let change = FeatureChange::parse(None, &[] as &[&str], &["managed_blobs"]).unwrap();
-        let disable = |current: &Manifest| {
-            apply_feature_change(
-                &mut current.clone(),
-                &change,
-                Some((current, &[])),
-                Some(current.version),
-            )
-        };
-        let error = disable(&current).unwrap_err();
-        assert!(error.to_string().contains("managed_blobs"), "{error}");
-        current.schema.metadata.clear();
-        disable(&current).unwrap();
-    }
-
-    #[test]
     fn test_refusal_names_features_versions_and_the_docs() {
         let mut manifest = empty_manifest();
         manifest.writer_version = Some(WriterVersion {
@@ -2598,7 +2233,7 @@ mod tests {
         assert!(error.contains(&expected), "{error}");
     }
 
-    fn fragment_with_deletion_path(path: Option<&str>) -> Fragment {
+    pub(super) fn fragment_with_deletion_path(path: Option<&str>) -> Fragment {
         let mut fragment = Fragment::new(1);
         fragment.deletion_file = Some(DeletionFile {
             read_version: 1,
@@ -2826,7 +2461,7 @@ mod tests {
         );
     }
 
-    fn empty_manifest() -> Manifest {
+    pub(super) fn empty_manifest() -> Manifest {
         use crate::format::DataStorageFormat;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance_core::datatypes::Schema;

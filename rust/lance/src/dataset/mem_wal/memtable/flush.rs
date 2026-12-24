@@ -573,7 +573,7 @@ impl MemTableFlusher {
         manifest.transaction_section = None;
         manifest.transaction_file = None;
         // This write does not go through a commit, which would do it.
-        finalize_feature_flags(&mut manifest, indexes.as_deref(), false)?;
+        finalize_feature_flags(&mut manifest, indexes.as_deref().unwrap_or_default(), false)?;
 
         write_manifest_file_to_path(
             &self.object_store,

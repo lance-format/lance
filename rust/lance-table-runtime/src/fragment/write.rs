@@ -213,7 +213,9 @@ impl<'a> FragmentCreateBuilder<'a> {
                         }
                     }
                 }
-            } else if matches!(params.mode, WriteMode::Create | WriteMode::Overwrite) {
+            } else if matches!(params.mode, WriteMode::Create | WriteMode::Overwrite)
+                && params.features.manages_new_blobs()?
+            {
                 lance_table::feature_flags::enable_managed_blobs_for_new_table(
                     &mut schema,
                     version,

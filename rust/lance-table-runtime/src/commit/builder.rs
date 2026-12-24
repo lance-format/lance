@@ -290,12 +290,12 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    /// See [`ManifestBuildConfig::with_feature_history_checked_through`].
+    /// See [`ManifestBuildConfig::with_checked_feature_change`].
     #[doc(hidden)]
-    pub fn with_feature_history_checked_through(mut self, version: u64) -> Self {
+    pub fn with_checked_feature_change(mut self, change: FeatureChange, version: u64) -> Self {
         self.manifest_config = self
             .manifest_config
-            .with_feature_history_checked_through(version);
+            .with_checked_feature_change(change, version);
         self
     }
 

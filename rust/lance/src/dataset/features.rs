@@ -79,8 +79,7 @@ impl Dataset {
         let fixes_field_ids = is_added(Feature::NonReusableFieldIds);
 
         let mut builder = CommitBuilder::new(Arc::new(self.clone()))
-            .with_feature_change(change.clone())
-            .with_feature_history_checked_through(self.manifest.version);
+            .with_checked_feature_change(change.clone(), self.manifest.version);
         let operation = if assigns_row_ids || fixes_field_ids {
             // `Merge` conflicts with every operation that modifies data, so a
             // successful commit means that no concurrent write was missed.
@@ -150,9 +149,13 @@ impl Dataset {
                     Err(Error::NotFound { .. } | Error::DatasetNotFound { .. }) => return Ok(()),
                     Err(error) => return Err(error),
                 };
-                let indices =
+                // The other features show in the manifest itself.
+                let indices = if dropped.contains(&Feature::FragmentReuseIndex) {
                     read_manifest_indexes(store, dataset.manifest_location(), &dataset.manifest)
-                        .await?;
+                        .await?
+                } else {
+                    Vec::new()
+                };
                 for feature in dropped {
                     if is_feature_in_use(&dataset.manifest, &indices, *feature)? {
                         return Err(Error::invalid_input(format!(
@@ -411,8 +414,7 @@ mod tests {
         assert!(error.to_string().contains("Use update_features"), "{error}");
         // Neither can a check that missed a version.
         let error = CommitBuilder::new(Arc::new(dataset.clone()))
-            .with_feature_change(disable.clone())
-            .with_feature_history_checked_through(1)
+            .with_checked_feature_change(disable.clone(), 1)
             .execute(empty_commit())
             .await
             .unwrap_err();
@@ -526,6 +528,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dataset.features().to_string(), "16");
+    }
+
+    /// Only edition 14 with file version 2.2 can tell who decides: the edition or the
+    /// file version.
+    #[tokio::test]
+    async fn test_named_edition_decides_whether_blobs_are_managed() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![crate::blob::blob_field(
+            "blob", true,
+        )]));
+        for (edition, expected) in [
+            (None, "14 +managed_blobs"),
+            (Some("14"), "14"),
+            (Some("16"), "16"),
+        ] {
+            let dataset = InsertBuilder::new("memory://")
+                .with_params(&WriteParams {
+                    features: change(edition, &[], &[]),
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                })
+                .execute(vec![RecordBatch::new_empty(schema.clone())])
+                .await
+                .unwrap();
+            assert_eq!(dataset.features().to_string(), expected);
+        }
+    }
+
+    /// Baseline bits follow the restored content, so older clients can read it again.
+    #[tokio::test]
+    async fn test_restore_drops_bits_of_indices_it_leaves_behind() {
+        let mut dataset = create(change(None, &["stable_row_ids"], &[])).await;
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::ZoneMap,
+                None,
+                &lance_index::scalar::ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(dataset.features().contains(Feature::RowAddrIndices));
+        dataset
+            .checkout_version(1)
+            .await
+            .unwrap()
+            .restore()
+            .await
+            .unwrap();
+        dataset.checkout_latest().await.unwrap();
+        assert!(!dataset.features().contains(Feature::RowAddrIndices));
     }
 
     #[tokio::test]
