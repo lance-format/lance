@@ -1409,7 +1409,7 @@ impl IndexStore for CachedMetadataIndexStore {
         name: &str,
         new_name: &str,
         dest_store: &dyn IndexStore,
-        observer: Option<&dyn lance_io::object_store::CopyObserver>,
+        observer: Option<&dyn lance_io::storage::CopyObserver>,
     ) -> Result<IndexFile> {
         self.inner
             .copy_index_file_to_with_observer(name, new_name, dest_store, observer)
@@ -1679,9 +1679,9 @@ async fn uncached_index_store_for_existing(
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
     let format_version = crate::dataset::index::dataset_format_version(dataset);
-    let object_store = dataset.object_store_for_index(segment).await?;
+    let storage = dataset.storage_for_index(segment).await?;
     let store = LanceIndexStore::with_format_version(
-        object_store,
+        storage,
         index_dir,
         Arc::new(LanceCache::no_cache()),
         format_version,
@@ -2200,7 +2200,7 @@ pub async fn load_segment_params(
 mod tests {
     use super::*;
     use arrow_array::RecordBatchIterator;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     use crate::dataset::WriteParams;
     use crate::session::Session;
@@ -2218,7 +2218,7 @@ mod tests {
         let session = Arc::new(Session::new(
             1024 * 1024,
             cache_bytes,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         ));
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
@@ -2249,17 +2249,9 @@ mod tests {
         dataset.table_state.metadata_cache.clear().await;
         let index_entries_before = dataset.index_cache_entry_count().await;
 
-        let before = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let before = dataset.table_state.storage.io_stats_snapshot().read_iops;
         let first = load_segment_params(&dataset, &old_segment).await.unwrap();
-        let after_first = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let after_first = dataset.table_state.storage.io_stats_snapshot().read_iops;
         assert!(after_first > before);
         assert!(first.same_tokenization(&json_params));
         assert_eq!(
@@ -2269,11 +2261,7 @@ mod tests {
         );
         let repeated = load_segment_params(&dataset, &old_segment).await.unwrap();
         assert_eq!(first, repeated);
-        let after_repeat = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let after_repeat = dataset.table_state.storage.io_stats_snapshot().read_iops;
         if cache_bytes <= 1024 {
             assert!(after_repeat > after_first);
         } else {
@@ -2281,23 +2269,12 @@ mod tests {
         }
 
         dataset.table_state.metadata_cache.clear().await;
-        let before_reload = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let before_reload = dataset.table_state.storage.io_stats_snapshot().read_iops;
         assert_eq!(
             load_segment_params(&dataset, &old_segment).await.unwrap(),
             first
         );
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_iops
-                > before_reload
-        );
+        assert!(dataset.table_state.storage.io_stats_snapshot().read_iops > before_reload);
 
         // Replacing the index changes its tokenizer but must not invalidate the
         // immutable old snapshot or reuse its cached parameters for the new one.
@@ -2759,7 +2736,7 @@ mod tests {
             .await
             .unwrap();
 
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let writes_before = store.io_stats_snapshot().write_iops;
         let merged = dataset
             .merge_existing_index_segments(vec![segment.clone()])
@@ -2879,7 +2856,7 @@ mod tests {
                 .unwrap();
             let index_dirs = dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(dataset.indices_dir())
                 .await
                 .unwrap()
@@ -3311,10 +3288,9 @@ mod tests {
         //    root `tokens.lance` (copied from part_0_tokens.lance into a sibling
         //    temp store) -> must fall back cleanly to `Ok(None)`.
         let legacy_dir = lance_core::utils::tempfile::TempStrDir::default();
-        let (legacy_obj, legacy_path) =
-            lance_io::object_store::ObjectStore::from_uri(legacy_dir.as_str())
-                .await
-                .unwrap();
+        let (legacy_obj, legacy_path) = lance_io::storage::Storage::from_uri(legacy_dir.as_str())
+            .await
+            .unwrap();
         let legacy_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             legacy_obj,
             legacy_path,

@@ -340,7 +340,7 @@ fn test_map_mutation_error_commit_conflict_alignment() {
 
 #[test]
 fn test_classify_storage_error_maps_variants_and_preserves_evidence() {
-    let throttle: Error = ObjectStoreError::Generic {
+    let throttle: Error = StorageError::Generic {
         store: "test",
         source: "list request failed, after 3 retries, max_retries: 3 - 503 ServerBusy".into(),
     }
@@ -354,7 +354,7 @@ fn test_classify_storage_error_maps_variants_and_preserves_evidence() {
         "throttle evidence lost: {msg}"
     );
 
-    let service: Error = ObjectStoreError::Generic {
+    let service: Error = StorageError::Generic {
         store: "test",
         source: "504 Gateway Timeout".into(),
     }
@@ -364,7 +364,7 @@ fn test_classify_storage_error_maps_variants_and_preserves_evidence() {
         ErrorCode::ServiceUnavailable
     );
 
-    let internal: Error = ObjectStoreError::Generic {
+    let internal: Error = StorageError::Generic {
         store: "test",
         source: "disk caught fire".into(),
     }
@@ -390,10 +390,10 @@ fn test_classify_storage_error_maps_variants_and_preserves_evidence() {
 /// as the IO error it wraps.
 #[test]
 fn test_storage_error_classification_sees_through_shared() {
-    let shared = |os_err: ObjectStoreError| Error::Shared {
+    let shared = |os_err: StorageError| Error::Shared {
         source: Arc::new(os_err.into()),
     };
-    let throttle = || ObjectStoreError::Generic {
+    let throttle = || StorageError::Generic {
         store: "test",
         source: "after 3 retries, max_retries: 3 - 503 ServerBusy".into(),
     };
@@ -413,7 +413,7 @@ fn test_storage_error_classification_sees_through_shared() {
         ErrorCode::Throttling
     );
     assert!(manifest::ManifestNamespace::is_not_found_load_error(
-        &shared(ObjectStoreError::NotFound {
+        &shared(StorageError::NotFound {
             path: "x".to_string(),
             source: "missing".into(),
         })
@@ -429,7 +429,7 @@ fn test_is_manifest_table_absent_error() {
     assert!(DirectoryNamespace::is_manifest_table_absent_error(
         &table_not_found
     ));
-    let raw_not_found: Error = ObjectStoreError::NotFound {
+    let raw_not_found: Error = StorageError::NotFound {
         path: "t".to_string(),
         source: "x".into(),
     }
@@ -438,7 +438,7 @@ fn test_is_manifest_table_absent_error() {
         &raw_not_found
     ));
 
-    let throttle: Error = ObjectStoreError::Generic {
+    let throttle: Error = StorageError::Generic {
         store: "test",
         source: "after 3 retries, max_retries: 3 ServerBusy".into(),
     }
@@ -461,7 +461,7 @@ fn test_map_open_error() {
         message: "table at 'x' not found: ...".to_string(),
     };
 
-    let throttle: Error = ObjectStoreError::Generic {
+    let throttle: Error = StorageError::Generic {
         store: "test",
         source: "after 3 retries, max_retries: 3 - 503 ServerBusy".into(),
     }
@@ -471,7 +471,7 @@ fn test_map_open_error() {
         ErrorCode::Throttling
     );
 
-    let generic_io: Error = ObjectStoreError::Generic {
+    let generic_io: Error = StorageError::Generic {
         store: "test",
         source: "connection reset".into(),
     }
@@ -491,7 +491,7 @@ fn test_map_open_error() {
         ErrorCode::Internal
     );
 
-    let io_not_found: Error = ObjectStoreError::NotFound {
+    let io_not_found: Error = StorageError::NotFound {
         path: "x".to_string(),
         source: "missing".into(),
     }
@@ -538,7 +538,7 @@ fn test_map_open_error() {
         )),
         ErrorCode::TableVersionNotFound
     );
-    let version_throttle: Error = ObjectStoreError::Generic {
+    let version_throttle: Error = StorageError::Generic {
         store: "test",
         source: "after 3 retries, max_retries: 3 - 503 ServerBusy".into(),
     }

@@ -197,7 +197,7 @@ fn manifest_file_batches<'a>(
 async fn get_index_files(
     uuids: impl IntoIterator<Item = Uuid>,
     base: &Path,
-    object_store: &lance_io::object_store::ObjectStore,
+    storage: &lance_io::storage::Storage,
     cache: &mut HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>>,
 ) -> Result<Vec<Path>> {
     let uuids: Vec<Uuid> = uuids.into_iter().collect();
@@ -209,10 +209,10 @@ async fn get_index_files(
         .copied()
         .collect();
     if !uncached.is_empty() {
-        let parallelism = object_store.io_parallelism();
-        // Clone for use in async move closures (ObjectStore is Arc-backed).
+        let parallelism = storage.io_parallelism();
+        // Clone for use in async move closures (Storage is Arc-backed).
         let base_owned = base.clone();
-        let os = object_store.clone();
+        let os = storage.clone();
         let new_entries: Vec<(Uuid, Vec<lance_io::storage::ObjectMeta>)> =
             futures::stream::iter(uncached)
                 .map(|uuid| {
@@ -642,9 +642,9 @@ impl Dataset {
         options: TrackedFilesOptions,
     ) -> SendableRecordBatchStream {
         let uri = self.uri().to_string();
-        let object_store = self.table_state.object_store.clone();
+        let storage = self.table_state.storage.clone();
         let base = self.table_state.base.clone();
-        let storage = Arc::new(self.table_state.to_storage());
+        let table_storage = Arc::new(self.table_state.to_storage());
 
         // Pipeline architecture:
         //
@@ -729,7 +729,7 @@ impl Dataset {
         // Lists index directories and emits index file batches.
         let tx_idx = tx.clone();
         let uri_idx = uri.clone();
-        let os_idx = object_store.clone();
+        let os_idx = storage.clone();
         let base_idx = base;
         lance_core::utils::tokio::spawn(async move {
             let mut uuid_cache: HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>> = HashMap::new();
@@ -768,7 +768,7 @@ impl Dataset {
         // immediately if the caller drops the output stream.
         let tx_blob = tx;
         let uri_blob = uri;
-        let blob_parallelism = object_store.io_parallelism();
+        let blob_parallelism = storage.io_parallelism();
         lance_core::utils::tokio::spawn(async move {
             let mut blob_cache = BlobColumnCache::new();
             loop {
@@ -783,7 +783,7 @@ impl Dataset {
                 match emit_manifest_blob_files(
                     &manifest,
                     &uri_blob,
-                    &storage,
+                    &table_storage,
                     blob_parallelism,
                     &mut blob_cache,
                     &tx_blob,
@@ -827,12 +827,12 @@ impl Dataset {
     pub async fn all_files(&self) -> SendableRecordBatchStream {
         let base = self.table_state.base.clone();
         let uri = self.uri().to_string();
-        let object_store = self.table_state.object_store.clone();
+        let storage = self.table_state.storage.clone();
 
-        let stream = object_store
+        let stream = storage
             .list(Some(base.clone()))
             .try_chunks(4000)
-            .map_err(|err| err.1)
+            .map_err(|err| Error::from(err.1))
             .and_then(
                 move |chunk| match build_all_files_batch(&chunk, &base, &uri) {
                     Ok(batch) => futures::future::ok(batch),
@@ -2305,7 +2305,7 @@ mod tests {
     async fn test_tracked_files_blobs_early_delivery_and_cancellation() {
         use crate::dataset::{ReadParams, builder::DatasetBuilder};
         use lance_core::utils::tempfile::TempStrDir;
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
@@ -2341,7 +2341,7 @@ mod tests {
         let block_state = BlockingFileState::new(blocked_files);
         let wrapped = DatasetBuilder::from_uri(dir.as_str())
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     io_parallelism: Some(PARALLELISM),
                     backend_wrappers: vec![Arc::new(BlockingFileWrapper(block_state.clone()))],
                     ..Default::default()
@@ -2351,10 +2351,7 @@ mod tests {
             .load()
             .await
             .unwrap();
-        assert_eq!(
-            wrapped.table_state.object_store.io_parallelism(),
-            PARALLELISM
-        );
+        assert_eq!(wrapped.table_state.storage.io_parallelism(), PARALLELISM);
 
         let mut stream = wrapped.tracked_files().await;
 
@@ -2412,7 +2409,7 @@ mod tests {
     async fn test_emit_manifest_blob_files_cancels_remaining_columns() {
         use crate::dataset::{ReadParams, builder::DatasetBuilder};
         use lance_core::utils::tempfile::TempStrDir;
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
         use std::time::Duration;
 
         let dir = TempStrDir::default();
@@ -2424,7 +2421,7 @@ mod tests {
         let block_state = BlockingFileState::new(vec![f1_path]);
         let wrapped = DatasetBuilder::from_uri(dir.as_str())
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![Arc::new(BlockingFileWrapper(block_state.clone()))],
                     ..Default::default()
                 }),

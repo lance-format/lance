@@ -24,9 +24,9 @@ use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
-use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
@@ -287,7 +287,7 @@ impl<'a> TableView<'a> {
         if selection.is_empty() {
             return Ok(None);
         }
-        let store = &self.state.object_store;
+        let store = &self.state.storage;
         let store_io_parallelism = store.io_parallelism();
         let fragment_concurrency = options
             .io_parallelism
@@ -343,7 +343,7 @@ impl<'a> TableView<'a> {
                 // Only auto-scale multi-fragment cloud IOPs when the store is
                 // running at its unmodified cloud default parallelism. Any
                 // user override (such as `LANCE_IO_THREADS=1/2/4` or
-                // `ObjectStoreParams::io_parallelism`) or sub-default store
+                // `StorageParams::io_parallelism`) or sub-default store
                 // keeps `ScanScheduler::new(store, config)` so neither global
                 // nor per-file concurrency can exceed the configured cap, even
                 // when fragment workloads are unbalanced.

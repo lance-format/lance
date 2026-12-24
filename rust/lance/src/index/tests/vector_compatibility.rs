@@ -234,7 +234,7 @@ async fn write_binary_vector_dataset(
 
 async fn assert_no_vector_state_cached(dataset: &Dataset, segments: &[&IndexMetadata]) {
     for segment in segments {
-        let store = dataset.object_store_for_index(segment).await.unwrap();
+        let store = dataset.storage_for_index(segment).await.unwrap();
         let index_file = dataset
             .indice_files_dir(segment)
             .unwrap()
@@ -289,7 +289,7 @@ async fn rewrite_lance_file_with_edits(
     edit_metadata: impl FnOnce(&mut HashMap<String, String>),
     edit_global_buffers: impl FnOnce(&mut Vec<Bytes>),
 ) {
-    let store = dataset.object_store_for_index(segment).await.unwrap();
+    let store = dataset.storage_for_index(segment).await.unwrap();
     let path = dataset
         .indice_files_dir(segment)
         .unwrap()
@@ -347,7 +347,7 @@ async fn rewrite_lance_file_with_edits(
 /// Update `segment.files` size_bytes from actual object store lengths after an
 /// on-disk rewrite so file size hints do not fail before metadata validation.
 async fn refresh_segment_file_sizes(dataset: &Dataset, segment: &mut IndexMetadata) {
-    let store = dataset.object_store_for_index(segment).await.unwrap();
+    let store = dataset.storage_for_index(segment).await.unwrap();
     let dir = dataset
         .indice_files_dir(segment)
         .unwrap()
@@ -538,7 +538,7 @@ async fn test_tier1_large_block_size_bypasses_small_reader_and_skips_centroids()
         "expected >= 8 MiB index.idx, got {idx0_size}"
     );
 
-    // Open with a 16 MiB block_size (> index.idx size), where `ObjectStore::open`
+    // Open with a 16 MiB block_size (> index.idx size), where `Storage::open`
     // would select `SmallReader` and download the entire 8+ MiB file on first read.
     let mut fresh = DatasetBuilder::from_uri(&uri)
         .with_block_size(16 * 1024 * 1024)
@@ -547,7 +547,7 @@ async fn test_tier1_large_block_size_bypasses_small_reader_and_skips_centroids()
         .await
         .unwrap();
 
-    let _ = fresh.table_state.object_store.io_stats_incremental();
+    let _ = fresh.table_state.storage.io_stats_incremental();
     let (res, stats) = with_compatibility_open_stats(fresh.commit_existing_index_segments(
         "vector_idx",
         "vector",
@@ -555,7 +555,7 @@ async fn test_tier1_large_block_size_bypasses_small_reader_and_skips_centroids()
     ))
     .await;
     res.unwrap();
-    let io = fresh.table_state.object_store.io_stats_incremental();
+    let io = fresh.table_state.storage.io_stats_incremental();
     assert_eq!(stats, (0, 0));
 
     let index_bytes_read: u64 = io
@@ -595,7 +595,7 @@ async fn test_tier1_rejects_displaced_gbo_and_oversized_metadata_hint_and_falls_
     // (b) Insert a 2 MiB gap between GBO end and 40-byte footer in seg2's index.idx.
     {
         let store = dataset
-            .object_store_for_index(&seg2_displaced_gbo)
+            .storage_for_index(&seg2_displaced_gbo)
             .await
             .unwrap();
         let path = dataset
@@ -819,7 +819,7 @@ async fn test_open_error_precedes_earlier_compatibility_mismatch() {
         .join(seg2_broken.uuid.to_string())
         .join(INDEX_FILE_NAME);
     dataset
-        .object_store_for_index(&seg2_broken)
+        .storage_for_index(&seg2_broken)
         .await
         .unwrap()
         .delete(&seg2_path)
@@ -868,7 +868,7 @@ async fn test_open_error_precedes_earlier_compatibility_mismatch() {
         .join(seg2_valid.uuid.to_string())
         .join(INDEX_FILE_NAME);
     dataset
-        .object_store_for_index(&seg2_valid)
+        .storage_for_index(&seg2_valid)
         .await
         .unwrap()
         .delete(&retained_path)
@@ -1509,7 +1509,7 @@ async fn test_raw_commit_rejects_corrupt_column_metadata_incoming_and_retained()
     // rejected by raw `Operation::CreateIndex` commit validation.
     let mut bad_incoming = seg1.clone();
     {
-        let store = dataset.object_store_for_index(&bad_incoming).await.unwrap();
+        let store = dataset.storage_for_index(&bad_incoming).await.unwrap();
         let path = dataset
             .indice_files_dir(&bad_incoming)
             .unwrap()
@@ -1554,7 +1554,7 @@ async fn test_raw_commit_rejects_corrupt_column_metadata_incoming_and_retained()
         .await
         .unwrap();
     {
-        let store = dataset.object_store_for_index(&seg0).await.unwrap();
+        let store = dataset.storage_for_index(&seg0).await.unwrap();
         let path = dataset
             .indice_files_dir(&seg0)
             .unwrap()
@@ -1611,7 +1611,7 @@ async fn test_tier1_corrupt_footer_large_block_size_stays_bounded() {
     // which passes `open_bounded_compat_file`'s bounds checks and triggers
     // `Error::CorruptFile` in `FileReader::validate_footer`.
     {
-        let store = dataset.object_store_for_index(&bad_seg).await.unwrap();
+        let store = dataset.storage_for_index(&bad_seg).await.unwrap();
         let path = dataset
             .indice_files_dir(&bad_seg)
             .unwrap()
@@ -1638,7 +1638,7 @@ async fn test_tier1_corrupt_footer_large_block_size_stays_bounded() {
         .unwrap();
 
     // (a) `commit_existing_index_segments` (`probe_vector_segment_compatibility`)
-    let _ = fresh.table_state.object_store.io_stats_incremental();
+    let _ = fresh.table_state.storage.io_stats_incremental();
     let (res, stats) = with_compatibility_open_stats(fresh.commit_existing_index_segments(
         "vector_idx",
         "vector",
@@ -1654,7 +1654,7 @@ async fn test_tier1_corrupt_footer_large_block_size_stays_bounded() {
         "expected CorruptFile from commit_existing_index_segments, got {err:?}"
     );
     assert_eq!(stats, (0, 0));
-    let io_commit = fresh.table_state.object_store.io_stats_incremental();
+    let io_commit = fresh.table_state.storage.io_stats_incremental();
     assert!(
         io_commit.read_bytes < 512 * 1024,
         "CorruptFile handling must reuse bounded tail instead of SmallReader whole-file download; read {} bytes",
@@ -1662,7 +1662,7 @@ async fn test_tier1_corrupt_footer_large_block_size_stays_bounded() {
     );
 
     // (b) Raw `Operation::CreateIndex` (`probe_vector_segment_contract`)
-    let _ = fresh.table_state.object_store.io_stats_incremental();
+    let _ = fresh.table_state.storage.io_stats_incremental();
     let tx = Transaction::new(
         fresh.manifest.version,
         Operation::CreateIndex {
@@ -1680,7 +1680,7 @@ async fn test_tier1_corrupt_footer_large_block_size_stays_bounded() {
         "expected corrupt file footer error from raw Operation::CreateIndex, got {err:?}"
     );
     assert_eq!(stats, (0, 0));
-    let io_raw = fresh.table_state.object_store.io_stats_incremental();
+    let io_raw = fresh.table_state.storage.io_stats_incremental();
     assert!(
         io_raw.read_bytes < 512 * 1024,
         "raw commit CorruptFile handling must stay bounded without SmallReader; read {} bytes",

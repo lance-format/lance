@@ -18,14 +18,23 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
+/// The alignment unit of a direct read and of the buffers it reads into.
+const READ_ALIGNMENT: usize = 4096;
+
 /// The most bytes a registered read buffer may hold beyond the range it was asked for.
 ///
 /// A reader registers an allocation only if the padding it adds around a requested range
 /// stays within this. A consumer that keeps the whole range as its result can then treat
-/// a registered allocation with no more spare bytes than this as compact. It is the
-/// padding of a direct read widened to the 4 KiB alignment it falls back to: under one
-/// alignment unit at each end.
-pub const MAX_READ_PADDING: usize = 2 * 4096;
+/// a registered allocation with no more spare bytes than this as compact. Three
+/// alignment units add up to it:
+///
+/// - Two for the direct read itself, which widens the requested range to the 4 KiB
+///   alignment it falls back to: under one unit at each end.
+/// - One for an allocator that cannot hand out buffers aligned to 4 KiB. It has to
+///   allocate that much more and round the pointer up, which leaves under one unit of
+///   spare bytes in the block it reports. A pinned memory pool built on CCCL is one: it
+///   only accepts alignments up to 256 bytes.
+pub const MAX_READ_PADDING: usize = 3 * READ_ALIGNMENT;
 
 /// Live registrations: start address to length.
 static EXTENTS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());

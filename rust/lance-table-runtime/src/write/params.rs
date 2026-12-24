@@ -8,7 +8,7 @@ use chrono::TimeDelta;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{StorageParams, StorageRegistry};
 use lance_table::format::BasePath;
 use lance_table::io::commit::CommitHandler;
 
@@ -114,12 +114,12 @@ pub struct WriteParams<S> {
     /// Storage options may carry base-scoped entries (`base_<id>.<key>`) that
     /// apply only to the registered base path with that id, overriding the
     /// unscoped options that every base inherits.
-    pub store_params: Option<ObjectStoreParams>,
+    pub store_params: Option<StorageParams>,
 
     /// Object store params per base path URI or URI prefix, taking precedence
     /// over `base_<id>.<key>` storage options in [`Self::store_params`]. See
     /// [`Self::with_base_store_params`].
-    pub base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    pub base_store_params: Option<HashMap<String, StorageParams>>,
 
     pub progress: Arc<dyn WriteFragmentProgress>,
 
@@ -134,9 +134,6 @@ pub struct WriteParams<S> {
     ///
     /// If not set, the default will be based on the object store.  Generally this will
     /// be RenameCommitHandler unless the object store does not handle atomic renames (e.g. S3)
-    ///
-    /// If a custom object store is provided (via store_params.object_store) then this
-    /// must also be provided.
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
 
     /// The format version to use when writing data.
@@ -376,7 +373,7 @@ impl<S> WriteParams<S> {
         self.data_storage_version.unwrap_or_default().resolve()
     }
 
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry>
+    pub fn store_registry(&self) -> Arc<StorageRegistry>
     where
         S: AsRef<TableSession>,
     {
@@ -396,7 +393,7 @@ impl<S> WriteParams<S> {
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.base_store_params
             .get_or_insert_with(HashMap::new)

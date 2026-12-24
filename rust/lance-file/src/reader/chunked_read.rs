@@ -176,9 +176,9 @@ mod tests {
     use futures::FutureExt;
     use futures::future::BoxFuture;
     use lance_core::utils::tempfile::TempStdDir;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
     use lance_io::storage::Path as ObjPath;
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -359,7 +359,7 @@ mod tests {
             .collect();
         std::fs::write(&file_path, &payload).unwrap();
 
-        let store = Arc::new(ObjectStore::local().with_max_iop_size_for_test(256 * 1024));
+        let store = Arc::new(Storage::local().with_max_iop_size_for_test(256 * 1024));
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let file_sched = scheduler
@@ -418,7 +418,7 @@ mod tests {
         );
 
         // 2. FileScheduler path must fail before scheduling any IOP.
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = ObjPath::from("oversized_range_guard");
         store.put(&path, b"payload").await.unwrap();
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());

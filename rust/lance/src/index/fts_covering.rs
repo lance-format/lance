@@ -563,7 +563,7 @@ impl Payload {
         batch: &RecordBatch,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<bool> {
-        use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
+        use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
         if batch.num_rows() < DEFAULT_CLOUD_IO_PARALLELISM {
             return Ok(false);
         }
@@ -580,7 +580,7 @@ impl Payload {
             let Some((segment, file)) = self.files.get(uuid, part) else {
                 continue;
             };
-            let store = self.dataset.object_store_for_index(segment).await?;
+            let store = self.dataset.storage_for_index(segment).await?;
             if !store.is_cloud() || batch.num_rows() < store.io_parallelism() {
                 return Ok(false);
             }
@@ -642,11 +642,7 @@ impl Payload {
             let Some(physical) = self.physical_name(docs.schema(), segment, pool).await else {
                 return Ok(None);
             };
-            let remote = self
-                .dataset
-                .object_store_for_index(segment)
-                .await?
-                .is_cloud();
+            let remote = self.dataset.storage_for_index(segment).await?.is_cloud();
             let mut resident = None;
             if cache.max_entry_bytes().is_some_and(|n| n > 0)
                 && let Some(buffers) = docs.column_buffers(physical)?

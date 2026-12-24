@@ -2280,9 +2280,9 @@ mod tests {
                     .map(move |file| (was_indexed, file.path.clone()))
             })
             .collect::<Vec<_>>();
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let results = execute_plan(&dataset, &plan).await;
-        let io = dataset.table_state.object_store.io_stats_incremental();
+        let io = dataset.table_state.storage.io_stats_incremental();
         let was_read = |file: &str| {
             io.requests
                 .iter()
@@ -2486,7 +2486,7 @@ mod tests {
     fn read_paths(dataset: &Dataset) -> Vec<String> {
         dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .iter()
@@ -3335,11 +3335,7 @@ mod tests {
                 .indices_dir()
                 .join(stale.uuid.to_string())
                 .join(STAGED_COVERAGE_FILE);
-            base.table_state
-                .object_store
-                .delete(&receipt)
-                .await
-                .unwrap();
+            base.table_state.storage.delete(&receipt).await.unwrap();
         }
 
         let publish = |index, detached| {
@@ -3961,7 +3957,7 @@ mod tests {
             .join(segment.uuid.to_string())
             .join(super::super::provenance::STAGED_COVERAGE_FILE);
         dataset
-            .object_store_for_index(segment)
+            .storage_for_index(segment)
             .await
             .unwrap()
             .delete(&proof)
@@ -4131,7 +4127,7 @@ mod tests {
             .join(STAGED_COVERAGE_FILE);
         assert!(
             !dataset
-                .object_store_for_index(&merged)
+                .storage_for_index(&merged)
                 .await
                 .unwrap()
                 .exists(&receipt)
@@ -4694,7 +4690,7 @@ mod tests {
                 .join(merged.uuid.to_string())
                 .join(super::super::provenance::STAGED_COVERAGE_FILE);
             later
-                .object_store_for_index(&merged)
+                .storage_for_index(&merged)
                 .await
                 .unwrap()
                 .delete(&proof)
@@ -4784,7 +4780,7 @@ mod tests {
             .join(merged.uuid.to_string())
             .join(super::super::provenance::STAGED_COVERAGE_FILE);
         later
-            .object_store_for_index(&merged)
+            .storage_for_index(&merged)
             .await
             .unwrap()
             .delete(&proof)
@@ -4907,7 +4903,7 @@ mod tests {
                 .join(uuid.to_string())
                 .join(super::super::provenance::STAGED_COVERAGE_FILE);
             later
-                .object_store_for_index(&merged)
+                .storage_for_index(&merged)
                 .await
                 .unwrap()
                 .delete(&receipt)
@@ -7306,9 +7302,9 @@ mod tests {
             .iter()
             .flat_map(|fragment| fragment.files.iter().map(|file| &file.path))
             .collect::<Vec<_>>();
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let results = execute_plan(&dataset, &plan).await;
-        let reads = dataset.table_state.object_store.io_stats_incremental();
+        let reads = dataset.table_state.storage.io_stats_incremental();
         assert!(
             reads.requests.iter().all(|request| {
                 !indexed_files

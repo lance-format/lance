@@ -19,14 +19,14 @@ use lance::dataset::{
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageParams,
 };
 use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PyMapping};
@@ -153,7 +153,7 @@ pub fn write_dataset<'py>(
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
     };
-    let ds = result.map_err(|err| PyIOError::new_err(err.to_string()))?;
+    let ds = result.io_or_commit_conflict_error()?;
     Ok(Dataset {
         uri: ds.uri().to_string(),
         ds: Arc::new(ds),
@@ -265,20 +265,20 @@ pub fn get_write_params(
                 (namespace_client_opt.as_ref(), table_id_opt.as_ref())
             {
                 let ns_client = extract_namespace_arc(options.py(), ns_client)?;
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client, table_id.clone()),
                 );
                 let accessor = Arc::new(StorageOptionsAccessor::with_initial_and_provider(
                     so, provider,
                 ));
-                p.store_params = Some(ObjectStoreParams {
+                p.store_params = Some(StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 });
             } else {
                 // No namespace, just use storage options directly
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(so));
-                p.store_params = Some(ObjectStoreParams {
+                p.store_params = Some(StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 });
@@ -382,7 +382,7 @@ pub fn get_write_params(
         {
             for (base_path, opts) in base_store_params {
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
+                let store_params = StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 };

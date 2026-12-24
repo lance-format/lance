@@ -92,7 +92,7 @@ pub(in crate::dataset) async fn release_new_fragment_data_files_page_cache(
     let mut local_paths: Vec<PathBuf> = Vec::new();
     for file in &updated_fragment.files {
         if !existing_paths.contains(file.path.as_str())
-            && let Ok(store) = dataset.object_store(file.base_id).await
+            && let Ok(store) = dataset.storage(file.base_id).await
             && store.has_direct_local_paths()
         {
             let base_dir = match file.base_id {

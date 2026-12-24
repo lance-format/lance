@@ -32,9 +32,9 @@ use lance_index::scalar::{
     ScalarIndex,
     zonemap::{ZONEMAP_INDEX_FILENAME, ZoneMapIndex},
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
@@ -62,7 +62,7 @@ impl Dataset {
     /// # }
     /// ```
     pub fn io_stats_snapshot(&self) -> IoStats {
-        self.io_stats(ObjectStore::io_stats_snapshot)
+        self.io_stats(Storage::io_stats_snapshot)
     }
 
     /// Read and reset each distinct tracker counted by [Self::io_stats_snapshot].
@@ -74,19 +74,19 @@ impl Dataset {
     /// # }
     /// ```
     pub fn io_stats_incremental(&self) -> IoStats {
-        self.io_stats(ObjectStore::io_stats_incremental)
+        self.io_stats(Storage::io_stats_incremental)
     }
 
-    fn io_stats(&self, collect: fn(&ObjectStore) -> IoStats) -> IoStats {
-        let primary = &self.table_state.object_store;
+    fn io_stats(&self, collect: fn(&Storage) -> IoStats) -> IoStats {
+        let primary = &self.table_state.storage;
         let mut total = collect(primary);
         if self.manifest.base_paths.is_empty() {
             return total;
         }
-        let storage = self.table_view().storage();
+        let storage = self.table_view().table_storage();
         let mut seen = HashSet::from([primary.io_tracker().counter_id()]);
         for &id in self.manifest.base_paths.keys() {
-            if let Some(store) = storage.resolved_object_store(Some(id), &self.manifest.base_paths)
+            if let Some(store) = storage.resolved_storage(Some(id), &self.manifest.base_paths)
                 && seen.insert(store.io_tracker().counter_id())
             {
                 total += collect(&store);
@@ -153,8 +153,8 @@ pub(super) async fn collect_current_data_stats(
     field_stats: &mut HashMap<u32, FieldStatistics>,
 ) -> Result<()> {
     let scan_scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(dataset.table_state.object_store.as_ref()),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(dataset.table_state.storage.as_ref()),
     );
     let schema = dataset.schema().clone();
     let fragments = dataset.fragments().as_ref().clone();
@@ -169,7 +169,7 @@ pub(super) async fn collect_current_data_stats(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_for_each(|fragment_stats| {
             for (field_id, bytes) in fragment_stats {
                 if let Some(stats) = field_stats.get_mut(&field_id) {
@@ -920,7 +920,7 @@ async fn load_rewrite_fragments_for_versions(
 ) -> Result<()> {
     let concurrency = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY);
     let load_rewrite_fragments = |version_number: u64| async move {
@@ -1018,8 +1018,8 @@ async fn stable_row_ids_from_remaining_fragments(
     }
     let mut sequences = HashMap::with_capacity(to_load.len());
     let concurrency = if to_load.len() > 1 {
-        let storage = dataset.table_view().storage();
-        let mut min_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+        let storage = dataset.table_view().table_storage();
+        let mut min_parallelism = dataset.table_state.storage.io_parallelism().max(1);
         let mut seen_bases = HashSet::new();
         for (_, fragment) in &to_load {
             if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
@@ -1027,7 +1027,7 @@ async fn stable_row_ids_from_remaining_fragments(
                 && let Some(base_id) = data_file.base_id
                 && seen_bases.insert(base_id)
                 && let Ok(store) = storage
-                    .object_store(Some(base_id), &dataset.manifest.base_paths)
+                    .storage(Some(base_id), &dataset.manifest.base_paths)
                     .await
             {
                 min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
@@ -1177,7 +1177,7 @@ async fn segment_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]
     for idx in segments {
         if !seen_bases.contains(&idx.base_id) {
             seen_bases.push(idx.base_id);
-            let store = dataset.object_store_for_index(idx).await?;
+            let store = dataset.storage_for_index(idx).await?;
             min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
         }
     }
@@ -3460,7 +3460,7 @@ mod tests {
         cleanup_retaining(&dataset, 11).await;
 
         let probe = DelayedTxStoreWrapper::new(std::time::Duration::from_millis(25), Vec::new());
-        let params = lance_io::object_store::ObjectStoreParams {
+        let params = lance_io::storage::StorageParams {
             backend_wrappers: vec![Arc::new(probe.clone())],
             ..Default::default()
         };
@@ -3470,7 +3470,7 @@ mod tests {
             .load()
             .await
             .unwrap();
-        let io_parallelism = reopened.table_state.object_store.io_parallelism().max(1);
+        let io_parallelism = reopened.table_state.storage.io_parallelism().max(1);
         let version_numbers: Vec<u64> = reopened
             .versions()
             .await
@@ -3536,7 +3536,7 @@ mod tests {
 
         let probe =
             DelayedTxStoreWrapper::new(std::time::Duration::from_millis(20), vec![earlier, later]);
-        let params = lance_io::object_store::ObjectStoreParams {
+        let params = lance_io::storage::StorageParams {
             backend_wrappers: vec![Arc::new(probe.clone())],
             ..Default::default()
         };
@@ -4344,7 +4344,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(io_parallelism),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                 ..Default::default()
@@ -4399,14 +4399,14 @@ mod tests {
                 0,
                 Default::default(),
             )))
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                 ..Default::default()
             })
             .with_base_store_params(
                 &base_uri,
-                lance_io::object_store::ObjectStoreParams {
+                lance_io::storage::StorageParams {
                     io_parallelism: Some(1),
                     backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                     ..Default::default()
@@ -4454,7 +4454,7 @@ mod tests {
                 .join(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME)
         };
         let [first, second] = [lookup_path(&segments[0]), lookup_path(&segments[1])];
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&first).await.unwrap();
         store.delete(&second).await.unwrap();
 
@@ -4474,7 +4474,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(probe))],
                 ..Default::default()
@@ -4524,7 +4524,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&tight_probe)))],
                 ..Default::default()
@@ -4558,7 +4558,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&oversized_probe)))],
                 ..Default::default()
@@ -4845,7 +4845,7 @@ mod tests {
             .metadata
             .insert("rows_per_zone".to_string(), "2".to_string());
         let store = lance_index::scalar::lance_format::LanceIndexStore::new(
-            ds.object_store(None).await.unwrap(),
+            ds.storage(None).await.unwrap(),
             ds.indices_dir().join(seg0.uuid.to_string()),
             Arc::new(LanceCache::no_cache()),
         );
@@ -4937,7 +4937,7 @@ mod tests {
             .unwrap();
 
         // Delete segment 1's index file so open fails on segment 1.
-        ds.object_store(None)
+        ds.storage(None)
             .await
             .unwrap()
             .delete(&seg1_path)
@@ -5017,7 +5017,7 @@ mod tests {
             .indices_dir()
             .join(seg_refs[1].uuid.to_string())
             .join(ZONEMAP_INDEX_FILENAME);
-        ds.object_store(None)
+        ds.storage(None)
             .await
             .unwrap()
             .delete(&seg1_path)
@@ -5090,7 +5090,7 @@ mod tests {
 
         let calls = (0..CALLS).map(|_| {
             let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
-            let ds = ds.with_object_store_wrappers([store as Arc<dyn BackendWrapper>]);
+            let ds = ds.with_backend_wrappers([store as Arc<dyn BackendWrapper>]);
             let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
             tokio::spawn(async move {
                 start.wait().await;

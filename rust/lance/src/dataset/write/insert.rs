@@ -1068,7 +1068,7 @@ mod test {
     async fn dir_entries(dataset: &Dataset, subdir: &str) -> Vec<String> {
         let mut entries = dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(dataset.table_state.base.clone().join(subdir))
             .await
             .unwrap();

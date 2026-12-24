@@ -666,7 +666,7 @@ pub async fn fts_global_statistics_open_concurrency(
     }
     let mut cap = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_CONCURRENT_FTS_STATS_OPENS);
     let mut seen_base_ids = HashSet::new();
@@ -674,7 +674,7 @@ pub async fn fts_global_statistics_open_concurrency(
         if !seen_base_ids.insert(segment.base_id) {
             continue;
         }
-        let Ok(store) = dataset.object_store_for_index(segment).await else {
+        let Ok(store) = dataset.storage_for_index(segment).await else {
             // Defer base-store resolution errors until opening reaches that segment.
             return 1;
         };

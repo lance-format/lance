@@ -622,7 +622,7 @@ async fn projected_coverage_does_not_skip_address_translation() {
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
@@ -1318,12 +1318,7 @@ async fn externalize_legacy_history(dataset: &mut Dataset) {
     fri.uuid = Uuid::new_v4();
     let name = "legacy-external.binpb";
     let path = dataset.indices_dir().join(fri.uuid.to_string()).join(name);
-    let mut writer = dataset
-        .table_state
-        .object_store
-        .create(&path)
-        .await
-        .unwrap();
+    let mut writer = dataset.table_state.storage.create(&path).await.unwrap();
     writer.write_all(&bytes).await.unwrap();
     writer.shutdown().await.unwrap();
     details.content = Some(pb::fragment_reuse_index_details::Content::External(
@@ -2072,7 +2067,7 @@ async fn unsupported_scalar_type_is_not_advertised_for_rewritten_fragments() {
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
@@ -2225,12 +2220,7 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
             assert_ne!(*uuid, index.uuid);
         } else {
             let path = tagged.manifest_location().path.clone();
-            publication
-                .table_state
-                .object_store
-                .delete(&path)
-                .await
-                .unwrap();
+            publication.table_state.storage.delete(&path).await.unwrap();
             previous = Some((path, index.uuid));
         }
     }
@@ -2558,7 +2548,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     // sibling would fail. The open must still succeed from the cached plan.
     let metadata_key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
@@ -2567,7 +2557,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
         .await;
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     });
     dataset
@@ -3515,7 +3505,7 @@ async fn projected_bitmap_with_dropped_transition_scans_not_drops() {
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset
@@ -4248,22 +4238,12 @@ async fn legacy_layout_fts_on_tagged_table_is_excluded_and_scans() {
     for name in ["tokens.lance", "invert.lance", "docs.lance"] {
         let from = index_dir.clone().join(format!("part_0_{name}"));
         let to = index_dir.clone().join(name);
-        dataset
-            .table_state
-            .object_store
-            .copy(&from, &to)
-            .await
-            .unwrap();
-        dataset
-            .table_state
-            .object_store
-            .delete(&from)
-            .await
-            .unwrap();
+        dataset.table_state.storage.copy(&from, &to).await.unwrap();
+        dataset.table_state.storage.delete(&from).await.unwrap();
     }
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&index_dir.clone().join("metadata.lance"))
         .await
         .unwrap();
@@ -5173,11 +5153,7 @@ async fn fri_read_cost(dataset: &Dataset, value: i32) -> (usize, u64) {
         .await
         .unwrap();
     assert!(plan.contains("ScalarIndexQuery"), "{plan}");
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let batch = dataset
         .scan()
         .filter(&filter)
@@ -5185,11 +5161,7 @@ async fn fri_read_cost(dataset: &Dataset, value: i32) -> (usize, u64) {
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_eq!(batch.num_rows(), 1, "{filter}");
     assert_eq!(
         batch

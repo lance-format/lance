@@ -28,8 +28,8 @@ use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::QueryId;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -456,7 +456,7 @@ async fn test_column_value_range_bounded_heap_across_segment_counts() {
         let cold = DatasetBuilder::from_uri(dir.as_str())
             .with_version(version)
             .with_session(session.clone())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(16),
                 ..Default::default()
             })
@@ -659,7 +659,7 @@ async fn test_unknown_size_files_none_serialized_across_concurrent_calls() {
     let cold = DatasetBuilder::from_uri(dir.as_str())
         .with_version(version)
         .with_session(session.clone())
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(8),
             backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
             ..Default::default()
@@ -717,7 +717,7 @@ async fn test_concurrent_calls_and_high_compression_respect_shared_constrained_l
     let cold = DatasetBuilder::from_uri(dir.as_str())
         .with_version(version)
         .with_session(session.clone())
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(16),
             backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
             ..Default::default()
@@ -765,7 +765,7 @@ async fn test_explicit_large_session_budget_keeps_ample_concurrency() {
     let cold = DatasetBuilder::from_uri(dir.as_str())
         .with_version(version)
         .with_session(session.clone())
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(8),
             backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
             ..Default::default()
@@ -837,7 +837,7 @@ async fn test_column_value_range_slow_segment_bounds_buffered_extrema_and_error_
         let cold = DatasetBuilder::from_uri(dir.as_str())
             .with_version(version)
             .with_session(session.clone())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(parallelism),
                 backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&probe)))],
                 ..Default::default()
@@ -888,7 +888,7 @@ async fn test_column_value_range_slow_segment_bounds_buffered_extrema_and_error_
         .indices_dir()
         .join(seg1_uuid.as_str())
         .join(ZONEMAP_INDEX_FILENAME);
-    let store = ds.object_store(None).await.unwrap();
+    let store = ds.storage(None).await.unwrap();
     store.delete(&seg0_path).await.unwrap();
     store.delete(&seg1_path).await.unwrap();
     drop(ds);
@@ -903,7 +903,7 @@ async fn test_column_value_range_slow_segment_bounds_buffered_extrema_and_error_
     let cold_err = DatasetBuilder::from_uri(dir.as_str())
         .with_version(version)
         .with_session(err_session.clone())
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(64),
             backend_wrappers: vec![Arc::new(ProbeWrapper(Arc::clone(&err_probe)))],
             ..Default::default()

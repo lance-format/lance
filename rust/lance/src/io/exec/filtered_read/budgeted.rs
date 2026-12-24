@@ -520,7 +520,7 @@ impl RowStreamRead {
             self.base_schedulers.clone(),
             false,
         )?;
-        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = self.dataset.table_state.storage.io_parallelism();
         let fragment_readahead = options.fragment_window(
             *DEFAULT_FRAGMENT_READAHEAD,
             self.scan_scheduler.io_buffer_size(),

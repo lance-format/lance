@@ -66,15 +66,11 @@ pub async fn discard_staged_file(dataset: &Table, path: &Path) {
         .filename()
         .and_then(|name| name.strip_suffix(".lance"))
         .map(|stem| dataset.data_dir().join(stem))
-        && let Err(delete_error) = dataset
-            .state
-            .object_store
-            .remove_dir_all(stem.clone())
-            .await
+        && let Err(delete_error) = dataset.state.storage.remove_dir_all(stem.clone()).await
     {
         log::warn!("failed to delete staged blob sidecars '{stem}': {delete_error}");
     }
-    if let Err(delete_error) = dataset.state.object_store.delete(path).await {
+    if let Err(delete_error) = dataset.state.storage.delete(path).await {
         log::warn!("failed to delete staged column file '{path}': {delete_error}");
     }
 }

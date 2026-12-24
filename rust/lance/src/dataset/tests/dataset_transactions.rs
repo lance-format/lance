@@ -12,7 +12,7 @@ use crate::dataset::{
     ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
     UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
 };
-use crate::io::ObjectStoreParams;
+use crate::io::StorageParams;
 use crate::session::Session;
 use crate::{Dataset, Result};
 use lance_file::version::LanceFileVersion;
@@ -214,14 +214,14 @@ async fn test_session_store_registry() {
     assert!(
         dataset
             .table_state
-            .object_store
-            .same_backend(&dataset2.table_state.object_store)
+            .storage
+            .same_backend(&dataset2.table_state.storage)
     );
 
     // If we create another with **different parameters**, it should create a new store.
     let write_params2 = WriteParams {
         session: Some(session.clone()),
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             block_size: Some(10_000),
             ..Default::default()
         }),
@@ -236,8 +236,8 @@ async fn test_session_store_registry() {
     assert!(
         !dataset
             .table_state
-            .object_store
-            .same_backend(&dataset3.table_state.object_store)
+            .storage
+            .same_backend(&dataset3.table_state.storage)
     );
 
     // Remove both datasets
@@ -285,7 +285,7 @@ async fn rewrite_inline_transaction(
 
     assert!(dataset.manifest.index_section.is_none());
     let path = &dataset.manifest_location().path;
-    let mut writer = ObjectWriter::new(dataset.table_state.object_store.as_ref(), path)
+    let mut writer = ObjectWriter::new(dataset.table_state.storage.as_ref(), path)
         .await
         .unwrap();
     let tx_pos = writer.write_protobuf(inline_tx).await.unwrap() as u64;
@@ -375,7 +375,7 @@ async fn test_inline_transaction_written_to_new_field() {
     let dataset = two_version_dataset(&test_uri).await;
     let bytes = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&dataset.manifest_location().path)
         .await
         .unwrap();
@@ -407,12 +407,7 @@ async fn test_read_inline_transaction_from_deprecated_field() {
         .clone()
         .join(TRANSACTIONS_DIR)
         .join(dataset.manifest.transaction_file.as_deref().unwrap());
-    dataset
-        .table_state
-        .object_store
-        .delete(&tx_path)
-        .await
-        .unwrap();
+    dataset.table_state.storage.delete(&tx_path).await.unwrap();
 
     let dataset = Dataset::open(&test_uri).await.unwrap();
     assert!(dataset.manifest.transaction_section.is_some());
@@ -538,7 +533,7 @@ async fn test_migrate_v2_manifest_paths(
         .commit_handler
         .list_manifest_locations(
             &reopened.table_state.base,
-            &reopened.table_state.object_store,
+            &reopened.table_state.storage,
             true,
         )
         .map_ok(|location| {
@@ -644,7 +639,7 @@ async fn test_retained_transactions_after_cleanup() {
         Err(Error::VersionNotFound { .. })
     ));
 
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     store.io_stats_incremental();
     let empty = ds.transaction_history(0, None, &[]).await.unwrap();
     assert!(empty.entries.is_empty() && empty.gaps.is_empty());
@@ -734,7 +729,7 @@ async fn test_inline_transaction() {
                 .clone()
                 .join(TRANSACTIONS_DIR)
                 .join(tx_file.as_str());
-            let _ = ds.table_state.object_store.delete(&tx_path).await; // ignore errors
+            let _ = ds.table_state.storage.delete(&tx_path).await; // ignore errors
         }
     }
 
@@ -758,20 +753,12 @@ async fn test_inline_transaction() {
         .load()
         .await
         .unwrap();
-    let stats = read_ds2
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // Reset
+    let stats = read_ds2.table_state.storage.as_ref().io_stats_incremental(); // Reset
     assert!(stats.read_bytes < 64 * 1024);
     // Because the manifest is so small, we should have opportunistically
     // cached the transaction in memory already.
     let inline_tx = read_ds2.read_transaction().await.unwrap().unwrap();
-    let stats = read_ds2
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = read_ds2.table_state.storage.as_ref().io_stats_incremental();
     assert_eq!(stats.read_iops, 0);
     assert_eq!(stats.read_bytes, 0);
     assert_eq!(inline_tx, tx);
@@ -780,7 +767,7 @@ async fn test_inline_transaction() {
     let ds = create_dataset(2).await;
     let tx = make_tx(ds.manifest().version);
     let tx_file = crate::io::commit::write_transaction_file(
-        ds.table_state.object_store.as_ref(),
+        ds.table_state.storage.as_ref(),
         &ds.table_state.base,
         &lance_table::format::pb::Transaction::try_from(&tx).unwrap(),
     )
@@ -796,7 +783,7 @@ async fn test_inline_transaction() {
         )
         .unwrap();
     let location = write_manifest_file(
-        ds.table_state.object_store.as_ref(),
+        ds.table_state.storage.as_ref(),
         ds.table_state.commit_handler.as_ref(),
         &ds.table_state.base,
         &mut manifest,
@@ -819,12 +806,12 @@ async fn test_inline_transaction() {
 
     // The handle's own version takes the same external-file fallback without
     // touching the manifest again.
-    ds_new.table_state.object_store.io_stats_incremental();
+    ds_new.table_state.storage.io_stats_incremental();
     let version_transaction = ds_new
         .read_version_transaction(location.version)
         .await
         .unwrap();
-    let stats = ds_new.table_state.object_store.io_stats_incremental();
+    let stats = ds_new.table_state.storage.io_stats_incremental();
     assert_eq!(version_transaction.transaction, Some(tx.clone()));
     assert!(
         stats.read_iops >= 1,
@@ -957,7 +944,7 @@ fn ranged_read_bytes(stats: &IoStats) -> u64 {
 /// Manifest body bytes of the dataset handle's current version.
 async fn manifest_size(ds: &Dataset) -> u64 {
     ds.table_state
-        .object_store
+        .storage
         .stat(&ds.manifest_location().path)
         .await
         .unwrap()
@@ -1007,19 +994,19 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .load()
         .await
         .unwrap();
-    yardstick.table_state.object_store.io_stats_incremental();
+    yardstick.table_state.storage.io_stats_incremental();
     let expected_transaction = yardstick
         .table_state
         .read_transaction_from_storage(yardstick.manifest(), yardstick.manifest_location())
         .await
         .unwrap();
-    let yardstick_stats = yardstick.table_state.object_store.io_stats_incremental();
+    let yardstick_stats = yardstick.table_state.storage.io_stats_incremental();
 
     // Same version as the handle: no resolve, no manifest body, just the
     // transaction message (one block).
-    ds.table_state.object_store.io_stats_incremental();
+    ds.table_state.storage.io_stats_incremental();
     let same_version = ds.read_version_transaction(latest).await.unwrap();
-    let stats = ds.table_state.object_store.io_stats_incremental();
+    let stats = ds.table_state.storage.io_stats_incremental();
     assert_eq!(stats.read_iops, yardstick_stats.read_iops);
     assert_eq!(stats.read_bytes, yardstick_stats.read_bytes);
     assert!(
@@ -1034,7 +1021,7 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     assert!(same_version.transaction.is_some());
     // Reading the numbered record leaves the session's transaction cache cold.
     assert_eq!(ds.read_transaction().await.unwrap(), expected_transaction);
-    let stats = ds.table_state.object_store.io_stats_incremental();
+    let stats = ds.table_state.storage.io_stats_incremental();
     assert_eq!(stats.read_iops, yardstick_stats.read_iops);
     assert_eq!(stats.read_bytes, yardstick_stats.read_bytes);
 
@@ -1046,9 +1033,9 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .load()
         .await
         .unwrap();
-    historical.table_state.object_store.io_stats_incremental();
+    historical.table_state.storage.io_stats_incremental();
     let via_fallback = historical.read_version_transaction(latest).await.unwrap();
-    let stats = historical.table_state.object_store.io_stats_incremental();
+    let stats = historical.table_state.storage.io_stats_incremental();
     assert!(
         ranged_read_bytes(&stats) > MANIFEST_PADDING_BYTES as u64,
         "fallback should read the manifest body: {:#?}",
@@ -1069,9 +1056,9 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     // and still resolves latest through the fallback.
     let old_version = 3;
     let old = ds.checkout_version(old_version).await.unwrap();
-    old.table_state.object_store.io_stats_incremental();
+    old.table_state.storage.io_stats_incremental();
     let old_transaction = old.read_version_transaction(old_version).await.unwrap();
-    let stats = old.table_state.object_store.io_stats_incremental();
+    let stats = old.table_state.storage.io_stats_incremental();
     assert!(
         stats.read_bytes <= 4 * 1024,
         "expected at most one 4 KiB block, read {} bytes",
@@ -1099,9 +1086,9 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .unwrap();
     assert_eq!(other.version().version, latest);
     let metadata_stats_before = session.metadata_cache_stats().await;
-    other.table_state.object_store.io_stats_incremental();
+    other.table_state.storage.io_stats_incremental();
     let via_cached_manifest = other.read_version_transaction(old_version).await.unwrap();
-    let stats = other.table_state.object_store.io_stats_incremental();
+    let stats = other.table_state.storage.io_stats_incremental();
     // Resolving the location still costs a HEAD, but the manifest body is not
     // fetched.
     assert!(
@@ -1125,12 +1112,12 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .load()
         .await
         .unwrap();
-    uncached.table_state.object_store.io_stats_incremental();
+    uncached.table_state.storage.io_stats_incremental();
     let via_uncached_manifest = uncached
         .read_version_transaction(old_version)
         .await
         .unwrap();
-    let stats = uncached.table_state.object_store.io_stats_incremental();
+    let stats = uncached.table_state.storage.io_stats_incremental();
     assert!(
         ranged_read_bytes(&stats) > MANIFEST_PADDING_BYTES as u64,
         "uncached manifest should be read in full: {:#?}",
@@ -1161,9 +1148,9 @@ async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool
         .with_version(1);
     let old_reader = reader.clone().load().await.unwrap();
     assert_eq!(old_reader.manifest_location().e_tag.is_some(), has_etag);
-    old_reader.table_state.object_store.io_stats_incremental();
+    old_reader.table_state.storage.io_stats_incremental();
     let old_tx = old_reader.read_transaction().await.unwrap().unwrap();
-    let old_read = old_reader.table_state.object_store.io_stats_incremental();
+    let old_read = old_reader.table_state.storage.io_stats_incremental();
     assert_eq!(old_tx, first.read_transaction().await.unwrap().unwrap());
     std::fs::remove_dir_all(uri.as_str()).unwrap();
 
@@ -1207,9 +1194,9 @@ async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool
     );
 
     let another = reader.load().await.unwrap();
-    another.table_state.object_store.io_stats_incremental();
+    another.table_state.storage.io_stats_incremental();
     assert_eq!(another.read_transaction().await.unwrap(), Some(expected));
-    let new_read = another.table_state.object_store.io_stats_incremental();
+    let new_read = another.table_state.storage.io_stats_incremental();
     assert_eq!(old_read.read_iops == 0, has_etag, "inline prefetch");
     assert_eq!(new_read.read_iops == 0, has_etag, "shared-session reuse");
     if !has_etag {
@@ -1266,7 +1253,7 @@ async fn test_read_version_transaction_v1_manifest_naming() {
 #[tokio::test]
 async fn test_historical_inline_transaction_reuses_manifest_size() {
     let ds = write_versions("memory://", 3, false).await;
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     store.io_stats_incremental();
     let record = ds.read_version_transaction(2).await.unwrap();
     let stats = store.io_stats_incremental();
@@ -1426,7 +1413,7 @@ async fn test_read_version_transaction_on_branch_during_recreation(
             Ok(())
         }),
     );
-    let store = Arc::make_mut(&mut reader.table_state.object_store);
+    let store = Arc::make_mut(&mut reader.table_state.storage);
     let policy = Arc::new(Mutex::new(policy));
     store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
         move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
@@ -1470,14 +1457,14 @@ async fn test_read_version_transaction_on_branch_during_recreation(
     assert_eq!(actual.transaction, expected.transaction);
 
     let mut shared = root.clone();
-    shared.table_state.object_store = reader.table_state.object_store.clone();
+    shared.table_state.storage = reader.table_state.storage.clone();
     let reopened = shared.checkout_version(("dev", 2)).await.unwrap();
     assert!(reopened.manifest_location().e_tag.is_none());
     let actual = reopened.read_version_transaction(2).await.unwrap();
     assert_eq!(actual.timestamp, expected.timestamp);
     assert_eq!(actual.transaction, expected.transaction);
     let mut first = fresh.checkout_version(1).await.unwrap();
-    first.table_state.object_store = reader.table_state.object_store;
+    first.table_state.storage = reader.table_state.storage;
     let actual = first.read_version_transaction(2).await.unwrap();
     assert_eq!(actual.timestamp, expected.timestamp);
     assert_eq!(actual.transaction, expected.transaction);
@@ -1705,7 +1692,7 @@ async fn test_large_transaction_spills_to_external_file() {
     let sidecar = ds
         .transactions_dir()
         .join(first.manifest.transaction_file.as_deref().unwrap());
-    ds.table_state.object_store.delete(&sidecar).await.unwrap();
+    ds.table_state.storage.delete(&sidecar).await.unwrap();
     assert_eq!(ds.versions_before(3, None).await.unwrap().len(), 2);
     assert_eq!(
         ds.transaction_history(1, None, &[]).await.unwrap().entries[0].version,
@@ -2028,7 +2015,7 @@ impl CommitHandler for GateNextCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &lance_io::object_store::ObjectStore,
+        storage: &lance_io::storage::Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<ManifestTransaction>,
@@ -2044,7 +2031,7 @@ impl CommitHandler for GateNextCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,

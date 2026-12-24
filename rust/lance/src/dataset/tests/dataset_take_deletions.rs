@@ -13,7 +13,7 @@ use arrow_array::types::Int32Type;
 use arrow_array::{RecordBatchIterator, record_batch};
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -232,7 +232,7 @@ pub(super) async fn open_dataset(
     reads: Arc<DelayedDeletionReads>,
 ) -> Dataset {
     DatasetBuilder::from_uri(uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(parallelism),
             backend_wrappers: vec![reads],
             ..Default::default()

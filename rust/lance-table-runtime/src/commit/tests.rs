@@ -18,7 +18,7 @@ use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -64,7 +64,7 @@ async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transa
     )
     .unwrap();
     let file = write_file(
-        &table.state.object_store,
+        &table.state.storage,
         &table.state.base,
         name,
         &batch,
@@ -92,12 +92,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
     let first = test_commit_table(4, 2).await;
     let second = test_commit_table(4, 2).await;
     assert_eq!(first.state.uri, second.state.uri);
-    assert!(
-        !first
-            .state
-            .object_store
-            .same_backend(&second.state.object_store)
-    );
+    assert!(!first.state.storage.same_backend(&second.state.storage));
     let create_index = async |table: Table, index: IndexMetadata| {
         CommitBuilder::new(Arc::new(table))
             .execute(Transaction::new(
@@ -257,11 +252,11 @@ impl CommitHandler for ConflictHandler {
     async fn resolve_latest_location(
         &self,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         self.latest_resolutions.fetch_add(1, Ordering::Relaxed);
         ConditionalPutCommitHandler
-            .resolve_latest_location(base_path, object_store)
+            .resolve_latest_location(base_path, storage)
             .await
     }
 
@@ -269,7 +264,7 @@ impl CommitHandler for ConflictHandler {
         &self,
         base_path: &Path,
         version: u64,
-        object_store: &ObjectStore,
+        storage: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         if matches!(
             self.conflict,
@@ -290,7 +285,7 @@ impl CommitHandler for ConflictHandler {
             )));
         }
         ConditionalPutCommitHandler
-            .resolve_version_location(base_path, version, object_store)
+            .resolve_version_location(base_path, version, storage)
             .await
     }
 
@@ -299,7 +294,7 @@ impl CommitHandler for ConflictHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -316,7 +311,7 @@ impl CommitHandler for ConflictHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -530,14 +525,14 @@ async fn v1_manifest_history() -> Table {
     let v1_path = ManifestNamingScheme::V1.manifest_path(&table.state.base, 1);
     table
         .state
-        .object_store
+        .storage
         .rename_if_not_exists(&table.state.manifest_location.path, &v1_path)
         .await
         .unwrap();
     table.state.manifest_location = table
         .state
         .commit_handler
-        .resolve_latest_location(&table.state.base, &table.state.object_store)
+        .resolve_latest_location(&table.state.base, &table.state.storage)
         .await
         .unwrap();
     for version in 2..=5 {
@@ -561,7 +556,7 @@ async fn standalone_v1_commit_lists_history_once(
 ) {
     let mut table = v1_manifest_history().await;
     let pages = Arc::new(AtomicU32::new(0));
-    let store = Arc::make_mut(&mut table.state.object_store);
+    let store = Arc::make_mut(&mut table.state.storage);
     let pages_for_wrapper = pages.clone();
     store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
         Arc::new(PagedManifestStore {
@@ -571,7 +566,7 @@ async fn standalone_v1_commit_lists_history_once(
     }));
     let table = table.checkout_version(read_version).await.unwrap();
     let transaction = append_transaction(&table, "staged.lance", &[9]).await;
-    let store = &table.state.object_store;
+    let store = &table.state.storage;
     store.io_stats_incremental();
     let build_config = ManifestBuildConfig::default();
     let commit_config = CommitConfig::default();
@@ -582,7 +577,7 @@ async fn standalone_v1_commit_lists_history_once(
     }
     let (manifest, location) = commit_transaction(
         &table,
-        &table.state.object_store,
+        &table.state.storage,
         table.state.commit_handler.as_ref(),
         &transaction,
         options,
@@ -665,7 +660,7 @@ async fn standalone_managed_commit_checks_catalog_bindings(
     options.expected_latest_version = pinned.then_some(table.version_id());
     let err = commit_transaction(
         &table,
-        &table.state.object_store,
+        &table.state.storage,
         &writer,
         &transaction,
         options,
@@ -687,16 +682,16 @@ async fn standalone_migrated_commit_retains_v2_across_retries(
     #[case] expected_resolutions: u32,
 ) {
     let mut table = v1_manifest_history().await;
-    migrate_scheme_to_v2(&table.state.object_store, &table.state.base)
+    migrate_scheme_to_v2(&table.state.storage, &table.state.base)
         .await
         .unwrap();
     let handler = Arc::new(ConflictHandler::default());
     if same_handler {
         table.state.commit_handler = handler.clone();
     }
-    let other_store = table.state.object_store.as_ref().clone();
+    let other_store = table.state.storage.as_ref().clone();
     let write_store = if same_store {
-        table.state.object_store.as_ref()
+        table.state.storage.as_ref()
     } else {
         &other_store
     };
@@ -729,12 +724,12 @@ async fn standalone_migrated_commit_retains_v2_across_retries(
 async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
     let latest = v1_manifest_history().await;
     let stale = latest.checkout_version(4).await.unwrap();
-    migrate_scheme_to_v2(&latest.state.object_store, &latest.state.base)
+    migrate_scheme_to_v2(&latest.state.storage, &latest.state.base)
         .await
         .unwrap();
     latest
         .state
-        .object_store
+        .storage
         .delete(&ManifestNamingScheme::V2.manifest_path(&latest.state.base, 4))
         .await
         .unwrap();
@@ -758,7 +753,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
     assert!(
         !latest
             .state
-            .object_store
+            .storage
             .list(Some(latest.state.base.clone().join("_versions")))
             .map_ok(|meta| ManifestLocation::try_from(meta).unwrap().naming_scheme)
             .try_any(|scheme| futures::future::ready(scheme == ManifestNamingScheme::V1))
@@ -809,7 +804,7 @@ async fn stale_writer_cannot_commit_to_recreated_table(
         .with_params(&params)
         .execute_uncommitted(vec![initial_batch(3)])
         .await?;
-    let store = &stale.state.object_store;
+    let store = &stale.state.storage;
     store.remove_dir_all(stale.state.base.clone()).await?;
     params.enable_table_uuid = !matches!(case, CommitCase::ConditionalUuidRemoved);
     params.enable_v2_manifest_paths = replacement_v2;
@@ -848,7 +843,7 @@ async fn append_rereads_manifest_only_on_etag_change(
     let insert = InsertBuilder::new("memory://").with_params(&params);
     let table = insert.execute(vec![initial_batch(1)]).await?;
     let transaction = insert.execute_uncommitted(vec![initial_batch(2)]).await?;
-    let store = table.state.object_store.clone();
+    let store = table.state.storage.clone();
     if rewrite {
         let mut head = table.manifest.as_ref().clone();
         let path = &table.manifest_location().path;
@@ -1196,7 +1191,7 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
     let txn_file = reopened
         .transactions_dir()
         .join(reopened.manifest.transaction_file.as_deref().unwrap());
-    assert!(reopened.state.object_store.exists(&txn_file).await.unwrap());
+    assert!(reopened.state.storage.exists(&txn_file).await.unwrap());
     assert_eq!(
         reopened
             .read_version_transaction(2)
@@ -1265,8 +1260,8 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     let transaction_file = committed
         .transactions_dir()
         .join(committed.manifest.transaction_file.as_deref().unwrap());
-    let object_store = &committed.state.object_store;
-    assert!(object_store.exists(&transaction_file).await.unwrap());
+    let storage = &committed.state.storage;
+    assert!(storage.exists(&transaction_file).await.unwrap());
 
     let error = CommitBuilder::new(Arc::new(committed.clone()))
         .with_commit_handler(Arc::new(ConflictHandler {
@@ -1284,7 +1279,7 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
         committed.latest_version_id().await.unwrap(),
         committed.version_id()
     );
-    assert!(object_store.exists(&transaction_file).await.unwrap());
+    assert!(storage.exists(&transaction_file).await.unwrap());
 }
 
 /// A transaction file is only written once every check on the attempt has
@@ -1292,11 +1287,8 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
 #[tokio::test]
 async fn refused_commit_writes_no_transaction_file() {
     let table = test_commit_table(2, 1).await;
-    let object_store = &table.state.object_store;
-    let transactions_before = object_store
-        .read_dir(table.transactions_dir())
-        .await
-        .unwrap();
+    let storage = &table.state.storage;
+    let transactions_before = storage.read_dir(table.transactions_dir()).await.unwrap();
     let transaction = append_transaction(&table, "refused.lance", &[3]).await;
 
     // The table was not created with stable row ids, so the manifest build
@@ -1305,7 +1297,7 @@ async fn refused_commit_writes_no_transaction_file() {
     let commit_config = CommitConfig::default();
     let error = commit_transaction(
         &table,
-        object_store,
+        storage,
         table.state.commit_handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -1320,10 +1312,7 @@ async fn refused_commit_writes_no_transaction_file() {
     assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
 
     assert_eq!(
-        object_store
-            .read_dir(table.transactions_dir())
-            .await
-            .unwrap(),
+        storage.read_dir(table.transactions_dir()).await.unwrap(),
         transactions_before
     );
     assert_eq!(table.latest_version_id().await.unwrap(), table.version_id());
@@ -1502,7 +1491,7 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
     let versions = initial.state.base.clone().join("_versions");
     let landed: Vec<Path> = initial
         .state
-        .object_store
+        .storage
         .list(Some(versions))
         .filter_map(|meta| async move {
             let meta = meta.ok()?;
@@ -1512,7 +1501,7 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
         .collect()
         .await;
     assert_eq!(landed.len(), 1, "the attempt's manifest must have landed");
-    let manifest = read_manifest(&initial.state.object_store, &landed[0], None)
+    let manifest = read_manifest(&initial.state.storage, &landed[0], None)
         .await
         .unwrap();
     let transaction_file = manifest
@@ -1523,14 +1512,14 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
     assert!(
         initial
             .state
-            .object_store
+            .storage
             .exists(&transaction_path)
             .await
             .unwrap(),
         "the transaction file the landed manifest references must survive a non-definitive Absent outcome"
     );
     let recorded = read_transaction_file(
-        &initial.state.object_store,
+        &initial.state.storage,
         &initial.state.base,
         transaction_file,
     )
@@ -1568,7 +1557,7 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
 
 async fn read_stored_indices(table: &Table) -> Vec<IndexMetadata> {
     read_manifest_indexes(
-        &table.state.object_store,
+        &table.state.storage,
         table.manifest_location(),
         table.manifest(),
     )
@@ -1734,6 +1723,93 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
     assert_eq!(table.latest_version_id().await.unwrap(), version);
 }
 
+/// What the cleaned-up version did before a stale index commit.
+enum Hidden {
+    CreatedIndex(&'static str),
+    ProjectedTo(&'static str),
+}
+
+/// An index commit cannot see the transaction of a cleaned-up version. It is
+/// refused when the index it creates changed there, or when the field it is
+/// built on was dropped there, and lands otherwise.
+#[rstest::rstest]
+#[case::same_name_index_created(
+    Hidden::CreatedIndex("by_a"),
+    Some("indices it creates or removes")
+)]
+#[case::other_index_created(Hidden::CreatedIndex("other"), None)]
+#[case::indexed_field_dropped(Hidden::ProjectedTo("b"), Some("schema changes"))]
+#[case::other_field_dropped(Hidden::ProjectedTo("a"), None)]
+#[tokio::test]
+async fn index_commit_checks_what_a_cleaned_up_version_hides(
+    #[case] hidden: Hidden,
+    #[case] refusal: Option<&str>,
+) {
+    let read = test_commit_table(4, 2).await;
+    let hidden = match hidden {
+        Hidden::CreatedIndex(name) => Operation::CreateIndex {
+            new_indices: vec![opaque_segment(name, Some(RoaringBitmap::from_iter([0, 1])))],
+            removed_indices: vec![],
+        },
+        Hidden::ProjectedTo(column) => Operation::Project {
+            schema: read.schema().project(&[column]).unwrap(),
+            preserves_nullability: true,
+        },
+    };
+    let hidden = CommitBuilder::new(Arc::new(read.clone()))
+        .execute(Transaction::new_from_version(read.version_id(), hidden))
+        .await
+        .unwrap();
+    let latest = CommitBuilder::new(Arc::new(hidden.clone()))
+        .execute(Transaction::new_from_version(
+            hidden.version_id(),
+            Operation::ReserveFragments { num_fragments: 1 },
+        ))
+        .await
+        .unwrap();
+    read.state
+        .storage
+        .delete(&hidden.manifest_location().path)
+        .await
+        .unwrap();
+
+    // The segment claims no coverage: without a commit index hook, coverage
+    // cannot be verified across the missing version and is refused anyway.
+    let segment = opaque_segment("by_a", None);
+    let result = CommitBuilder::new(Arc::new(read.clone()))
+        .execute(Transaction::new_from_version(
+            read.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![segment.clone()],
+                removed_indices: vec![],
+            },
+        ))
+        .await;
+
+    if let Some(reason) = refusal {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("were cleaned up") && message.contains(reason),
+            "{message}"
+        );
+        assert_eq!(read.latest_version_id().await.unwrap(), latest.version_id());
+    } else {
+        let committed = result.unwrap();
+        assert_eq!(committed.version_id(), latest.version_id() + 1);
+        assert!(
+            read_stored_indices(&committed)
+                .await
+                .iter()
+                .any(|index| index.uuid == segment.uuid)
+        );
+    }
+}
+
 mod initial_history;
 #[rstest::rstest]
 #[case::attached(false)]
@@ -1744,7 +1820,7 @@ async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached:
     let transaction_files = || async {
         initial
             .state
-            .object_store
+            .storage
             .list(Some(initial.transactions_dir()))
             .map_ok(|meta| meta.location)
             .try_collect::<std::collections::BTreeSet<_>>()
@@ -1813,7 +1889,7 @@ async fn clustering_allocation_rejects_detached_commits(
     );
     let files_before = read
         .state
-        .object_store
+        .storage
         .list(None)
         .map_ok(|object| object.location)
         .try_collect::<Vec<_>>()
@@ -1835,7 +1911,7 @@ async fn clustering_allocation_rejects_detached_commits(
     assert_eq!(read.latest_version_id().await.unwrap(), read.version_id());
     let files_after = read
         .state
-        .object_store
+        .storage
         .list(None)
         .map_ok(|object| object.location)
         .try_collect::<Vec<_>>()
@@ -2602,10 +2678,10 @@ async fn commit_window_fails_fast_if_custom_handler_returns_detached_latest() {
         async fn resolve_latest_location(
             &self,
             base_path: &Path,
-            object_store: &ObjectStore,
+            storage: &Storage,
         ) -> lance_core::Result<ManifestLocation> {
             ConditionalPutCommitHandler
-                .resolve_latest_location(base_path, object_store)
+                .resolve_latest_location(base_path, storage)
                 .await
         }
 
@@ -2613,17 +2689,17 @@ async fn commit_window_fails_fast_if_custom_handler_returns_detached_latest() {
             &self,
             base_path: &Path,
             version: u64,
-            object_store: &ObjectStore,
+            storage: &Storage,
         ) -> lance_core::Result<ManifestLocation> {
             ConditionalPutCommitHandler
-                .resolve_version_location(base_path, version, object_store)
+                .resolve_version_location(base_path, version, storage)
                 .await
         }
 
         fn list_manifest_locations_since<'a>(
             &self,
             _base_path: &Path,
-            _object_store: &'a ObjectStore,
+            _storage: &'a Storage,
             _since_version: u64,
         ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
             let loc = self.0.clone();
@@ -2635,7 +2711,7 @@ async fn commit_window_fails_fast_if_custom_handler_returns_detached_latest() {
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &Path,
-            object_store: &ObjectStore,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<lance_table::format::Transaction>,
@@ -2645,7 +2721,7 @@ async fn commit_window_fails_fast_if_custom_handler_returns_detached_latest() {
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,
@@ -2916,7 +2992,7 @@ async fn external_handler_rejects_detached_latest_and_filters_catchup_window() {
     let handler = ExternalManifestCommitHandler {
         external_manifest_store: Arc::new(LeakyStore(10_000_000_000_000_000_007)),
     };
-    let (objects, base) = (ObjectStore::memory(), Path::from("dataset"));
+    let (objects, base) = (Storage::memory(), Path::from("dataset"));
     assert!(matches!(
         handler.resolve_latest_location(&base, &objects).await,
         Err(Error::InvalidInput { .. })

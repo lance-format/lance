@@ -41,7 +41,7 @@ pub(in crate::index) async fn inspect_hnsw(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Option<IndexScanHnswStatistics>> {
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let path = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string())

@@ -174,13 +174,13 @@ before they return:
     use std::collections::HashMap;
     use std::sync::Arc;
     use lance::dataset::{WriteMode, WriteParams};
-    use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
+    use lance::io::{StorageParams, StorageOptionsAccessor};
     use lance::Dataset;
 
     let storage_options = HashMap::from([("local_fsync".to_string(), "true".to_string())]);
     let write_params = WriteParams {
         mode: WriteMode::Overwrite,
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             storage_options_accessor: Some(Arc::new(
                 StorageOptionsAccessor::with_static_options(storage_options),
             )),
@@ -938,19 +938,17 @@ versioned manifests.
       a default feature of `lance-io`:
       `lance-io = { version = "*", features = ["goosefs"] }`.
 
-    Open the underlying `lance_io::object_store::ObjectStore` directly (mirrors
+    Open the underlying `lance_io::storage::Storage` directly (mirrors
     the integration test in `rust/lance-io/tests/goosefs_integration.rs`):
 
     ```rust
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
 
     let uri = "goosefs://10.0.0.1:9200/lance-test/lance-io";
-    let (store, path) = ObjectStore::from_uri(uri).await?;
+    let (store, path) = Storage::from_uri(uri).await?;
 
-    // Read / write through the underlying `object_store::ObjectStore` API
-    store.inner.put(&path, (&b"hello"[..]).into()).await?;
-    let result = store.inner.get(&path).await?;
-    let bytes = result.bytes().await?;
+    store.put(&path, b"hello").await?;
+    let bytes = store.read_one_all(&path).await?;
     ```
 
     Open a Lance dataset with custom storage options:
@@ -1135,6 +1133,16 @@ ds = lance.write_dataset(
 
 ## Other Object Stores (OpenDAL)
 
-For storage backends that are not built into Lance, any backend implementing Apache Arrow's [`object_store::ObjectStore`](https://docs.rs/object_store/latest/object_store/trait.ObjectStore.html) trait can be used from Rust. In particular, all [Apache OpenDAL](https://opendal.apache.org/) storage services can be adapted via [`object_store_opendal`](https://docs.rs/object_store_opendal/latest/object_store_opendal/) and attached with `DatasetBuilder::with_object_store` or a custom `ObjectStoreRegistry` provider.
+Lance's built-in S3, GCS, and Azure providers accept `use_opendal="true"` in
+`storage_options` to select the OpenDAL implementation. See the S3 and Azure
+notes above for provider-specific caveats.
 
-Lance's built-in S3, GCS, and Azure providers also accept `use_opendal="true"` in `storage_options` to select the OpenDAL-backed implementation instead of the default native client (see the S3 and Azure notes above for provider-specific caveats).
+## Rust storage API
+
+Use [`lance_io::storage`](https://docs.rs/lance-io/latest/lance_io/storage/)
+to open a `Storage` handle or register a custom `StorageProvider`. To use an
+Apache Arrow `object_store::ObjectStore` implementation, including one supplied
+by [`object_store_opendal`](https://docs.rs/object_store_opendal/latest/object_store_opendal/),
+adapt it with `backend::object_store::from_object_store` in your provider.
+See the [Rust storage migration guide](migration.md#unreleased-rust-storage-api)
+for renamed APIs and credential refresh.

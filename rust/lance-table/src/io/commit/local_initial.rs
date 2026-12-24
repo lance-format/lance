@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use lance_core::{Error, Result};
 use lance_io::local::path_to_filesystem;
-use lance_io::object_store::ObjectStore;
-use lance_io::storage::{Error as ObjectStoreError, ObjectMeta, Path as ObjectPath};
+use lance_io::storage::Storage;
+use lance_io::storage::{Error as StorageError, ObjectMeta, Path as ObjectPath};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -104,7 +104,7 @@ impl InitialHistoryLock {
     /// Take the publication lock before copying any files with reused names.
     pub async fn for_deep_clone(
         handler: &dyn CommitHandler,
-        store: &ObjectStore,
+        store: &Storage,
         base_path: &ObjectPath,
         uri: &str,
     ) -> Result<Option<Self>> {
@@ -114,7 +114,7 @@ impl InitialHistoryLock {
     /// Open the usual staging area and optionally enable completed-file receipts.
     pub async fn for_deep_clone_with_resume(
         handler: &dyn CommitHandler,
-        store: &ObjectStore,
+        store: &Storage,
         base_path: &ObjectPath,
         uri: &str,
         snapshot: Option<String>,
@@ -183,9 +183,9 @@ impl InitialHistoryLock {
     /// only write under this invocation's private staging directory.
     pub async fn copy_file(
         lock: Option<&Self>,
-        source: &ObjectStore,
+        source: &Storage,
         from: &ObjectPath,
-        target: &ObjectStore,
+        target: &Storage,
         to: &ObjectPath,
     ) -> Result<()> {
         let Some(lock) = lock else {
@@ -380,7 +380,7 @@ async fn acquire(stage: &StagedFile, directory: PathBuf) -> Result<Option<Initia
     let staged_path = stage.0.clone();
     if !blocking(move || {
         let file = File::open(staged_path)?;
-        lance_io::object_store::supports_local_manifest_lock(&file)
+        lance_io::storage::supports_local_manifest_lock(&file)
     })
     .await?
     {
@@ -415,7 +415,7 @@ pub(super) async fn commit(
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
     base_path: &ObjectPath,
-    store: &ObjectStore,
+    store: &Storage,
     manifest_writer: ManifestWriter,
     scheme: ManifestNamingScheme,
     transaction: Option<Transaction>,
@@ -475,7 +475,7 @@ pub(super) async fn commit(
             .rename_if_not_exists(&stage_location, &path)
             .await
             .map_err(|error| match error {
-                ObjectStoreError::AlreadyExists { .. } | ObjectStoreError::Precondition { .. } => {
+                StorageError::AlreadyExists { .. } | StorageError::Precondition { .. } => {
                     CommitError::CommitConflict
                 }
                 error => CommitError::OtherError(error.into()),
@@ -599,10 +599,8 @@ mod tests {
             return;
         };
         let target_uri = format!("{root}/target");
-        let (store, base) = ObjectStore::from_uri(&target_uri).await.unwrap();
-        let (source, source_base) = ObjectStore::from_uri(&format!("{root}/source"))
-            .await
-            .unwrap();
+        let (store, base) = Storage::from_uri(&target_uri).await.unwrap();
+        let (source, source_base) = Storage::from_uri(&format!("{root}/source")).await.unwrap();
         let lock = InitialHistoryLock::for_deep_clone_with_resume(
             &super::super::RenameCommitHandler,
             &store,
@@ -634,9 +632,9 @@ mod tests {
 
         let root = TempStrDir::default();
         let target_uri = format!("{}/target", root.as_str());
-        let (store, base) = ObjectStore::from_uri(&target_uri).await.unwrap();
+        let (store, base) = Storage::from_uri(&target_uri).await.unwrap();
         let source_uri = format!("{}/source", root.as_str());
-        let (source, source_base) = ObjectStore::from_uri(&source_uri).await.unwrap();
+        let (source, source_base) = Storage::from_uri(&source_uri).await.unwrap();
         let from = source_base.clone().join("file");
         let to = base.clone().join("data").join("file");
         let local_file = Path::new(&target_uri).join("data/file");

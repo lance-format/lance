@@ -3,7 +3,7 @@
 
 use super::*;
 
-use lance_io::object_store::ObjectStoreProvider;
+use lance_io::storage::StorageProvider;
 
 mod table_stats;
 mod transaction_lookup;
@@ -1032,13 +1032,13 @@ struct ChdirOnFirstExtractProvider {
 }
 
 #[async_trait]
-impl ObjectStoreProvider for ChdirOnFirstExtractProvider {
-    async fn new_backend(&self, url: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
-        ObjectStoreProvider::new_backend(&FileStoreProvider, url, params).await
+impl StorageProvider for ChdirOnFirstExtractProvider {
+    async fn new_backend(&self, url: Url, params: &StorageParams) -> Result<BackendConfig> {
+        StorageProvider::new_backend(&FileStoreProvider, url, params).await
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
-        let path = ObjectStoreProvider::extract_path(&FileStoreProvider, url)?;
+        let path = StorageProvider::extract_path(&FileStoreProvider, url)?;
         if self.armed.swap(false, Ordering::SeqCst) {
             std::env::set_current_dir(&self.next_dir).unwrap();
         }

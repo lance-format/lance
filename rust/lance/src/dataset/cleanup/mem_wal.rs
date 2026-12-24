@@ -21,7 +21,7 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{GetOptions, Path};
 use lance_table::io::manifest::ManifestIndex;
 use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
@@ -153,7 +153,7 @@ impl MemWalBlobsGuard {
                 }
             };
 
-        let store = Arc::clone(&dataset.table_state.object_store);
+        let store = Arc::clone(&dataset.table_state.storage);
         let base = &dataset.table_state.base;
         let shard_ids = match list_shard_ids(&store, base, &dir_id).await {
             Ok(ids) => ids,
@@ -287,11 +287,11 @@ impl MemWalBlobsGuard {
     }
 }
 
-async fn list_shard_ids(store: &ObjectStore, base: &Path, dir_id: &str) -> Result<Vec<Uuid>> {
+async fn list_shard_ids(store: &Storage, base: &Path, dir_id: &str) -> Result<Vec<Uuid>> {
     let prefix = mem_wal_path(base, dir_id);
     let list_result = match store.list_with_delimiter(Some(&prefix)).await {
         Ok(result) => result,
-        Err(Error::NotFound { .. }) => return Ok(Vec::new()),
+        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Vec::new()),
         Err(error) => {
             return Err(Error::io(format!(
                 "failed to list MemWAL shard directories at {prefix}: {error}"
@@ -327,7 +327,7 @@ async fn list_shard_ids(store: &ObjectStore, base: &Path, dir_id: &str) -> Resul
 /// Every SSTable in the manifest counts, compacted or not: a reader serves the
 /// payloads of each until the shard manifest drops it.
 async fn inspect_shard(
-    store: &Arc<ObjectStore>,
+    store: &Arc<Storage>,
     base: &Path,
     dir_id: &str,
     shard_id: Uuid,
@@ -444,7 +444,7 @@ struct WalProbe {
 
 /// Read the WAL from `start` to its first data entry. `None` fails closed.
 async fn probe_wal(
-    store: &ObjectStore,
+    store: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     start: u64,

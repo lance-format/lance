@@ -18,8 +18,8 @@
 //! - [`abi`] holds the types and the rules for reading them.
 //! - [`export`] (feature `export`) serves an `object_store` store through the interface. A
 //!   provider library depends only on this feature, which does not pull in Lance.
-//! - [`host`] (feature `host`) imports a provider as a lance-io `ObjectStoreProvider`, which
-//!   is registered in an `ObjectStoreRegistry` like any other.
+//! - [`host`] (feature `host`) imports a provider as a lance-io `StorageProvider`, which
+//!   is registered in a `StorageRegistry` like any other.
 //!
 //! # Contract
 //!
@@ -63,7 +63,7 @@
 //! # tokio::runtime::Runtime::new().unwrap().block_on(async {
 //! use std::sync::Arc;
 //!
-//! use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+//! use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 //! use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
 //! use lance_io_ffi::host::ForeignProvider;
 //! use object_store::memory::InMemory;
@@ -86,12 +86,12 @@
 //!
 //! // SAFETY: `exported` is a valid provider for the duration of the call.
 //! let provider = unsafe { ForeignProvider::import(exported.as_ffi()) }?;
-//! let registry = Arc::new(ObjectStoreRegistry::default());
+//! let registry = Arc::new(StorageRegistry::default());
 //! registry.insert("example", Arc::new(provider));
-//! let (store, path) = ObjectStore::from_uri_and_params(
+//! let (store, path) = Storage::from_uri_and_params(
 //!     registry,
 //!     "example://bucket/table/data.bin",
-//!     &ObjectStoreParams::default(),
+//!     &StorageParams::default(),
 //! )
 //! .await?;
 //! assert_eq!(store.read_one_all(&path).await?.as_ref(), &[1, 2, 3]);

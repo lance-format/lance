@@ -44,8 +44,8 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::StorageParams;
 use lance_io::utils::CachedFileSize;
 use lance_io::utils::testing::DelayConfig;
 use lance_io::utils::tracking_store::IOTracker;
@@ -858,8 +858,8 @@ async fn test_list_structure_omits_image_payload(
     let mut found = 0;
     let mut actual_layouts = BTreeSet::new();
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     for fragment in dataset.get_fragments() {
         for file in &fragment.metadata().files {
@@ -869,7 +869,7 @@ async fn test_list_structure_omits_image_payload(
                 .join(file.path.as_str());
             let bytes = dataset
                 .table_state
-                .object_store
+                .storage
                 .read_one_all(&path)
                 .await
                 .unwrap();
@@ -954,7 +954,7 @@ async fn test_list_structure_omits_image_payload(
     ] {
         let tracker = Arc::new(IOTracker::default());
         let mut dataset = DatasetBuilder::from_uri(dir.as_str())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 block_size: Some(block_size),
                 backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
@@ -1053,7 +1053,7 @@ async fn test_list_structure_omits_image_payload(
         )
         .await
         .unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let count = dataset
         .count_rows(Some(format!(
             "id >= 2 AND {column} IS NOT NULL AND array_length({column}) > 0"
@@ -1061,12 +1061,7 @@ async fn test_list_structure_omits_image_payload(
         .await
         .unwrap();
     assert_eq!(count, 4);
-    for request in &dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests
-    {
+    for request in &dataset.table_state.storage.io_stats_incremental().requests {
         if let (Some((_, payloads)), Some(range)) = (files.get(&request.path), &request.range) {
             assert!(
                 !payloads
@@ -2084,7 +2079,7 @@ async fn test_column_not_exist() {
 
 #[cfg(not(windows))]
 #[tokio::test]
-async fn test_local_object_store() {
+async fn test_local_storage() {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("i", DataType::Int32, true),
         ArrowField::new("s", DataType::Utf8, true),
@@ -2657,7 +2652,7 @@ async fn test_limit_cancel() {
         },
     });
     let write_params = WriteParams {
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             backend_wrappers: vec![throttled.clone()],
             ..Default::default()
         }),

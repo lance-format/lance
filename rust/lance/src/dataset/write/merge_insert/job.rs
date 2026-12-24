@@ -1690,7 +1690,7 @@ impl MergeInsertJob {
                     let _ = pending.wait_all().await;
                 }
                 artifacts
-                    .reclaim(&dataset.table_state.object_store, &dataset.table_state.base)
+                    .reclaim(&dataset.table_state.storage, &dataset.table_state.base)
                     .await;
                 return Err(err);
             }
@@ -1910,7 +1910,7 @@ impl MergeInsertJob {
             let written = Box::pin(write_fragments_internal_impl(
                 self.params.write_version(&self.dataset),
                 Some(&self.dataset),
-                self.dataset.table_state.object_store.clone(),
+                self.dataset.table_state.storage.clone(),
                 &self.dataset.table_state.base,
                 self.dataset.schema().clone(),
                 from_datafusion_stream(stream),
@@ -1974,7 +1974,7 @@ impl MergeInsertJob {
                         let _ = pending.wait_all().await;
                     }
                     cleanup_data_fragments(
-                        &self.dataset.table_state.object_store,
+                        &self.dataset.table_state.storage,
                         &self.dataset.table_state.base,
                         cleanup_bases.as_deref(),
                         &new_fragments,
@@ -2000,7 +2000,7 @@ impl MergeInsertJob {
                         let _ = pending.wait_all().await;
                     }
                     cleanup_data_fragments(
-                        &self.dataset.table_state.object_store,
+                        &self.dataset.table_state.storage,
                         &self.dataset.table_state.base,
                         cleanup_bases.as_deref(),
                         &new_fragments,
@@ -2452,7 +2452,7 @@ impl MergeInsertJob {
             output
                 .commit_artifacts()
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .instrument(span)
@@ -2647,7 +2647,7 @@ impl MergeInsertJob {
             output
                 .commit_artifacts()
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -2670,7 +2670,7 @@ impl MergeInsertJob {
     async fn cleanup_uncommitted_patches(&self, files: &[lance_table::format::DataFile]) {
         if !files.is_empty() {
             lance_table_runtime::write::cleanup_data_files(
-                &self.dataset.table_state.object_store,
+                &self.dataset.table_state.storage,
                 &self.dataset.table_state.base,
                 None,
                 files,

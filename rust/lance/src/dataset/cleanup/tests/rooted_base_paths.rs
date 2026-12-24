@@ -11,19 +11,19 @@ struct RootedLocalProvider {
 }
 
 #[lance_derive::async_trait]
-impl lance_io::object_store::ObjectStoreProvider for RootedLocalProvider {
+impl lance_io::storage::StorageProvider for RootedLocalProvider {
     async fn new_backend(
         &self,
         uri: url::Url,
-        params: &ObjectStoreParams,
+        params: &StorageParams,
     ) -> Result<lance_io::storage::BackendConfig> {
         let root = self
             .roots
             .get(uri.authority())
             .ok_or_else(|| Error::invalid_input(format!("Unknown test store {uri}")))?;
-        lance_io::object_store::providers::local::rooted_local_backend_for_test(
+        lance_io::storage::providers::local::rooted_local_backend_for_test(
             root,
-            self.calculate_object_store_prefix(&uri, params.storage_options())?,
+            self.calculate_storage_prefix(&uri, params.storage_options())?,
         )
     }
 }
@@ -58,7 +58,7 @@ async fn cleanup_keeps_compacted_output_mapped_through_rooted_stores(#[case] out
         }
     }
 
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "file",
         Arc::new(RootedLocalProvider {
@@ -91,7 +91,7 @@ async fn cleanup_keeps_compacted_output_mapped_through_rooted_stores(#[case] out
     .unwrap();
     let source_version = dataset.version_id();
     assert_eq!(dataset.table_state.base, Path::from("events.lance"));
-    assert!(!dataset.table_state.object_store.has_direct_local_paths());
+    assert!(!dataset.table_state.storage.has_direct_local_paths());
     let compact_branch = matches!(
         output,
         RootedOutput::BranchDirectoryAlias | RootedOutput::BranchExternalDirectory
@@ -190,7 +190,7 @@ async fn cleanup_keeps_blob_sidecar_directory_aliases(#[case] primary_listing_al
     std::fs::create_dir_all(&primary_data).unwrap();
     std::fs::create_dir_all(&external_data).unwrap();
 
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "file",
         Arc::new(RootedLocalProvider {

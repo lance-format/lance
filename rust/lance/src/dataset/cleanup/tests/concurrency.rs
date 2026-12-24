@@ -164,7 +164,7 @@ async fn managed_subtree_listings_overlap() {
         transactions_dir: dataset.transactions_dir(),
         activity: Arc::clone(&activity),
     });
-    let dataset = dataset.with_object_store_wrappers([probe]);
+    let dataset = dataset.with_backend_wrappers([probe]);
     dataset
         .cleanup(CleanupPolicyBuilder::default().build())
         .explain()
@@ -198,12 +198,12 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
         "memory://",
         Some(WriteParams {
             max_rows_per_file: 2,
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 // Exercise explicit windows both below and above the store default.
                 io_parallelism: Some(2),
-                backend_wrappers: vec![Arc::new(MockObjectStore {
+                backend_wrappers: vec![Arc::new(MockStorage {
                     delete_latency,
-                    ..MockObjectStore::new()
+                    ..MockStorage::new()
                 })],
                 ..Default::default()
             }),
@@ -225,7 +225,7 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
     .await
     .unwrap();
     let expected = dataset.scan().try_into_batch().await.unwrap();
-    assert_eq!(dataset.table_state.object_store.io_parallelism(), 2);
+    assert_eq!(dataset.table_state.storage.io_parallelism(), 2);
     tokio::time::pause();
     let policy = CleanupPolicy {
         // Keep the pre-existing exhaustive literal source-compatible.
@@ -273,7 +273,7 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
         }
     };
     let explanation = operation.explain().await.unwrap();
-    let window = concurrency.unwrap_or_else(|| dataset.table_state.object_store.io_parallelism());
+    let window = concurrency.unwrap_or_else(|| dataset.table_state.storage.io_parallelism());
     let candidate_count = explanation.candidate_files.len();
     if concurrency.is_some() {
         assert!(candidate_count >= window);
@@ -310,7 +310,7 @@ async fn cleanup_deletes_a_large_orphan_sweep() {
         let orphan = data_dir.clone().join(format!("orphan-{index:03}.lance"));
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&orphan, &[0u8; 64])
             .await
             .unwrap();
@@ -390,7 +390,7 @@ async fn bulk_delete_counts_one_semaphore_unit_per_request() {
             .into_reader_rows(2.into(), 2.into()),
         uri.as_str(),
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations: Arc::clone(&observations),
                     latency: delete_latency,
@@ -410,7 +410,7 @@ async fn bulk_delete_counts_one_semaphore_unit_per_request() {
         let orphan = data_dir.clone().join(format!("orphan-{index:04}.lance"));
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&orphan, &[0u8; 64])
             .await
             .unwrap();
@@ -474,7 +474,7 @@ async fn bulk_delete_rate_limit_admits_each_path() {
         data(),
         uri.as_str(),
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations: Arc::clone(&observations),
                     latency: Duration::ZERO,
@@ -492,7 +492,7 @@ async fn bulk_delete_rate_limit_admits_each_path() {
         let orphan = data_dir.clone().join(format!("orphan-{index:03}.lance"));
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&orphan, &[0u8; 64])
             .await
             .unwrap();
@@ -628,15 +628,15 @@ async fn test_cleanup_with_rate_limit(
     } else {
         Duration::ZERO
     };
-    let mock_store = Arc::new(MockObjectStore {
+    let mock_store = Arc::new(MockStorage {
         delete_latency,
-        ..MockObjectStore::new()
+        ..MockStorage::new()
     });
     let mut parent = Dataset::write(
         data(),
         "memory://cleanup",
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![mock_store.clone()],
                 ..Default::default()
             }),

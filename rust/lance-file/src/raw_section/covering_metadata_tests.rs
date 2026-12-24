@@ -20,9 +20,9 @@ use lance_encoding::constants::{
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding};
 use lance_encoding::format::pb23;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 
 use super::tests::{StrictSingleLeaseBudget, counting_memory_store};
@@ -44,7 +44,7 @@ fn buffer_pairs(bufs: &[BufferDescriptor]) -> Vec<(u64, u64)> {
 }
 
 async fn write_mixed_v2_3_fullzip_file(
-    store: &Arc<ObjectStore>,
+    store: &Arc<Storage>,
     path: &Path,
     num_pages: usize,
     rows_per_page: usize,
@@ -775,7 +775,7 @@ async fn test_zero_column_metadata_bridge_across_versions_and_padding() {
     let empty_schema = Schema::try_from(&ArrowSchema::empty()).unwrap();
 
     async fn finish_zero_col(
-        store: &Arc<ObjectStore>,
+        store: &Arc<Storage>,
         path: &Path,
         version: ConcreteFileVersion,
         schema: Schema,
