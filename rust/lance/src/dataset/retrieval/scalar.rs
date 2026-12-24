@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Schema};
 use datafusion_expr::Expr;
+use lance_datafusion::planner::Planner;
 use lance_index::{
     metrics::NoOpMetricsCollector,
     prefilter::PreFilter,
@@ -126,8 +129,10 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// Evaluate a resolved predicate over assigned segments of one logical scalar index.
 ///
 /// The returned pair contains full-predicate bounds and the fragments for which
-/// evaluation coverage was established. Initially only single-key B-tree is
-/// supported.
+/// evaluation coverage was established. Single-key B-tree and Bitmap indices
+/// are supported when the complete predicate has an exact native index plan.
+/// Floating-point key predicates use the shared planner's normalization before
+/// index planning, including comparisons involving signed zeros and NaNs.
 /// Keep `scope_fragments` as explicit caller context: it is not included in the
 /// native result or its serialized evaluation-coverage column.
 ///
@@ -268,12 +273,12 @@ pub async fn evaluate_assigned_scalar_filter(
             )));
         }
         let plugin = details.get_plugin()?;
-        if !plugin
-            .name()
-            .eq_ignore_ascii_case(BuiltinIndexType::BTree.as_str())
+        if ![BuiltinIndexType::BTree, BuiltinIndexType::Bitmap]
+            .iter()
+            .any(|family| plugin.name().eq_ignore_ascii_case(family.as_str()))
         {
             return Err(Error::not_supported(format!(
-                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree",
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree and Bitmap",
                 plugin.name()
             )));
         }
@@ -333,6 +338,21 @@ pub async fn evaluate_assigned_scalar_filter(
         return Ok(unknown_result());
     }
 
+    let data_type = field.data_type();
+    let mut key_type = &data_type;
+    while let DataType::Dictionary(_, values) = key_type {
+        key_type = values.as_ref();
+    }
+    // Float postings distinguish sign encodings that SQL considers equal.
+    // Reuse the same normalization as Scanner and the Python binding, while
+    // preserving other prepared predicates such as native exact-empty ranges.
+    let expr = if key_type.is_floating() {
+        let planner = Planner::new(Arc::new(Schema::from(dataset.schema())));
+        Cow::Owned(planner.optimize_expr(expr.clone())?)
+    } else {
+        Cow::Borrowed(expr)
+    };
+
     let mut ignored = ignored_scalar_index_names
         .iter()
         .cloned()
@@ -346,7 +366,7 @@ pub async fn evaluate_assigned_scalar_filter(
     let ignored = ignored.into_iter().collect::<Vec<_>>();
     let Ok((index_expr, scope)) = plan_exact_scalar_filter(
         dataset,
-        expr,
+        expr.as_ref(),
         Some(scope_fragments),
         &ignored,
         Some(&selected),
