@@ -869,3 +869,121 @@ async fn test_indexed_update_all_projects_only_target_keys_and_batches_probes() 
         vec![(1, 100), (2, 20), (3, 30), (4, 400), (5, 500)]
     );
 }
+
+#[tokio::test]
+async fn test_indexed_partial_struct_retains_checked_struct_and_skips_unrelated_columns() {
+    let required_field = Field::new("required", DataType::Int64, false);
+    let note_field = Field::new("note", DataType::Utf8, true);
+    let full_meta_fields: arrow_schema::Fields =
+        vec![required_field.clone(), note_field.clone()].into();
+    let full_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("meta", DataType::Struct(full_meta_fields.clone()), true),
+        Field::new("payload", DataType::Int32, false),
+    ]));
+    let make_target = |ids: Vec<i64>, payloads: Vec<i32>| -> RecordBatch {
+        let len = ids.len();
+        let meta = arrow_array::StructArray::try_new(
+            full_meta_fields.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![10; len])),
+                Arc::new(arrow_array::StringArray::from(vec!["old"; len])),
+            ],
+            None,
+        )
+        .unwrap();
+        RecordBatch::try_new(
+            full_schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(ids)),
+                Arc::new(meta),
+                Arc::new(arrow_array::Int32Array::from(payloads)),
+            ],
+        )
+        .unwrap()
+    };
+    let indexed = make_target(vec![1, 2], vec![100, 200]);
+    let unindexed = make_target(vec![3], vec![300]);
+    let reader = |b: RecordBatch| RecordBatchIterator::new([Ok(b.clone())], b.schema());
+
+    let uri = "memory://indexed_partial_struct_key_only_schema";
+    let mut ds = Dataset::write(
+        reader(indexed),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.append(reader(unindexed), None).await.unwrap();
+
+    let source_meta_fields: arrow_schema::Fields = vec![note_field].into();
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("meta", DataType::Struct(source_meta_fields.clone()), true),
+        Field::new("payload", DataType::Int32, false),
+    ]));
+    let source_meta = arrow_array::StructArray::try_new(
+        source_meta_fields,
+        vec![Arc::new(arrow_array::StringArray::from(vec!["new", "new"]))],
+        None,
+    )
+    .unwrap();
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1, 3])),
+            Arc::new(source_meta),
+            Arc::new(arrow_array::Int32Array::from(vec![1000, 3000])),
+        ],
+    )
+    .unwrap();
+
+    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(true)
+        .try_build()
+        .unwrap();
+    let indexed_keys = job.indexed_join_keys().await.unwrap();
+    let provider: Arc<dyn TableProvider> =
+        Arc::new(MemTable::try_new(source_schema, vec![vec![source]]).unwrap());
+    let joined = job
+        .create_indexed_scan_joined_stream(
+            provider,
+            SourceProviderMode::StableSnapshot,
+            indexed_keys,
+            None,
+            SchemaComparison::Subschema,
+            None,
+        )
+        .await
+        .unwrap();
+    let joined_schema = joined.schema();
+    assert!(joined_schema.field_with_name("target_id").is_ok());
+    assert!(joined_schema.field_with_name("target_payload").is_err());
+    let target_meta = joined_schema.field_with_name("target_meta").unwrap();
+    let DataType::Struct(target_meta_children) = target_meta.data_type() else {
+        panic!(
+            "expected target_meta struct, got {:?}",
+            target_meta.data_type()
+        );
+    };
+    let child_names: Vec<&str> = target_meta_children
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert_eq!(child_names, vec!["note"]);
+}

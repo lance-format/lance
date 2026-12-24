@@ -4346,12 +4346,18 @@ async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
             let data_get_bytes = stats.data_get_bytes.load(Ordering::SeqCst);
             let index_get_calls = stats.index_get_calls.load(Ordering::SeqCst);
             let index_get_bytes = stats.index_get_bytes.load(Ordering::SeqCst);
-            eprintln!(
-                "SIMULATED_REMOTE_IO_BENCH mode={label} round={round_label} wall_ms={wall_ms:.1} probe_compute_ms={probe_compute_ms:.2} data_get_calls={data_get_calls} data_get_kib={:.1} index_get_calls={index_get_calls} index_get_kib={:.1} inserted={} updated={}",
-                data_get_bytes as f64 / 1024.0,
-                index_get_bytes as f64 / 1024.0,
-                merge_stats.num_inserted_rows,
-                merge_stats.num_updated_rows,
+            tracing::info!(
+                mode = label,
+                round = round_label,
+                wall_ms,
+                probe_compute_ms,
+                data_get_calls,
+                data_get_kib = data_get_bytes as f64 / 1024.0,
+                index_get_calls,
+                index_get_kib = index_get_bytes as f64 / 1024.0,
+                inserted = merge_stats.num_inserted_rows,
+                updated = merge_stats.num_updated_rows,
+                "simulated remote I/O merge_insert metrics"
             );
             assert_eq!(merge_stats.num_inserted_rows, 96);
             assert_eq!(merge_stats.num_updated_rows, expected_updated);

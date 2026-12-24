@@ -232,7 +232,7 @@ impl Merger {
                 ))
             })
         };
-        let target_struct_checks = partial_structs
+        let target_struct_checks: Vec<(usize, PartialStruct)> = partial_structs
             .into_iter()
             .filter(PartialStruct::omits_required)
             .map(|partial| Ok((column_index(partial.name())?, partial)))
@@ -249,7 +249,7 @@ impl Merger {
             WhenNotMatchedBySource::DeleteIf(_)
         ) && match_filter.is_none();
         let min_target_columns = if target_needs_only_join_keys {
-            params.on.len()
+            params.on.len() + target_struct_checks.len()
         } else {
             num_source_columns
         };
@@ -293,7 +293,7 @@ impl Merger {
             processed_row_ids: Arc::new(Mutex::new(RoaringTreemap::new())),
             processed_insert_keys: Arc::new(Mutex::new(InsertedKeyTracker::default())),
             inserted_rows_filter: Arc::new(Mutex::new(inserted_rows_filter)),
-            target_struct_checks,
+            target_struct_checks: target_struct_checks.into(),
         })
     }
 

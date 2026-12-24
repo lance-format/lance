@@ -463,13 +463,27 @@ impl MergeInsertJob {
             })
             .unwrap_or_default();
         let target_key_schema = if target_needs_only_join_keys {
-            let key_fields = self
+            let mut target_fields = self
                 .params
                 .on
                 .iter()
                 .map(|col| Ok(schema.field_with_name(col)?.clone()))
                 .collect::<Result<Vec<_>>>()?;
-            Some(Schema::new(key_fields))
+            // Partial structs that omit a non-nullable target field still need
+            // their target struct validity in `Merger` so updates against null
+            // target structs are rejected. Project using the source's narrowed
+            // struct field so omitted children and unrelated columns stay unread.
+            for partial in PartialStruct::from_source(
+                schema.fields(),
+                &self.params.on,
+                &self.dataset.schema().fields,
+            )
+            .into_iter()
+            .filter(PartialStruct::omits_required)
+            {
+                target_fields.push(schema.field_with_name(partial.name())?.clone());
+            }
+            Some(Schema::new(target_fields))
         } else {
             None
         };
