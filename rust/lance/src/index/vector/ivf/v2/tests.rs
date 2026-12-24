@@ -785,7 +785,11 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
 
     let key = IvfIndexStateCacheKey::new(&uuid, &storage.store_prefix, &index_path);
     for entry in [exported, decoded] {
-        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        // Quick drops entries during clear(). Moka can defer their destruction
+        // until unrelated readers leave the current epoch.
+        let cache = LanceCache::with_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_shared_capacity(64 * 1024 * 1024),
+        ));
         cache.insert_with_key(&key, entry).await;
         let charged = cache.size_bytes().await;
         let entry = cache.get_with_key(&key).await.unwrap();
@@ -820,8 +824,6 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         );
         cache.clear().await;
         assert!(cache.get_with_key(&key).await.is_none());
-        // Dropping Moka also flushes deferred reclamation of invalidated entries.
-        drop(cache);
         assert!(pool.upgrade().is_none());
     }
 }
