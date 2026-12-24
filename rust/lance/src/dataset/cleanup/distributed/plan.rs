@@ -9,8 +9,8 @@ use crate::dataset::refs::{BranchContents, MAIN_BRANCH};
 use crate::dataset::version_retention::cleanup_generation;
 use lance_table::cleanup::expiry::{ThinningSurvivors, Verdict};
 
-fn owner_id(dataset: &Dataset) -> Result<Uuid> {
-    let state = &dataset.table_state;
+fn owner_id(dataset: TableView<'_>) -> Result<Uuid> {
+    let state = dataset.state();
     let digest = Sha256::digest(serde_json::to_vec(&(
         &state.uri,
         state.storage.scheme(),
@@ -23,21 +23,17 @@ fn owner_id(dataset: &Dataset) -> Result<Uuid> {
         dataset.manifest.table_uuid,
         &dataset.manifest.transaction_file,
         &dataset.manifest_location().identity,
-        cleanup_generation(dataset.table_view()).map(|loc| {
-            (
-                loc.path.as_ref(),
-                dataset.table_view().manifest_generation(loc),
-            )
-        }),
+        cleanup_generation(dataset)
+            .map(|loc| (loc.path.as_ref(), dataset.manifest_generation(loc))),
     ))?);
     Uuid::from_slice(&digest[..16]).map_err(|e| Error::internal(e.to_string()))
 }
 
 impl Owner {
-    pub(super) fn validate(&self, dataset: &Dataset) -> Result<()> {
+    pub(super) fn validate(&self, dataset: TableView<'_>) -> Result<()> {
         if owner_id(dataset)? != self.id
             || self.read_version != dataset.version_id()
-            || self.base != dataset.table_state.base.as_ref()
+            || self.base != dataset.state().base.as_ref()
             || self.branch != dataset.manifest.branch
         {
             return Err(Error::invalid_input(
@@ -46,13 +42,13 @@ impl Owner {
         }
         Ok(())
     }
-    pub(super) async fn open(&self, root: &Dataset) -> Result<Dataset> {
+    pub(super) async fn open(&self, root: TableView<'_>) -> Result<Table> {
         let dataset = if root.manifest.branch == self.branch {
-            root.clone()
+            root.to_table()
         } else {
             branches::checkout(root, self.branch.as_deref().unwrap_or(MAIN_BRANCH)).await?
         };
-        self.validate(&dataset)?;
+        self.validate(TableView::from(&dataset))?;
         Ok(dataset)
     }
 }
@@ -60,14 +56,14 @@ impl Owner {
 // Manifest locations identify immutable objects. Include storage generations and
 // staging objects separately: a commit handler need not list every physical root.
 pub(super) async fn protection(
-    dataset: &Dataset,
+    dataset: TableView<'_>,
     tags: Arc<RetentionTags>,
     branches: &HashMap<String, BranchContents>,
     capture: impl Fn(&Path, u64) -> bool,
 ) -> Result<([u8; 32], HashMap<Path, Vec<ManifestLocation>>)> {
     let mut inventory = HashMap::new();
     let mut task = CleanupTask::new(
-        &dataset.cleanup(Default::default()),
+        &CleanupOperation::new(dataset, Default::default()),
         CleanupAction::CascadePreflight,
     )?;
     task.tags = tags;
@@ -83,7 +79,7 @@ pub(super) async fn protection(
     }
     let mut roots = vec![(
         dataset.manifest.branch.clone(),
-        dataset.table_state.base.clone(),
+        dataset.state().base.clone(),
     )];
     for (name, branch) in branches {
         digests.push(Sha256::digest(serde_json::to_vec(&(
@@ -125,7 +121,7 @@ pub(super) async fn protection(
         }
         drop(locations);
         let mut physical = dataset
-            .table_state
+            .state()
             .storage
             .list(Some(&base.clone().join("_versions")));
         while let Some(result) = physical.next().await {
@@ -136,7 +132,7 @@ pub(super) async fn protection(
                 && !is_detached_version(version)
                 && !listed_staging.contains(&meta.location)
             {
-                let state = &dataset.table_state;
+                let state = dataset.state();
                 if state
                     .commit_handler
                     .is_manifest_path_authoritative(
@@ -208,10 +204,10 @@ impl CleanupOperation<'_> {
         let _phase = telemetry::PhaseTimer::start("discovery");
         let mut root = CleanupTask::new(self, CleanupAction::DistributedScan)?;
         root.fast_path &= inventory.is_none();
-        root.tags = Arc::new(RetentionTags::resolve(self.dataset.table_view()).await?);
+        root.tags = Arc::new(RetentionTags::resolve(self.dataset).await?);
         let concurrency = self
             .delete_concurrency
-            .unwrap_or_else(|| self.dataset.table_state.storage.io_parallelism());
+            .unwrap_or_else(|| self.dataset.state().storage.io_parallelism());
         validate_delete_concurrency(concurrency)?;
         // Inspect MemWAL before capturing the manifest snapshot so any
         // subsequent compaction is reflected in `manifests` or rejected by the
@@ -257,7 +253,7 @@ impl CleanupOperation<'_> {
         let discovery = root
             .discover_at(
                 root.discovery_start,
-                Some(snapshot(&self.dataset.table_state.base)?),
+                Some(snapshot(&self.dataset.state().base)?),
             )
             .await?;
         if self.policy.clean_referenced_branches {
@@ -265,11 +261,12 @@ impl CleanupOperation<'_> {
                 if !discovery.expiring_sources.contains(version) {
                     continue;
                 }
-                let dataset = branches::checkout(self.dataset, name).await?;
-                let child_snapshot = snapshot(&dataset.table_state.base)?;
+                let table = branches::checkout(self.dataset, name).await?;
+                let dataset = TableView::from(&table);
+                let child_snapshot = snapshot(&dataset.state().base)?;
                 let Some(op) = policy::build_cleanup_operation_at(
-                    &dataset,
-                    &dataset.manifest,
+                    dataset,
+                    dataset.manifest,
                     true,
                     root.discovery_start,
                     Some(child_snapshot.locations),
@@ -333,8 +330,8 @@ impl DistributedCleanupPlan {
         };
         let dataset = task.dataset;
         crate::dataset::version_retention::verify_cleanup_snapshot(
-            dataset.table_view(),
-            locations(&dataset.table_state.base)?,
+            dataset,
+            locations(&dataset.state().base)?,
         )
         .await?;
         let id = owner_id(dataset)?;
@@ -357,7 +354,7 @@ impl DistributedCleanupPlan {
         self.header.owners.push(Owner {
             id,
             branch: dataset.manifest.branch.clone(),
-            base: dataset.table_state.base.to_string(),
+            base: dataset.state().base.to_string(),
             read_version: task.read_version,
             mode,
             delete_unverified: task.policy.delete_unverified,
@@ -370,7 +367,7 @@ impl DistributedCleanupPlan {
         let lineage = CleanupInspection::default();
         lineage.payloads.lock().await.config = task.payload_merge;
         let lineage = std::sync::Mutex::new(lineage);
-        let branch_io = dataset.table_state.storage.io_parallelism().max(1);
+        let branch_io = dataset.state().storage.io_parallelism().max(1);
         let is_branch_referenced = |version: u64| -> Result<bool> {
             Ok(lineage
                 .lock()
@@ -459,7 +456,7 @@ impl DistributedCleanupPlan {
         let mut expired = HashSet::new();
         // Only thinning and child cascades require cross-manifest decisions.
         // In the common case the coordinator never opens a listed manifest.
-        let non_ignored: Vec<ManifestLocation> = locations(&dataset.table_state.base)?
+        let non_ignored: Vec<ManifestLocation> = locations(&dataset.state().base)?
             .iter()
             .filter(|location| !task.ignored_manifests.contains(&location.path))
             .cloned()
@@ -467,9 +464,9 @@ impl DistributedCleanupPlan {
         let needs_classify = expiry.needs_thinning()
             || (task.track_removed_manifests && !task.include_referenced_branches);
         if needs_classify {
-            let cap = dataset.table_state.storage.io_parallelism().max(1);
-            let store = &dataset.table_state.storage;
-            let base = &dataset.table_state.base;
+            let cap = dataset.state().storage.io_parallelism().max(1);
+            let store = &dataset.state().storage;
+            let base = &dataset.state().base;
             let budget = task.manifest_budget.as_ref();
             // Own the locations, as in the branch fan-out above.
             let candidates: Vec<ManifestLocation> = non_ignored
@@ -525,19 +522,19 @@ impl DistributedCleanupPlan {
                 }
             }
         }
-        let base = &dataset.table_state.base;
+        let base = &dataset.state().base;
         for dir in [
-            dataset.versions_dir(),
-            dataset.transactions_dir(),
-            dataset.indices_dir(),
-            dataset.deletions_dir(),
+            dataset.state().versions_dir(),
+            dataset.state().transactions_dir(),
+            dataset.state().indices_dir(),
+            dataset.state().deletions_dir(),
             base.clone().join("_fri"),
         ] {
             self.work.push((id, Scan::List(dir)));
         }
         match mode {
             Mode::Listing => {
-                for dir in [dataset.data_dir(), base.clone().join("_blobs")] {
+                for dir in [dataset.state().data_dir(), base.clone().join("_blobs")] {
                     self.work.push((id, Scan::List(dir)));
                 }
             }
@@ -609,12 +606,12 @@ mod tests {
         let manifest = ds.manifest.clone();
         ds.table_state
             .set_manifest(&mut ds.manifest, manifest, listed.clone());
-        let id = owner_id(&ds)?;
+        let id = owner_id(ds.table_view())?;
         ds.table_state.manifest_location.e_tag = Some("\"0x123\"".into());
-        assert_eq!(id, owner_id(&ds)?);
+        assert_eq!(id, owner_id(ds.table_view())?);
         assert_eq!(ds.table_view().manifest_generation(&listed), Some("0x123"));
         ds.table_state.manifest_location.e_tag = Some("\"0x456\"".into());
-        assert_ne!(id, owner_id(&ds)?);
+        assert_ne!(id, owner_id(ds.table_view())?);
         assert!(ds.table_view().manifest_generation(&listed).is_none());
         Ok(())
     }

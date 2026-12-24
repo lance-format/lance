@@ -15,11 +15,12 @@ use std::sync::Mutex;
 /// Inspect one work item on a handle opened at the planned root version. Drain
 /// to EOF and commit the entire output atomically, including the last control.
 pub fn scan_partition<'a>(
-    dataset: &'a Dataset,
+    dataset: &'a impl AsTableView,
     header: &'a CleanupPlanHeader,
     work: CleanupWork,
     inventory_shard: Option<Box<dyn InventoryStream>>,
 ) -> BoxStream<'a, Result<CleanupRecord>> {
+    let dataset = dataset.as_table_view();
     let (tx, rx) = async_channel::bounded(64);
     let producer = stream::once(async move {
         let mut output = Output {
@@ -78,21 +79,22 @@ impl Output<'_> {
 
     async fn scan(
         &mut self,
-        root: &Dataset,
+        root: TableView<'_>,
         work: CleanupWork,
         shard: Option<Box<dyn InventoryStream>>,
     ) -> Result<()> {
         self.header.validate_id(work.plan)?;
         self.header.owners[0].validate(root)?;
         let owner = self.header.owner(work.owner)?;
-        let dataset = owner.open(root).await?;
-        let task = self.header.task(&dataset, owner)?;
+        let table = owner.open(root).await?;
+        let dataset = TableView::from(&table);
+        let task = self.header.task(dataset, owner)?;
         if shard.is_some() != work.inventory_shard().is_some() {
             return Err(Error::invalid_input(
                 "Expected one inventory stream per inventory task only",
             ));
         }
-        let store = &dataset.table_state.storage;
+        let store = &dataset.state().storage;
         let mut state = CleanupInspection {
             inspected_mem_wal_dir_id: owner.mem_wal_dir_id.clone(),
             mem_wal_blobs_watermark: owner.mem_wal_blobs_watermark,
@@ -185,7 +187,7 @@ impl Output<'_> {
                     return Err(Error::invalid_input("Invalid inventory shard or watermark"));
                 }
                 let mut payloads = state.payloads.lock().await;
-                let blobs_dir = dataset.table_state.base.clone().join("_blobs");
+                let blobs_dir = dataset.state().base.clone().join("_blobs");
                 let mut stream = inventory::Inventory::new(source)
                     .entries(task.unverified_min_age, task.discovery_start, &mut payloads)
                     .await?;
@@ -223,11 +225,11 @@ impl Output<'_> {
             }
             Scan::List(dir) => {
                 let mut listing = store.list(Some(&dir));
-                let blobs_dir = dataset.table_state.base.clone().join("_blobs");
+                let blobs_dir = dataset.state().base.clone().join("_blobs");
                 let is_blobs = dir == blobs_dir;
-                let limited = dir == dataset.transactions_dir()
-                    || dir == dataset.deletions_dir()
-                    || dir == dataset.data_dir()
+                let limited = dir == dataset.state().transactions_dir()
+                    || dir == dataset.state().deletions_dir()
+                    || dir == dataset.state().data_dir()
                     || is_blobs;
                 while let Some(item) = listing.next().await {
                     let meta = match item {
@@ -296,7 +298,10 @@ impl Output<'_> {
         safety.earliest_retained = state.earliest_retained_manifest_time;
         safety.latest_deleted = state.latest_deleted_manifest_time;
         if is_local_scheme(store.scheme()) {
-            if let Some(dir) = store.canonicalize_local_path(&dataset.data_dir()).await? {
+            if let Some(dir) = store
+                .canonicalize_local_path(&dataset.state().data_dir())
+                .await?
+            {
                 let paths = task.load_local_data_references(&state, &dir).await?;
                 safety.skip_descriptors = paths.is_none();
                 for path in paths.into_iter().flatten() {
@@ -335,7 +340,7 @@ impl Output<'_> {
                 ))
                 .await?;
                 if task.fast_path && flags == VERIFIED {
-                    let mut full = dataset.table_state.base.clone();
+                    let mut full = dataset.state().base.clone();
                     full.extend(path.parts());
                     if let Some(fact) = admission
                         .admit(&task, full, size, Source::snapshot())
@@ -367,7 +372,7 @@ impl Output<'_> {
             }
         }
         let mut expired = std::mem::take(&mut payloads.expired).stream();
-        let blobs_dir = dataset.table_state.base.clone().join("_blobs");
+        let blobs_dir = dataset.state().base.clone().join("_blobs");
         while let Some(file) = expired.try_next().await? {
             let guarded = if file.path.prefix_matches(&blobs_dir) {
                 let Some(guarded) = owner.vetoes_verified_stored(store, &file.path).await? else {
@@ -488,12 +493,12 @@ struct Admission {
 }
 impl Admission {
     async fn payload_group(&self, task: &CleanupTask<'_>, key: &str) -> Result<String> {
-        let store = &task.dataset.table_state.storage;
-        let data = task.dataset.data_dir();
+        let store = &task.dataset.state().storage;
+        let data = task.dataset.state().data_dir();
         if is_local_scheme(store.scheme()) {
             if let Some(root) = self
                 .local_root
-                .get_or_try_init(|| store.canonicalize_local_path(&task.dataset.table_state.base))
+                .get_or_try_init(|| store.canonicalize_local_path(&task.dataset.state().base))
                 .await?
                 && let Ok(relative) = std::path::Path::new(key).strip_prefix(root.join("data"))
                 && let Some(group) = relative
@@ -519,7 +524,7 @@ impl Admission {
         source: Source,
     ) -> Result<Option<Fact>> {
         let dataset = task.dataset;
-        let store = &dataset.table_state.storage;
+        let store = &dataset.state().storage;
         let (modified, young, guarded, verified) = match source {
             Source::Listing {
                 modified,
@@ -530,8 +535,8 @@ impl Admission {
                 if !task
                     .in_data_scope(
                         &path,
-                        &dataset.data_dir(),
-                        &dataset.table_state.base.clone().join("_blobs"),
+                        &dataset.state().data_dir(),
+                        &dataset.state().base.clone().join("_blobs"),
                     )
                     .await?
                 {

@@ -817,8 +817,12 @@ async fn guard_reads_only_the_wal_entry_header(
     ds.table_state.storage.put(&path, &bytes).await?;
 
     let before = ds.table_state.storage.io_stats_snapshot().requests.len();
-    let guard =
-        super::super::mem_wal::MemWalBlobsGuard::inspect(&ds, utc_now(), TimeDelta::days(7)).await;
+    let guard = super::super::mem_wal::MemWalBlobsGuard::inspect(
+        ds.table_view(),
+        utc_now(),
+        TimeDelta::days(7),
+    )
+    .await;
     assert_eq!(guard.skip_orphan_gc, oversized_header);
     let stats = ds.table_state.storage.io_stats_snapshot();
     let read: u64 = stats.requests[before..]

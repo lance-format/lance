@@ -129,17 +129,19 @@ impl CleanupPlanHeader {
         Ok(())
     }
 
-    fn task<'a>(&self, dataset: &'a Dataset, owner: &Owner) -> Result<CleanupTask<'a>> {
+    fn task<'a>(&self, dataset: TableView<'a>, owner: &Owner) -> Result<CleanupTask<'a>> {
         owner.validate(dataset)?;
-        let operation = dataset
-            .cleanup(CleanupPolicy {
+        let operation = CleanupOperation::new(
+            dataset,
+            CleanupPolicy {
                 delete_unverified: owner.delete_unverified,
                 ..Default::default()
-            })
-            .with_unverified_min_age(self.options.age)
-            .with_payload_merge_config(self.options.merge)?
-            .with_max_isolated_payload_delete_failures(self.options.payload_limit)
-            .fast_path(matches!(owner.mode, Mode::FastPath));
+            },
+        )
+        .with_unverified_min_age(self.options.age)
+        .with_payload_merge_config(self.options.merge)?
+        .with_max_isolated_payload_delete_failures(self.options.payload_limit)
+        .fast_path(matches!(owner.mode, Mode::FastPath));
         let mut task = CleanupTask::new(&operation, CleanupAction::DistributedScan)?;
         if matches!(owner.mode, Mode::Inventory(_)) {
             task.inventory = Some(Arc::default());

@@ -14,6 +14,7 @@ use lance_table::cleanup::retention::{MIN_THINNING_AGE, parse_cleanup_policy};
 use lance_table::feature_flags::validate_auto_cleanup_config;
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
+use lance_table_runtime::TableView;
 
 impl CleanupPolicyBuilder {
     /// If auto clean referenced branches.
@@ -52,12 +53,12 @@ impl CleanupPolicyBuilder {
     ///
     /// Returns an error if `n` is zero or the dataset has no attached versions.
     pub async fn retain_n_versions(self, dataset: &Dataset, n: usize) -> Result<Self> {
-        self.retain_at(dataset, n, None).await
+        self.retain_at(dataset.table_view(), n, None).await
     }
 
     async fn retain_at(
         mut self,
-        dataset: &Dataset,
+        dataset: TableView<'_>,
         n: usize,
         captured: Option<&[ManifestLocation]>,
     ) -> Result<Self> {
@@ -78,6 +79,7 @@ impl CleanupPolicyBuilder {
             versions
         } else {
             dataset
+                .state()
                 .version_refs()
                 .await?
                 .into_iter()
@@ -86,7 +88,7 @@ impl CleanupPolicyBuilder {
         };
         let Some(&first_retained) = versions.get(versions.len().saturating_sub(n)) else {
             dataset.branch_identifier().await?;
-            return Err(Error::not_found(dataset.uri()));
+            return Err(Error::not_found(&dataset.state().uri));
         };
         self.policy.before_version = Some(first_retained);
         Ok(self)
@@ -132,7 +134,7 @@ impl CleanupPolicyBuilder {
 }
 
 pub(super) async fn build_cleanup_operation<'a>(
-    dataset: &'a Dataset,
+    dataset: TableView<'a>,
     manifest: &Manifest,
     cascade: bool,
 ) -> Result<Option<CleanupOperation<'a>>> {
@@ -140,7 +142,7 @@ pub(super) async fn build_cleanup_operation<'a>(
 }
 
 pub(super) async fn build_cleanup_operation_at<'a>(
-    dataset: &'a Dataset,
+    dataset: TableView<'a>,
     manifest: &Manifest,
     cascade: bool,
     now: DateTime<Utc>,
@@ -242,7 +244,7 @@ pub(super) async fn build_cleanup_operation_at<'a>(
         builder = builder.delete_rate_limit(rate)?;
     }
 
-    let mut operation = dataset.cleanup(builder.build());
+    let mut operation = CleanupOperation::new(dataset, builder.build());
     if let Some(value) = manifest.config.get("lance.auto_cleanup.policy") {
         operation = operation.with_retention_policy(parse_cleanup_policy(value)?)?;
     }

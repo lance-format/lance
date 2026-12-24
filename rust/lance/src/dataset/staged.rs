@@ -164,12 +164,7 @@ pub struct StagedIndices {
 
 impl Dataset {
     pub(crate) fn ensure_published(&self) -> Result<()> {
-        if self.manifest.version == STAGED_VERSION {
-            return Err(Error::invalid_input(
-                "Operation requires a committed dataset. Commit the uncommitted staged dataset's owning staged transaction first",
-            ));
-        }
-        Ok(())
+        self.table_view().ensure_published()
     }
 
     fn with_staged_manifest(

@@ -4,7 +4,6 @@
 //! Shared scans of managed blob references.
 
 use super::{CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask};
-use crate::Dataset;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -14,6 +13,7 @@ use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::format::{Fragment, Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
+use lance_table_runtime::{Table, TableView};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::Debug;
 use std::future;
@@ -113,7 +113,7 @@ struct PlannedColumn<'a> {
 }
 
 struct ScanSnapshot {
-    dataset: Dataset,
+    table: Table,
     bases: BaseBindings,
     owner_base_ids: std::collections::BTreeSet<Option<u32>>,
     field_ids: Vec<i32>,
@@ -138,14 +138,11 @@ impl ScanSnapshot {
         column: i32,
         retained: bool,
     ) -> Result<ResolvedColumn> {
-        let (store, path) = self
-            .dataset
-            .table_view()
-            .resolve_data_file_location(&file)
-            .await?;
+        let table = TableView::from(&self.table);
+        let (store, path) = table.resolve_data_file_location(&file).await?;
         let key = ManagedScanKey {
             store: DescriptorStore(store),
-            data_dir: self.dataset.data_dir(),
+            data_dir: table.state().data_dir(),
             bases: self.bases.clone(),
             file: path,
             base_id: file.base_id,
@@ -388,14 +385,14 @@ pub(super) struct BlobDescriptorFiles {
 }
 
 impl BlobDescriptorFiles {
-    pub(super) fn new(dataset: &Dataset, fragment: &Fragment, blob_field_ids: &[i32]) -> Self {
+    pub(super) fn new(dataset: TableView<'_>, fragment: &Fragment, blob_field_ids: &[i32]) -> Self {
         let data = fragment
             .referenced_lance_files()
             .filter(|file| file.fields.iter().any(|id| blob_field_ids.contains(id)))
             .map(|file| {
                 file.base_id
                     .is_none()
-                    .then(|| file.path_in(dataset.data_dir(), &dataset.table_state.storage))
+                    .then(|| file.path_in(dataset.state().data_dir(), &dataset.state().storage))
             })
             .collect();
         Self { data }
@@ -552,7 +549,7 @@ impl<'a> CleanupTask<'a> {
             }
             let first = &group[0];
             let (location, result) = super::inspection::read_listed_manifest(
-                &self.dataset.table_state.storage,
+                &self.dataset.state().storage,
                 first.location.clone(),
                 &first.key.root,
                 false,
@@ -574,12 +571,10 @@ impl<'a> CleanupTask<'a> {
             charge(manifest.deep_size_of() + size_of::<ScanSnapshot>() + ARC_HEADER)?;
             let table = self
                 .dataset
-                .table_view()
                 .open_manifest_at(Arc::new(manifest), location)
                 .await?;
-            let dataset = Dataset::from_table(table, self.dataset.session());
-            let snapshot = Arc::new(self.scan_snapshot(dataset, first.key.bases.clone()));
-            let table = Arc::new(snapshot.dataset.table_view().to_table());
+            let snapshot = Arc::new(self.scan_snapshot(table, first.key.bases.clone()));
+            let table = Arc::new(snapshot.table.clone());
             for fragment in fragments.iter() {
                 let mut handle = None;
                 for file in fragment.referenced_lance_files() {
@@ -713,31 +708,30 @@ impl<'a> CleanupTask<'a> {
         // through its commit handler can finalize and delete its staging copy.
         let table = self
             .dataset
-            .table_view()
             .open_manifest_at(manifest.clone(), location.clone())
             .await?;
-        let snapshot = Dataset::from_table(table, self.dataset.session());
-        self.scan_columns(&snapshot, retained, inspection).await
+        self.scan_columns(&table, retained, inspection).await
     }
 
     #[cfg(test)]
     pub(super) async fn inspect_managed_blobs(
         &self,
-        dataset: &Dataset,
+        table: TableView<'_>,
         retained: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
-        self.scan_columns(dataset, retained, inspection).await
+        self.scan_columns(&table.to_table(), retained, inspection)
+            .await
     }
 
-    fn scan_snapshot(&self, dataset: Dataset, bases: BaseBindings) -> ScanSnapshot {
-        let field_ids = lance_table_runtime::blob::blob_leaf_paths(dataset.schema())
+    fn scan_snapshot(&self, table: Table, bases: BaseBindings) -> ScanSnapshot {
+        let field_ids = lance_table_runtime::blob::blob_leaf_paths(table.schema())
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let owner_base_ids = self.parent_base_ids(&dataset.manifest);
+        let owner_base_ids = self.parent_base_ids(&table.manifest);
         ScanSnapshot {
-            dataset,
+            table,
             bases,
             field_ids,
             owner_base_ids,
@@ -746,13 +740,11 @@ impl<'a> CleanupTask<'a> {
 
     async fn scan_columns(
         &self,
-        dataset: &Dataset,
+        table: &Table,
         retained: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
-        let snapshot =
-            Arc::new(self.scan_snapshot(dataset.clone(), base_bindings(&dataset.manifest)));
-        let table = dataset.table_view().to_table();
+        let snapshot = Arc::new(self.scan_snapshot(table.clone(), base_bindings(&table.manifest)));
         let columns = table.get_fragments().into_iter().flat_map(|fragment| {
             let fragment = Arc::new(fragment);
             let mut columns = Vec::new();
@@ -803,7 +795,7 @@ impl<'a> CleanupTask<'a> {
             ..
         } = task;
         let (id, retained, column) = (*id, *retained, key.column);
-        let dataset = &snapshot.dataset;
+        let dataset = TableView::from(&snapshot.table);
         let owner_base_ids = &snapshot.owner_base_ids;
         let field_ids = &snapshot.field_ids;
         let detached_manifest = is_detached_version(dataset.manifest.version)
@@ -854,8 +846,8 @@ impl<'a> CleanupTask<'a> {
         // Only reuse unresolved references, never another snapshot's verdict.
         let resolve = async |references: &ManagedReferences| -> Result<bool> {
             let paths = lance_table_runtime::blob::managed_paths(
-                dataset.table_view(),
-                self.dataset.table_view(),
+                dataset,
+                self.dataset,
                 owner_base_ids,
                 references,
                 retained,
@@ -1026,7 +1018,7 @@ impl<'a> CleanupTask<'a> {
             Err(error) if error.is_not_found() => match detached_manifest {
                 Some(_)
                     if BlobDescriptorFiles::new(dataset, fragment.metadata(), field_ids)
-                        .removed(&dataset.table_state.storage)
+                        .removed(&dataset.state().storage)
                         .await? =>
                 {
                     warn!(target: "lance::dataset::cleanup",

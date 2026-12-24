@@ -23,9 +23,9 @@ use lance_table::format::pb::fragment_reuse_index_details::{self as pb_fri};
 #[cfg(test)]
 use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
 use lance_table_runtime::frag_reuse as table_fri;
+pub(crate) use table_fri::decode_frag_reuse_ledger_from_content;
 #[cfg(test)]
 use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since};
-pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content};
 
 #[cfg(test)]
 use lance_io::storage::Path;

@@ -475,7 +475,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
             .unwrap();
     }
     async fn removed(dataset: &Dataset, fragment: &Fragment) -> bool {
-        BlobDescriptorFiles::new(dataset, fragment, &[1, 2])
+        BlobDescriptorFiles::new(dataset.table_view(), fragment, &[1, 2])
             .removed(&dataset.table_state.storage)
             .await
             .unwrap()

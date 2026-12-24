@@ -8,7 +8,6 @@ use super::inspection::{
 };
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
-use crate::Dataset;
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use lance_core::utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS};
@@ -20,6 +19,10 @@ use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
+use lance_table_runtime::{
+    Table, TableView,
+    frag_reuse::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content},
+};
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future;
@@ -27,12 +30,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-pub(super) async fn checkout(dataset: &Dataset, name: &str) -> Result<Dataset> {
-    let table = dataset
-        .table_view()
+pub(super) async fn checkout(dataset: TableView<'_>, name: &str) -> Result<Table> {
+    dataset
         .checkout_branch_with_manifest_observer(name, super::telemetry::record_manifest_open)
-        .await?;
-    Ok(Dataset::from_table(table, dataset.session()))
+        .await
 }
 
 pub(super) fn cascade_branch_task<'a>(
@@ -46,7 +47,7 @@ pub(super) fn cascade_branch_task<'a>(
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
     if action.deletes_files() {
-        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&operation.dataset.table_state.uri);
+        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&operation.dataset.state().uri);
     }
     CleanupTask::new_with_ignored_manifests(
         &operation,
@@ -86,7 +87,7 @@ impl<'a> CleanupTask<'a> {
                 }
             }
         }
-        let state = &self.dataset.table_state;
+        let state = self.dataset.state();
         Ok(
             try_join_all(sources.into_iter().map(|(version, source)| async move {
                 // A version-only policy decides expiry from the version number
@@ -156,7 +157,7 @@ impl<'a> CleanupTask<'a> {
                     )
                 })
                 .try_for_each_concurrent(
-                    self.dataset.table_state.storage.io_parallelism(),
+                    self.dataset.state().storage.io_parallelism(),
                     |location| {
                         // A tag can retain files owned by the parent even when
                         // this cleanup has no reason to inspect the fork version.
@@ -193,7 +194,7 @@ impl<'a> CleanupTask<'a> {
     async fn branch_frag_reuse_parent_map_ids(
         &self,
         branch_root: &Path,
-        snapshot: &Dataset,
+        snapshot: TableView<'_>,
         parent_base_ids: &BTreeSet<Option<u32>>,
         entry: &IndexMetadata,
     ) -> Result<Vec<String>> {
@@ -204,33 +205,28 @@ impl<'a> CleanupTask<'a> {
             .as_ref()
             .filter(|details| details.type_url.ends_with("FragmentReuseIndexDetails"))
             .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
-        let content =
-            crate::index::frag_reuse::extract_raw_frag_reuse_content(details, |file| async move {
-                let end = file.offset.checked_add(file.size).ok_or_else(|| {
-                    Error::corrupt_file_named("FRI details", "external FRI range overflow")
-                })?;
-                let directory = if entry.base_id.is_some() {
-                    snapshot.indice_files_dir(entry)?
-                } else {
-                    branch_root.clone().join(crate::dataset::INDICES_DIR)
-                };
-                let store = snapshot.storage(entry.base_id).await?;
-                let path = directory
-                    .join(entry.uuid.to_string())
-                    .join(file.path.as_str());
-                store
-                    .open(&path)
-                    .await?
-                    .get_range_u64(file.offset..end)
-                    .await
-                    .map_err(Error::from)
-            })
-            .await?;
-        let ledger = crate::index::frag_reuse::decode_frag_reuse_ledger_from_content(
-            entry.index_version,
-            &content,
-        )
+        let content = extract_raw_frag_reuse_content(details, |file| async move {
+            let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                Error::corrupt_file_named("FRI details", "external FRI range overflow")
+            })?;
+            let directory = if entry.base_id.is_some() {
+                snapshot.indice_files_dir(entry)?
+            } else {
+                branch_root.clone().join(crate::dataset::INDICES_DIR)
+            };
+            let store = snapshot.storage(entry.base_id).await?;
+            let path = directory
+                .join(entry.uuid.to_string())
+                .join(file.path.as_str());
+            store
+                .open(&path)
+                .await?
+                .get_range_u64(file.offset..end)
+                .await
+                .map_err(Error::from)
+        })
         .await?;
+        let ledger = decode_frag_reuse_ledger_from_content(entry.index_version, &content).await?;
         if ledger.has_unsupported_transitions() {
             return Err(Error::not_supported(
                 "the branch's tagged FRI history carries transitions this client cannot interpret",
@@ -258,7 +254,7 @@ impl<'a> CleanupTask<'a> {
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
         let (location, manifest_and_indexes) = read_listed_manifest(
-            &self.dataset.table_state.storage,
+            &self.dataset.state().storage,
             location,
             branch_root,
             inspect_lineage,
@@ -321,7 +317,7 @@ impl<'a> CleanupTask<'a> {
                 match self
                     .branch_frag_reuse_parent_map_ids(
                         branch_root,
-                        &snapshot,
+                        TableView::from(&snapshot),
                         &parent_base_ids,
                         index,
                     )
@@ -380,7 +376,7 @@ impl<'a> CleanupTask<'a> {
                         &mut inspection.referenced_files,
                         file,
                         directory,
-                        &self.dataset.table_state.storage,
+                        &self.dataset.state().storage,
                     )?;
                     is_referenced = true;
                 }
@@ -393,9 +389,8 @@ impl<'a> CleanupTask<'a> {
                 && parent_base_ids.contains(&del_file.base_id)
             {
                 let deletion_path =
-                    deletion_file_path(&self.dataset.table_state.base, fragment.id, del_file);
-                let relative_del_path =
-                    remove_prefix(&deletion_path, &self.dataset.table_state.base);
+                    deletion_file_path(&self.dataset.state().base, fragment.id, del_file);
+                let relative_del_path = remove_prefix(&deletion_path, &self.dataset.state().base);
                 inspection
                     .referenced_files
                     .delete_paths

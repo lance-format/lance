@@ -1551,7 +1551,7 @@ impl Dataset {
     /// Serialize same-path drop and recreation with cleanup and version expiry.
     /// Checking the snapshot cannot fence a replacement during deletion.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
-        CleanupOperation::new(self, policy)
+        CleanupOperation::new(self.table_view(), policy)
     }
 
     #[allow(clippy::too_many_arguments)]

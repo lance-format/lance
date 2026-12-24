@@ -33,7 +33,7 @@ fn input<T: Send + 'static>(items: Vec<T>) -> BoxStream<'static, Result<T>> {
 impl Ready {
     pub(super) async fn execute(
         self,
-        ds: &Dataset,
+        ds: &impl AsTableView,
         fence: Arc<dyn CleanupDeleteFence>,
     ) -> Result<CleanupReport> {
         execute_delete_plan(
@@ -97,7 +97,7 @@ async fn prepare_scans(
     assert_eq!(header.read_version(), op.dataset.version_id());
     let mut controls = Vec::new();
     let mut groups: Vec<Vec<CleanupRecord>> = vec![vec![]; PARTITIONS as usize];
-    let workers = [op.dataset.clone(), op.dataset.clone(), op.dataset.clone()];
+    let workers = [op.dataset; 3];
     let mut tasks = plan
         .work()
         .enumerate()
@@ -182,10 +182,10 @@ async fn parity(
     no_lists: Option<&MockDatasetFixture>,
 ) -> Result<CleanupReport> {
     let dataset = op.dataset;
-    let store = &dataset.table_state.storage;
+    let store = &dataset.state().storage;
     let files = || {
         store
-            .list(Some(&dataset.table_state.base))
+            .list(Some(&dataset.state().base))
             .map_ok(|m| m.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -197,7 +197,7 @@ async fn parity(
     store.io_stats_incremental();
     let actual = prepare(&op, inventory.clone())
         .await?
-        .execute(dataset, Arc::new(Fence))
+        .execute(&dataset, Arc::new(Fence))
         .await?;
     if let Some(fixture) = no_lists {
         fixture.assert_no_data_lists(dataset);
@@ -290,9 +290,10 @@ async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<
     config
         .config
         .insert("lance.auto_cleanup.retain_versions".into(), "2".into());
-    let operation = policy::build_cleanup_operation_at(&ds, &config, true, now, Some(&captured))
-        .await?
-        .unwrap();
+    let operation =
+        policy::build_cleanup_operation_at(ds.table_view(), &config, true, now, Some(&captured))
+            .await?
+            .unwrap();
     assert_eq!(
         operation.policy.before_timestamp,
         Some(now - TimeDelta::hours(1))
@@ -1475,7 +1476,7 @@ async fn retention_must_not_finalize_a_staged_commit(
         .cleanup(expire_below(1, false))
         .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
     assert_eq!(op.explain().await?.stats, RemovalStats::default());
-    let tip = super::super::branches::checkout(&ds, "main").await?;
+    let tip = super::super::branches::checkout(ds.table_view(), "main").await?;
     assert_eq!(tip.manifest_location().path, staged);
     if is_unlisted {
         assert_eq!(op.execute().await?, RemovalStats::default());

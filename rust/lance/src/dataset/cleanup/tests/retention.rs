@@ -464,7 +464,7 @@ async fn cleanup_retention_policy_ladder(
                 .into(),
             ),
         ]);
-        build_cleanup_operation(&dataset, &manifest, false)
+        auto_cleanup_operation(&dataset, &manifest)
             .await
             .unwrap()
             .unwrap()
@@ -625,7 +625,7 @@ async fn cleanup_keeps_one_per_period(
                 format!("{period_hours}h"),
             ),
         ]);
-        let mut operation = build_cleanup_operation(&dataset, &manifest, false)
+        let mut operation = auto_cleanup_operation(&dataset, &manifest)
             .await
             .unwrap()
             .unwrap();
@@ -711,7 +711,7 @@ async fn cleanup_separates_expiration_and_thinning(
                 "2days".into(),
             ),
         ]);
-        build_cleanup_operation(&dataset, &manifest, false)
+        auto_cleanup_operation(&dataset, &manifest)
             .await
             .unwrap()
             .unwrap()
@@ -848,7 +848,7 @@ async fn cleanup_thinning_rejects_invalid_period() {
             "lance.auto_cleanup.keep_one.per_interval".into(),
             value.into(),
         );
-        let error = build_cleanup_operation(&dataset, &manifest, false)
+        let error = auto_cleanup_operation(&dataset, &manifest)
             .await
             .err()
             .unwrap();
@@ -958,7 +958,7 @@ async fn cleanup_thinning_anchors_to_hint(
                 format!("{}s", age.as_secs()),
             );
         }
-        build_cleanup_operation(&dataset, &manifest, false)
+        auto_cleanup_operation(&dataset, &manifest)
             .await
             .unwrap()
             .unwrap()
@@ -1044,7 +1044,7 @@ async fn cleanup_thinning_requires_two_days(#[case] age: Duration) {
             "1day".into(),
         ),
     ]);
-    let error = build_cleanup_operation(&dataset, &manifest, false)
+    let error = auto_cleanup_operation(&dataset, &manifest)
         .await
         .err()
         .unwrap();
@@ -1227,13 +1227,13 @@ async fn cleanup_expiration_uses_wall_clock(#[values(false, true)] thinning: boo
             "1day".into(),
         );
     }
-    let operation = build_cleanup_operation(&dataset, &manifest, false)
+    let operation = auto_cleanup_operation(&dataset, &manifest)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(operation.explain().await.unwrap().stats.old_versions, 0);
     MockClock::set_system_time(Duration::from_secs(3 * 86_400));
-    let operation = build_cleanup_operation(&dataset, &manifest, false)
+    let operation = auto_cleanup_operation(&dataset, &manifest)
         .await
         .unwrap()
         .unwrap();

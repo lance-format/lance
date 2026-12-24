@@ -28,7 +28,6 @@ use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::Dataset;
 use crate::dataset::mem_wal::util::{
     manifest_filename, mem_wal_path, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
@@ -36,6 +35,8 @@ use crate::dataset::mem_wal::write::blob_table_settings;
 use crate::dataset::mem_wal::{
     DEFAULT_BLOB_UPLOAD_DEADLINE, EntryStamp, ShardManifestStore, read_entry_stamp,
 };
+use lance_table_runtime::TableView;
+use lance_table_runtime::commit::load_all_indices;
 
 /// WAL positions a guard reads before failing closed. Each restart of a
 /// caught-up shard leaves one more sentinel ahead of the first data entry.
@@ -104,11 +105,11 @@ impl MemWalBlobsGuard {
 
     /// Compute `_blobs/` protection from `dataset`'s snapshot MemWAL state.
     pub(super) async fn inspect(
-        dataset: &Dataset,
+        dataset: TableView<'_>,
         discovery_start: DateTime<Utc>,
         unverified_min_age: TimeDelta,
     ) -> Self {
-        let indices = match crate::index::loading::load_all_indices(dataset).await {
+        let indices = match load_all_indices(&dataset.to_table(), None).await {
             Ok(indices) => indices,
             Err(error) => {
                 warn!(
@@ -153,8 +154,8 @@ impl MemWalBlobsGuard {
                 }
             };
 
-        let store = Arc::clone(&dataset.table_state.storage);
-        let base = &dataset.table_state.base;
+        let store = Arc::clone(&dataset.state().storage);
+        let base = &dataset.state().base;
         let shard_ids = match list_shard_ids(&store, base, &dir_id).await {
             Ok(ids) => ids,
             Err(error) => {
