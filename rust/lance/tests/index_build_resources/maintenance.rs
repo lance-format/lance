@@ -16,7 +16,10 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::Field;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance::index::vector::{PartitionArtifactBuilder, builder::IvfIndexBuilder};
+use lance::IndexBuildProcessStats;
+use lance::index::vector::{
+    PartitionArtifactBuilder, builder::IvfIndexBuilder, ivf::write_ivf_pq_file_from_existing_index,
+};
 use lance_core::{ROW_ID, utils::address::RowAddress};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
@@ -31,14 +34,18 @@ use lance_index::{
         PART_ID_COLUMN, PQ_CODE_COLUMN,
         flat::index::{FlatIndex, FlatQuantizer},
         ivf::storage::IvfModel,
+        pq::{PQBuildParams, ProductQuantizer},
+        quantizer::Quantization,
         v3::shuffler::TwoFileShuffler,
     },
 };
 use lance_io::{
     scheduler::{ScanScheduler, SchedulerConfig},
+    spill::SpillStore,
     stream::RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter,
 };
 use serde_json::json;
+use uuid::Uuid;
 
 use super::*;
 
@@ -238,6 +245,8 @@ async fn fts_work_admission(#[case] operation: &str) {
 #[case::versioned_fts("fts-train")]
 #[case::ivf_eager_shuffle("ivf-eager-shuffle")]
 #[case::ivf_deferred_shuffle("ivf-deferred-shuffle")]
+#[case::ivf_pq_shuffled_write("ivf-pq-shuffled-write")]
+#[case::pq_training("pq-training")]
 fn build_entry_admission(#[case] operation: &str) {
     child_cases(operation, "");
 }
@@ -252,6 +261,23 @@ fn policy() -> IndexBuildCoordinatorConfig {
 
 fn install_policy() {
     configure_index_build_coordinator(policy()).unwrap();
+}
+
+async fn hold_full_grant(
+    scratch: Arc<dyn SpillStore>,
+) -> (Arc<IndexBuildResources>, IndexBuildProcessStats) {
+    install_policy();
+    let held = IndexBuildResources::acquire(IndexBuildOptions::default(), scratch)
+        .await
+        .unwrap();
+    let before = lance::index_build_process_stats().unwrap();
+    assert_eq!(before.admission.active_builds, 1);
+    assert_eq!(before.admission.queued_builds, 0);
+    assert_eq!(
+        before.admission.granted_memory_bytes + before.admission.coordinator_overhead_bytes,
+        policy().total_memory_limit_bytes
+    );
+    (held, before)
 }
 
 #[derive(Debug)]
@@ -361,6 +387,14 @@ async fn direct_maintenance_child() {
         }
         "ivf-eager-shuffle" | "ivf-deferred-shuffle" => {
             check_ivf_shuffle(case == "ivf-eager-shuffle", bounded).await;
+            return;
+        }
+        "ivf-pq-shuffled-write" => {
+            check_ivf_pq_shuffled_write(bounded).await;
+            return;
+        }
+        "pq-training" => {
+            check_pq_training(bounded).await;
             return;
         }
         _ => {}
@@ -598,20 +632,7 @@ async fn check_ivf_shuffle(eager: bool, bounded: bool) {
             .shuffle_data(None::<stream::Empty<lance::Result<RecordBatch>>>)
             .await
             .unwrap();
-        install_policy();
-        let held = IndexBuildResources::acquire(
-            IndexBuildOptions::default(),
-            dataset.session().shared_spill_store(),
-        )
-        .await
-        .unwrap();
-        let before = lance::index_build_process_stats().unwrap();
-        assert_eq!(before.admission.active_builds, 1);
-        assert_eq!(before.admission.queued_builds, 0);
-        assert_eq!(
-            before.admission.granted_memory_bytes + before.admission.coordinator_overhead_bytes,
-            policy().total_memory_limit_bytes
-        );
+        let (_held, before) = hold_full_grant(dataset.session().shared_spill_store()).await;
         let input = stream::poll_fn(|_| panic!("polled IVF shuffle input before admission"));
         if eager {
             let Err(error) = builder.shuffle_data(Some(input)).await else {
@@ -630,7 +651,6 @@ async fn check_ivf_shuffle(eager: bool, bounded: bool) {
         }
         assert!(scratch.std_path().read_dir().unwrap().next().is_none());
         assert_eq!(lance::index_build_process_stats().unwrap(), before);
-        drop(held);
         return;
     }
 
@@ -667,6 +687,111 @@ async fn check_ivf_shuffle(eager: bool, bounded: bool) {
     .await
     .unwrap();
     assert_eq!(reader.num_rows(), expected_rows as u64);
+}
+
+fn pq_training_vectors() -> FixedSizeListArray {
+    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..16).map(|row| Some([Some(row as f32), Some(-2.0 * row as f32)])),
+        2,
+    )
+}
+
+async fn check_ivf_pq_shuffled_write(bounded: bool) {
+    let directory = TempStrDir::default();
+    let dataset = write_dataset(directory.as_ref()).await;
+    let index_id = Uuid::new_v4();
+    let index_dir = Path::new(directory.as_ref())
+        .join("_indices")
+        .join(index_id.to_string());
+    let vectors = pq_training_vectors();
+    let ivf = IvfModel::new(vectors.slice(0, 1), None);
+    let pq = ProductQuantizer::new(2, 4, 2, vectors, DistanceType::L2);
+
+    if bounded {
+        let (_held, before) = hold_full_grant(dataset.session().shared_spill_store()).await;
+        let input = stream::poll_fn(|_| panic!("polled shuffled IVF-PQ input before admission"));
+        let error = write_ivf_pq_file_from_existing_index(
+            &dataset,
+            "vector",
+            "shuffled",
+            index_id,
+            ivf,
+            pq,
+            vec![input],
+        )
+        .await
+        .unwrap_err();
+        assert_unsupported(error, "IVF PQ shuffled write");
+        assert!(!index_dir.try_exists().unwrap());
+        assert_eq!(lance::index_build_process_stats().unwrap(), before);
+    } else {
+        let codes =
+            FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>([Some([Some(0)])], 1);
+        let batch = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![0])) as arrow_array::ArrayRef,
+            ),
+            (PART_ID_COLUMN, Arc::new(UInt32Array::from(vec![0]))),
+            (PQ_CODE_COLUMN, Arc::new(codes)),
+        ])
+        .unwrap();
+        write_ivf_pq_file_from_existing_index(
+            &dataset,
+            "vector",
+            "shuffled",
+            index_id,
+            ivf,
+            pq,
+            vec![stream::iter([Ok(batch)])],
+        )
+        .await
+        .unwrap();
+        assert!(
+            index_dir
+                .join(lance_index::INDEX_FILE_NAME)
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+    }
+}
+
+async fn check_pq_training(bounded: bool) {
+    let vectors = pq_training_vectors();
+    let params = PQBuildParams::new(2, 4);
+    let seeded = PQBuildParams::with_codebook(2, 4, Arc::new(vectors.clone()));
+    let supplied = PQBuildParams::with_codebook(2, 4, vectors.values().clone());
+    if bounded {
+        let (_held, before) = hold_full_grant(Arc::new(LocalSpillStore::default())).await;
+        let mut quantizer = ProductQuantizer::build(&vectors, DistanceType::L2, &supplied).unwrap();
+        assert_eq!(&quantizer.codebook, &vectors);
+        assert_eq!(lance::index_build_process_stats().unwrap(), before);
+        for params in [&params, &seeded] {
+            assert_unsupported(
+                params.build(&vectors, DistanceType::L2).unwrap_err(),
+                "PQ training",
+            );
+            assert_eq!(lance::index_build_process_stats().unwrap(), before);
+        }
+        assert_unsupported(
+            ProductQuantizer::build(&vectors, DistanceType::L2, &params).unwrap_err(),
+            "PQ training",
+        );
+        assert_eq!(lance::index_build_process_stats().unwrap(), before);
+        assert_unsupported(quantizer.retrain(&vectors).unwrap_err(), "PQ training");
+        assert_eq!(&quantizer.codebook, &vectors);
+        assert_eq!(lance::index_build_process_stats().unwrap(), before);
+    } else {
+        let mut quantizer = params.build(&vectors, DistanceType::L2).unwrap();
+        let error = configure_index_build_coordinator(policy()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        let seeded = seeded.build(&vectors, DistanceType::L2).unwrap();
+        assert_eq!(seeded.codebook.values().len(), vectors.values().len());
+        quantizer.retrain(&vectors).unwrap();
+        assert_eq!(quantizer.codebook.values().len(), vectors.values().len());
+    }
 }
 
 async fn check_partition_artifact(from_uri: bool, bounded: bool) {

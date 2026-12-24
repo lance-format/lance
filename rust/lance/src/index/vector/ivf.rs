@@ -2618,6 +2618,10 @@ async fn write_ivf_pq_file(
     })
 }
 
+/// Assemble an IVF-PQ index file from precomputed partitions and codes.
+///
+/// Returns [`Error::NotSupported`] when a process-wide index build policy is
+/// installed, before opening the destination or polling the input streams.
 pub async fn write_ivf_pq_file_from_existing_index(
     dataset: &Dataset,
     column: &str,
@@ -2627,6 +2631,7 @@ pub async fn write_ivf_pq_file_from_existing_index(
     pq: ProductQuantizer,
     streams: Vec<impl Stream<Item = Result<RecordBatch>>>,
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF PQ shuffled write")?;
     super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
 
     let obj_store = dataset.table_state.storage.as_ref();
