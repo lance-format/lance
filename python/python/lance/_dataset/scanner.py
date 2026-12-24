@@ -766,6 +766,38 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     return _serialize_row_addrs(list(addrs))
 
 
+def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
+    try:
+        return query.cast(target)
+    except pa.ArrowNotImplementedError:
+        # Older Arrow versions lack the Float16 -> Float32 kernel. Keep all
+        # other casts in Arrow, including its checks for integer queries.
+        if isinstance(query, (pa.ListArray, pa.LargeListArray)):
+            if (
+                query.type.value_type != pa.float16()
+                or target.value_type != pa.float32()
+            ):
+                raise
+            offsets = query.offsets
+            start = offsets[0].as_py()
+            values = query.values.slice(start, offsets[-1].as_py() - start)
+            return type(query).from_arrays(
+                pc.subtract(offsets, offsets[0]),
+                _cast_query_array(values, target.value_type),
+                type=target,
+                mask=query.is_null() if query.null_count else None,
+            )
+        if query.type != pa.float16() or target != pa.float32():
+            raise
+
+    # NumPy represents null Float16 values as NaNs. Restore the Arrow mask
+    # rather than treating a valid NaN as a missing coordinate.
+    mask = query.is_null().to_numpy(zero_copy_only=False) if query.null_count else None
+    with np.errstate(invalid="ignore"):
+        values = query.to_numpy(zero_copy_only=False).astype(np.float32)
+    return pa.array(values, mask=mask)
+
+
 def _coerce_query_vector(
     query: QueryVectorLike, *, target_element_type: Optional[pa.DataType] = None
 ) -> tuple[pa.Array, int]:
@@ -807,7 +839,7 @@ def _coerce_query_vector(
                 return query, dim
             # The child array includes values outside the query slice.
             values = query.values.slice(query.offset * dim, len(query) * dim)
-            values = values.cast(value_field.type)
+            values = _cast_query_array(values, value_field.type)
             null_count = query.null_count
             validity = query.is_valid().buffers()[1] if null_count else None
             result = pa.Array.from_buffers(
@@ -824,7 +856,7 @@ def _coerce_query_vector(
             if isinstance(query, pa.LargeListArray)
             else pa.list_(value_field)
         )
-        return query.cast(query_type), dim
+        return _cast_query_array(query, query_type), dim
 
     # Convert nested Python inputs to a ListArray.
     first = None
