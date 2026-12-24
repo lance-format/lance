@@ -12,6 +12,72 @@ use std::{
     sync::Arc,
 };
 pub mod object_store;
+#[cfg(any(
+    feature = "aws",
+    feature = "gcp",
+    feature = "azure",
+    feature = "oss",
+    feature = "tencent",
+    feature = "huggingface",
+    feature = "tos",
+    feature = "goosefs",
+))]
+pub(crate) mod opendal;
+
+fn verify_guard(meta: &Metadata, guard: &Option<ReadGuard>) -> Result<()> {
+    let matches = match guard {
+        Some(ReadGuard::IfMatch(tag)) => {
+            tag == "*"
+                || meta
+                    .e_tag
+                    .as_ref()
+                    .is_some_and(|v| unquote(v) == unquote(tag))
+        }
+        Some(ReadGuard::Version(version)) => meta.version.as_ref() == Some(version),
+        None => true,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(Error::Precondition {
+            path: meta.location.to_string(),
+            source: "object changed: response does not match the requested generation".into(),
+        })
+    }
+}
+
+fn unquote(tag: &str) -> &str {
+    tag.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(tag)
+}
+
+fn resume_guard(
+    meta: &Metadata,
+    guard: Option<ReadGuard>,
+    etag: bool,
+    version: bool,
+) -> Option<ReadGuard> {
+    // Preserve an explicit version even if a content ETag recurs across versions.
+    if let Some(ReadGuard::Version(id)) = guard
+        && version
+        && !id.is_empty()
+    {
+        return Some(ReadGuard::Version(id));
+    }
+    meta.e_tag
+        .as_ref()
+        .filter(|t| etag && strong_etag(t))
+        .cloned()
+        .map(ReadGuard::IfMatch)
+        .or_else(|| {
+            meta.version
+                .as_ref()
+                .filter(|v| version && !v.is_empty())
+                .cloned()
+                .map(ReadGuard::Version)
+        })
+}
 
 #[async_trait]
 /// Operations on a single authorized storage binding.

@@ -315,7 +315,11 @@ impl ObjectStore for ConditionalS3Store {
             let Some(update) = super::MultipartUpdate::for_payload(
                 version.e_tag.as_deref(),
                 payload.content_length(),
-            )?
+            )
+            .map_err(|error| object_store::Error::Generic {
+                store: "S3 conditional update",
+                source: Box::new(error),
+            })?
             else {
                 // Share one client across small conditional updates. Generic puts
                 // keep the ordinary client's configured retry and encryption policy.

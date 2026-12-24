@@ -155,7 +155,7 @@ impl AzureBlobStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<crate::storage::opendal_store::OpendalStore> {
+    ) -> Result<crate::storage::backend::opendal::OpendalBackend> {
         let operator = Self::build_opendal_operator(base_path, storage_options)?;
         Ok(finish_opendal_store(
             operator,
@@ -290,13 +290,7 @@ impl StorageProvider for AzureBlobStoreProvider {
             let store = self
                 .build_opendal_azure_store(&base_path, &storage_options)
                 .await?;
-            ObjectStoreBackend::bridge(Arc::new(store)).configured(
-                Cas::Unsupported,
-                true,
-                Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            )
+            Arc::new(store) as Arc<dyn crate::storage::StorageBackend>
         } else {
             let (store, conditional) = self
                 .build_microsoft_azure_store(

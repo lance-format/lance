@@ -73,17 +73,7 @@ pub use local_mutation::LocalFileMutation;
 mod local_staging;
 #[cfg(feature = "metrics")]
 pub mod metrics;
-#[cfg(any(
-    feature = "aws",
-    feature = "gcp",
-    feature = "azure",
-    feature = "oss",
-    feature = "tencent",
-    feature = "huggingface",
-    feature = "tos",
-    feature = "goosefs",
-))]
-pub(crate) mod opendal_store;
+
 pub mod providers;
 pub(crate) mod read_dir;
 pub mod storage_options;
@@ -3110,7 +3100,7 @@ impl Storage {
     /// Recursively list files under `prefix`, or the entire store for `None`.
     ///
     /// Retries transient failures before the first file. After that, retries
-    /// require offsets that preserve listing order. Unordered stores and OpenDAL bridges without raw keys
+    /// require offsets that preserve listing order. Unordered stores and OpenDAL bindings without raw keys
     /// return the error to avoid skipping unseen keys.
     /// Use [`Self::list_with_delimiter`] for one level.
     ///

@@ -5267,7 +5267,6 @@ dependencies = [
  "moka",
  "nix 0.31.4",
  "object_store 0.14.3",
- "object_store_opendal",
  "opendal",
  "opendal-service-goosefs",
  "path_abs",
@@ -6579,23 +6578,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-time",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "object_store_opendal"
-version = "0.60.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bd9da6291f93eb19b7987dac17617de0131760a6ba97a4cd8d6b1a07fa89783"
-dependencies = [
- "async-trait",
- "asyncband 0.7.2",
- "bytes",
- "chrono",
- "futures",
- "object_store 0.14.3",
- "opendal",
- "pin-project",
- "tokio",
 ]
 
 [[package]]

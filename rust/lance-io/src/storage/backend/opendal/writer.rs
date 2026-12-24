@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::fmt;
+#[cfg(feature = "aws")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use opendal::{Buffer, Writer, options::WriteOptions};
+use tokio::runtime::Handle;
+
+use super::{
+    OpendalBackend,
+    errors::{from_error, publication, unsupported, write_error},
+    key,
+};
+use crate::object_writer::{initial_upload_size, max_upload_parallelism};
+use crate::storage::{Error, Path, Result, StorageWriter, WriteCondition, WritePayload};
+
+impl OpendalBackend {
+    fn write_options(&self, condition: &WriteCondition) -> Result<WriteOptions> {
+        self.check_publication(condition)?;
+        let info = self.publisher.info();
+        let cap = info.capability();
+        if !cap.write {
+            return Err(unsupported(format!(
+                "{} does not support writes",
+                info.scheme()
+            )));
+        }
+        let mut opts = WriteOptions::default();
+        match condition {
+            WriteCondition::Overwrite => {}
+            WriteCondition::Create if cap.write_with_if_not_exists => opts.if_not_exists = true,
+            WriteCondition::IfMatch(tag) if cap.write_with_if_match => {
+                opts.if_match = Some(tag.clone())
+            }
+            WriteCondition::IfVersion(id) if cap.write_with_if_version_match => {
+                opts.if_version_match = Some(id.clone())
+            }
+            _ => {
+                return Err(unsupported(format!(
+                    "{} cannot publish with {condition:?}",
+                    info.scheme()
+                )));
+            }
+        }
+        Ok(opts)
+    }
+
+    pub(super) async fn write_payload(
+        &self,
+        path: &Path,
+        data: WritePayload,
+        condition: WriteCondition,
+    ) -> Result<Option<String>> {
+        let payload = Buffer::from_iter(data.iter().cloned());
+        // S3 checks the precondition at CompleteMultipartUpload. Keep the
+        // handle through staging so cancellation can release the upload ID.
+        if self.publisher.info().scheme() == "s3" && payload.len() > initial_upload_size() {
+            let mut writer = self
+                .open_writer(path, condition, Some(payload.len()))
+                .await?;
+            if let Err(error) = writer.active()?.write(payload).await {
+                writer.cancel().await;
+                return Err(write_error(error, path, writer.create));
+            }
+            return Box::new(writer).finish().await;
+        }
+        let options = self.write_options(&condition)?;
+        self.publisher
+            .write_options(&key(path)?, payload, options)
+            .await
+            .map(|meta| meta.etag().map(str::to_owned))
+            .map_err(|e| publication(e, path, condition == WriteCondition::Create))
+    }
+
+    pub(super) async fn open_writer(
+        &self,
+        path: &Path,
+        condition: WriteCondition,
+        size: Option<usize>,
+    ) -> Result<OpendalWriter> {
+        let mut options = self.write_options(&condition)?;
+        options.concurrent = max_upload_parallelism();
+        if options.concurrent == 0 {
+            return Err(Error::InvalidInput {
+                source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
+            });
+        }
+        // Known-size S3 uploads must fit in the service's 10,000 part limit.
+        options.chunk = Some(initial_upload_size().max(size.unwrap_or_default().div_ceil(10_000)));
+        let operator = &self.publisher;
+        #[cfg(feature = "aws")]
+        let publishing =
+            (operator.info().scheme() == "s3").then(|| Arc::new(AtomicBool::new(false)));
+        #[cfg(feature = "aws")]
+        let operator = match &publishing {
+            Some(flag) => &crate::storage::providers::aws::track_completion(operator, flag.clone()),
+            None => operator,
+        };
+        let writer = operator
+            .writer_options(&key(path)?, options)
+            .await
+            .map_err(|e| write_error(e, path, condition == WriteCondition::Create))?;
+        Ok(OpendalWriter {
+            writer: Some(writer),
+            path: path.clone(),
+            create: condition == WriteCondition::Create,
+            runtime: Handle::try_current().ok(),
+            closing: false,
+            #[cfg(feature = "aws")]
+            publishing,
+        })
+    }
+}
+
+pub(super) struct OpendalWriter {
+    writer: Option<Writer>,
+    path: Path,
+    create: bool,
+    runtime: Option<Handle>,
+    closing: bool,
+    #[cfg(feature = "aws")]
+    publishing: Option<Arc<AtomicBool>>,
+}
+
+impl fmt::Debug for OpendalWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpendalWriter")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpendalWriter {
+    fn active(&mut self) -> Result<&mut Writer> {
+        self.writer.as_mut().ok_or_else(|| Error::InvalidInput {
+            source: "upload already closed".into(),
+        })
+    }
+
+    fn can_abort(&self) -> bool {
+        // S3 can prove close is still staging parts. Otherwise close itself
+        // is the point from which publication can no longer be ruled out.
+        #[cfg(feature = "aws")]
+        if let Some(flag) = &self.publishing {
+            return !flag.load(Ordering::Acquire);
+        }
+        !self.closing
+    }
+
+    fn abort_task(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.can_abort() {
+            return None;
+        }
+        let mut writer = self.writer.take()?;
+        Some(self.runtime.as_ref()?.spawn(async move {
+            if let Err(error) = writer.abort().await {
+                log::warn!("Failed to abort staged OpenDAL upload: {error}");
+            }
+        }))
+    }
+
+    async fn cancel(&mut self) {
+        if let Some(task) = self.abort_task() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for OpendalWriter {
+    fn drop(&mut self) {
+        self.abort_task();
+    }
+}
+
+#[async_trait]
+impl StorageWriter for OpendalWriter {
+    async fn write(&mut self, data: Bytes) -> Result<()> {
+        self.active()?
+            .write(data)
+            .await
+            .map_err(|e| write_error(e, &self.path, self.create))
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<Option<String>> {
+        self.closing = true;
+        match self.active()?.close().await {
+            Ok(meta) => {
+                self.writer.take();
+                Ok(meta.etag().map(str::to_owned))
+            }
+            Err(error) if self.can_abort() => {
+                self.cancel().await;
+                Err(write_error(error, &self.path, self.create))
+            }
+            Err(error) => Err(publication(error, &self.path, self.create)),
+        }
+    }
+
+    async fn abort(mut self: Box<Self>) -> Result<()> {
+        let result = self.active()?.abort().await;
+        self.writer.take();
+        result.map_err(|e| from_error(e, &self.path))
+    }
+}

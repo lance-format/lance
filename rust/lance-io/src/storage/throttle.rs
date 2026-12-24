@@ -841,7 +841,7 @@ impl<C> AimdHttpConnector<C> {
 pub(crate) fn reject_http_connector_for_opendal(params: &StorageParams) -> lance_core::Result<()> {
     if params.http_client_wrapper.is_some() {
         return Err(lance_core::Error::not_supported(
-            "OpendalStore does not support an explicit http_client_wrapper; unset use_opendal to use it",
+            "OpendalBackend does not support an explicit http_client_wrapper; unset use_opendal to use it",
         ));
     }
     Ok(())
@@ -1309,16 +1309,7 @@ impl AimdThrottledBackend {
     }
 }
 
-#[cfg(any(
-    feature = "aws",
-    feature = "azure",
-    feature = "gcp",
-    feature = "oss",
-    feature = "tencent",
-    feature = "tos",
-    feature = "goosefs",
-    test
-))]
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp", test))]
 pub(crate) fn with_backend_throttling(
     state: Option<AimdThrottleState>,
     native_http_throttling: bool,

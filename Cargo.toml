@@ -205,7 +205,6 @@ opendal = { version = "0.59.2", default-features = false, features = [
     "layers-retry",
     "layers-timeout",
 ] }
-object_store_opendal = { version = "0.60.2" }
 # Pin 0.2.2 so Cargo unifies past OpenDAL 0.59.2's `^0.2.1` req. 0.2.2 keeps
 # `metadata_cache_enabled` off until GOOSEFS_METADATA_CACHE_ENABLED=true.
 goosefs-sdk = { version = "0.2.2", default-features = false }

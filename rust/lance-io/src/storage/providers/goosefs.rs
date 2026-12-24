@@ -488,18 +488,10 @@ impl StorageProvider for GooseFsStoreProvider {
         })?;
         let store = finish_opendal_store(operator, storage_options.client_max_retries());
 
-        let inner = Arc::new(store);
+        let inner =
+            Arc::new(store.with_ordered_list(params.list_is_lexically_ordered.unwrap_or(false)));
 
-        let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
-                crate::storage::Cas::Unsupported,
-                params.list_is_lexically_ordered.unwrap_or(false),
-                crate::storage::Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            ),
-            "goosefs",
-        );
+        let mut config = BackendConfig::new(inner, "goosefs");
 
         config.store_prefix =
             Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);

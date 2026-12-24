@@ -7,8 +7,8 @@ use std::sync::Arc;
 use opendal::{Operator, services::Tos};
 use url::Url;
 
-use crate::storage::dynamic_opendal::DynamicOpenDalStore;
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::backend::opendal::OpendalBackend;
+use crate::storage::dynamic_opendal::DynamicOpendalBackend;
 use crate::storage::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, StorageOptions, StorageParams,
     StorageProvider,
@@ -100,7 +100,7 @@ impl TosStoreProvider {
         Ok(config_map)
     }
 
-    fn build_tos_store(config_map: HashMap<String, String>) -> Result<OpendalStore> {
+    fn build_tos_store(config_map: HashMap<String, String>) -> Result<OpendalBackend> {
         let storage_options = StorageOptions(config_map);
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Tos>(storage_options.0)
@@ -128,9 +128,10 @@ impl StorageProvider for TosStoreProvider {
         let base_options = Self::base_tos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
+        let ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        let inner: Arc<dyn crate::storage::StorageBackend> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                let dynamic = DynamicOpenDalStore::new(
+                let dynamic = DynamicOpendalBackend::new(
                     format!("tos:{}", base_path),
                     base_options,
                     accessor,
@@ -138,10 +139,10 @@ impl StorageProvider for TosStoreProvider {
                     Self::build_tos_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                Arc::new(dynamic)
+                Arc::new(dynamic.with_ordered_list(ordered))
             } else {
                 let store = Self::build_tos_store(Self::normalize_tos_config(&base_options)?)?;
-                Arc::new(store)
+                Arc::new(store.with_ordered_list(ordered))
             };
 
         let mut url = base_path;
@@ -149,16 +150,7 @@ impl StorageProvider for TosStoreProvider {
             url.set_path(&format!("{}/", url.path()));
         }
 
-        let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
-                crate::storage::Cas::Unsupported,
-                params.list_is_lexically_ordered.unwrap_or(true),
-                crate::storage::Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            ),
-            "tos",
-        );
+        let mut config = super::BackendConfig::new(inner, "tos");
 
         config.store_prefix = Some(self.calculate_storage_prefix(&url, params.storage_options())?);
         config.block_size = block_size;
@@ -175,9 +167,10 @@ impl StorageProvider for TosStoreProvider {
 mod tests {
     use crate::storage::Path;
     use crate::storage::test_utils::prefix::PrefixWrapper;
+    use crate::storage::{ListEntry, StorageBackend};
     use futures::TryStreamExt;
     use http::{Method, Request, Response};
-    use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
+    use object_store::{ObjectStoreExt as _, memory::InMemory};
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator};
     use rstest::rstest;
     use serde_json::json;
@@ -187,9 +180,9 @@ mod tests {
 
     use super::{Tos, TosStoreProvider};
     use crate::storage::StorageOptionsAccessor;
-    use crate::storage::dynamic_opendal::DynamicOpenDalStore;
+    use crate::storage::dynamic_opendal::DynamicOpendalBackend;
     use crate::storage::test_utils::StaticMockStorageOptionsProvider;
-    use crate::storage::{Storage, opendal_store::OpendalStore};
+    use crate::storage::{Storage, backend::opendal::OpendalBackend};
     use url::Url;
 
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -325,7 +318,7 @@ mod tests {
         }
     }
 
-    fn mock_tos_store(mock: HierarchicalTos) -> OpendalStore {
+    fn mock_tos_store(mock: HierarchicalTos) -> OpendalBackend {
         let operator = Operator::from_iter::<Tos>(HashMap::from([
             ("bucket".to_string(), "test-bucket".to_string()),
             (
@@ -338,7 +331,7 @@ mod tests {
         ]))
         .unwrap()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(mock)));
-        OpendalStore::new(operator)
+        OpendalBackend::new(operator)
     }
 
     async fn hierarchical_store(mock: HierarchicalTos) -> Arc<Storage> {
@@ -346,14 +339,13 @@ mod tests {
 
         let (mut store, _) = Storage::from_uri("memory://").await.unwrap();
         let store_mut = Arc::get_mut(&mut store).unwrap();
-        store_mut.inner =
-            Arc::new(crate::storage::backend::object_store::ObjectStoreBackend::bridge(native));
+        store_mut.inner = native;
         store
     }
 
     #[tokio::test]
     async fn dynamic_listing_forwards_start_after() {
-        let store = DynamicOpenDalStore::new(
+        let store = DynamicOpendalBackend::new(
             "tos",
             HashMap::new(),
             Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
@@ -377,21 +369,19 @@ mod tests {
             },
         );
         let paths = store
-            .list_with_offset(
-                Some(&object_store::path::Path::from("data")),
-                &object_store::path::Path::from("data/a"),
-            )
-            .map_ok(|meta| meta.location)
+            .list(crate::storage::ListRequest {
+                prefix: Some("data".into()),
+                offset: Some("data/a".into()),
+                ..Default::default()
+            })
+            .map_ok(|page| match page.entries.into_iter().next().unwrap() {
+                ListEntry::Object { meta, .. } => meta.location,
+                _ => panic!("unexpected prefix"),
+            })
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(
-            paths,
-            [
-                object_store::path::Path::from("data/b"),
-                object_store::path::Path::from("data/c")
-            ]
-        );
+        assert_eq!(paths, [Path::from("data/b"), Path::from("data/c")]);
     }
 
     #[rstest]
@@ -405,15 +395,19 @@ mod tests {
             ..Default::default()
         });
         let paths = store
-            .list_with_offset(
-                Some(&object_store::path::Path::from("data")),
-                &object_store::path::Path::from(offset),
-            )
-            .map_ok(|meta| meta.location)
+            .list(crate::storage::ListRequest {
+                prefix: Some("data".into()),
+                offset: Some(offset.into()),
+                ..Default::default()
+            })
+            .map_ok(|page| match page.entries.into_iter().next().unwrap() {
+                ListEntry::Object { meta, .. } => meta.location,
+                _ => panic!("unexpected prefix"),
+            })
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(paths, [object_store::path::Path::from(key)]);
+        assert_eq!(paths, [Path::from(key)]);
     }
 
     #[rstest]
@@ -732,7 +726,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = DynamicOpenDalStore::new(
+        let store = DynamicOpendalBackend::new(
             "tos",
             base_options,
             accessor,

@@ -75,50 +75,12 @@ impl ObjectStoreBackend {
                 .boxed();
             }
         };
-        #[cfg(any(
-            feature = "aws",
-            feature = "azure",
-            feature = "gcp",
-            feature = "huggingface",
-            feature = "oss",
-            feature = "goosefs",
-            feature = "tos",
-            feature = "tencent"
-        ))]
-        let bridge = matches!(self.client, Client::Bridge(_));
-        #[allow(unused_variables)]
-        let raw_key = move |location: &Path| -> Option<String> {
-            #[cfg(any(
-                feature = "aws",
-                feature = "azure",
-                feature = "gcp",
-                feature = "huggingface",
-                feature = "oss",
-                feature = "goosefs",
-                feature = "tos",
-                feature = "tencent"
-            ))]
-            if bridge {
-                return Some(opendal::raw::percent_decode_path(location.as_ref()));
-            }
-            None
-        };
+
         if req.mode == ListMode::Children {
             let client: Arc<dyn ObjectStore> = match &self.client {
                 Client::Plain(s) => s.clone(),
                 Client::Local(s) => s.clone(),
                 Client::Paged(s) => s.clone(),
-                #[cfg(any(
-                    feature = "aws",
-                    feature = "azure",
-                    feature = "gcp",
-                    feature = "huggingface",
-                    feature = "oss",
-                    feature = "goosefs",
-                    feature = "tos",
-                    feature = "tencent"
-                ))]
-                Client::Bridge(s) => s.clone(),
             };
             return stream::once(async move {
                 let result = client
@@ -126,15 +88,7 @@ impl ObjectStoreBackend {
                     .await
                     .map_err(from_error)?;
                 let mut page = page(result, None)?;
-                for entry in &mut page.entries {
-                    match entry {
-                        ListEntry::Object { meta, raw_key: key } => *key = raw_key(&meta.location),
-                        ListEntry::Prefix {
-                            location,
-                            raw_key: key,
-                        } => *key = raw_key(location),
-                    }
-                }
+
                 if let Some(offset) = req.offset {
                     page.entries.retain(|e| match e {
                         ListEntry::Object { meta, raw_key } => {
@@ -150,21 +104,6 @@ impl ObjectStoreBackend {
             .boxed();
         }
         let objects = match req.offset {
-            #[cfg(any(
-                feature = "aws",
-                feature = "azure",
-                feature = "gcp",
-                feature = "huggingface",
-                feature = "oss",
-                feature = "goosefs",
-                feature = "tos",
-                feature = "tencent"
-            ))]
-            // The offset is already a physical key. Encode it once for the
-            // bridge's Path interface, which decodes even literal '%' escapes.
-            Some(offset) if bridge => self
-                .store()
-                .list_with_offset(prefix.as_ref(), &sdk::path::Path::from(offset)),
             Some(offset) => match sdk::path::Path::parse(offset) {
                 Ok(offset) => self.store().list_with_offset(prefix.as_ref(), &offset),
                 Err(e) => {
@@ -181,9 +120,12 @@ impl ObjectStoreBackend {
         objects
             .map(move |r| {
                 let meta = metadata(r.map_err(from_error)?)?;
-                let raw_key = raw_key(&meta.location);
+
                 Ok(ListPage {
-                    entries: vec![ListEntry::Object { meta, raw_key }],
+                    entries: vec![ListEntry::Object {
+                        meta,
+                        raw_key: None,
+                    }],
                     next_token: None,
                 })
             })

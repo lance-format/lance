@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::storage::{Error as StorageError, Result as StorageResult};
 use futures::future::BoxFuture;
-use object_store::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 /// Retry individual upload parts without replaying publication. The service
 /// writer must stay available for abort when a caller cancels a pending part.
-pub(in crate::storage) fn conditional_operator(
+pub(in crate::storage) fn publication_operator(
     operator: &opendal::Operator,
     part_retries: usize,
 ) -> opendal::Operator {
@@ -113,11 +113,11 @@ impl opendal::HttpTransport for ConditionalTransport {
             }
             return self.inner.fetch(req).await;
         }
-        let completion = req.method() == http::Method::POST;
-        if !(req.headers().contains_key(http::header::IF_MATCH)
-            || req.headers().contains_key(http::header::IF_NONE_MATCH))
-            || !(completion || req.method() == http::Method::PUT)
-        {
+        let completion = req.method() == http::Method::POST
+            && req.uri().query().is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "uploadId")
+            });
+        if !completion && req.method() != http::Method::PUT {
             return self.inner.fetch(req).await;
         }
         let mut response = self.inner.fetch(req).await.map_err(Error::set_permanent)?;
@@ -140,20 +140,44 @@ impl opendal::HttpTransport for ConditionalTransport {
                 (http::StatusCode::NOT_FOUND, Some("NoSuchKey")) => ErrorKind::ConditionNotMatch,
                 (
                     http::StatusCode::CONFLICT,
-                    Some("ConditionalRequestConflict" | "OperationAborted"),
-                ) => ErrorKind::Conflict,
+                    Some(code @ ("ConditionalRequestConflict" | "OperationAborted")),
+                ) => {
+                    return Err(Error::new(
+                        ErrorKind::Conflict,
+                        format!("S3 write returned {status} ({code})"),
+                    )
+                    .set_source(S3Contention));
+                }
                 _ => ErrorKind::Unexpected,
             };
             return Err(Error::new(
                 kind,
                 format!(
-                    "S3 conditional write returned {status} ({})",
+                    "S3 write returned {status} ({})",
                     code.as_deref().unwrap_or("unknown error")
                 ),
             ));
         }
         Ok(response)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("S3 conditional write lost a race")]
+pub(in crate::storage) struct S3Contention;
+
+pub(in crate::storage) fn track_completion(
+    operator: &opendal::Operator,
+    publishing: Arc<AtomicBool>,
+) -> opendal::Operator {
+    let context = operator.base_context();
+    let transport = CompletionTransport {
+        inner: context.http_transport().clone(),
+        publishing,
+    };
+    operator
+        .clone()
+        .with_context(context.with_http_transport(opendal::HttpTransporter::new(transport)))
 }
 
 // OpenDAL flushes queued parts during close. Cancellation can still abort
@@ -169,10 +193,11 @@ impl opendal::HttpTransport for CompletionTransport {
         &self,
         req: http::Request<opendal::Buffer>,
     ) -> opendal::Result<http::Response<opendal::HttpBody>> {
-        if req.method() == http::Method::POST
-            && req.uri().query().is_some_and(|query| {
-                url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "uploadId")
-            })
+        let upload_id = req.uri().query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "uploadId")
+        });
+        if (req.method() == http::Method::POST && upload_id)
+            || (req.method() == http::Method::PUT && !upload_id)
         {
             self.publishing.store(true, Ordering::Release);
         }
@@ -191,15 +216,14 @@ impl MultipartUpdate {
     pub(in crate::storage) fn for_payload(
         etag: Option<&str>,
         size: usize,
-    ) -> object_store::Result<Option<Self>> {
+    ) -> StorageResult<Option<Self>> {
         let initial = crate::object_writer::initial_upload_size();
         let Some(etag) = etag.filter(|_| size > initial) else {
             return Ok(None);
         };
         let concurrency = crate::object_writer::max_upload_parallelism();
         if concurrency == 0 {
-            return Err(object_store::Error::Generic {
-                store: "S3 conditional update",
+            return Err(StorageError::InvalidInput {
                 source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
             });
         }
@@ -209,85 +233,7 @@ impl MultipartUpdate {
             concurrency,
         }))
     }
-
-    pub(in crate::storage) async fn write_opendal(
-        &self,
-        operator: &opendal::Operator,
-        location: &Path,
-        payload: object_store::PutPayload,
-    ) -> object_store::Result<object_store::PutResult> {
-        use opendal::ErrorKind;
-
-        let path = decode_multipart_path(location)?;
-        let map_error = |error: opendal::Error| match error.kind() {
-            ErrorKind::ConditionNotMatch => object_store::Error::Precondition {
-                path: location.to_string(),
-                source: Box::new(error),
-            },
-            ErrorKind::AlreadyExists => object_store::Error::AlreadyExists {
-                path: location.to_string(),
-                source: Box::new(error),
-            },
-            _ => object_store::Error::Generic {
-                store: "S3",
-                source: Box::new(error),
-            },
-        };
-        // The bridge sends one write. Exact chunks carry If-Match through
-        // OpenDAL's multipart writer to the final completion request.
-        let publishing = Arc::new(AtomicBool::new(false));
-        let context = operator.base_context();
-        let transport = CompletionTransport {
-            inner: context.http_transport().clone(),
-            publishing: publishing.clone(),
-        };
-        let operator = operator
-            .clone()
-            .with_context(context.with_http_transport(opendal::HttpTransporter::new(transport)));
-        let writer = operator
-            .writer_with(&path)
-            .if_match(&self.etag)
-            .chunk(self.part_size)
-            .concurrent(self.concurrency)
-            .await
-            .map_err(map_error)?;
-        let mut pending = PendingUpload::new((writer, publishing), |(mut writer, publishing)| {
-            Box::pin(async move {
-                if publishing.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Err(error) = writer.abort().await {
-                    log::warn!("Failed to abort conditional S3 upload: {error}");
-                }
-            })
-        });
-        let writer = &mut pending.resource.as_mut().expect("upload is active").0;
-        let result = async {
-            writer.write(opendal::Buffer::from_iter(payload)).await?;
-            writer.close().await
-        }
-        .await;
-        let (_, meta) = pending.staged(result).await.map_err(map_error)?;
-        Ok(object_store::PutResult {
-            e_tag: meta.etag().map(str::to_owned),
-            version: meta.version().map(str::to_owned),
-            extensions: Default::default(),
-        })
-    }
 }
-
-fn decode_multipart_path(location: &Path) -> object_store::Result<String> {
-    let path = location.as_ref();
-    // Match the OpenDAL adapter: decoding a slash within a part would
-    // address a different object. A literal percent escape is encoded as %25.
-    if path.contains("%2F") || path.contains("%2f") {
-        return Err(object_store::Error::NotSupported {
-            source: format!("path {location} contains an encoded slash within a path part").into(),
-        });
-    }
-    Ok(opendal::raw::percent_decode_path(path))
-}
-
 // A cancelled caller must release staged parts even when no result is returned.
 pub(super) struct PendingUpload<T: Send + 'static> {
     resource: Option<T>,
@@ -331,31 +277,8 @@ impl<T: Send + 'static> Drop for PendingUpload<T> {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
 
     use super::*;
-
-    #[rstest]
-    #[case::upper_case("data/a%2Fb")]
-    #[case::lower_case("data/a%2fb")]
-    fn multipart_path_rejects_encoded_slash(#[case] path: &str) {
-        let path = Path::parse(path).unwrap();
-        let error = decode_multipart_path(&path).unwrap_err();
-        assert!(matches!(error, object_store::Error::NotSupported { .. }));
-        assert!(error.to_string().contains("encoded slash"));
-    }
-
-    #[rstest]
-    #[case::nested("data/a/b", "data/a/b")]
-    #[case::literal_percent("data/a%252Fb", "data/a%2Fb")]
-    #[case::reserved("data/a%23b", "data/a#b")]
-    #[case::invalid_utf8("data/a%FF", "data/a%FF")]
-    fn multipart_path_decodes_supported_keys(#[case] path: &str, #[case] expected: &str) {
-        assert_eq!(
-            decode_multipart_path(&Path::parse(path).unwrap()).unwrap(),
-            expected
-        );
-    }
 
     #[test]
     fn drop_outside_runtime_still_aborts_upload() {

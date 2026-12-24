@@ -219,7 +219,7 @@ impl GcsStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<crate::storage::opendal_store::OpendalStore> {
+    ) -> Result<crate::storage::backend::opendal::OpendalBackend> {
         let bucket = base_path
             .host_str()
             .ok_or_else(|| Error::invalid_input("GCS URL must contain bucket name"))?
@@ -377,13 +377,7 @@ impl StorageProvider for GcsStoreProvider {
             let store = self
                 .build_opendal_gcs_store(&base_path, &storage_options)
                 .await?;
-            ObjectStoreBackend::bridge(Arc::new(store)).configured(
-                Cas::Unsupported,
-                true,
-                Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            )
+            Arc::new(store) as Arc<dyn crate::storage::StorageBackend>
         } else {
             let (store, directory_store, conditional) = self
                 .build_google_cloud_store(

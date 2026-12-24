@@ -8,8 +8,8 @@ use opendal::{Operator, services::Huggingface};
 use url::Url;
 
 use crate::storage::Path;
-use crate::storage::dynamic_opendal::DynamicOpenDalStore;
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::backend::opendal::OpendalBackend;
+use crate::storage::dynamic_opendal::DynamicOpendalBackend;
 use crate::storage::storage_options::find_option;
 use crate::storage::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, HF_DEFAULT_REVISION,
@@ -172,7 +172,7 @@ fn normalize_hf_config(options: &HashMap<String, String>) -> Result<HashMap<Stri
     Ok(config_map)
 }
 
-fn build_hf_store(config_map: HashMap<String, String>) -> Result<OpendalStore> {
+fn build_hf_store(config_map: HashMap<String, String>) -> Result<OpendalBackend> {
     build_hf_store_inner(config_map, None)
 }
 
@@ -180,14 +180,14 @@ fn build_hf_store(config_map: HashMap<String, String>) -> Result<OpendalStore> {
 fn build_hf_store_with_endpoint(
     config_map: HashMap<String, String>,
     endpoint: &str,
-) -> Result<OpendalStore> {
+) -> Result<OpendalBackend> {
     build_hf_store_inner(config_map, Some(endpoint))
 }
 
 fn build_hf_store_inner(
     config_map: HashMap<String, String>,
     endpoint: Option<&str>,
-) -> Result<OpendalStore> {
+) -> Result<OpendalBackend> {
     let storage_options = StorageOptions(config_map);
     let max_retries = storage_options.client_max_retries();
     let config_map = &storage_options.0;
@@ -319,7 +319,8 @@ impl HuggingfaceStoreProvider {
         }
 
         let accessor = params.get_accessor();
-        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
+        let ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        let inner: Arc<dyn crate::storage::StorageBackend> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let mut protected_keys = vec!["repo_type", "repo_id"];
                 if bound_revision.is_some() {
@@ -330,7 +331,7 @@ impl HuggingfaceStoreProvider {
                     protected_keys.push(TEST_ENDPOINT_OPTION);
                 }
                 Arc::new(
-                    DynamicOpenDalStore::new(
+                    DynamicOpendalBackend::new(
                         format!("hf:{}", base_path),
                         base_options,
                         accessor,
@@ -338,6 +339,7 @@ impl HuggingfaceStoreProvider {
                         build_hf_store,
                     )
                     .with_protected_keys(protected_keys)
+                    .with_ordered_list(ordered)
                     // The provider's options are only known on each read, so the
                     // ambient token is applied after they are merged.
                     .with_fallback_option(HF_TOKEN_SPELLINGS, ambient_hf_token(read_env_var)),
@@ -352,19 +354,10 @@ impl HuggingfaceStoreProvider {
                 };
                 #[cfg(not(any(test, feature = "test-util")))]
                 let store = build_hf_store(config_map)?;
-                Arc::new(store)
+                Arc::new(store.with_ordered_list(ordered))
             };
 
-        let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
-                crate::storage::Cas::Unsupported,
-                params.list_is_lexically_ordered.unwrap_or(true),
-                crate::storage::Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            ),
-            "hf",
-        );
+        let mut config = super::BackendConfig::new(inner, "hf");
         config.store_prefix =
             Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
         config.block_size = block_size;
@@ -483,7 +476,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
     use crate::storage::StorageOptionsAccessor;
-    use crate::storage::dynamic_opendal::DynamicOpenDalStore;
+    use crate::storage::dynamic_opendal::DynamicOpendalBackend;
     use crate::storage::test_utils::StaticMockStorageOptionsProvider;
 
     thread_local! {
@@ -1488,6 +1481,12 @@ mod tests {
 
         let err = store.list(None).try_next().await.unwrap_err();
         assert!(
+            matches!(&err, crate::storage::Error::RateLimited {
+            retry_after: Some(delay), retryable: false, ..
+        } if *delay == std::time::Duration::from_secs(3600)),
+            "{err}"
+        );
+        assert!(
             err.to_string().contains("exceeds the 300s retry bound"),
             "unexpected error: {err}"
         );
@@ -1654,7 +1653,7 @@ mod tests {
             },
         )));
 
-        let store = DynamicOpenDalStore::new(
+        let store = DynamicOpendalBackend::new(
             "hf",
             build_hf_base_options(
                 &parsed.repo_type,

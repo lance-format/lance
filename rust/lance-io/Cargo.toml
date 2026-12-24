@@ -16,7 +16,6 @@ thiserror.workspace = true
 
 object_store = { workspace = true }
 opendal = { workspace = true, optional = true }
-object_store_opendal = { workspace = true, optional = true }
 opendal-service-goosefs = { workspace = true, optional = true }
 goosefs-sdk = { workspace = true, optional = true }
 lance-core.workspace = true
@@ -96,16 +95,15 @@ gcp = [
     "dep:http-body-util",
     "dep:opendal",
     "opendal/services-gcs",
-    "dep:object_store_opendal",
     "dep:reqsign-core",
     "dep:reqsign-file-read-tokio",
     "dep:reqsign-google",
     "dep:serde_json",
     "dep:quick-xml",
 ]
-aws = ["object_store/aws", "dep:http-body-util", "dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
-azure = ["object_store/azure", "dep:http-body-util", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:object_store_opendal", "dep:quick-xml"]
-oss = ["dep:opendal", "opendal/services-oss", "dep:object_store_opendal"]
+aws = ["object_store/aws", "dep:http-body-util", "dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:opendal", "opendal/services-s3", "dep:quick-xml"]
+azure = ["object_store/azure", "dep:http-body-util", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:quick-xml"]
+oss = ["dep:opendal", "opendal/services-oss"]
 goosefs = [
     "dep:opendal",
     "opendal/services-goosefs",
@@ -113,11 +111,10 @@ goosefs = [
     "opendal-service-goosefs/metadata-cache",
     "opendal-service-goosefs/page-cache-io-uring",
     "dep:goosefs-sdk",
-    "dep:object_store_opendal",
 ]
-tencent = ["dep:opendal", "opendal/services-cos", "dep:object_store_opendal"]
-huggingface = ["dep:opendal", "opendal/services-huggingface", "dep:object_store_opendal"]
-tos = ["dep:opendal", "opendal/services-tos", "dep:object_store_opendal"]
+tencent = ["dep:opendal", "opendal/services-cos"]
+huggingface = ["dep:opendal", "opendal/services-huggingface"]
+tos = ["dep:opendal", "opendal/services-tos"]
 tos-test = ["tos"]
 test-util = []
 
