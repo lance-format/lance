@@ -146,6 +146,15 @@ LANCE_COMMIT_MESSAGE_KEY = "__lance_commit_message"
 # Mirrors Rust's `lance::dataset::DEFAULT_COMMIT_TIMEOUT`; keep the two in sync.
 _DEFAULT_COMMIT_TIMEOUT = timedelta(minutes=30)
 
+# Computed by scans, never stored: `is_system_column` in lance-core.
+_ROW_METADATA_COLUMNS = (
+    "_rowid",
+    "_rowaddr",
+    "_rowoffset",
+    "_row_created_at_version",
+    "_row_last_updated_at_version",
+)
+
 
 def _resolve_blob_selection(
     ids: Optional[Union[List[int], pa.Array]],
@@ -3484,6 +3493,7 @@ class LanceDataset(pa.dataset.Dataset):
             By default, a non-key column in ``data_obj`` with the same name as
             a dataset column raises an error. Set this to True to keep the
             dataset's values and add only new columns from ``data_obj``.
+            Row metadata from a scan, such as ``_rowid``, is left out too.
             At least one new column is required.
 
         Raises
@@ -3530,7 +3540,8 @@ class LanceDataset(pa.dataset.Dataset):
 
         reader = _coerce_merge_reader(data_obj, schema)
         if ignore_overlapping_columns:
-            left_names = set(self.schema.names)
+            # Not `self.schema`, which holds only the columns of the default scan.
+            left_names = {*self._ds.schema.names, *_ROW_METADATA_COLUMNS}
             right_schema = reader.schema
             keep = [
                 i
