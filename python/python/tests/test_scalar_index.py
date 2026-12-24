@@ -5533,6 +5533,51 @@ def test_fts_index_config_document_granularity(tmp_path, index_type):
     assert sorted(hits["id"].to_pylist()) == [0, 2]
 
 
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+def test_fts_index_config_explicit_options(tmp_path, index_type):
+    text = ["Hello world", "world hello", "hello there", "HELLO-world again"]
+    ds = lance.write_dataset(pa.table({"id": range(4), "text": text}), tmp_path)
+    options = dict(with_position=True, lower_case=False, base_tokenizer="whitespace")
+
+    def build(config):
+        ds.create_scalar_index("text", config, name="text_idx", **options)
+        (params,) = [s["params"] for s in ds.stats.index_stats("text_idx")["segments"]]
+        phrase = ds.to_table(full_text_query=PhraseQuery("Hello world", "text"))
+        match = ds.to_table(full_text_query=MatchQuery("hello", "text"))
+        return params, sorted(phrase["id"].to_pylist()), sorted(match["id"].to_pylist())
+
+    # The same options with a string index type are the reference.
+    expected = build("INVERTED")
+    assert expected[1:] == ([0], [1, 2])
+
+    # Explicit options override the config, and its other parameters still apply.
+    config = IndexConfig(index_type, {"with_position": False, "stem": False})
+    params, phrase, match = build(config)
+    assert params == {**expected[0], "stem": False}
+    assert (phrase, match) == expected[1:]
+
+
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+@pytest.mark.parametrize(("config_version", "explicit_version"), [(1, 2), (2, 1)])
+def test_fts_index_config_explicit_format_version(
+    tmp_path, index_type, config_version, explicit_version
+):
+    ds = lance.write_dataset(pa.table({"text": ["hello world"]}), tmp_path)
+
+    def build(config):
+        ds.create_scalar_index(
+            "text", config, name="text_idx", format_version=explicit_version
+        )
+        (index,) = ds.describe_indices()
+        return index.segments[0].index_version
+
+    # The same call with a string index type is the reference.
+    assert build("INVERTED") == explicit_version
+    # An explicit format_version overrides the one in the config.
+    config = IndexConfig(index_type, {"format_version": config_version})
+    assert build(config) == explicit_version
+
+
 @pytest.mark.parametrize(
     "list_type",
     [
