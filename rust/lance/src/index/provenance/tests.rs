@@ -15,7 +15,7 @@ use lance_datagen::{array, gen_batch};
 use lance_index::IndexType;
 use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseIndexDetails};
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+use lance_table::feature_flags::Feature;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataStorageFormat, DeletionFileType};
 use lance_table::transaction::RewriteGroup;
@@ -1801,8 +1801,8 @@ async fn test_row_id_move_scan_and_replay_bound_snapshots_across_long_move_chain
             HashMap::new(),
         );
         manifest.version = version;
-        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.test_mask();
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.test_mask();
         manifests.insert(version, manifest);
 
         if version > 1 {
@@ -2007,8 +2007,8 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
             HashMap::new(),
         );
         manifest.version = version;
-        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.test_mask();
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.test_mask();
         manifest
     };
 

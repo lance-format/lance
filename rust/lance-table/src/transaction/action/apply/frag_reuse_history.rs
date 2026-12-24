@@ -12,7 +12,7 @@
 //! is what makes a retry merge onto whatever a concurrent writer recorded.
 
 use super::{ApplyError, ApplyResult, RemovedFragment, WorkingManifest};
-use crate::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX};
+use crate::feature_flags::Feature;
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
 use crate::format::{Fragment, IndexMetadata, Manifest};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -61,22 +61,25 @@ impl FragReuseChanges {
 /// Mark a manifest that publishes a fragment reuse history: the tagged form
 /// needs both FRI capability bits, and a table with stable row ids also
 /// declares that it carries both.
-pub(super) fn set_feature_flags(manifest: &mut Manifest, indices: &[IndexMetadata]) {
+pub(super) fn set_feature_flags(
+    manifest: &mut Manifest,
+    indices: &[IndexMetadata],
+) -> lance_core::Result<()> {
     let Some(entry) = indices
         .iter()
         .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
     else {
-        return;
+        return Ok(());
     };
-    let mut flags = 0;
+    let mut features = Vec::new();
     if is_tagged(entry) {
-        flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        features.push(Feature::FragmentReuseIndex);
     }
     if manifest.uses_stable_row_ids() {
-        flags |= FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+        features.push(Feature::FragReuseWithStableRowIds);
     }
-    manifest.reader_feature_flags |= flags;
-    manifest.writer_feature_flags |= flags;
+    manifest.feature_set = manifest.feature_set.with(&features)?;
+    Ok(())
 }
 
 impl WorkingManifest {

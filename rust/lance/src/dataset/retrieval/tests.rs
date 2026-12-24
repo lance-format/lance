@@ -33,6 +33,7 @@ use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, DIST_COL, Query};
 use lance_linalg::distance::DistanceType;
 use lance_select::result::IndexExprResultWireFormat;
 use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowSetOps};
+use lance_table::feature_flags::Feature;
 use roaring::RoaringBitmap;
 use rstest::rstest;
 use uuid::Uuid;
@@ -41,7 +42,7 @@ use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::index::DatasetIndexRemapperOptions;
 use crate::dataset::optimize::{CompactionOptions, CompactionTask, TaskData, commit_compaction};
 use crate::dataset::transaction::Operation;
-use crate::dataset::{WriteDestination, WriteParams};
+use crate::dataset::{FeatureChange, WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::knn::QUERY_INDEX_COL;
@@ -2594,6 +2595,7 @@ async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later(
         "memory://",
         Some(WriteParams {
             enable_stable_row_ids: true,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )

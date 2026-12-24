@@ -3,6 +3,7 @@
 
 use super::support::*;
 use super::*;
+use crate::dataset::FeatureChange;
 
 #[tokio::test]
 async fn test_drop_index() {
@@ -3179,9 +3180,9 @@ async fn test_committing_a_compaction_an_unsupported_index_covers_is_rejected() 
 /// sets the writer-only row-address bit too, which the unrelated commit
 /// keeps and the drop clears.
 #[rstest]
-#[case::suffix(false, false, FLAG_COVERED_INDEX_METADATA)]
-#[case::independent(true, false, FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS)]
-#[case::independent_row_addr_btree(true, true, FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS)]
+#[case::suffix(false, false, Feature::CoveredIndexMetadata.test_mask())]
+#[case::independent(true, false, Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask())]
+#[case::independent_row_addr_btree(true, true, Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask())]
 #[tokio::test]
 async fn test_covering_bits_follow_the_committed_declarations(
     #[case] keys_only: bool,
@@ -3195,10 +3196,10 @@ async fn test_covering_bits_follow_the_committed_declarations(
     let mut dataset = write_btree_table("memory://", &["a"], params).await;
     let row_addr_fence = |dataset: &Dataset| {
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_ROW_ADDR_INDICES,
+            dataset.manifest.reader_feature_word() & Feature::RowAddrIndices.test_mask(),
             0
         );
-        dataset.manifest.writer_feature_flags & FLAG_ROW_ADDR_INDICES != 0
+        dataset.manifest.writer_feature_word() & Feature::RowAddrIndices.test_mask() != 0
     };
     let a = dataset.schema().field_id("a").unwrap();
     let b = dataset.schema().field_id("b").unwrap();
@@ -3209,6 +3210,14 @@ async fn test_covering_bits_follow_the_committed_declarations(
         (vec![a, b], vec![b])
     };
 
+    if keys_only {
+        dataset
+            .update_features(&FeatureChange::enabling([
+                Feature::IndependentCoveringFields,
+            ]))
+            .await
+            .unwrap();
+    }
     let transaction = redeclare_covering(
         &dataset,
         &plain,
@@ -3254,7 +3263,15 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     #[case] covering_fields: &[&str],
     #[case] commits: bool,
 ) {
-    let mut dataset = write_btree_table("memory://", &[], None).await;
+    let mut dataset = write_btree_table(
+        "memory://",
+        &[],
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await;
     let ids = |names: &[&str]| -> Vec<i32> {
         names
             .iter()
@@ -3298,7 +3315,8 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     .unwrap();
     assert_eq!(stored[0].keyed_field(), Some(a));
     assert_eq!(stored[0].covering_fields, segment.covering_fields);
-    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+    let covering =
+        Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask();
     assert_eq!(covering_bits(&dataset), (covering, covering));
 }
 
@@ -3316,6 +3334,7 @@ async fn two_btree_segments() -> (Dataset, [IndexMetadata; 2]) {
         Some(WriteParams {
             max_rows_per_file: 20,
             max_rows_per_group: 20,
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
             ..Default::default()
         }),
     )
@@ -3431,7 +3450,15 @@ async fn test_commit_existing_index_segments_retains_a_sibling_in_the_other_layo
 /// never published beside a suffix-layout entry.
 #[tokio::test]
 async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
-    let mut dataset = write_btree_table("memory://", &["a", "c"], None).await;
+    let mut dataset = write_btree_table(
+        "memory://",
+        &["a", "c"],
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await;
     let [a, b, c] = ["a", "b", "c"].map(|name| dataset.schema().field_id(name).unwrap());
     let indices = dataset.load_indices().await.unwrap();
     let plain = |keyed: i32| {
@@ -3450,13 +3477,17 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
         .unwrap();
     assert_eq!(
         covering_bits(&dataset),
-        (FLAG_COVERED_INDEX_METADATA, FLAG_COVERED_INDEX_METADATA)
+        (
+            Feature::CoveredIndexMetadata.test_mask(),
+            Feature::CoveredIndexMetadata.test_mask()
+        )
     );
     dataset
         .apply_commit(retried, &Default::default(), &Default::default())
         .await
         .unwrap();
-    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+    let covering =
+        Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask();
     assert_eq!(covering_bits(&dataset), (covering, covering));
 
     let reader = dataset
@@ -3503,15 +3534,22 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
 /// that entry reads back keys-only, so the bit outlives the independent
 /// index that set it. The committing session caches what a fresh reader
 /// decodes, so dropping that index sets the same bits warm or cold.
-/// Dropping the last covered index is the atomic reverse conversion the
-/// format asks for, so both bits clear together.
+/// The bits outlive the last covered index too, until the feature is disabled.
 #[rstest]
 #[case::warm(false)]
 #[case::cold(true)]
 #[tokio::test]
 async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool) {
     let dir = TempStrDir::default();
-    let mut dataset = write_btree_table(dir.as_str(), &["a", "c"], None).await;
+    let mut dataset = write_btree_table(
+        dir.as_str(),
+        &["a", "c"],
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await;
     let [a, b, c] = ["a", "b", "c"].map(|name| dataset.schema().field_id(name).unwrap());
     let indices = dataset.load_indices().await.unwrap();
     let plain = |keyed: i32| {
@@ -3538,7 +3576,8 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
 
     dataset.drop_index(&plain(c).name).await.unwrap();
 
-    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+    let covering =
+        Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask();
     assert_eq!(covering_bits(&dataset), (covering, covering));
     let suffix = dataset
         .load_indices()
@@ -3551,6 +3590,10 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
     assert_eq!((suffix.fields, suffix.covering_fields), (vec![a], vec![b]));
 
     dataset.drop_index(&plain(a).name).await.unwrap();
+    assert_eq!(covering_bits(&dataset), (covering, covering));
+    let disable =
+        FeatureChange::parse(None, &[] as &[&str], &["independent_covering_fields"]).unwrap();
+    dataset.update_features(&disable).await.unwrap();
     assert_eq!(covering_bits(&dataset), (0, 0));
 }
 
@@ -3563,6 +3606,12 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
     let a = dataset.schema().field_id("a").unwrap();
     let b = dataset.schema().field_id("b").unwrap();
     let plain = dataset.load_indices().await.unwrap()[0].clone();
+    dataset
+        .update_features(&FeatureChange::enabling([
+            Feature::IndependentCoveringFields,
+        ]))
+        .await
+        .unwrap();
     let transaction = redeclare_covering(&dataset, &plain, vec![a], vec![a, b]);
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
@@ -3575,7 +3624,8 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
         .await
         .unwrap();
 
-    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+    let covering =
+        Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask();
     assert_eq!(covering_bits(&cloned), (covering, covering));
     let stored = read_manifest_indexes(
         &cloned.table_state.object_store,

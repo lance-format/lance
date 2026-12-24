@@ -389,7 +389,7 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField};
     use lance_core::datatypes::{Field, Schema};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{DataFile, DataStorageFormat};
 
@@ -458,8 +458,8 @@ mod tests {
     }
 
     fn enable_mixed_file_versions(manifest: &mut Manifest) {
-        manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-        manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+        *manifest.reader_feature_word_mut() |= Feature::MixedDataFileVersions.test_mask();
+        *manifest.writer_feature_word_mut() |= Feature::MixedDataFileVersions.test_mask();
     }
 
     #[test]
@@ -490,23 +490,24 @@ mod tests {
     }
 
     #[test]
-    fn storage_contract_finalization_derives_capability() {
+    fn storage_contract_finalization_does_not_enable_mixed_versions() {
         let mut manifest = make_storage_contract_manifest(
             ConcreteFileVersion::V2_0,
             &[ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_2],
         );
 
+        let error =
+            lance_table::format::storage_contract::finalize_manifest_storage_version(&mut manifest)
+                .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("mixed_data_file_versions"),
+            "{error}"
+        );
+
+        manifest.enable_features(&[Feature::MixedDataFileVersions]);
         lance_table::format::storage_contract::finalize_manifest_storage_version(&mut manifest)
             .unwrap();
-
-        assert_ne!(
-            manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
-            0
-        );
-        assert_ne!(
-            manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
-            0
-        );
         check_storage_version(&mut manifest).unwrap();
     }
 
@@ -521,11 +522,11 @@ mod tests {
 
         assert!(err.to_string().contains("cannot be mixed"), "{err}");
         assert_eq!(
-            manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_eq!(
-            manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
     }

@@ -392,7 +392,7 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::storage_options::StorageOptionsAccessor;
     use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
-    use lance_table::feature_flags::FLAG_MANAGED_BLOBS;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::BasePath;
     use rstest::rstest;
     use std::collections::HashMap;
@@ -456,10 +456,16 @@ mod tests {
             .await
             .unwrap(),
         );
-        let flag = FLAG_MANAGED_BLOBS;
+        let flag = Feature::ManagedBlobs.test_mask();
         let expected_flags = if enabled { flag } else { 0 };
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
-        assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
+        assert_eq!(
+            dataset.manifest.reader_feature_word() & flag,
+            expected_flags
+        );
+        assert_eq!(
+            dataset.manifest.writer_feature_word() & flag,
+            expected_flags
+        );
         for (_, uri) in managed_references(&dataset, dataset.scan()).await.unwrap() {
             assert!(uri.starts_with("_blobs/"), "{uri}");
             assert_eq!(uri.split('/').count(), 2);

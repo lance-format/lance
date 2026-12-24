@@ -1593,8 +1593,8 @@ async fn get_empty_dataset() -> (TempStrDir, Dataset) {
 #[tokio::test]
 async fn every_commit_path_checks_required_writer_flags() {
     let (_test_dir, mut dataset) = get_empty_dataset().await;
-    Arc::make_mut(&mut dataset.manifest).writer_feature_flags |=
-        lance_table::feature_flags::FLAG_UNKNOWN;
+    *Arc::make_mut(&mut dataset.manifest).writer_feature_word_mut() |=
+        lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
 
     let err = dataset
         .update_config(HashMap::from([(

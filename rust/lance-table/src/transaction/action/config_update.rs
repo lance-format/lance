@@ -7,8 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{ConfigMap, FieldRef, Footprint};
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, INDEX_MINOR_VERSIONS_KEY, MANAGED_BLOBS_META_KEY,
-    ZONE_WRITE_SEEDS_VERSION_KEY, managed_blobs_enabled,
+    AUTO_CLEANUP_INTERVAL_KEY, MANAGED_BLOBS_META_KEY, managed_blobs_enabled,
 };
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
@@ -133,22 +132,7 @@ impl ConfigUpdate {
             {
                 state.mark_auto_cleanup_interval_written();
             }
-            if updates.replace
-                || updates
-                    .update_entries
-                    .iter()
-                    .any(|entry| entry.key == ZONE_WRITE_SEEDS_VERSION_KEY)
-            {
-                state.mark_zone_write_seeds_version_written();
-            }
-            if updates.replace
-                || updates
-                    .update_entries
-                    .iter()
-                    .any(|entry| entry.key == INDEX_MINOR_VERSIONS_KEY)
-            {
-                state.mark_index_minor_versions_written();
-            }
+            state.mark_config_written(updates.update_entries.iter().map(|entry| entry.key.clone()));
             apply_update_map(state.config_mut(), updates);
         }
         if let Some(updates) = &self.table_metadata {
@@ -371,7 +355,7 @@ impl TryFrom<pb_actions::ConfigUpdate> for ConfigUpdate {
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+        Feature, ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
         ZONE_WRITE_SEEDS_VERSION_KEY,
     };
     use crate::format::Manifest;
@@ -820,8 +804,8 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_ne!(v1.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(v1.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(v1.reader_feature_word() & Feature::ZoneWriteSeeds.mask(), 0);
+        assert_ne!(v1.writer_feature_word() & Feature::ZoneWriteSeeds.mask(), 0);
 
         let mut inherited_invalid = backed_manifest();
         inherited_invalid
@@ -847,8 +831,14 @@ mod tests {
             vec![set_config(&[(ZONE_WRITE_SEEDS_VERSION_KEY, Some("1"))])],
         )
         .unwrap();
-        assert_ne!(same_value.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(same_value.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(
+            same_value.reader_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
+        assert_ne!(
+            same_value.writer_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
 
         // Explicitly rewriting an inherited invalid value is rejected.
         let error = apply(
@@ -883,8 +873,14 @@ mod tests {
             ])],
         )
         .unwrap();
-        assert_ne!(with_version.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(with_version.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(
+            with_version.reader_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
+        assert_ne!(
+            with_version.writer_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
 
         let with_unknown_key = apply(
             &backed_manifest(),

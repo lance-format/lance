@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 
 // Lineage overview with annotated base versions:
 // - branch1 is created from main@v1
@@ -1459,6 +1461,10 @@ async fn lineage_retention_skips_inline_deletion_paths() {
     fixture.create_some_data().await.unwrap();
 
     let mut dataset = fixture.open().await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::InlineDeletions]))
+        .await
+        .unwrap();
     let mut fragments = dataset
         .get_fragments()
         .iter()

@@ -8,7 +8,7 @@ use futures::StreamExt;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
-use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
+use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
@@ -425,8 +425,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             _ => enable_table_uuid,
         };
         if assign_uuid {
-            manifest.table_uuid = Some(Uuid::new_v4());
-            manifest.writer_feature_flags |= FLAG_TABLE_UUID;
+            manifest.assign_table_uuid(Uuid::new_v4())?;
         }
 
         if !manifest.uses_non_reusable_field_ids() {

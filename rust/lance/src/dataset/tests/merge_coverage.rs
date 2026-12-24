@@ -19,6 +19,7 @@ use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
+use lance_table::feature_flags::Feature;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
 use roaring::RoaringBitmap;
@@ -34,8 +35,8 @@ use crate::dataset::optimize::remapping::remap_column_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::dataset::{
-    MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched, WhenNotMatched,
-    WriteDestination, WriteParams,
+    FeatureChange, MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched,
+    WhenNotMatched, WriteDestination, WriteParams,
 };
 use crate::index::{
     CreateIndexBuilder, DatasetIndexExt, IntoIndexSegment, provenance::fresh_fragments,
@@ -110,6 +111,7 @@ async fn fts_covering_merge_across_append(
         "memory://",
         Some(WriteParams {
             enable_stable_row_ids: stable_row_ids,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )

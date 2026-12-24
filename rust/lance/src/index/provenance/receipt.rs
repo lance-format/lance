@@ -160,11 +160,14 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
         .iter()
         .map(|(&id, base)| (id, (&base.path, base.is_dataset_root)))
         .collect::<BTreeMap<_, _>>();
+    // The hash covers the stored form, so existing receipts stay comparable.
+    #[allow(deprecated)]
+    let reader_feature_flags = manifest.reader_feature_flags();
     let identity = (
         manifest.version,
         manifest.timestamp_nanos.to_le_bytes(),
         &manifest.branch,
-        manifest.reader_feature_flags,
+        reader_feature_flags,
         &manifest.schema.metadata,
         fields,
         bases,

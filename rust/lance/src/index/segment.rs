@@ -565,7 +565,8 @@ mod tests {
         test_minor_version::set(2);
         // Not tracked: never behind.
         assert!(!segment_is_behind(&manifest, &segment));
-        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_INDEX_MINOR_VERSIONS;
+        *manifest.writer_feature_word_mut() |=
+            lance_table::feature_flags::Feature::IndexMinorVersions.test_mask();
         assert!(segment_is_behind(&manifest, &segment));
         segment.minor_version = 1;
         assert_eq!(merged_minor_version([&segment]), 1);

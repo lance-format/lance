@@ -1934,8 +1934,10 @@ async fn test_v0_cleanup_keeps_external_details_byte_for_byte() {
     );
     indices.push(history);
     let manifest = Arc::make_mut(&mut dataset.manifest);
-    manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-    manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    *manifest.reader_feature_word_mut() |=
+        lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+    *manifest.writer_feature_word_mut() |=
+        lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
     persist_fixture(&mut dataset, indices).await;
 
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
@@ -2365,7 +2367,7 @@ async fn test_compaction_records_only_when_deferred(
             .unwrap();
     }
     let watermarks = frag_reuse_watermarks(&dataset).await;
-    let flags = flag_words(&dataset, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS);
+    let flags = flag_words(&dataset, Feature::FragReuseWithStableRowIds.test_mask());
     let fragments_before = dataset
         .get_fragments()
         .iter()
@@ -2392,7 +2394,7 @@ async fn test_compaction_records_only_when_deferred(
         !matches!(history, History::Absent)
     );
     assert_eq!(
-        flag_words(&latest, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+        flag_words(&latest, Feature::FragReuseWithStableRowIds.test_mask()),
         flags
     );
     assert_rows_keep_their_ids(&before, &latest).await;
@@ -2549,7 +2551,7 @@ async fn test_repeated_recording_keeps_row_identity(
         .collect::<Vec<_>>();
     assert_eq!(recorded_sources, sources);
     assert_eq!(
-        flag_words(&latest, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+        flag_words(&latest, Feature::FragReuseWithStableRowIds.test_mask()),
         (true, true)
     );
     if spills {

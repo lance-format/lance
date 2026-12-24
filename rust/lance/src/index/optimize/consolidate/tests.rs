@@ -1276,8 +1276,8 @@ async fn behind_segments_are_upgraded_within_the_budget(#[case] stable: bool) {
     );
     // Writers that would drop minor versions can no longer commit.
     assert_ne!(
-        dataset.manifest.writer_feature_flags
-            & lance_table::feature_flags::FLAG_INDEX_MINOR_VERSIONS,
+        dataset.manifest.writer_feature_word()
+            & lance_table::feature_flags::Feature::IndexMinorVersions.test_mask(),
         0
     );
     assert_query(&dataset, BASE + 2 * SMALL).await;
@@ -1751,7 +1751,7 @@ async fn a_staged_segment_keeps_its_minor_version() {
 /// A table records minor versions only once it opts in, and stays opted in.
 #[tokio::test]
 async fn minor_versions_are_recorded_only_after_opting_in() {
-    use lance_table::feature_flags::{FLAG_INDEX_MINOR_VERSIONS, INDEX_MINOR_VERSIONS_KEY};
+    use lance_table::feature_flags::{Feature, INDEX_MINOR_VERSIONS_KEY};
     let first = scalar_batch(0, SMALL);
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(first.clone())], first.schema()),
@@ -1775,7 +1775,7 @@ async fn minor_versions_are_recorded_only_after_opting_in() {
     let untracked = dataset.load_indices_by_name(SCALAR).await.unwrap();
     assert_eq!(untracked[0].minor_version, 0);
     assert_eq!(
-        dataset.manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS,
+        dataset.manifest.writer_feature_word() & Feature::IndexMinorVersions.test_mask(),
         0
     );
     // Nothing is behind on a table that does not track minor versions.
@@ -1806,7 +1806,7 @@ async fn minor_versions_are_recorded_only_after_opting_in() {
         .await
         .unwrap();
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS,
+        dataset.manifest.writer_feature_word() & Feature::IndexMinorVersions.test_mask(),
         0
     );
     let kept = dataset.load_indices_by_name(SCALAR).await.unwrap();

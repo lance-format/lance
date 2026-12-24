@@ -1240,9 +1240,9 @@ async fn v0_history_keeps_remapped_segments_warm_through_trim() {
 }
 
 async fn assert_legacy_metadata(dataset: &Dataset) -> Option<IndexMetadata> {
-    let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-    assert_eq!(dataset.manifest.reader_feature_flags & flag, 0);
-    assert_eq!(dataset.manifest.writer_feature_flags & flag, 0);
+    let flag = lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+    assert_eq!(dataset.manifest.reader_feature_word() & flag, 0);
+    assert_eq!(dataset.manifest.writer_feature_word() & flag, 0);
     let indices = crate::index::loading::load_all_indices(dataset)
         .await
         .unwrap();
@@ -1864,9 +1864,9 @@ async fn released_legacy_fri_keeps_version_zero_on_append() {
         .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
         .unwrap();
     assert_eq!(fri.index_version, 0);
-    let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-    assert_eq!(reopened.manifest.reader_feature_flags & flag, 0);
-    assert_eq!(reopened.manifest.writer_feature_flags & flag, 0);
+    let flag = lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+    assert_eq!(reopened.manifest.reader_feature_word() & flag, 0);
+    assert_eq!(reopened.manifest.writer_feature_word() & flag, 0);
 }
 
 #[tokio::test]

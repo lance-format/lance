@@ -11,8 +11,8 @@ use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRAC
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
-    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
+    apply_index_minor_versions, finalize_feature_flags, validate_non_reusable_field_id_flags,
+    validate_table_uuid_flag,
 };
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, pb,
@@ -187,7 +187,7 @@ pub(super) async fn verify_commit_outcome(
                 // Only a guarded first publication can rule out a pending write
                 // at the other key before inspecting the winner there.
                 if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
-                    || validate_paired_feature_flags(&manifest).is_err()
+                    || validate_table_uuid_flag(&manifest).is_err()
                 {
                     return CommitOutcome::Unknown;
                 }
@@ -501,7 +501,7 @@ async fn publish_manifest(
     durability_barrier: Option<BoxFuture<'static, Result<()>>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     manifest.update_max_field_id();
-    validate_paired_feature_flags(manifest)?;
+    validate_table_uuid_flag(manifest)?;
     if let Some(indices) = &indices {
         lance_table::system_index::frag_reuse::metadata::validate_flags(manifest, indices)?;
     }
@@ -535,24 +535,24 @@ async fn publish_manifest(
         validate_blob_threshold_metadata(&manifest.schema).map_err(CommitError::OtherError)?;
     }
     if config.auto_set_feature_flags() {
-        // build_manifest may have already set FLAG_STABLE_ROW_IDS on the manifest.
-        // Preserve it here so this second apply_feature_flags call does not clear it
-        // when config.use_stable_row_ids() is false (the ManifestBuildConfig default).
-        let use_stable_row_ids = config.use_stable_row_ids() || manifest.uses_stable_row_ids();
-        apply_feature_flags(
+        // `build_manifest` settled the opt-ins this commit makes. Restore and clone
+        // bypass it, and may copy a version that predates one of these features.
+        apply_index_minor_versions(manifest, indices.as_deref_mut().unwrap_or_default(), false)?;
+        finalize_feature_flags(
             manifest,
-            use_stable_row_ids,
+            indices.as_deref().unwrap_or_default(),
             config.disable_transaction_file(),
         )?;
-        // Here as well as in `build_manifest`: the clone and restore paths reach
-        // this write with their index section but without a build, and a clone
-        // starts from a masked writer word.
-        apply_index_object_metadata_flag(manifest, indices.as_deref().unwrap_or_default());
-        // `apply_feature_flags` carries an activated flag; nothing here opts in.
-        apply_index_minor_versions(manifest, indices.as_deref_mut().unwrap_or_default(), false);
+    } else {
+        // The schema spec requires both bits on every commit whose schema holds
+        // such a field.
+        lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest)?;
+        // The index section decides this one too, whoever sets the other flags.
+        apply_frag_reuse_with_stable_row_ids_flag(
+            manifest,
+            indices.as_deref().unwrap_or_default(),
+        )?;
     }
-    // Restore and clone bypass build_manifest and may copy an older snapshot
-    // that predates the writer fence.
     if let Some(indices) = &indices {
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
         for index in indices {
@@ -560,18 +560,10 @@ async fn publish_manifest(
                 .validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)
                 .map_err(CommitError::OtherError)?;
         }
-        lance_table::feature_flags::apply_row_addr_index_feature_flag(manifest, indices);
-        lance_table::feature_flags::apply_local_fragment_alias_flag(manifest, indices);
     }
-    // The schema spec requires both bits on every commit whose schema holds such
-    // a field, so this runs even when the caller skips the flag recomputation.
-    lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest);
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
-    // The final index section determines this compatibility fence even when
-    // the caller supplies the other manifest feature flags.
-    apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
     if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;

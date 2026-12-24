@@ -4,6 +4,7 @@
 //! Compaction tests for the index remap contract area.
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::dataset::NewColumnTransform;
 use crate::dataset::builder::DatasetBuilder;
 use crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
@@ -1485,6 +1486,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
         Some(WriteParams {
             enable_stable_row_ids: stable,
             max_rows_per_file: 200, // 6 fragments
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )

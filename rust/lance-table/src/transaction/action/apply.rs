@@ -25,12 +25,11 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    apply_index_minor_versions, apply_index_object_metadata_flag,
-    apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
-    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_paired_feature_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
+    apply_index_minor_versions, ensure_features_enabled, managed_blobs_enabled,
+    settings_with_prefix, validate_auto_cleanup_config, validate_feature_state,
+    validate_non_reusable_field_id_flags, validate_table_uuid_flag,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{
     ChangedReferences, same_field_type_identity, validate_clustering_of,
@@ -223,7 +222,7 @@ fn reject_unsupported_build_config(
     }
     // Checked before assembly carries these committed flags over, where a
     // failure would be blamed on the set.
-    validate_paired_feature_flags(current_manifest).map_err(ApplyError::Internal)?;
+    validate_table_uuid_flag(current_manifest).map_err(ApplyError::Internal)?;
     validate_non_reusable_field_id_flags(current_manifest).map_err(ApplyError::Internal)?;
     Ok(())
 }
@@ -376,12 +375,9 @@ pub struct WorkingManifest {
     config: Arc<HashMap<String, String>>,
     table_metadata: Arc<HashMap<String, String>>,
     auto_cleanup_interval_written: bool,
-    /// Whether an action in this operation wrote or deleted
-    /// [`ZONE_WRITE_SEEDS_VERSION_KEY`](crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY).
-    /// An inherited value, even `"1"`, is not an opt-in.
-    zone_write_seeds_version_written: bool,
-    /// Same for [`INDEX_MINOR_VERSIONS_KEY`](crate::feature_flags::INDEX_MINOR_VERSIONS_KEY).
-    index_minor_versions_written: bool,
+    /// The config keys this operation itself writes. An inherited value, even one
+    /// that asks for a feature, is not a request.
+    written_config_keys: HashSet<String>,
 
     /// The highest id handed out so far in each space, by the version being
     /// committed on top of or by this operation. Kept as marks rather than
@@ -591,8 +587,7 @@ impl WorkingManifest {
             config: Arc::new(manifest.config.clone()),
             table_metadata: Arc::new(manifest.table_metadata.clone()),
             auto_cleanup_interval_written: false,
-            zone_write_seeds_version_written: false,
-            index_minor_versions_written: false,
+            written_config_keys: HashSet::new(),
             fragment_high_water,
             field_high_water: manifest.max_field_id(),
             base_high_water: max_base_id(&manifest),
@@ -851,8 +846,7 @@ impl WorkingManifest {
             config: dataset_config,
             table_metadata,
             auto_cleanup_interval_written,
-            zone_write_seeds_version_written,
-            index_minor_versions_written,
+            written_config_keys,
             updates_field_metadata,
             added_index_segments,
             mem_wal_segments_before,
@@ -987,8 +981,7 @@ impl WorkingManifest {
         }
         // Fails only on the committed flags, validated above, so a failure is
         // a bug.
-        inherit_sticky_feature_flags(&mut manifest, current_manifest)
-            .map_err(ApplyError::Internal)?;
+        validate_feature_state(current_manifest).map_err(ApplyError::Internal)?;
         if !new_clustering.is_empty() {
             Transaction::activate_field_identity_for_clustering(&mut manifest)
                 .map_err(ApplyError::rejection)?;
@@ -996,18 +989,22 @@ impl WorkingManifest {
                 .clustering
                 .extend(Arc::unwrap_or_clone(new_clustering));
             manifest.max_clustering_id = clustering_high_water;
-            manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
         }
         // References have already resolved at apply. The definition set still
         // needs its uniqueness and watermark checks, including inherited entries.
         validate_clustering_of(&manifest, &ChangedReferences::default())
             .map_err(ApplyError::rejection)?;
-        apply_index_object_metadata_flag(&mut manifest, &indices);
         // Before the minor versions: a ConfigUpdate here may opt in.
         manifest.config = Arc::unwrap_or_clone(dataset_config);
-        apply_index_minor_versions(&mut manifest, &mut indices, index_minor_versions_written);
+        apply_index_minor_versions(
+            &mut manifest,
+            &mut indices,
+            written_config_keys.contains(INDEX_MINOR_VERSIONS_KEY),
+        )
+        .map_err(ApplyError::Internal)?;
         if publishes_frag_reuse {
-            frag_reuse_history::set_feature_flags(&mut manifest, &indices);
+            frag_reuse_history::set_feature_flags(&mut manifest, &indices)
+                .map_err(ApplyError::Internal)?;
         }
 
         for base in Arc::unwrap_or_clone(new_bases) {
@@ -1036,10 +1033,12 @@ impl WorkingManifest {
             .map_err(ApplyError::Internal)?;
         // A value the set wrote was checked when its ConfigUpdate applied.
         if managed_blobs_enabled(&manifest.schema).map_err(ApplyError::Internal)? {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
+            manifest.feature_set = manifest
+                .feature_set
+                .with(&[Feature::ManagedBlobs])
+                .map_err(ApplyError::Internal)?;
         }
-        apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
+        apply_config_opt_ins(&mut manifest, |key| written_config_keys.contains(key))
             .map_err(ApplyError::rejection)?;
 
         // The assembly derives the marks from what the manifest still holds,
@@ -1067,6 +1066,7 @@ impl WorkingManifest {
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
         }
+        ensure_features_enabled(&manifest, &indices).map_err(ApplyError::rejection)?;
 
         Ok((manifest, indices))
     }
@@ -1328,14 +1328,10 @@ impl WorkingManifest {
         self.auto_cleanup_interval_written = true;
     }
 
-    /// Record that this operation itself writes or deletes the zone write seed
-    /// version key, as opposed to inheriting it from the current manifest.
-    pub(super) fn mark_zone_write_seeds_version_written(&mut self) {
-        self.zone_write_seeds_version_written = true;
-    }
-
-    pub(super) fn mark_index_minor_versions_written(&mut self) {
-        self.index_minor_versions_written = true;
+    /// Record that this operation itself writes config `keys`, as opposed to
+    /// inheriting them from the current manifest.
+    pub(super) fn mark_config_written(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.written_config_keys.extend(keys);
     }
 
     pub(super) fn table_metadata_mut(&mut self) -> &mut HashMap<String, String> {
@@ -2468,10 +2464,7 @@ fn load_mem_wal_details(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::{
-        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MANAGED_BLOBS, FLAG_MIXED_DATA_FILE_VERSIONS,
-        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
-    };
+    use crate::feature_flags::{Feature, MANAGED_BLOBS_META_KEY};
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{ClusteringDefinition, DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
     use crate::rowids::version::{
@@ -2500,6 +2493,7 @@ mod tests {
     };
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
+        with_features,
     };
     use crate::transaction::{DataReplacementGroup, Operation, UpdateMap, UpdateMapEntry};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -2638,7 +2632,7 @@ mod tests {
         #[case] retain_definition: bool,
         #[values(false, true)] add_index: bool,
     ) {
-        let mut read = unbacked_manifest();
+        let mut read = with_features(unbacked_manifest(), &[Feature::ObjectMetadata]);
         read.clustering.push(ClusteringDefinition {
             id: 7,
             columns: vec![0],
@@ -3270,7 +3264,7 @@ mod tests {
     fn field_counter_at_max() -> Manifest {
         let mut manifest = backed_manifest();
         manifest.max_allocated_field_id = Some(i32::MAX);
-        manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        *manifest.writer_feature_word_mut() |= Feature::NonReusableFieldIds.mask();
         manifest
     }
 
@@ -3332,32 +3326,44 @@ mod tests {
     #[test]
     fn test_an_action_set_keeps_sticky_feature_flags() {
         let mut manifest = backed_manifest();
-        manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-        manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+        *manifest.reader_feature_word_mut() |= Feature::MixedDataFileVersions.mask();
+        *manifest.writer_feature_word_mut() |= Feature::MixedDataFileVersions.mask();
         manifest.activate_non_reusable_field_ids();
-        manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        *manifest.writer_feature_word_mut() |= Feature::NonReusableFieldIds.mask();
 
         let next = apply(&manifest, vec![rename_field_zero()]).unwrap();
 
-        assert_ne!(next.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS, 0);
-        assert_ne!(next.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS, 0);
-        assert_ne!(next.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS, 0);
-        assert_eq!(next.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS, 0);
+        assert_ne!(
+            next.reader_feature_word() & Feature::MixedDataFileVersions.mask(),
+            0
+        );
+        assert_ne!(
+            next.writer_feature_word() & Feature::MixedDataFileVersions.mask(),
+            0
+        );
+        assert_ne!(
+            next.writer_feature_word() & Feature::NonReusableFieldIds.mask(),
+            0
+        );
+        assert_eq!(
+            next.reader_feature_word() & Feature::NonReusableFieldIds.mask(),
+            0
+        );
     }
 
     /// The sticky bits are copied forward, so a source whose flags are
     /// inconsistent has to be rejected rather than masked into a valid-looking
     /// manifest, as the legacy path does.
     #[rstest]
-    #[case::sticky_flag_on_the_reader_side_only(FLAG_MIXED_DATA_FILE_VERSIONS, 0, false)]
+    #[case::sticky_flag_on_the_reader_side_only(Feature::MixedDataFileVersions.mask(), 0, false)]
     #[case::non_reusable_field_ids_on_the_reader_side(
-        FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_NON_REUSABLE_FIELD_IDS,
+        Feature::NonReusableFieldIds.mask(),
+        Feature::NonReusableFieldIds.mask(),
         true
     )]
     #[case::non_reusable_field_ids_without_its_high_water_mark(
         0,
-        FLAG_NON_REUSABLE_FIELD_IDS,
+        Feature::NonReusableFieldIds.mask(),
         false
     )]
     fn test_an_action_set_rejects_inconsistent_sticky_flags(
@@ -3366,8 +3372,8 @@ mod tests {
         #[case] has_high_water_mark: bool,
     ) {
         let mut manifest = backed_manifest();
-        manifest.reader_feature_flags |= reader_flags;
-        manifest.writer_feature_flags |= writer_flags;
+        *manifest.reader_feature_word_mut() |= reader_flags;
+        *manifest.writer_feature_word_mut() |= writer_flags;
         if has_high_water_mark {
             manifest.activate_non_reusable_field_ids();
         }
@@ -3716,9 +3722,8 @@ mod tests {
         assert!(next.is_ok(), "{next:?}");
     }
 
-    /// The object-metadata writer bit is derived from the index list on every
-    /// commit, so an action set has to set it too, or it would drop the fence
-    /// for segments it carries over unchanged.
+    /// An action set keeps the object-metadata writer bit, the fence for segments
+    /// it carries over unchanged.
     #[test]
     fn test_an_action_set_keeps_the_object_metadata_fence() {
         let mut index = sample_index_metadata("idx");
@@ -3727,7 +3732,7 @@ mod tests {
             .insert("org.example.test".into(), "opaque".into());
 
         let (manifest, _) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::ObjectMetadata]),
             vec![
                 mint_fragment(0),
                 write_data(Ref::Local(0), FieldRef::Committed(0)),
@@ -3736,7 +3741,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert_ne!(
+            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
     }
 
     fn add_top_level(def: lance_core::datatypes::Field) -> Action {
@@ -3844,8 +3852,14 @@ mod tests {
         )
         .unwrap();
 
-        assert_ne!(manifest.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
-        assert_ne!(manifest.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        assert_ne!(
+            manifest.reader_feature_word() & Feature::ManagedBlobs.mask(),
+            0
+        );
+        assert_ne!(
+            manifest.writer_feature_word() & Feature::ManagedBlobs.mask(),
+            0
+        );
 
         // Non-Blob tables do not activate FLAG_MANAGED_BLOBS on unrelated metadata edits.
         let untouched = apply(
@@ -3853,8 +3867,14 @@ mod tests {
             vec![set_schema_metadata("note", "unrelated")],
         )
         .unwrap();
-        assert_eq!(untouched.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
-        assert_eq!(untouched.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        assert_eq!(
+            untouched.reader_feature_word() & Feature::ManagedBlobs.mask(),
+            0
+        );
+        assert_eq!(
+            untouched.writer_feature_word() & Feature::ManagedBlobs.mask(),
+            0
+        );
 
         let error = apply(
             &backed_manifest(),
@@ -4358,18 +4378,10 @@ mod tests {
         ),
         "Rejected"
     )]
-    #[case::committed_manifest_with_a_half_set_sticky_flag(
-        || {
-            let mut manifest = backed_manifest();
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
-        },
-        "Internal"
-    )]
     #[case::committed_non_reusable_field_id_gate_without_its_mark(
         || {
             let mut manifest = backed_manifest();
-            manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+            *manifest.writer_feature_word_mut() |= Feature::NonReusableFieldIds.mask();
             try_apply_onto(&manifest, Vec::new(), vec![mint_base()])
         },
         "Internal"
@@ -5842,7 +5854,13 @@ mod tests {
 
     #[test]
     fn test_v2_rebind_covering_field_withdraws_independent_covering_index() {
-        let manifest = backed_manifest();
+        let manifest = with_features(
+            backed_manifest(),
+            &[
+                Feature::CoveredIndexMetadata,
+                Feature::IndependentCoveringFields,
+            ],
+        );
         let manifest = apply(
             &manifest,
             vec![
@@ -6241,7 +6259,7 @@ mod tests {
         actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
 
         let (_, next_indices) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::FragmentReuseIndex]),
             actions,
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
         )
@@ -6258,7 +6276,7 @@ mod tests {
     #[case::before(true)]
     #[case::after(false)]
     fn test_tagged_rebind_withdraws_retired_provenance(#[case] before_tombstone: bool) {
-        let mut manifest = backed_manifest();
+        let mut manifest = with_features(backed_manifest(), &[Feature::FragmentReuseIndex]);
         manifest.max_fragment_id = Some(7);
         let retired_uuid = Uuid::new_v4();
         let add = add_btree_segment(retired_uuid, "idx", vec![7]);
@@ -6295,7 +6313,7 @@ mod tests {
         actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
 
         let (_, next_indices) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::FragmentReuseIndex]),
             actions,
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])]), existing],
         )

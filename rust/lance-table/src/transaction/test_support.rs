@@ -3,7 +3,7 @@
 
 //! Fixtures shared between the tests of several submodules.
 
-use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+use crate::feature_flags::Feature;
 use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
 use crate::format::{
     DataFile, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
@@ -74,9 +74,16 @@ pub fn make_stable_row_id_manifest(fragments: Vec<Fragment>) -> Manifest {
         DataStorageFormat::new(ConcreteFileVersion::V2_0),
         HashMap::new(),
     );
-    manifest.reader_feature_flags = FLAG_STABLE_ROW_IDS;
+    *manifest.reader_feature_word_mut() = Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() = Feature::StableRowIds.mask();
     manifest.next_row_id = 1000;
     manifest.version = 4;
+    manifest
+}
+
+/// `manifest` with `features` enabled as well, so content may use them.
+pub fn with_features(mut manifest: Manifest, features: &[Feature]) -> Manifest {
+    manifest.feature_set = manifest.feature_set.with(features).unwrap();
     manifest
 }
 

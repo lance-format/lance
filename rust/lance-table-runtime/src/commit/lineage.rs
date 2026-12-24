@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::Result;
-use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
+use lance_table::feature_flags::Feature;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{Fragment, RowDatasetVersionMeta, RowIdMeta};
 use lance_table::rowids::read_row_ids;
@@ -40,7 +40,10 @@ pub(super) async fn load_attempt_lineage(
     table: &Table,
     operation: &Operation,
 ) -> Result<Option<Arc<SpilledRowLineage>>> {
-    if table.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+    if !table
+        .manifest
+        .feature_set()
+        .contains(Feature::SpilledRowLineage)
         || !table.manifest.uses_stable_row_ids()
     {
         return Ok(None);
@@ -172,7 +175,10 @@ async fn load_last_updated_at_lineage(
     fragment_ids: &HashSet<u64>,
 ) -> Result<SpilledRowLineage> {
     if fragment_ids.is_empty()
-        || view.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+        || !view
+            .manifest
+            .feature_set()
+            .contains(Feature::SpilledRowLineage)
         || !view.manifest.uses_stable_row_ids()
     {
         return Ok(SpilledRowLineage::new());
@@ -388,6 +394,7 @@ mod tests {
     use crate::{InsertBuilder, WriteParams};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_table::feature_flags::FeatureChange;
     use lance_table::format::{
         ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
         RowDatasetVersionSequence,
@@ -416,6 +423,7 @@ mod tests {
         let table = InsertBuilder::new("memory://lineage-composite-test")
             .with_params(&WriteParams {
                 enable_stable_row_ids: true,
+                features: FeatureChange::enabling([Feature::SpilledRowLineage]),
                 ..Default::default()
             })
             .execute(vec![batch])
@@ -426,7 +434,9 @@ mod tests {
         let mut config = Arc::unwrap_or_clone(Arc::new(spill_cfg_table.manifest.config.clone()));
         config.insert(SPILL_ROW_LINEAGE_CONFIG_KEY.into(), "true".into());
         config.insert(INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY.into(), "0".into());
-        Arc::make_mut(&mut spill_cfg_table.manifest).config = config;
+        let manifest = Arc::make_mut(&mut spill_cfg_table.manifest);
+        manifest.config = config;
+        manifest.enable_features(&[Feature::SpilledRowLineage]);
 
         let placed = place_row_lineage(
             &spill_cfg_table,

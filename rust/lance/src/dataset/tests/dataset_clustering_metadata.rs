@@ -19,7 +19,7 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_linalg::distance::MetricType;
-use lance_table::feature_flags::{FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA};
+use lance_table::feature_flags::Feature;
 use lance_table::format::{ClusteringDefinition, IndexMetadata, Manifest};
 use lance_table::io::manifest::read_manifest_indexes;
 use rstest::rstest;
@@ -30,7 +30,7 @@ use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
-use crate::dataset::{NewColumnTransform, write_manifest_file};
+use crate::dataset::{FeatureChange, NewColumnTransform, write_manifest_file};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use lance_table::format::ManifestBuildConfig;
@@ -63,6 +63,7 @@ async fn write_dataset(uri: &str) -> Dataset {
         uri,
         Some(WriteParams {
             max_rows_per_file: 50,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )
@@ -145,11 +146,11 @@ async fn same_object_operations_keep_fragment_metadata_and_set_the_writer_flag()
     })
     .await;
     assert_ne!(
-        dataset.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
-        dataset.manifest().reader_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().reader_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
 
@@ -178,7 +179,7 @@ async fn same_object_operations_keep_fragment_metadata_and_set_the_writer_flag()
     assert_eq!(dataset.manifest().clustering, vec![definition(1)]);
     assert_eq!(dataset.manifest().max_clustering_id, 1);
     assert_ne!(
-        dataset.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     dataset.validate().await.unwrap();
@@ -215,7 +216,7 @@ async fn compaction_outputs_do_not_inherit_fragment_metadata() {
     assert_eq!(dataset.manifest().clustering, vec![definition(1)]);
     assert_eq!(dataset.manifest().max_clustering_id, 1);
     assert_ne!(
-        dataset.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
 }
@@ -339,7 +340,7 @@ async fn restore_keeps_the_high_water_mark_and_the_targets_definitions() {
     );
     assert_eq!(restored.fragments()[0].clustering_id, None);
     assert_ne!(
-        restored.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        restored.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     // Restore to the first definition's version: its definition, selection
@@ -400,7 +401,7 @@ async fn branch_and_shallow_clone_carry_definitions_and_metadata() {
     assert_eq!(clone.fragments()[0].clustering_id, Some(1));
     assert_eq!(clone.fragments()[0].metadata, object_metadata("3"));
     assert_ne!(
-        clone.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        clone.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
 }
@@ -642,7 +643,7 @@ async fn index_only_metadata_keeps_its_writer_fence_through_clone_and_branch() {
     assert_eq!(dataset.manifest().max_clustering_id, 0);
     assert!(dataset.fragments().iter().all(|f| f.metadata.is_empty()));
     assert_ne!(
-        dataset.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     let version = dataset.version().version;
@@ -653,11 +654,11 @@ async fn index_only_metadata_keeps_its_writer_fence_through_clone_and_branch() {
         .await
         .unwrap();
     assert_ne!(
-        clone.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        clone.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
-        clone.manifest().reader_feature_flags & FLAG_OBJECT_METADATA,
+        clone.manifest().reader_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
@@ -667,11 +668,11 @@ async fn index_only_metadata_keeps_its_writer_fence_through_clone_and_branch() {
 
     let branch = dataset.create_branch("b", version, None).await.unwrap();
     assert_ne!(
-        branch.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        branch.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
-        branch.manifest().reader_feature_flags & FLAG_OBJECT_METADATA,
+        branch.manifest().reader_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
@@ -681,7 +682,7 @@ async fn index_only_metadata_keeps_its_writer_fence_through_clone_and_branch() {
 }
 
 #[tokio::test]
-async fn metadata_only_on_an_index_segment_sets_the_writer_flag() {
+async fn metadata_only_on_an_index_segment_keeps_the_writer_flag() {
     let dir = TempStrDir::default();
     let mut dataset = write_dataset(&dir).await;
     dataset
@@ -705,11 +706,11 @@ async fn metadata_only_on_an_index_segment_sets_the_writer_flag() {
     // The next real commit derives the bit from the final index section.
     dataset.delete("i < 1").await.unwrap();
     assert_ne!(
-        dataset.manifest().writer_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().writer_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
-        dataset.manifest().reader_feature_flags & FLAG_OBJECT_METADATA,
+        dataset.manifest().reader_feature_word() & Feature::ObjectMetadata.test_mask(),
         0
     );
     assert_eq!(
@@ -853,11 +854,11 @@ async fn the_first_definition_activates_non_reusable_field_ids_atomically() {
         assert_eq!(manifest.max_clustering_id, 1);
         assert_eq!(manifest.max_allocated_field_id, Some(mark_before));
         assert_ne!(
-            manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
             0
         );
         assert_eq!(
-            manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            manifest.reader_feature_word() & Feature::NonReusableFieldIds.test_mask(),
             0
         );
         assert_eq!(manifest.table_metadata["org.example.note"], "x");
@@ -890,7 +891,7 @@ async fn the_first_definition_activates_non_reusable_field_ids_atomically() {
     assert!(dataset.manifest().clustering.is_empty());
     assert_eq!(dataset.manifest().max_allocated_field_id, Some(mark_before));
     assert_ne!(
-        dataset.manifest().writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest().writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
 }
@@ -931,7 +932,7 @@ async fn a_refused_first_submission_activates_nothing() {
     assert_eq!(reopened.manifest().version, version);
     assert!(!reopened.manifest().uses_non_reusable_field_ids());
     assert_eq!(
-        reopened.manifest().writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        reopened.manifest().writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert!(reopened.manifest().clustering.is_empty());
@@ -1089,7 +1090,7 @@ async fn a_stale_first_submission_activates_at_the_landing_mark() {
             "{b_does}"
         );
         assert_ne!(
-            landed.manifest().writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            landed.manifest().writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
             0
         );
     }
@@ -2315,8 +2316,8 @@ async fn complete_list_submission_commits_definitions_and_keys_in_one_version() 
     assert_eq!(manifest.table_metadata[ACTIVE_KEY], "1");
     assert_eq!(manifest.table_metadata[&spec_key(1)], "{\"v\":1}");
     assert_eq!(
-        manifest.writer_feature_flags & FLAG_OBJECT_METADATA,
-        FLAG_OBJECT_METADATA
+        manifest.writer_feature_word() & Feature::ObjectMetadata.test_mask(),
+        Feature::ObjectMetadata.test_mask()
     );
 
     // the durable record is a plain UpdateConfig: the key upserts are in the

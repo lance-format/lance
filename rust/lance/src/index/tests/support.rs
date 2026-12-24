@@ -956,9 +956,10 @@ pub fn redeclare_covering(
 }
 
 pub fn covering_bits(dataset: &Dataset) -> (u64, u64) {
-    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+    let covering =
+        Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask();
     (
-        dataset.manifest.reader_feature_flags & covering,
-        dataset.manifest.writer_feature_flags & covering,
+        dataset.manifest.reader_feature_word() & covering,
+        dataset.manifest.writer_feature_word() & covering,
     )
 }

@@ -45,6 +45,8 @@ pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
 
 #[cfg(test)]
 mod tests {
+    use crate::dataset::FeatureChange;
+    use lance_table::feature_flags::Feature;
 
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::physical_plan::ChildrenPropertiesMode;
@@ -222,6 +224,7 @@ mod tests {
             "memory://",
             Some(WriteParams {
                 enable_stable_row_ids: stable_row_ids,
+                features: FeatureChange::enabling([Feature::ObjectMetadata]),
                 ..Default::default()
             }),
         )
@@ -321,6 +324,7 @@ mod tests {
             "memory://",
             Some(WriteParams {
                 enable_stable_row_ids: true,
+                features: FeatureChange::enabling([Feature::ObjectMetadata]),
                 ..Default::default()
             }),
         )

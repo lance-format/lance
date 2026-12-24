@@ -4976,7 +4976,7 @@ async fn test_open_inverted_index_partitions_rejects_wrong_column_for_none_and_s
 /// whole-segment oracle and live table scan.
 #[tokio::test]
 async fn test_partition_scope_physical_v1_translate_fri() {
-    use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    use lance_table::feature_flags::Feature;
 
     use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};
 
@@ -5000,8 +5000,8 @@ async fn test_partition_scope_physical_v1_translate_fri() {
         .clone();
     {
         let manifest = Arc::make_mut(&mut ds.manifest);
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
         manifest.version += 1;
         manifest.update_max_fragment_id();
         manifest.transaction_file = None;

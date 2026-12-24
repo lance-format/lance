@@ -26,13 +26,15 @@ use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobObject};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{
-    CommitHandlerType, ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
+    CommitHandlerType, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
     StorageOptionsAccessor,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{BackendConfig, StorageBackend};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
-use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
+use lance_io::utils::testing::memory_backend;
+use lance_table::feature_flags::Feature;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use lance_table::format::index_seed::IndexSeedWriter;
@@ -48,7 +50,6 @@ use lance_table_runtime::{
     CommitBuilder, InsertBuilder, Table, TableBuilder, TableSession, WriteMode, WriteParams,
     WriteSeedHook,
 };
-use object_store::{ObjectStore as _, memory::InMemory};
 use rstest::rstest;
 use url::Url;
 
@@ -149,7 +150,7 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
         .execute(vec![batch.clone()])
         .await?;
     let mut manifest = table.manifest().clone();
-    manifest.writer_feature_flags |= (1 << 61) | (1 << 63);
+    *manifest.writer_feature_word_mut() |= (1 << 61) | (1 << 63);
 
     // Writer-only requirements must not prevent opening the snapshot.
     let readable = TableBuilder::from_uri(uri)
@@ -165,22 +166,16 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error.to_string().contains("Unsupported flags: 2^61, 2^63."),
-        "{error}"
-    );
+    assert!(error.to_string().contains("bit 61, bit 63."), "{error}");
 
-    manifest.reader_feature_flags |= 1 << 62;
+    *manifest.reader_feature_word_mut() |= 1 << 62;
     let error = TableBuilder::from_uri(uri)
         .with_serialized_manifest(&manifest.serialized())?
         .load()
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error.to_string().contains("Unsupported flags: 2^62."),
-        "{error}"
-    );
+    assert!(error.to_string().contains("bit 62."), "{error}");
     Ok(())
 }
 
@@ -815,6 +810,7 @@ impl IndexSeedWriter for TestSeed {
         buf_index.to_string()
     }
 
+    // Covers writers that only implement the deprecated method.
     fn required_feature_flags(&self) -> u64 {
         self.flags
     }
@@ -838,7 +834,7 @@ impl WriteSeedHook for TestSeedHook {
         Ok([
             ("test.seed", 0, 0),
             ("test.seed.biased", 100, 0),
-            ("test.seed.flagged", 0, FLAG_ZONE_WRITE_SEEDS),
+            ("test.seed.flagged", 0, Feature::ZoneWriteSeeds.test_mask()),
         ]
         .map(|(key, bias, flags)| {
             Box::new(TestSeed {
@@ -1236,7 +1232,7 @@ const TENANT_BASE: &str = "tenant://bucket/cold/base1";
 /// Keeps a separate store per `tenant` option, the way credentials or endpoints
 /// select an account. A file written with the wrong options cannot be read back.
 #[derive(Debug, Default)]
-struct TenantProvider(Mutex<HashMap<String, Arc<InMemory>>>);
+struct TenantProvider(Mutex<HashMap<String, Arc<dyn StorageBackend>>>);
 
 impl TenantProvider {
     fn tenant(options: Option<&HashMap<String, String>>) -> String {
@@ -1245,33 +1241,30 @@ impl TenantProvider {
             .unwrap_or_else(|| "ambient".to_string())
     }
 
-    fn store(&self, tenant: &str) -> Arc<InMemory> {
-        let mut stores = self.0.lock().unwrap();
-        stores.entry(tenant.to_string()).or_default().clone()
+    fn backend(&self, tenant: &str) -> Arc<dyn StorageBackend> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_insert_with(memory_backend)
+            .clone()
     }
 
     async fn base_files(&self, tenant: &str) -> usize {
         let prefix = "cold/base1".into();
-        let files = self.store(tenant).list(Some(&prefix));
+        let files = self.backend(tenant).list(Some(&prefix));
         files.try_collect::<Vec<_>>().await.unwrap().len()
     }
 }
 
 #[async_trait]
 impl ObjectStoreProvider for TenantProvider {
-    async fn new_store(&self, url: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let store = self.store(&Self::tenant(params.storage_options()));
-        Ok(ObjectStore::new(
-            store,
-            url,
-            params.block_size,
-            params.object_store_wrapper.clone(),
-            false,
-            true,
-            4,
-            0,
-            params.storage_options(),
-        ))
+    async fn new_backend(&self, url: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+        let tenant = Self::tenant(params.storage_options());
+        let mut config = BackendConfig::new(self.backend(&tenant), url.scheme());
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 4;
+        Ok(config)
     }
 
     fn calculate_object_store_prefix(

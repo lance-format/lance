@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::dataset::FeatureChange;
 use crate::dataset::blob::test_util::{
     BlobTestFixture, TrackedExternalBlob, complete_blob_v2_array, complete_blob_v2_field,
     create_multi_base_blob_v2_fixture, managed_blob_schema, nested_blob_v2_batch,
@@ -65,7 +66,7 @@ use lance_io::{
     stream::RecordBatchStream,
     utils::CachedFileSize,
 };
-use lance_table::feature_flags::{FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY};
+use lance_table::feature_flags::{Feature, MANAGED_BLOBS_META_KEY};
 use lance_table::format::BasePath;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::transaction::action::{Action, AddOverlays, CompositeOperation, Ref, UserStep};
@@ -441,6 +442,7 @@ async fn managed_append_preserves_primary_base_root_semantics(
                 None,
                 is_dataset_root,
             )]),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )
@@ -467,11 +469,11 @@ async fn managed_append_preserves_primary_base_root_semantics(
         assert_eq!(blob.unwrap().read().await.unwrap().as_ref(), payload);
     }
     assert_eq!(dataset.manifest.base_paths.len(), 1);
-    let flags = FLAG_MANAGED_BLOBS
-        | lance_table::feature_flags::FLAG_BASE_PATHS
-        | lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
-    assert_eq!(dataset.manifest.reader_feature_flags & flags, flags);
-    assert_eq!(dataset.manifest.writer_feature_flags & flags, flags);
+    let flags = Feature::ManagedBlobs.test_mask()
+        | lance_table::feature_flags::Feature::BasePaths.test_mask()
+        | lance_table::feature_flags::Feature::MixedDataFileVersions.test_mask();
+    assert_eq!(dataset.manifest.reader_feature_word() & flags, flags);
+    assert_eq!(dataset.manifest.writer_feature_word() & flags, flags);
     assert_eq!(
         dataset.manifest.base_paths[&7].is_dataset_root,
         is_dataset_root
@@ -714,6 +716,10 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap(),
     );
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+        .await
+        .unwrap();
     crate::dataset::optimize::compact_files(
         &mut dataset,
         crate::dataset::optimize::CompactionOptions {
@@ -838,7 +844,10 @@ async fn managed_flag_survives_restore_of_unflagged_snapshot() {
     assert!(dataset.manifest.has_managed_blobs());
     old.restore().await.unwrap();
     assert!(old.manifest.has_managed_blobs());
-    assert_ne!(old.manifest.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+    assert_ne!(
+        old.manifest.writer_feature_word() & Feature::ManagedBlobs.test_mask(),
+        0
+    );
     let values = Arc::new(old)
         .take_blobs_by_indices(&[0, 4], "blob")
         .await
@@ -898,10 +907,16 @@ async fn managed_flag_activates_only_on_opted_in_blob_write(
     )
     .await
     .unwrap();
-    let flag = FLAG_MANAGED_BLOBS;
+    let flag = Feature::ManagedBlobs.test_mask();
     let expected_flags = if setting == Some("true") { flag } else { 0 };
-    assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
-    assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
+    assert_eq!(
+        dataset.manifest.reader_feature_word() & flag,
+        expected_flags
+    );
+    assert_eq!(
+        dataset.manifest.writer_feature_word() & flag,
+        expected_flags
+    );
     let mut scan = dataset.scan();
     scan.blob_handling(BlobHandling::AllBinary);
     let batch = scan.try_into_batch().await.unwrap();
@@ -919,6 +934,10 @@ async fn blob_compaction_does_not_enable_managed_by_default_on_existing_table(
 ) {
     let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+        .await
+        .unwrap();
     if let Some(value) = setting {
         dataset
             .update_schema_metadata([(MANAGED_BLOBS_META_KEY, value)])
@@ -936,9 +955,9 @@ async fn blob_compaction_does_not_enable_managed_by_default_on_existing_table(
     .await
     .unwrap();
     assert_eq!(dataset.manifest.fragments.len(), 1);
-    let flag = FLAG_MANAGED_BLOBS;
-    assert_eq!(dataset.manifest.reader_feature_flags & flag, 0);
-    assert_eq!(dataset.manifest.writer_feature_flags & flag, 0);
+    let flag = Feature::ManagedBlobs.test_mask();
+    assert_eq!(dataset.manifest.reader_feature_word() & flag, 0);
+    assert_eq!(dataset.manifest.writer_feature_word() & flag, 0);
     let blobs = Arc::new(dataset)
         .take_blobs_by_indices(&[0, 4], "blob")
         .await
@@ -1096,7 +1115,11 @@ async fn new_blob_v2_table_enables_managed_blobs_by_default(
     // FragmentCreateBuilder against an existing unflagged table stays conservative (Packed/Dedicated)
     // even when caller leaves WriteMode at default Create before committing Append.
     let legacy_dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
-    let legacy_dataset = Dataset::open(&legacy_dir.path_str()).await.unwrap();
+    let mut legacy_dataset = Dataset::open(&legacy_dir.path_str()).await.unwrap();
+    legacy_dataset
+        .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+        .await
+        .unwrap();
     let legacy_field = blob_field("blob", true).with_metadata(
         legacy_dataset
             .schema()
@@ -1143,7 +1166,11 @@ async fn fragment_create_builder_explicit_schema_append_follows_committed_manage
 ) {
     let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
     let uri = dir.path_str();
-    let dataset = Dataset::open(&uri).await.unwrap();
+    let mut dataset = Dataset::open(&uri).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+        .await
+        .unwrap();
     assert!(!dataset.manifest.has_managed_blobs());
 
     // Clone the unflagged table schema and set lance.blob.managed=true only on the
@@ -1369,9 +1396,9 @@ async fn managed_flag_survives_removing_blob_columns(#[case] overwrite: bool) {
         .update_config([("test", "metadata-only")])
         .await
         .unwrap();
-    let flag = FLAG_MANAGED_BLOBS;
-    assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
-    assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
+    let flag = Feature::ManagedBlobs.test_mask();
+    assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
+    assert_eq!(dataset.manifest.writer_feature_word() & flag, flag);
     assert!(dataset.schema().field("blob").is_none());
     assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 1);
 }
@@ -2887,7 +2914,11 @@ async fn test_mixed_blob_versions(#[case] fixture: &str, #[case] struct_input: b
     let test_dir =
         crate::utils::test::copy_test_data_to_tmp(&format!("v8.0.0/blobs/{fixture}")).unwrap();
     let dir = test_dir.path_str();
-    let dataset = Dataset::open(&dir).await.unwrap();
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+        .await
+        .unwrap();
     let schema = Arc::new(Schema::from(dataset.schema()));
     let id_field = schema.field_with_name("id").unwrap().clone();
     let legacy_field = schema.field_with_name("blob").unwrap();
@@ -4167,6 +4198,7 @@ async fn test_append_legacy_blob_lists(
             &uri,
             Some(WriteParams {
                 data_storage_version: Some(initial_version),
+                features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
                 ..Default::default()
             }),
         )

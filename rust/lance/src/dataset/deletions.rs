@@ -115,12 +115,13 @@ impl Dataset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::FeatureChange;
 
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, cast::AsArray};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
-    use lance_table::feature_flags::FLAG_INLINE_DELETIONS;
+    use lance_table::feature_flags::Feature;
 
     use crate::dataset::WriteParams;
     use crate::index::DatasetIndexExt;
@@ -206,11 +207,11 @@ mod tests {
                 .all(|file| file.is_inline())
         );
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.writer_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
         assert!(
@@ -244,9 +245,10 @@ mod tests {
                     .filter_map(|fragment| fragment.deletion_file.as_ref())
                     .all(|file| !file.is_inline())
             );
+            // Setting the budget enables the feature, whether or not a delete uses it.
             assert_eq!(
-                dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
-                0
+                dataset.features().is_enabled(Feature::InlineDeletions),
+                budget.is_some()
             );
         }
     }
@@ -319,7 +321,7 @@ mod tests {
             );
         }
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
         assert_eq!(
@@ -337,7 +339,7 @@ mod tests {
     }
 
     async fn commit_explicit_deletion_files(
-        dataset: Dataset,
+        mut dataset: Dataset,
         read_version: u64,
         id: u64,
         prefix: &str,
@@ -345,6 +347,10 @@ mod tests {
     ) -> Dataset {
         use lance_table::io::deletion::deletion_file_path;
 
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::DeletionFilePaths]))
+            .await
+            .unwrap();
         let mut updated_fragments = Vec::new();
         for fragment in dataset.get_fragments() {
             let mut metadata = fragment.metadata().clone();
@@ -414,7 +420,7 @@ mod tests {
         assert!(file.path.is_none());
         assert!(file.is_inline());
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_INLINE_DELETIONS,
+            dataset.manifest.reader_feature_word() & Feature::InlineDeletions.test_mask(),
             0
         );
 

@@ -301,6 +301,10 @@ public class CompactionTest {
             version == DataStorageVersion.STABLE
                 ? "2.2"
                 : version == DataStorageVersion.NEXT ? "2.3" : version.toRustString();
+        dataset.updateFeatures(
+            Optional.empty(),
+            Collections.singletonList("mixed_data_file_versions"),
+            Collections.emptyList());
         CompactionPlan compactionPlan = Compaction.planCompaction(dataset, compactionOptions);
 
         assertEquals(

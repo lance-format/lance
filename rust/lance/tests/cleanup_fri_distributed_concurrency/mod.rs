@@ -28,7 +28,7 @@ use lance_derive::async_trait;
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
 };
-use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+use lance_table::feature_flags::Feature;
 use lance_table::format::pb::{ExternalFile, fragment_reuse_index_details as pb_fri};
 use lance_table::format::{BasePath, DETACHED_VERSION_MASK, IndexMetadata, is_detached_version};
 use lance_table::io::commit::{
@@ -432,8 +432,8 @@ async fn write_version_manifest(
     manifest.index_section = None;
     manifest.set_timestamp(ts.timestamp_nanos_opt().unwrap() as u128);
     if indices.is_some() {
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
     }
     let path = ManifestNamingScheme::V2.manifest_path(base, version);
     write_manifest_file_to_path(store, &mut manifest, indices, &path, None)

@@ -422,21 +422,17 @@ impl DistributedCleanupPlan {
                     if branch_referenced {
                         break;
                     }
-                    let mut pending = stream::iter(wave.iter().copied().map(|location| {
-                        let root = &root;
-                        let lineage = &lineage;
-                        async move {
-                            task.process_branch_referenced_manifests(
-                                root,
-                                location.clone(),
-                                version,
-                                true,
-                                lineage,
-                            )
-                            .await
-                        }
-                    }))
-                    .buffered(branch_io);
+                    let mut checks = Vec::with_capacity(wave.len());
+                    for location in wave {
+                        checks.push(task.process_branch_referenced_manifests(
+                            &root,
+                            (*location).clone(),
+                            version,
+                            true,
+                            &lineage,
+                        ));
+                    }
+                    let mut pending = stream::iter(checks).buffered(branch_io);
                     while let Some(referenced) = pending.try_next().await? {
                         if referenced {
                             branch_referenced = true;
@@ -473,31 +469,27 @@ impl DistributedCleanupPlan {
             let store = &dataset.table_state.object_store;
             let base = &dataset.table_state.base;
             let budget = task.manifest_budget.as_ref();
-            let mut classified = stream::iter(
-                non_ignored
-                    .iter()
-                    .copied()
-                    .filter(|location| location.version < task.read_version)
-                    .map(|location| async move {
-                        let (_, result) = read_listed_manifest(
-                            store,
-                            location.clone(),
-                            base,
-                            false,
-                            Some(budget),
-                        )
-                        .await;
-                        let (manifest, _, permit) = result?;
-                        let version = manifest.version;
-                        let timestamp = manifest.timestamp();
-                        // Drop `manifest` and `permit` immediately so `ManifestBudget`
-                        // is released before yielding into `.buffered(cap)`.
-                        drop(manifest);
-                        drop(permit);
-                        Ok::<_, Error>((location, version, timestamp))
-                    }),
-            )
-            .buffered(cap);
+            let mut reads = Vec::new();
+            for location in &non_ignored {
+                if location.version >= task.read_version {
+                    continue;
+                }
+                let location: ManifestLocation = (*location).clone();
+                reads.push(async move {
+                    let (_, result) =
+                        read_listed_manifest(store, location.clone(), base, false, Some(budget))
+                            .await;
+                    let (manifest, _, permit) = result?;
+                    let version = manifest.version;
+                    let timestamp = manifest.timestamp();
+                    // Drop `manifest` and `permit` immediately so `ManifestBudget`
+                    // is released before yielding into `.buffered(cap)`.
+                    drop(manifest);
+                    drop(permit);
+                    Ok::<_, Error>((location, version, timestamp))
+                });
+            }
+            let mut classified = stream::iter(reads).buffered(cap);
             while let Some((location, version, timestamp)) = classified.try_next().await? {
                 let verdict = expiry.classify(version, timestamp);
                 if let Verdict::Thinned(candidate) = verdict {

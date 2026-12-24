@@ -46,6 +46,7 @@ use arrow_schema::{DataType, Field};
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::feature_flags::Feature;
 use lance_table::format::index_seed::{
     ZONEMAP_SEED_FORMAT_VERSION as SEED_FORMAT_VERSION,
     ZONEMAP_SEED_NULL_BITMAP_META_KEY as SEED_NULL_BITMAP_META_KEY,
@@ -3360,10 +3361,10 @@ impl IndexSeedWriter for ZoneMapSeedWriter {
 
     /// Version 1 seeds change how `max` and zone positions are read, so a
     /// reader must declare support for them. Version 0 seeds require no flag.
-    fn required_feature_flags(&self) -> u64 {
+    fn required_features(&self) -> &[Feature] {
         match self.version {
-            ZoneMapSeedVersion::V0 => 0,
-            ZoneMapSeedVersion::V1 => lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS,
+            ZoneMapSeedVersion::V0 => &[],
+            ZoneMapSeedVersion::V1 => &[Feature::ZoneWriteSeeds],
         }
     }
 }

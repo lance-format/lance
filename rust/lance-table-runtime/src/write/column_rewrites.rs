@@ -88,7 +88,7 @@ mod tests {
     use crate::Table;
     use arrow_array::record_batch;
     use lance_file::version::ConcreteFileVersion;
-    use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::{DataFile, RowDatasetVersionMeta};
     use lance_table::rowids::RowIdSequence;
     use lance_table::rowids::version::{
@@ -170,6 +170,7 @@ mod tests {
             .unwrap();
         // Enable spilled row lineage on the table and replace fragment 0 with spilled metadata.
         let mut table_for_spill = table.clone();
+        Arc::make_mut(&mut table_for_spill.manifest).enable_features(&[Feature::SpilledRowLineage]);
         Arc::make_mut(&mut table_for_spill.manifest).config.insert(
             crate::rowids::SPILL_ROW_LINEAGE_CONFIG_KEY.into(),
             "true".into(),
@@ -241,7 +242,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(
-            table.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE,
+            table.manifest.reader_feature_word() & Feature::SpilledRowLineage.test_mask(),
             0
         );
         let frag_id = table.manifest.fragments[0].id;

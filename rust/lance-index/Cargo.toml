@@ -89,6 +89,8 @@ criterion.workspace = true
 datafusion.workspace = true
 env_logger.workspace = true
 lance-datagen.workspace = true
+lance-io = { workspace = true, features = ["test-util"] }
+lance-table = { workspace = true, features = ["test-util"] }
 lance-datafusion-exec = { workspace = true, features = ["datagen"] }
 lance-testing.workspace = true
 libc.workspace = true

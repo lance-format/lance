@@ -26,13 +26,14 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
+use lance_table::feature_flags::Feature;
 use rstest::rstest;
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::schema_evolution::NewColumnTransform;
 use crate::dataset::transaction::{DataReplacementGroup, Operation};
 use crate::dataset::write::WriteParams;
-use crate::dataset::{WriteDestination, fragment::FileFragment};
+use crate::dataset::{FeatureChange, WriteDestination, fragment::FileFragment};
 use crate::{Dataset, Result};
 
 fn batch_of(fields: Vec<ArrowField>, columns: Vec<ArrayRef>) -> RecordBatch {
@@ -47,6 +48,7 @@ async fn dataset_of(batch: RecordBatch, version: Option<LanceFileVersion>) -> Da
     let schema = batch.schema();
     let params = version.map(|data_storage_version| WriteParams {
         data_storage_version: Some(data_storage_version),
+        features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
         ..Default::default()
     });
     Dataset::write(

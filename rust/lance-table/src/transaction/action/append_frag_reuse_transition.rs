@@ -168,7 +168,7 @@ impl TryFrom<pb_actions::AppendFragReuseTransition> for AppendFragReuseTransitio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX};
+    use crate::feature_flags::Feature;
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest};
     use crate::transaction::action::test_support::apply_with_indices;
@@ -225,10 +225,10 @@ mod tests {
             transitions[0].destinations,
             vec![digest(destination, 2 * ROWS)]
         );
-        for flags in [next.reader_feature_flags, next.writer_feature_flags] {
-            assert_ne!(flags & FLAG_FRAGMENT_REUSE_INDEX, 0);
+        for flags in [next.reader_feature_word(), next.writer_feature_word()] {
+            assert_ne!(flags & Feature::FragmentReuseIndex.mask(), 0);
             assert_eq!(
-                flags & FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS != 0,
+                flags & Feature::FragReuseWithStableRowIds.mask() != 0,
                 stable_row_ids
             );
         }

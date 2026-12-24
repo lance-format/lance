@@ -12,6 +12,29 @@ increments the shared major version number.
 
 ## Unreleased
 
+* A write no longer enables a table feature on its own. Features are enabled with
+  `update_features`, an edition, or an option that needs one; see
+  [Table Features and Editions](table_features.md). Tables keep the features they
+  have. These operations used to enable a feature and now fail on a table that does
+  not have it:
+
+    | Operation | Feature to enable |
+    |-----------|-------------------|
+    | Writing data files of another version than the table's default | `mixed_data_file_versions` |
+    | Adding a `decimal32` or `decimal64` column to an existing table | `decimal32_and_decimal64` |
+    | Setting metadata on a fragment or an index segment, including a full-text index with covering columns | `object_metadata` |
+    | Creating an index whose covering columns overlap its key columns | `independent_covering_fields` |
+    | Committing an index segment with local fragment aliases | `local_fragment_aliases` |
+    | Committing a deletion file with an explicit path | `deletion_file_paths` |
+
+    ```python
+    ds.update_features(enable=["mixed_data_file_versions"])
+    ```
+
+    A table that has `lance.deletions.inline_max_bytes` or `lance.row_lineage.spill`
+    set but has not used it yet now ignores the setting without an error. Set it again,
+    or enable `inline_deletions` or `spilled_row_lineage`, to turn it back on.
+
 * The `simple` and `code` full-text tokenizers now keep Unicode combining marks
   inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word

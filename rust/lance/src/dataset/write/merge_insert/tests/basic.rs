@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 
 // An update-style merge_insert leaves the source and new fragments with
 // overlapping id ranges; a scattered delete punches holes in that range. A
@@ -322,6 +323,12 @@ async fn merge_insert_uses_explicit_exact_version(
     target: Option<LanceFileVersion>,
 ) {
     let mut dataset = create_test_dataset("memory://", LanceFileVersion::V2_0, false).await;
+    if target.is_some() {
+        Arc::make_mut(&mut dataset)
+            .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+            .await
+            .unwrap();
+    }
     if indexed {
         Arc::make_mut(&mut dataset)
             .create_index(
@@ -392,7 +399,7 @@ async fn merge_insert_uses_explicit_exact_version(
                 == target.unwrap_or(LanceFileVersion::V2_0).resolve())
     );
     assert_eq!(
-        dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0,
+        dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask() != 0,
         target.is_some()
     );
 }

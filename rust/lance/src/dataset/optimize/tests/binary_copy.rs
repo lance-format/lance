@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::dataset::NewColumnTransform;
 use crate::dataset::transaction::TransactionBuilder;
 use crate::dataset::write::CommitBuilder;
@@ -118,6 +119,7 @@ async fn test_compaction_exact_target(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )
@@ -2085,7 +2087,7 @@ async fn test_binary_copy_batches_seed_reads(#[case] rows_between_seeds: usize) 
 async fn test_binary_copy_seed_carry_follows_inputs() {
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_table::feature_flags::{FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY};
+    use lance_table::feature_flags::{Feature, ZONE_WRITE_SEEDS_VERSION_KEY};
 
     let rows_per_file = 2_048usize;
     let files = 8usize;
@@ -2151,7 +2153,7 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
             "seeded={seeded} activate_v1={activate_v1}"
         );
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS != 0,
+            dataset.manifest.reader_feature_word() & Feature::ZoneWriteSeeds.test_mask() != 0,
             activate_v1
         );
 
@@ -2233,6 +2235,7 @@ async fn test_binary_copy_mixed_version_nested_columns(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )

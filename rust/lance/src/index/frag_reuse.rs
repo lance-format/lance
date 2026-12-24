@@ -1543,7 +1543,7 @@ mod tests {
     use lance_index::vector::sq::builder::SQBuildParams;
     use lance_io::object_store::ObjectStore;
     use lance_linalg::distance::MetricType;
-    use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::Fragment;
     use lance_table::format::Manifest;
     use lance_table::format::pb::fragment_reuse_index_details::{
@@ -1949,9 +1949,9 @@ mod tests {
         let mut dataset = committed;
 
         // The table became tagged in the same commit.
-        let flag = FLAG_FRAGMENT_REUSE_INDEX;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
-        assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
+        let flag = Feature::FragmentReuseIndex.test_mask();
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
+        assert_eq!(dataset.manifest.writer_feature_word() & flag, flag);
         let live_ids: Vec<u64> = dataset.fragments().iter().map(|frag| frag.id).collect();
         assert_eq!(live_ids, vec![10, 11]);
         let stored = crate::index::loading::load_all_indices(&dataset)
@@ -2100,8 +2100,8 @@ mod tests {
 
         // Exactly the landed version: no spurious retry commit.
         assert_eq!(dataset.manifest.version, read_version + 1);
-        let flag = FLAG_FRAGMENT_REUSE_INDEX;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
+        let flag = Feature::FragmentReuseIndex.test_mask();
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
         let stored = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap();
@@ -6092,8 +6092,8 @@ mod tests {
             .cloned()
             .collect();
         reader_tests::persist_fixture(&mut dataset, indices).await;
-        let flag = FLAG_FRAGMENT_REUSE_INDEX;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
+        let flag = Feature::FragmentReuseIndex.test_mask();
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
 
         // Re-cover the live fragments so the compaction records reuse.
         dataset
@@ -6204,12 +6204,12 @@ mod tests {
             .clone();
         {
             let manifest = Arc::make_mut(&mut dataset.manifest);
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+            *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+            *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
         }
         reader_tests::persist_fixture(&mut dataset, indices).await;
-        let flag = FLAG_FRAGMENT_REUSE_INDEX;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
+        let flag = Feature::FragmentReuseIndex.test_mask();
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
         let stored = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap();
@@ -6353,8 +6353,8 @@ mod tests {
         // Concurrently the table is upgraded to the tagged format by a
         // stable-partition rewrite of fragment 0 ...
         let mut dataset = tag_fragment_zero(dataset).await;
-        let flag = FLAG_FRAGMENT_REUSE_INDEX;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
+        let flag = Feature::FragmentReuseIndex.test_mask();
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
 
         // ... and the drained entry is trimmed away (simulated -- trim is
         // future work): the entry is gone, the sticky flag stays. Store a
@@ -6375,7 +6375,7 @@ mod tests {
             .unwrap()
             .into();
         reader_tests::persist_fixture_with_transaction(&mut dataset, indices, Some(trim)).await;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
         assert!(
             crate::index::loading::load_all_indices(&dataset)
                 .await
@@ -6438,7 +6438,7 @@ mod tests {
     async fn untagged_table_still_creates_v0_entry() {
         let mut dataset = indexed_three_fragment_dataset().await;
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX,
+            dataset.manifest.reader_feature_word() & Feature::FragmentReuseIndex.test_mask(),
             0
         );
         crate::dataset::optimize::compact_files(
@@ -6458,7 +6458,7 @@ mod tests {
         let entry = stored_fri(&stored);
         assert_eq!(entry.index_version, 0);
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX,
+            dataset.manifest.reader_feature_word() & Feature::FragmentReuseIndex.test_mask(),
             0
         );
     }

@@ -14,7 +14,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
-use lance_table::feature_flags::ensure_supported_writer_flags;
+use lance_table::feature_flags::validate_feature_change;
 use lance_table::format::Fragment;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
@@ -26,6 +26,7 @@ use crate::commit::{
     CommitArtifacts, CommitDestination, CommitIndexHook, CommitLifecycleHook,
     validate_commit_handler_override,
 };
+use crate::fragment::validate_write_version;
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
 use super::bases::inherit_table_bindings;
@@ -481,7 +482,8 @@ impl<'a> InsertBuilder<'a> {
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .with_pending_data_uploads(pending)
-            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
+            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids)
+            .with_feature_change(context.params.features.clone());
 
         if context.dest.table().is_none()
             && context
@@ -627,7 +629,7 @@ impl<'a> InsertBuilder<'a> {
         self.validate_write(&mut context, &schema)?;
         if staged {
             // Before any data file is written.
-            reject_staged_non_reusable_create(&context)?;
+            reject_staged_feature_requests(&context)?;
         }
 
         let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
@@ -845,6 +847,13 @@ impl<'a> InsertBuilder<'a> {
 
             let version = dataset.manifest.data_storage_format.lance_file_format();
             validate_v1_v2_append_compatibility(version, context.storage_version)?;
+            if !context.params.features.is_empty() {
+                return Err(Error::invalid_input(
+                    "An append cannot change the edition or features of a table. Use \
+                     update_features to change them",
+                ));
+            }
+            validate_write_version(&dataset.manifest, context.storage_version)?;
             let mut schema_cmp_opts = schema_compare_options(version);
             schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
             schema_cmp_opts.allow_missing_if_nullable = true;
@@ -860,10 +869,16 @@ impl<'a> InsertBuilder<'a> {
             )?;
         }
 
+        if matches!(context.params.mode, WriteMode::Overwrite)
+            && let CommitDestination::Table(dataset) = &context.dest
+        {
+            validate_feature_change(&dataset.manifest, &context.params.features)?;
+        }
+
         validate_write_input_schema(data_schema, true)?;
 
         if let CommitDestination::Table(dataset) = &context.dest {
-            ensure_supported_writer_flags(dataset.manifest.writer_feature_flags)?;
+            dataset.manifest.feature_set().ensure_writable()?;
         }
 
         Ok(())
@@ -971,12 +986,19 @@ struct WriteContext<'a> {
     created_blob_payloads: Option<BlobPayloadInventory>,
 }
 
-/// A staged create returns a transaction, which cannot carry the
-/// `enable_non_reusable_field_ids` opt-in to the commit that creates the
-/// dataset. Rather than create it with reusable field IDs, ask for the opt-in
-/// on the commit, where it applies.
-fn reject_staged_non_reusable_create(context: &WriteContext<'_>) -> Result<()> {
-    if context.params.enable_non_reusable_field_ids && context.dest.table().is_none() {
+/// A staged write returns a transaction, which cannot carry a request for features to
+/// the commit. Rather than drop it, ask for it on the commit, where it applies.
+fn reject_staged_feature_requests(context: &WriteContext<'_>) -> Result<()> {
+    if !context.params.features.is_empty() {
+        return Err(Error::invalid_input(
+            "features are not carried by an uncommitted write; set them with \
+             CommitBuilder::with_feature_change when committing the transaction",
+        ));
+    }
+    if context.dest.table().is_some() {
+        return Ok(());
+    }
+    if context.params.enable_non_reusable_field_ids {
         return Err(Error::invalid_input(
             "enable_non_reusable_field_ids is not carried by an uncommitted create; set it \
              with CommitBuilder::use_non_reusable_field_ids when committing the transaction",

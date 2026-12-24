@@ -297,7 +297,7 @@ impl UpdateBuilder {
             .data_storage_version
             .map(LanceFileVersion::resolve)
             .unwrap_or(default_version);
-        super::super::versions::validate_write_version(default_version, write_version)?;
+        super::super::versions::validate_write_version(&self.dataset.manifest, write_version)?;
         if self.updates.is_empty() {
             return Err(Error::invalid_input("No updates provided"));
         }
@@ -1845,6 +1845,7 @@ fn logical_blobs(
 
 #[cfg(test)]
 mod tests {
+    use crate::dataset::FeatureChange;
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -1888,7 +1889,7 @@ mod tests {
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_io::object_store::ObjectStoreParams;
     use lance_linalg::distance::MetricType;
-    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
     use object_store::throttle::ThrottleConfig;
     use rstest::rstest;
@@ -1947,7 +1948,13 @@ mod tests {
         )]
         target: Option<LanceFileVersion>,
     ) {
-        let (dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, false).await;
+        let (mut dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, false).await;
+        if target.is_some() {
+            Arc::make_mut(&mut dataset)
+                .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+                .await
+                .unwrap();
+        }
 
         let mut builder = UpdateBuilder::new(dataset)
             .update_where("id < 10")
@@ -1978,7 +1985,9 @@ mod tests {
                     == target.unwrap_or(LanceFileVersion::V2_0).resolve())
         );
         assert_eq!(
-            result.new_dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0,
+            result.new_dataset.manifest.reader_feature_word()
+                & Feature::MixedDataFileVersions.test_mask()
+                != 0,
             target.is_some()
         );
         assert_eq!(
@@ -2044,21 +2053,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_op_update_ignores_explicit_exact_version() {
-        let (dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, false).await;
+    async fn no_op_update_with_another_file_version() {
+        let (mut dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, false).await;
+        let no_op = |dataset| {
+            UpdateBuilder::new(dataset)
+                .update_where("id < 0")
+                .unwrap()
+                .set("name", "'bar'")
+                .unwrap()
+                .data_storage_version(LanceFileVersion::V2_1)
+                .build()
+        };
 
-        let result = UpdateBuilder::new(dataset)
-            .update_where("id < 0")
-            .unwrap()
-            .set("name", "'bar'")
-            .unwrap()
-            .data_storage_version(LanceFileVersion::V2_1)
-            .build()
-            .unwrap()
-            .execute()
+        // Refused before the scan, so it does not depend on whether a row matches.
+        let error = no_op(dataset.clone()).unwrap_err().to_string();
+        assert!(error.contains("mixed_data_file_versions"), "{error}");
+
+        Arc::make_mut(&mut dataset)
+            .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
             .await
             .unwrap();
-
+        let result = no_op(dataset).unwrap().execute().await.unwrap();
         assert_eq!(result.rows_updated, 0);
         assert_eq!(
             result
@@ -2067,10 +2082,6 @@ mod tests {
                 .data_storage_format
                 .lance_file_format(),
             lance_file::version::ConcreteFileVersion::V2_0
-        );
-        assert_eq!(
-            result.new_dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
-            0
         );
     }
 

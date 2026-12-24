@@ -178,7 +178,7 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use crate::feature_flags::Feature;
     use crate::format::{DataFile, DataStorageFormat, Fragment};
     use crate::transaction::test_support::sample_manifest;
     use arrow_schema::{DataType, Field as ArrowField};
@@ -557,8 +557,8 @@ mod tests {
         let previous = sample_manifest();
         let mut candidate = sample_manifest();
         candidate.data_storage_format = DataStorageFormat::new(ConcreteFileVersion::V1);
-        candidate.reader_feature_flags = FLAG_MIXED_DATA_FILE_VERSIONS;
-        candidate.writer_feature_flags = FLAG_MIXED_DATA_FILE_VERSIONS;
+        *candidate.reader_feature_word_mut() = Feature::MixedDataFileVersions.mask();
+        *candidate.writer_feature_word_mut() = Feature::MixedDataFileVersions.mask();
 
         let err = seal_manifest_after_migration(&previous, &mut candidate, &noop_operation())
             .unwrap_err();

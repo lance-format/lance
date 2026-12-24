@@ -306,6 +306,7 @@ impl<'a> InsertBuilder<'a> {
 
 #[cfg(test)]
 mod test {
+    use crate::dataset::FeatureChange;
     use std::collections::HashMap;
 
     use arrow_array::{
@@ -319,7 +320,7 @@ mod test {
     use lance_arrow::BLOB_META_KEY;
     use lance_core::{Error, utils::tempfile::TempStrDir};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use lance_table::feature_flags::Feature;
     use lance_table::io::commit::{RenameCommitHandler, commit_handler_from_url};
     use lance_table::transaction::Operation;
     use rstest::rstest;
@@ -402,7 +403,7 @@ mod test {
             mode: WriteMode::Append,
             ..Default::default()
         };
-        let dataset = InsertBuilder::new(Arc::new(dataset))
+        let mut dataset = InsertBuilder::new(Arc::new(dataset))
             .with_params(&default_params)
             .execute(vec![batch.clone()])
             .await
@@ -414,10 +415,16 @@ mod test {
             default_version.resolve()
         );
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
 
+        if default_version != target_version {
+            dataset
+                .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+                .await
+                .unwrap();
+        }
         let explicit_params = WriteParams {
             mode: WriteMode::Append,
             data_storage_version: Some(target_version),
@@ -442,14 +449,14 @@ mod test {
         let expected_flags = if default_version == target_version {
             0
         } else {
-            FLAG_MIXED_DATA_FILE_VERSIONS
+            Feature::MixedDataFileVersions.test_mask()
         };
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             expected_flags
         );
         assert_eq!(
-            dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             expected_flags
         );
         let dataset = InsertBuilder::new(Arc::new(dataset))
@@ -556,6 +563,7 @@ mod test {
         );
         let dataset = CommitBuilder::new(test_dir.as_str())
             .with_storage_format(LanceFileVersion::V2_0)
+            .with_feature_change(FeatureChange::enabling([Feature::MixedDataFileVersions]))
             .execute(transaction)
             .await
             .unwrap();
@@ -564,11 +572,11 @@ mod test {
             ConcreteFileVersion::V2_0
         );
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_eq!(
@@ -578,9 +586,10 @@ mod test {
     }
 
     #[tokio::test]
-    async fn concurrent_exact_version_appends_derive_capability_from_final_manifest() {
+    async fn concurrent_exact_version_appends_keep_mixed_versions_enabled() {
         let create_params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         };
         let original = Arc::new(
@@ -641,11 +650,11 @@ mod test {
             ConcreteFileVersion::V2_0
         );
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_eq!(

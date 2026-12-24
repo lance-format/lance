@@ -423,6 +423,7 @@ mod tests {
     use crate::io::deletion::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
     use crate::test_util::test_commit_table;
     use lance_core::utils::address::RowAddress;
+    use lance_table::feature_flags::Feature;
     use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;
 
@@ -450,6 +451,7 @@ mod tests {
             .execute(Transaction::new(table.version_id(), operation, None))
             .await
             .unwrap();
+        Arc::make_mut(&mut table.manifest).enable_features(&[Feature::InlineDeletions]);
         Arc::make_mut(&mut table.manifest).config.insert(
             INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY.into(),
             inline_limit.to_string(),
@@ -578,6 +580,7 @@ mod tests {
     #[tokio::test]
     async fn parses_inline_limit_only_when_writing_a_deletion_vector() {
         let mut table = test_commit_table(6, 2).await;
+        Arc::make_mut(&mut table.manifest).enable_features(&[Feature::InlineDeletions]);
         Arc::make_mut(&mut table.manifest).config.insert(
             INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY.into(),
             "invalid".into(),
@@ -683,6 +686,7 @@ mod tests {
         use lance_table::transaction::action::{Ref, SetDeletionFile};
 
         let mut table = test_commit_table(9, 3).await;
+        Arc::make_mut(&mut table.manifest).enable_features(&[Feature::InlineDeletions]);
         Arc::make_mut(&mut table.manifest).config.insert(
             INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY.into(),
             inline_limit.to_string(),

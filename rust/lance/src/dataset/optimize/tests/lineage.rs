@@ -592,10 +592,13 @@ async fn test_recorded_moves_keep_row_identity_with_spilled_lineage(
         Some(&fragment.files[lineage_carrier])
     );
     assert_eq!(
-        flag_words(&dataset, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+        flag_words(&dataset, Feature::FragReuseWithStableRowIds.test_mask()),
         (true, true)
     );
-    assert_eq!(flag_words(&dataset, FLAG_SPILLED_ROW_LINEAGE), (true, true));
+    assert_eq!(
+        flag_words(&dataset, Feature::SpilledRowLineage.test_mask()),
+        (true, true)
+    );
     assert_moves_keep_row_identity(&before, &dataset).await;
 
     let appended = arrow_array::record_batch!(("i", Int32, [100, 101])).unwrap();
@@ -616,14 +619,15 @@ async fn test_recorded_moves_keep_row_identity_with_spilled_lineage(
 
     let mut restored = dataset.checkout_version(unrecorded_version).await.unwrap();
     restored.restore().await.unwrap();
+    // Restoring brings back the contents, not the enabled features.
     assert_eq!(
-        flag_words(&restored, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
-        (false, false)
+        flag_words(&restored, Feature::FragReuseWithStableRowIds.test_mask()),
+        (true, true)
     );
     let mut restored = restored.checkout_version(recorded_version).await.unwrap();
     restored.restore().await.unwrap();
     assert_eq!(
-        flag_words(&restored, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+        flag_words(&restored, Feature::FragReuseWithStableRowIds.test_mask()),
         (true, true)
     );
     assert_moves_keep_row_identity(&before, &restored).await;
@@ -634,11 +638,11 @@ async fn test_recorded_moves_keep_row_identity_with_spilled_lineage(
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert_eq!(
-        flag_words(&restored, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+        flag_words(&restored, Feature::FragReuseWithStableRowIds.test_mask()),
         (true, true)
     );
     assert_eq!(
-        flag_words(&restored, FLAG_SPILLED_ROW_LINEAGE),
+        flag_words(&restored, Feature::SpilledRowLineage.test_mask()),
         (true, true)
     );
 }

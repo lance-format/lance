@@ -180,12 +180,13 @@ impl TryFrom<pb_actions::SetDeletionFile> for SetDeletionFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::{FLAG_DELETION_FILE_PATHS, FLAG_INLINE_DELETIONS};
+    use crate::feature_flags::Feature;
     use crate::format::DeletionFileType;
     use crate::transaction::action::test_support::{
         apply, backed_manifest, manifest_with_base, mint_base,
     };
     use crate::transaction::action::{Action, AddFragment, AddFragmentParts, Ref};
+    use crate::transaction::test_support::with_features;
     use bytes::Bytes;
     use rstest::rstest;
 
@@ -323,7 +324,7 @@ mod tests {
             path: Some("_deletions/0b2f8a3c-6d4e-4f10-9a7b-1c2d3e4f5a6b.bin".to_string()),
             ..deletion_file(None)
         },
-        Ok(FLAG_DELETION_FILE_PATHS),
+        Ok(Feature::DeletionFilePaths.mask()),
     )]
     #[case::inline_vector(
         DeletionFile {
@@ -331,7 +332,7 @@ mod tests {
             inline: Some(Bytes::from_static(&[1, 2, 3])),
             ..deletion_file(None)
         },
-        Ok(FLAG_INLINE_DELETIONS),
+        Ok(Feature::InlineDeletions.mask()),
     )]
     #[case::derived_path(deletion_file(None), Err("derived path"))]
     fn test_set_deletion_file_local_fragment_requires_explicit_path_or_inline(
@@ -355,7 +356,9 @@ mod tests {
                     })),
                     Action::SetDeletionFile(set_deletion_file),
                 ];
-                apply(&backed_manifest(), actions)
+                let features = [Feature::DeletionFilePaths, Feature::InlineDeletions];
+                let manifest = with_features(backed_manifest(), &features);
+                apply(&manifest, actions)
             });
 
         match expected {
@@ -363,8 +366,8 @@ mod tests {
                 let next = result.unwrap();
                 assert_eq!(next.fragments[1].id, 1);
                 assert_eq!(next.fragments[1].deletion_file.as_ref(), Some(&file));
-                assert_ne!(next.reader_feature_flags & flag, 0);
-                assert_ne!(next.writer_feature_flags & flag, 0);
+                assert_ne!(next.reader_feature_word() & flag, 0);
+                assert_ne!(next.writer_feature_word() & flag, 0);
             }
             Err(message) => {
                 let error = result.unwrap_err();

@@ -65,7 +65,7 @@ impl TryFrom<pb_actions::ResetTable> for ResetTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+    use crate::feature_flags::Feature;
     use crate::transaction::action::test_support::{
         added_field, apply, apply_with_indices, backed_manifest, one_column_file,
     };
@@ -239,7 +239,7 @@ mod tests {
     ) {
         let mut manifest = backed_manifest();
         manifest.activate_non_reusable_field_ids();
-        manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        *manifest.writer_feature_word_mut() |= Feature::NonReusableFieldIds.mask();
 
         let next = apply(&manifest, actions).unwrap();
 

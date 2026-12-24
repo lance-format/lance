@@ -58,7 +58,7 @@ use lance_namespace::models::{
     ListTablesResponse, NamespaceExistsRequest, RegisterTableRequest, RegisterTableResponse,
     RenameTableRequest, RenameTableResponse, TableExistsRequest,
 };
-use lance_table::feature_flags::{apply_feature_flags, ensure_can_write_manifest};
+use lance_table::feature_flags::{ensure_can_write_manifest, finalize_feature_flags};
 use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
@@ -2153,7 +2153,8 @@ impl ManifestNamespace {
         transaction: Transaction,
     ) -> std::result::Result<(), CommitError> {
         ensure_can_write_manifest(manifest).map_err(CommitError::from)?;
-        apply_feature_flags(manifest, false, false).map_err(CommitError::from)?;
+        finalize_feature_flags(manifest, indices.as_deref().unwrap_or_default(), false)
+            .map_err(CommitError::from)?;
         let timestamp_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -4563,7 +4564,7 @@ mod tests {
         DescribeTableRequest, DropTableRequest, ListTablesRequest, RegisterTableRequest,
         TableExistsRequest,
     };
-    use lance_table::feature_flags::FLAG_UNKNOWN;
+    use lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     use lance_table::format::{
         Fragment, IndexMetadata, Manifest, Transaction as ManifestTransaction,
     };
@@ -5785,7 +5786,7 @@ mod tests {
         let original_version = {
             let mut dataset = manifest_ns.manifest_dataset.get_mut().await.unwrap();
             let mut manifest = dataset.manifest().clone();
-            manifest.writer_feature_flags |= FLAG_UNKNOWN << 1;
+            *manifest.writer_feature_word_mut() |= UNKNOWN_FEATURE_MASK << 1;
             let version = manifest.version;
             dataset.manifest = Arc::new(manifest);
             version

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::{
     dataset::{
         DeleteBuilder, InsertBuilder, ReadParams, WriteParams,
@@ -24,6 +25,7 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_table::feature_flags::Feature;
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
 use lance_table_runtime::blob::evacuation::pinned_paths;
 use lance_table_runtime::{
@@ -743,6 +745,7 @@ async fn mixed_version_rejects_unsupported_default_before_copy() {
     let version = ds.version_id();
     let mut ds = CommitBuilder::new(Arc::new(ds))
         .with_storage_format(LanceFileVersion::V2_1)
+        .with_feature_change(FeatureChange::enabling([Feature::MixedDataFileVersions]))
         .execute(Transaction::new(version, overwrite, None))
         .await
         .unwrap();

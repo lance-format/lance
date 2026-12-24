@@ -11,16 +11,15 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
-    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    AUTO_CLEANUP_INTERVAL_KEY, Edition, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
+    ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
+    apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
+    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions, derive_feature_flags,
+    derive_index_feature_flags, enable_managed_blobs_for_new_table, ensure_can_read_manifest,
+    ensure_can_write_manifest, ensure_features_enabled, managed_blobs_enabled,
+    settings_with_prefix, validate_auto_cleanup_config, validate_feature_state,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -148,10 +147,6 @@ fn changes_auto_cleanup_config(operation: &Operation) -> bool {
         }
         _ => false,
     }
-}
-
-fn writes_zone_write_seeds_version_config(operation: &Operation) -> bool {
-    writes_config_key(operation, ZONE_WRITE_SEEDS_VERSION_KEY)
 }
 
 /// Whether `operation` itself writes or deletes config `key`.
@@ -350,6 +345,11 @@ impl Transaction {
                 "a complete clustering definitions list can only be committed with UpdateConfig",
             ));
         }
+        if config.feature_change().is_some() {
+            return Err(Error::invalid_input(
+                "a restore cannot change the features of a table. Use update_features",
+            ));
+        }
         let location = commit_handler
             .resolve_version_location(base_path, version, &object_store.inner)
             .await?;
@@ -393,7 +393,6 @@ impl Transaction {
             };
             manifest.max_allocated_field_id =
                 Some(restored_max_field_id.max(current_manifest.max_field_id()));
-            manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
         }
         // Row ids are a high-water mark like fragment ids: rewinding hands old ids to new rows.
         manifest.next_row_id = manifest.next_row_id.max(current_manifest.next_row_id);
@@ -421,7 +420,10 @@ impl Transaction {
             )));
         }
         manifest.table_uuid = current_manifest.table_uuid;
-        inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+        // Restoring content does not change what the table has enabled. The commit
+        // is refused if the restored version needs more.
+        validate_feature_state(current_manifest)?;
+        manifest.feature_set = current_manifest.feature_set;
         Ok((manifest, indices))
     }
 
@@ -1105,9 +1107,7 @@ impl Transaction {
             // Only use row ids if the feature flag is set already, or this is
             // a migration activation that explicitly provides the next_row_id.
             match (current_manifest, config.use_stable_row_ids()) {
-                (Some(manifest), _) if manifest.reader_feature_flags & FLAG_STABLE_ROW_IDS != 0 => {
-                    Some(manifest.next_row_id)
-                }
+                (Some(manifest), _) if manifest.uses_stable_row_ids() => Some(manifest.next_row_id),
                 (None, true) => Some(0),
                 (_, false) => None,
                 (Some(_), true) => {
@@ -2029,7 +2029,7 @@ impl Transaction {
         )?;
 
         if let Some(current_manifest) = current_manifest {
-            inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+            validate_feature_state(current_manifest)?;
         }
 
         // Refusing a field metadata update that changes how a field decodes
@@ -2274,36 +2274,49 @@ impl Transaction {
         }
 
         if final_indices.iter().any(is_tagged) {
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+            manifest.feature_set = manifest.feature_set.with(&[Feature::FragmentReuseIndex])?;
         }
 
         if current_manifest.is_none() {
+            // The features of every table are recorded only while in use.
+            let default_features: Vec<_> = Edition::DEFAULT
+                .features()
+                .filter(|feature| !feature.is_baseline())
+                .collect();
+            if config
+                .feature_change()
+                .is_none_or(|change| change.edition().is_none())
+            {
+                manifest.feature_set = manifest.feature_set.with(&default_features)?;
+            }
             let version = manifest.data_storage_format.lance_file_format();
-            enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
+            if config
+                .feature_change()
+                .map_or(Ok(true), FeatureChange::manages_new_blobs)?
+            {
+                enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
+            }
         }
 
         if managed_blobs_enabled(&manifest.schema)? {
-            manifest.reader_feature_flags |= FLAG_MANAGED_BLOBS;
-            manifest.writer_feature_flags |= FLAG_MANAGED_BLOBS;
+            manifest.feature_set = manifest.feature_set.with(&[Feature::ManagedBlobs])?;
         }
 
-        apply_zone_write_seeds_version_config(
-            &mut manifest,
-            writes_zone_write_seeds_version_config(&self.operation),
-        )?;
+        apply_config_opt_ins(&mut manifest, |key| writes_config_key(&self.operation, key))?;
 
-        apply_index_object_metadata_flag(&mut manifest, &final_indices);
         apply_index_minor_versions(
             &mut manifest,
             &mut final_indices,
             writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
-        );
+        )?;
         #[cfg(test)]
         LAST_CLUSTERING_VISITS.with(|cell| cell.set(changed_clustering_references.visits()));
         validate_clustering_of(&manifest, &changed_clustering_references)?;
 
         validate_non_reusable_field_id_flags(&manifest)?;
+        if config.auto_set_feature_flags() {
+            ensure_features_enabled(&manifest, &final_indices)?;
+        }
         Ok(Ok((manifest, final_indices)))
     }
 
@@ -2315,8 +2328,10 @@ impl Transaction {
     /// the landing candidate actually holds; a table already under the
     /// contract is left alone. Duplicate file field ids are the one state the
     /// explicit migration repairs first and activation would freeze, so they
-    /// are refused here rather than activated over.
+    /// are refused here rather than activated over. Defining a clustering is also
+    /// the request for object metadata.
     pub(super) fn activate_field_identity_for_clustering(manifest: &mut Manifest) -> Result<()> {
+        manifest.feature_set = manifest.feature_set.with(&[Feature::ObjectMetadata])?;
         if manifest.uses_non_reusable_field_ids() {
             return Ok(());
         }
@@ -2328,7 +2343,7 @@ impl Transaction {
             )));
         }
         manifest.activate_non_reusable_field_ids();
-        manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        manifest.feature_set = manifest.feature_set.with(&[Feature::NonReusableFieldIds])?;
         Ok(())
     }
 
@@ -2520,66 +2535,49 @@ impl Transaction {
                 .unwrap_or(false);
             if !already_active {
                 manifest.activate_non_reusable_field_ids();
-                manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+                manifest.feature_set =
+                    manifest.feature_set.with(&[Feature::NonReusableFieldIds])?;
             }
+        }
+
+        if let Some(change) = config.feature_change() {
+            // The row ids were assigned above, so the change may name the feature.
+            if config.use_stable_row_ids() {
+                manifest.feature_set = manifest.feature_set.with(&[Feature::StableRowIds])?;
+            }
+            apply_feature_change(
+                &mut manifest,
+                change,
+                current_manifest.map(|current| (current, indices)),
+                config.feature_history_checked_through(),
+            )?;
+        }
+
+        if current_manifest.is_none() {
+            // Creating a table with such a column is the request for the feature.
+            apply_decimal32_and_decimal64_feature_flag(&mut manifest)?;
         }
 
         manifest.tag = tag.map(str::to_owned);
 
         if config.auto_set_feature_flags() {
             // Internal operations (e.g. CreateIndex) build with the default config,
-            // which has use_stable_row_ids = false. Without inheriting from the previous
-            // manifest, apply_feature_flags would clear FLAG_STABLE_ROW_IDS.
-            let inherited = current_manifest
-                .map(|m| m.uses_stable_row_ids())
-                .unwrap_or(false);
-            let use_stable_row_ids = config.use_stable_row_ids() || inherited;
-            apply_feature_flags(
+            // which has use_stable_row_ids = false, so follow the previous manifest too.
+            let use_stable_row_ids = config.use_stable_row_ids() || manifest.uses_stable_row_ids();
+            derive_feature_flags(
                 &mut manifest,
                 use_stable_row_ids,
                 config.disable_transaction_file(),
             )?;
         }
 
-        // Set after apply_feature_flags, which resets both flag words -- and a
-        // `Manifest` only points at its index section, so the flag cannot be
-        // derived there.
-        //
-        // Derived fresh from the published indices on every commit, never
-        // inherited. Every manifest this reaches starts without the covering
-        // bit, so there is no stale bit to clear. Dropping the last covering
-        // index lifts the fence by simply not setting it again. Inheriting it
-        // from the previous manifest instead would make the fence permanent.
-        //
-        // Both words: a reader that selects a vector index by membership of
-        // `fields` would answer a query on a merely-carried column with an index
-        // keyed on another one, and a writer that treats every entry of `fields`
-        // as keyed would mismaintain it.
-        if indices
-            .iter()
-            .any(|index| !index.covering_fields.is_empty())
-        {
-            manifest.reader_feature_flags |= FLAG_COVERED_INDEX_METADATA;
-            manifest.writer_feature_flags |= FLAG_COVERED_INDEX_METADATA;
-        }
-        // Derived the same way. Leaving it unset is the atomic reverse
-        // conversion the format asks for: every entry left is in the suffix
-        // layout, and the manifest writer stores them all that way. A
-        // single-key entry the bit once normalized reads back keys-only, so the
-        // bit stays until that entry goes too.
-        if indices
-            .iter()
-            .any(IndexMetadata::requires_independent_contract)
-        {
-            manifest.reader_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
-            manifest.writer_feature_flags |= FLAG_INDEPENDENT_COVERING_FIELDS;
-        }
+        derive_index_feature_flags(&mut manifest, indices)?;
+        // Deferring a remap on such a table is the request for the feature.
+        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, indices)?;
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
         for index in indices {
             index.validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)?;
         }
-        apply_row_addr_index_feature_flag(&mut manifest, indices);
-        apply_local_fragment_alias_flag(&mut manifest, indices);
 
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
 
@@ -2712,7 +2710,7 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_ZONE_WRITE_SEEDS};
+    use crate::feature_flags::{Feature, ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags};
     use crate::format::overlay::{OverlayCoverage, TOMBSTONE_FIELD_ID};
     use crate::format::pb;
     use crate::format::{
@@ -2724,7 +2722,7 @@ mod tests {
     use crate::transaction::test_support::{
         created_at_versions, default_build_config, last_updated_at_versions,
         make_stable_row_id_manifest, overlay_with_field, sample_index_metadata, sample_manifest,
-        tagged_entry,
+        tagged_entry, with_features,
     };
     use crate::transaction::{DataOverlayGroup, UpdateMode, validate_operation};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -2742,8 +2740,8 @@ mod tests {
     /// fragment 5; the entry carries that one transition inline.
     fn tagged_sample_manifest() -> (Manifest, IndexMetadata) {
         let mut manifest = sample_manifest();
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         (manifest, tagged_entry(&[(&[5], &[0])]))
     }
 
@@ -2826,7 +2824,7 @@ mod tests {
             .unwrap();
         assert!(indices.is_empty(), "{indices:?}");
         assert_ne!(
-            new_manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX,
+            new_manifest.reader_feature_word() & Feature::FragmentReuseIndex.mask(),
             0
         );
     }
@@ -2866,8 +2864,8 @@ mod tests {
             ConcreteFileVersion::V2_0,
             None,
         )]);
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         manifest
     }
 
@@ -2950,8 +2948,8 @@ mod tests {
         if tagged {
             indices.push(tagged_entry(&[(&[5], &[0])]));
         } else {
-            manifest.reader_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
+            *manifest.reader_feature_word_mut() &= !Feature::FragmentReuseIndex.mask();
+            *manifest.writer_feature_word_mut() &= !Feature::FragmentReuseIndex.mask();
         }
         let mut operation = in_place_rewrite(kind, &manifest, vec![0]);
         if let Operation::Update { update_mode, .. } = &mut operation {
@@ -3002,12 +3000,12 @@ mod tests {
     /// tracking: a key an older client left behind is not an opt-in.
     #[rstest]
     #[case::inherited(None, 0)]
-    #[case::written(Some("true"), crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS)]
+    #[case::written(Some("true"), crate::feature_flags::Feature::IndexMinorVersions.mask())]
     fn index_minor_versions_activate_only_when_written(
         #[case] written: Option<&str>,
         #[case] expected: u64,
     ) {
-        use crate::feature_flags::{FLAG_INDEX_MINOR_VERSIONS, INDEX_MINOR_VERSIONS_KEY};
+        use crate::feature_flags::{Feature, INDEX_MINOR_VERSIONS_KEY};
         let mut manifest = sample_manifest();
         manifest
             .config
@@ -3028,7 +3026,7 @@ mod tests {
             .build_manifest(Some(&manifest), Vec::new(), "txn", &default_build_config())
             .unwrap();
         assert_eq!(
-            next.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS,
+            next.writer_feature_word() & Feature::IndexMinorVersions.mask(),
             expected
         );
     }
@@ -3560,8 +3558,8 @@ mod tests {
         let mut manifest = sample_manifest();
         let mut current_indices = vec![];
         if table_is_tagged {
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+            *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+            *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
             let mut current =
                 sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
             current.fields.clear();
@@ -3598,8 +3596,8 @@ mod tests {
         // remains the final authority on the record form. Publishing the
         // snapshot would silently downgrade the table to v0.
         let mut manifest = sample_manifest();
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let mut entry =
             sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
         entry.fields.clear();
@@ -3626,8 +3624,8 @@ mod tests {
         // rewrite (no entry, no intent): it cannot invalidate provenance or
         // the recorded lineage, so the tagged gate admits it.
         let mut manifest = sample_manifest_with_fragments(0..6);
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let mut fri = sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
         fri.fields.clear();
         assert_eq!(
@@ -3683,8 +3681,8 @@ mod tests {
     #[test]
     fn tagged_history_allows_rewrite_appending_tagged_entry() {
         let mut manifest = sample_manifest();
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let mut current =
             sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
         current.fields.clear();
@@ -3728,7 +3726,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].uuid, appended.uuid);
         assert_ne!(
-            new_manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX,
+            new_manifest.reader_feature_word() & Feature::FragmentReuseIndex.mask(),
             0
         );
     }
@@ -3737,8 +3735,8 @@ mod tests {
     /// the FRI flags and one tagged entry.
     fn tagged_table_fixture() -> (Manifest, IndexMetadata) {
         let mut manifest = sample_manifest();
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let mut current =
             sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
         current.fields.clear();
@@ -3827,7 +3825,7 @@ mod tests {
         assert_eq!(entries.first().map(|idx| idx.uuid), expected_uuid);
         // Sticky bits survive even full removal.
         assert_ne!(
-            new_manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX,
+            new_manifest.reader_feature_word() & Feature::FragmentReuseIndex.mask(),
             0
         );
     }
@@ -3879,8 +3877,8 @@ mod tests {
     #[test]
     fn frag_reuse_rewrite_guards_base_entry_version() {
         let mut manifest = sample_manifest();
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let mut current =
             sample_index_metadata(crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
         current.fields.clear();
@@ -3989,8 +3987,8 @@ mod tests {
     #[case::data_replacement("data_replacement")]
     fn prepare_indices_prunes_by_id_on_an_untagged_table(#[case] kind: &str) {
         let mut manifest = manifest_with_file("a.lance");
-        manifest.reader_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() &= !Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() &= !Feature::FragmentReuseIndex.mask();
         let mut segment = sample_index_metadata("id_idx");
         segment.fragment_bitmap = Some([0u32, 3].into_iter().collect());
         let transaction = Transaction::new(
@@ -4019,8 +4017,8 @@ mod tests {
     #[test]
     fn prepare_indices_keeps_coverage_for_moved_values() {
         let mut manifest = manifest_with_file("a.lance");
-        manifest.reader_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() &= !Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() &= !Feature::FragmentReuseIndex.mask();
         let mut segment = sample_index_metadata("id_idx");
         segment.fragment_bitmap = Some([0u32, 3].into_iter().collect());
         let mut operation = in_place_rewrite("data_replacement", &manifest, vec![0]);
@@ -4299,7 +4297,7 @@ mod tests {
 
     #[test]
     fn test_assign_fragment_id_deletion_path() {
-        use crate::feature_flags::FLAG_DELETION_FILE_PATHS;
+        use crate::feature_flags::Feature;
 
         let explicit = DeletionFile {
             read_version: 1,
@@ -4321,7 +4319,10 @@ mod tests {
                 None,
             )
             .build_manifest(
-                Some(&sample_manifest_with_fragments(existing)),
+                Some(&with_features(
+                    sample_manifest_with_fragments(existing),
+                    &[Feature::DeletionFilePaths, Feature::InlineDeletions],
+                )),
                 vec![],
                 "txn",
                 &default_build_config(),
@@ -4335,11 +4336,11 @@ mod tests {
             assigned_ids.push(fragment.id);
             assert_eq!(fragment.deletion_file.as_ref(), Some(&explicit));
             assert_ne!(
-                new_manifest.reader_feature_flags & FLAG_DELETION_FILE_PATHS,
+                new_manifest.reader_feature_word() & Feature::DeletionFilePaths.mask(),
                 0
             );
             assert_ne!(
-                new_manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS,
+                new_manifest.writer_feature_word() & Feature::DeletionFilePaths.mask(),
                 0
             );
         }
@@ -4357,7 +4358,10 @@ mod tests {
         assert_eq!(fragment.deletion_file.as_ref(), Some(&inline));
 
         let build_merge = |deletion_file: &DeletionFile, existing: std::ops::Range<u64>| {
-            let current = sample_manifest_with_fragments(existing.clone());
+            let current = with_features(
+                sample_manifest_with_fragments(existing.clone()),
+                &[Feature::DeletionFilePaths, Feature::InlineDeletions],
+            );
             let mut fragments: Vec<Fragment> = existing.map(Fragment::new).collect();
             let mut fragment = Fragment::new(0).with_physical_rows(10);
             fragment.deletion_file = Some(deletion_file.clone());
@@ -4415,6 +4419,9 @@ mod tests {
         #[values(false, true)] has_object_metadata: bool,
     ) {
         let mut manifest = sample_manifest_with_fragments(0..2);
+        if has_object_metadata {
+            manifest = with_features(manifest, &[Feature::ObjectMetadata]);
+        }
         if stable_row_ids {
             for fragment in Arc::make_mut(&mut manifest.fragments) {
                 fragment.row_id_meta = Some(RowIdMeta::Inline(
@@ -4447,12 +4454,15 @@ mod tests {
         let (manifest, indices) = transaction
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
-        let flag = crate::feature_flags::FLAG_ROW_ADDR_INDICES;
-        assert_eq!(manifest.reader_feature_flags & flag, 0);
-        assert_eq!(manifest.writer_feature_flags & flag != 0, needs_fence);
-        assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+        let flag = crate::feature_flags::Feature::RowAddrIndices.mask();
+        assert_eq!(manifest.reader_feature_word() & flag, 0);
+        assert_eq!(manifest.writer_feature_word() & flag != 0, needs_fence);
         assert_eq!(
-            manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            manifest.reader_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
+        assert_eq!(
+            manifest.writer_feature_word() & Feature::ObjectMetadata.mask() != 0,
             has_object_metadata
         );
 
@@ -4466,10 +4476,13 @@ mod tests {
             .unwrap();
         // The final manifest write applies flags a second time.
         apply_feature_flags(&mut manifest, stable_row_ids, false).unwrap();
-        assert_eq!(manifest.writer_feature_flags & flag != 0, needs_fence);
-        assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert_eq!(manifest.writer_feature_word() & flag != 0, needs_fence);
         assert_eq!(
-            manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            manifest.reader_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
+        assert_eq!(
+            manifest.writer_feature_word() & Feature::ObjectMetadata.mask() != 0,
             has_object_metadata
         );
 
@@ -4485,8 +4498,11 @@ mod tests {
             .build_manifest(Some(&manifest), indices, "txn", &default_build_config())
             .unwrap();
         assert!(indices.is_empty());
-        assert_eq!(manifest.writer_feature_flags & flag, 0);
-        assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert_eq!(manifest.writer_feature_word() & flag, 0);
+        assert_eq!(
+            manifest.feature_set.contains(Feature::ObjectMetadata),
+            has_object_metadata
+        );
     }
 
     #[rstest]
@@ -4573,11 +4589,11 @@ mod tests {
 
         assert!(activated.uses_non_reusable_field_ids());
         assert_eq!(
-            activated.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            activated.reader_feature_word() & Feature::NonReusableFieldIds.mask(),
             0
         );
         assert_ne!(
-            activated.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            activated.writer_feature_word() & Feature::NonReusableFieldIds.mask(),
             0
         );
     }
@@ -4680,8 +4696,14 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
         assert!(!enabled.has_zone_write_seeds());
-        assert_eq!(enabled.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_eq!(enabled.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_eq!(
+            enabled.reader_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
+        assert_eq!(
+            enabled.writer_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
     }
 
     #[test]
@@ -4750,8 +4772,14 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
         assert!(v1_manifest.has_zone_write_seeds());
-        assert_ne!(v1_manifest.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
-        assert_ne!(v1_manifest.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(
+            v1_manifest.reader_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
+        assert_ne!(
+            v1_manifest.writer_feature_word() & Feature::ZoneWriteSeeds.mask(),
+            0
+        );
 
         // Once activated, resetting back to "0" or deleting the key keeps the flag sticky.
         let (pinned_v0, _) = make_update(ZONE_WRITE_SEEDS_VERSION_KEY, Some("0"))
@@ -4823,19 +4851,27 @@ mod tests {
         }
     }
 
-    /// The commit derives both covering bits from the index list it commits.
-    /// A suffix-layout entry needs only the covering bit, so a table with only
-    /// those stays readable by builds without the independent layout.
+    /// A suffix-layout entry needs only the covering bit, which every table can
+    /// use. The independent layout is a feature the table enables first.
     #[rstest]
     #[case::uncovered(vec![], 0)]
-    #[case::suffix_only(vec![(vec![0, 1], vec![1])], FLAG_COVERED_INDEX_METADATA)]
-    #[case::independent(vec![(vec![0], vec![0, 1])], FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS)]
-    #[case::mixed(vec![(vec![0, 1], vec![1]), (vec![0], vec![1])], FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS)]
+    #[case::suffix_only(vec![(vec![0, 1], vec![1])], Feature::CoveredIndexMetadata.mask())]
+    #[case::independent(vec![(vec![0], vec![0, 1])], Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
+    #[case::mixed(vec![(vec![0, 1], vec![1]), (vec![0], vec![1])], Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
     fn build_manifest_derives_the_covering_bits(
         #[case] declarations: Vec<(Vec<i32>, Vec<i32>)>,
         #[case] expected: u64,
     ) {
-        let manifest = sample_manifest();
+        let mut manifest = sample_manifest();
+        if expected & Feature::IndependentCoveringFields.mask() != 0 {
+            manifest = with_features(
+                manifest,
+                &[
+                    Feature::CoveredIndexMetadata,
+                    Feature::IndependentCoveringFields,
+                ],
+            );
+        }
         let new_indices = declarations
             .into_iter()
             .enumerate()
@@ -4856,28 +4892,26 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
 
-        let covering_flags = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
-        assert_eq!(built.reader_feature_flags & covering_flags, expected);
-        assert_eq!(built.writer_feature_flags & covering_flags, expected);
+        let covering_flags =
+            Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask();
+        assert_eq!(built.reader_feature_word() & covering_flags, expected);
+        assert_eq!(built.writer_feature_word() & covering_flags, expected);
     }
 
-    /// Dropping the last entry that needs the independent layout clears its
-    /// bit, and the covering bit with it unless a covered entry remains. The
-    /// remaining entries have the shapes a reader decodes from the manifest:
-    /// a single-key suffix entry the flag normalized reads back keys-only and
-    /// keeps the bit, while a composite one reads back in the suffix layout.
+    /// The independent layout is enabled, not inferred: dropping the last entry
+    /// that uses it leaves the bits set, whatever entries remain.
     #[rstest]
-    #[case::last_covered_index(None, 0)]
-    #[case::normalized_entry_remains(Some((vec![0], vec![1])), FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS)]
-    #[case::composite_suffix_entry_remains(Some((vec![0, 1, 1], vec![1])), FLAG_COVERED_INDEX_METADATA)]
-    fn dropping_the_last_independent_entry_clears_its_bit(
+    #[case::last_covered_index(None)]
+    #[case::normalized_entry_remains(Some((vec![0], vec![1])))]
+    #[case::composite_suffix_entry_remains(Some((vec![0, 1, 1], vec![1])))]
+    fn dropping_the_last_independent_entry_keeps_the_feature_enabled(
         #[case] remaining: Option<(Vec<i32>, Vec<i32>)>,
-        #[case] expected: u64,
     ) {
-        let covering_flags = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+        let covering_flags =
+            Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask();
         let mut manifest = sample_manifest();
-        manifest.reader_feature_flags |= covering_flags;
-        manifest.writer_feature_flags |= covering_flags;
+        *manifest.reader_feature_word_mut() |= covering_flags;
+        *manifest.writer_feature_word_mut() |= covering_flags;
         let independent = covered_index("independent", vec![0], vec![0, 1]);
         let keep_remaining = remaining.is_some();
         let mut current_indices = vec![independent.clone()];
@@ -4902,8 +4936,8 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(built.reader_feature_flags & covering_flags, expected);
-        assert_eq!(built.writer_feature_flags & covering_flags, expected);
+        assert_eq!(built.reader_feature_word() & covering_flags, covering_flags);
+        assert_eq!(built.writer_feature_word() & covering_flags, covering_flags);
         assert_eq!(final_indices.len(), usize::from(keep_remaining));
     }
 
@@ -5035,8 +5069,10 @@ mod tests {
     ) {
         let mut manifest = sample_manifest_with_fragments(0..3);
         if with_spilled_lineage {
-            manifest.reader_feature_flags = FLAG_STABLE_ROW_IDS;
-            manifest.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+            manifest = with_features(
+                manifest,
+                &[Feature::StableRowIds, Feature::SpilledRowLineage],
+            );
             manifest.next_row_id = 126;
             for fragment in Arc::make_mut(&mut manifest.fragments) {
                 let start = fragment.id * 42;
@@ -5817,7 +5853,7 @@ mod tests {
 
     #[test]
     fn merge_build_manifest_refreshes_last_updated_when_data_files_change_stable_row_ids() {
-        use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+        use crate::feature_flags::Feature;
         use lance_file::version::LanceFileVersion;
 
         let mk_file = |path: &str| {
@@ -5856,7 +5892,8 @@ mod tests {
             DataStorageFormat::new(ConcreteFileVersion::V2_0),
             HashMap::new(),
         );
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
 
         let merged_fragment = Fragment {
@@ -5892,7 +5929,7 @@ mod tests {
 
     #[test]
     fn merge_build_manifest_skips_refresh_when_carry_forward_stable_row_ids() {
-        use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+        use crate::feature_flags::Feature;
         use crate::rowids::version::{RowDatasetVersionMeta, RowDatasetVersionSequence};
         use lance_file::version::LanceFileVersion;
 
@@ -5933,7 +5970,8 @@ mod tests {
             DataStorageFormat::new(ConcreteFileVersion::V2_0),
             HashMap::new(),
         );
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
 
         let merged_fragment = Fragment {
@@ -6022,7 +6060,7 @@ mod tests {
     /// Single-column manifest over `existing`; stable datasets get row id
     /// flags and `next_row_id` = 100.
     fn merge_test_manifest(existing: Vec<Fragment>, stable: bool) -> (Manifest, LanceSchema) {
-        use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+        use crate::feature_flags::Feature;
 
         let arrow_schema = ArrowSchema::new(vec![ArrowField::new("id", DataType::Int32, false)]);
         let lance_schema = LanceSchema::try_from(&arrow_schema).unwrap();
@@ -6033,7 +6071,8 @@ mod tests {
             HashMap::new(),
         );
         if stable {
-            manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+            *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+            *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
             manifest.next_row_id = 100;
         }
         (manifest, lance_schema)
@@ -6241,7 +6280,7 @@ mod tests {
 
     #[test]
     fn merge_build_manifest_no_last_updated_refresh_without_stable_row_ids() {
-        use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+        use crate::feature_flags::Feature;
         use lance_file::version::LanceFileVersion;
 
         let mk_file = |path: &str| {
@@ -6278,7 +6317,7 @@ mod tests {
             HashMap::new(),
         );
         assert_eq!(
-            manifest.reader_feature_flags & FLAG_STABLE_ROW_IDS,
+            manifest.reader_feature_word() & Feature::StableRowIds.mask(),
             0,
             "manifest must not use stable row IDs for this guard test"
         );
@@ -6310,7 +6349,7 @@ mod tests {
 
     #[test]
     fn merge_build_manifest_sets_both_version_meta_for_new_fragment_id_stable_row_ids() {
-        use crate::feature_flags::FLAG_STABLE_ROW_IDS;
+        use crate::feature_flags::Feature;
         use lance_file::version::LanceFileVersion;
 
         let mk_file = |path: &str| {
@@ -6348,7 +6387,8 @@ mod tests {
             DataStorageFormat::new(ConcreteFileVersion::V2_0),
             HashMap::new(),
         );
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
         manifest.version = 1;
 
@@ -6856,6 +6896,12 @@ mod tests {
             HashMap::new(),
         );
         manifest.version = manifest_version;
+        if manifest.fragments[0].row_id_meta == Some(RowIdMeta::Column) {
+            manifest = with_features(
+                manifest,
+                &[Feature::StableRowIds, Feature::SpilledRowLineage],
+            );
+        }
 
         let column_indices = (0..fields.len() as i32).collect();
         let txn = Transaction::new(
@@ -7080,8 +7126,10 @@ mod tests {
             DataStorageFormat::new(ConcreteFileVersion::V2_0),
             HashMap::new(),
         );
-        manifest.reader_feature_flags = FLAG_STABLE_ROW_IDS;
-        manifest.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        manifest = with_features(
+            manifest,
+            &[Feature::StableRowIds, Feature::SpilledRowLineage],
+        );
 
         // Drop field 1, as `drop_columns(["b"])` would.
         let transaction = Transaction::new(
@@ -7967,7 +8015,7 @@ mod tests {
     /// Object metadata on fragment 0 of `sample_manifest`: a clustering
     /// reference plus one entry this build understands and one it does not.
     fn manifest_with_object_metadata() -> (Manifest, HashMap<String, String>) {
-        let mut manifest = sample_manifest();
+        let mut manifest = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
         let metadata = HashMap::from([
             ("org.example.cluster.bucket".to_string(), "3".to_string()),
             ("org.example.unknown".to_string(), "opaque".to_string()),
@@ -8332,7 +8380,10 @@ mod tests {
             provider: "org.example.cluster".into(),
             version: 1,
         };
-        let mut current = sample_manifest_with_fragments(0..2_000);
+        let mut current = with_features(
+            sample_manifest_with_fragments(0..2_000),
+            &[Feature::ObjectMetadata],
+        );
         current.clustering = vec![definition(1), definition(2), definition(3)];
         current.max_clustering_id = 3;
         let segments = vec![sample_index_metadata("a"), sample_index_metadata("b")];
@@ -8382,18 +8433,18 @@ mod tests {
         assert_eq!(activated.clustering, vec![definition(1)]);
         assert_eq!(activated.max_allocated_field_id, Some(0));
         assert_ne!(
-            activated.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            activated.writer_feature_word() & Feature::NonReusableFieldIds.mask(),
             0
         );
         assert_eq!(
-            activated.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+            activated.reader_feature_word() & Feature::NonReusableFieldIds.mask(),
             0
         );
 
         // A table already under the contract keeps its own mark.
         let mut active = sample_manifest();
         active.max_allocated_field_id = Some(7);
-        active.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        *active.writer_feature_word_mut() |= Feature::NonReusableFieldIds.mask();
         let (transaction, config) = definitions_update(&active, vec![definition(1)]);
         let (result, _) = transaction
             .build_manifest(Some(&active), vec![], "txn", &config)
@@ -8401,7 +8452,7 @@ mod tests {
         assert_eq!(result.max_allocated_field_id, Some(7));
 
         // Removing, or an empty target on an unconfigured table, activates nothing.
-        let mut configured = sample_manifest();
+        let mut configured = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
         configured.clustering = vec![definition(1)];
         configured.max_clustering_id = 1;
         for (base, desired) in [(&configured, vec![]), (&current, vec![])] {
@@ -8410,7 +8461,10 @@ mod tests {
                 .build_manifest(Some(base), vec![], "txn", &config)
                 .unwrap();
             assert!(!result.uses_non_reusable_field_ids());
-            assert_eq!(result.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS, 0);
+            assert_eq!(
+                result.writer_feature_word() & Feature::NonReusableFieldIds.mask(),
+                0
+            );
         }
     }
 
@@ -8463,9 +8517,9 @@ mod tests {
             )]))
             .unwrap()
         };
-        let mut read = sample_manifest();
+        let mut read = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
         read.schema = schema_of("region", DataType::Int32);
-        let mut landing = sample_manifest();
+        let mut landing = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
         landing.version = read.version + 1;
         let build = |transaction: &Transaction,
                      config: &ManifestBuildConfig,
@@ -8638,10 +8692,10 @@ mod tests {
     }
 
     /// Metadata only on an index segment, with no definition and no fragment
-    /// metadata, still fences old writers: the bit comes from the index section.
+    /// metadata, keeps old writers fenced.
     #[test]
-    fn index_segment_metadata_alone_sets_the_writer_flag() {
-        let manifest = sample_manifest();
+    fn index_segment_metadata_keeps_the_writer_flag() {
+        let manifest = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
         let mut segment = sample_index_metadata("idx");
         segment
             .metadata
@@ -8657,11 +8711,17 @@ mod tests {
         let (result, indices) = transaction
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
-        assert_ne!(result.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
-        assert_eq!(result.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert_ne!(
+            result.writer_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
+        assert_eq!(
+            result.reader_feature_word() & Feature::ObjectMetadata.mask(),
+            0
+        );
         assert_eq!(indices[0].metadata["org.example.unknown"], "opaque");
 
-        // Nothing clustering-related: the bit is not inherited from anywhere.
+        // The feature stays enabled in versions that do not use it.
         let (plain, _) = Transaction::new(
             manifest.version,
             Operation::Append {
@@ -8671,7 +8731,7 @@ mod tests {
         )
         .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
         .unwrap();
-        assert_eq!(plain.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        assert!(plain.feature_set.contains(Feature::ObjectMetadata));
     }
 
     /// A fragment with two data files of known size, as current writers produce.
@@ -8933,7 +8993,8 @@ mod tests {
             })
             .collect();
         let mut base = make_stable_row_id_manifest(fragments);
-        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        *base.reader_feature_word_mut() = Feature::StableRowIds.mask();
+        *base.writer_feature_word_mut() = Feature::StableRowIds.mask();
         base.next_row_id = 800;
         base.config
             .insert(RANGE_SEGMENTS_CONFIG_KEY.to_string(), "true".to_string());
@@ -8962,7 +9023,8 @@ mod tests {
             inline_row_id_fragment(0, 100, &RowIdSequence::from(0u64..100)),
             inline_row_id_fragment(1, 200, &gapped_ids),
         ]);
-        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        *base.reader_feature_word_mut() = Feature::StableRowIds.mask();
+        *base.writer_feature_word_mut() = Feature::StableRowIds.mask();
         base.next_row_id = 1_000_100;
         base.update_max_fragment_id();
         write_manifest_message(&mut base).await;

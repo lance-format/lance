@@ -21,6 +21,7 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{Error, ROW_ADDR};
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::optimize::OptimizeOptions;
+use lance_table::feature_flags::Feature;
 use lance_table::format::Fragment;
 
 use super::index_kind::{IndexKind, Row};
@@ -32,7 +33,8 @@ use crate::dataset::optimize::{CompactionMetrics, CompactionOptions, compact_fil
 use crate::dataset::transaction::{Operation, RewriteGroup, Transaction};
 use crate::dataset::write::CommitBuilder;
 use crate::dataset::{
-    MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched, WriteParams,
+    FeatureChange, MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched,
+    WriteParams,
 };
 use crate::index::frag_reuse::{frag_reuse_entry_appending, load_frag_reuse_index_details};
 use crate::index::frag_reuse_reader::tests::prepare_partition;
@@ -617,6 +619,7 @@ fn write_params(form: HistoryForm) -> WriteParams {
     WriteParams {
         enable_stable_row_ids: matches!(form, HistoryForm::V0WithStableRowIds),
         max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+        features: FeatureChange::enabling([Feature::ObjectMetadata]),
         ..Default::default()
     }
 }

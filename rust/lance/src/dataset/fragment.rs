@@ -6553,6 +6553,9 @@ pub(crate) mod tests {
         let transaction = Transaction::new_from_version(dataset.version().version, op);
         let dataset = CommitBuilder::new(Arc::new(dataset))
             .with_storage_format(file_version)
+            .with_feature_change(crate::dataset::FeatureChange::enabling([
+                lance_table::feature_flags::Feature::MixedDataFileVersions,
+            ]))
             .execute(transaction)
             .await
             .unwrap();

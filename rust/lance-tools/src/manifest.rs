@@ -3,20 +3,10 @@
 
 use crate::cli::LanceTableManifestArgs;
 use chrono::{DateTime, Utc};
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_io::utils::read_message;
-use lance_table::feature_flags::{
-    FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COVERED_INDEX_METADATA,
-    FLAG_DECIMAL32_AND_DECIMAL64, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES,
-    FLAG_DISABLE_TRANSACTION_FILE, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
-    FLAG_INLINE_DELETIONS, FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_MANAGED_BLOBS,
-    FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
-    FLAG_ROW_ADDR_INDICES, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG,
-    FLAG_TABLE_UUID, FLAG_UNKNOWN, FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED,
-    FLAG_ZONE_WRITE_SEEDS,
-};
+use lance_table::feature_flags::describe_feature_flags;
 use lance_table::format::overlay::OverlayCoverage;
 use lance_table::format::{
     DataFile, DataStorageFormat, DeletionFile, Fragment, IndexMetadata, Manifest,
@@ -43,6 +33,8 @@ pub(crate) struct LanceToolManifest {
     dataset_base: Option<Path>,
     has_timestamp: bool,
     has_data_format: bool,
+    reader_feature_flags: u64,
+    writer_feature_flags: u64,
     manifest: Manifest,
     indices: OptionalSection<Vec<IndexView>>,
     transaction: OptionalSection<TransactionView>,
@@ -82,7 +74,18 @@ impl LanceToolManifest {
             read_manifest_proto(&source.object_store, &source.manifest_path, None).await?;
         let has_timestamp = raw_manifest.timestamp.is_some();
         let has_data_format = raw_manifest.data_format.is_some();
-        let manifest = Manifest::try_from(raw_manifest)?;
+        let reader_feature_flags = raw_manifest.reader_feature_flags;
+        let writer_feature_flags = raw_manifest.writer_feature_flags;
+        let manifest = Manifest::try_from(raw_manifest).map_err(|error| {
+            // Inconsistent flags are one reason decoding fails, so show them.
+            Error::invalid_input(format!(
+                "Cannot decode manifest {}: {error}. Its reader_feature_flags are {} and its \
+                 writer_feature_flags are {}",
+                source.manifest_path,
+                describe_feature_flags(reader_feature_flags),
+                describe_feature_flags(writer_feature_flags),
+            ))
+        })?;
         let indices = load_indices(
             &source.object_store,
             &source.manifest_path,
@@ -102,6 +105,8 @@ impl LanceToolManifest {
             dataset_base: source.dataset_base,
             has_timestamp,
             has_data_format,
+            reader_feature_flags,
+            writer_feature_flags,
             manifest,
             indices,
             transaction,
@@ -272,13 +277,13 @@ impl fmt::Display for LanceToolManifest {
             f,
             2,
             "reader_feature_flags",
-            &format_feature_flags(self.manifest.reader_feature_flags),
+            &describe_feature_flags(self.reader_feature_flags),
         )?;
         write_kv(
             f,
             2,
             "writer_feature_flags",
-            &format_feature_flags(self.manifest.writer_feature_flags),
+            &describe_feature_flags(self.writer_feature_flags),
         )?;
         write_kv(
             f,
@@ -1315,61 +1320,6 @@ fn format_data_storage_format(value: &DataStorageFormat, was_present: bool) -> S
     format!("{} {} ({})", value.file_format, value.version, source)
 }
 
-fn format_feature_flags(flags: u64) -> String {
-    if flags == 0 {
-        return "0 (none)".to_string();
-    }
-    let known_flags = [
-        (FLAG_DELETION_FILES, "deletion_files"),
-        (FLAG_STABLE_ROW_IDS, "stable_row_ids"),
-        (FLAG_USE_V2_FORMAT_DEPRECATED, "use_v2_format_deprecated"),
-        (FLAG_TABLE_CONFIG, "table_config"),
-        (FLAG_BASE_PATHS, "base_paths"),
-        (FLAG_DISABLE_TRANSACTION_FILE, "disable_transaction_file"),
-        (
-            FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-            "unstable_data_overlay_files",
-        ),
-        (FLAG_COVERED_INDEX_METADATA, "covered_index_metadata"),
-        (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed_data_file_versions"),
-        (
-            FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
-            "frag_reuse_with_stable_row_ids",
-        ),
-        (FLAG_FRAGMENT_REUSE_INDEX, "fragment_reuse_index"),
-        (FLAG_SPILLED_ROW_LINEAGE, "spilled_row_lineage"),
-        (FLAG_FRAGMENT_TREE, "fragment_tree"),
-        (
-            FLAG_INDEPENDENT_COVERING_FIELDS,
-            "independent_covering_fields",
-        ),
-        (FLAG_MANAGED_BLOBS, "managed_blobs"),
-        (FLAG_NON_REUSABLE_FIELD_IDS, "non_reusable_field_ids"),
-        (FLAG_ZONE_WRITE_SEEDS, "zone_write_seeds"),
-        (FLAG_OBJECT_METADATA, "object_metadata"),
-        (FLAG_ROW_ADDR_INDICES, "row_addr_indices"),
-        (FLAG_INLINE_DELETIONS, "inline_deletions"),
-        (FLAG_LOCAL_FRAGMENT_ALIASES, "local_fragment_aliases"),
-        (FLAG_DELETION_FILE_PATHS, "deletion_file_paths"),
-        (FLAG_BTREE_KEY_LAYOUT, "btree_key_layout"),
-        (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
-        (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
-        (FLAG_TABLE_UUID, "table_uuid"),
-    ];
-    let mut names = known_flags
-        .iter()
-        .filter_map(|(flag, name)| if flags & flag != 0 { Some(*name) } else { None })
-        .collect::<Vec<_>>();
-    // FLAG_UNKNOWN is the first bit after all known feature flags, so all lower
-    // bits are the known-mask. Keep future feature flags below FLAG_UNKNOWN.
-    let known_mask = FLAG_UNKNOWN - 1;
-    let unknown = flags & !known_mask;
-    if unknown != 0 {
-        names.push("unknown");
-    }
-    format!("{} ({})", flags, names.join(", "))
-}
-
 fn format_update_mode(value: i32) -> String {
     match pb::transaction::UpdateMode::try_from(value) {
         Ok(mode) => format!("{:?}", mode),
@@ -1525,6 +1475,8 @@ mod tests {
             dataset_base: Some(Path::from("dataset")),
             has_timestamp: false,
             has_data_format: true,
+            reader_feature_flags: 0,
+            writer_feature_flags: 0,
             manifest: empty_manifest(),
             indices: OptionalSection::Error("index section is corrupt".to_string()),
             transaction: OptionalSection::Error("transaction section is corrupt".to_string()),
@@ -1547,6 +1499,8 @@ mod tests {
             dataset_base: Some(Path::from("dataset")),
             has_timestamp: false,
             has_data_format: true,
+            reader_feature_flags: 0,
+            writer_feature_flags: 0,
             manifest: empty_manifest(),
             indices: OptionalSection::NotPresent,
             transaction: OptionalSection::Loaded(TransactionView {
@@ -1600,58 +1554,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_feature_flags_names_all_known_bits() {
-        let known_flags = [
-            (FLAG_DELETION_FILES, "deletion_files"),
-            (FLAG_STABLE_ROW_IDS, "stable_row_ids"),
-            (FLAG_USE_V2_FORMAT_DEPRECATED, "use_v2_format_deprecated"),
-            (FLAG_TABLE_CONFIG, "table_config"),
-            (FLAG_BASE_PATHS, "base_paths"),
-            (FLAG_DISABLE_TRANSACTION_FILE, "disable_transaction_file"),
-            (
-                FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-                "unstable_data_overlay_files",
-            ),
-            (FLAG_COVERED_INDEX_METADATA, "covered_index_metadata"),
-            (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed_data_file_versions"),
-            (
-                FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
-                "frag_reuse_with_stable_row_ids",
-            ),
-            (FLAG_FRAGMENT_REUSE_INDEX, "fragment_reuse_index"),
-            (FLAG_SPILLED_ROW_LINEAGE, "spilled_row_lineage"),
-            (FLAG_FRAGMENT_TREE, "fragment_tree"),
-            (
-                FLAG_INDEPENDENT_COVERING_FIELDS,
-                "independent_covering_fields",
-            ),
-            (FLAG_MANAGED_BLOBS, "managed_blobs"),
-            (FLAG_NON_REUSABLE_FIELD_IDS, "non_reusable_field_ids"),
-            (FLAG_ZONE_WRITE_SEEDS, "zone_write_seeds"),
-            (FLAG_OBJECT_METADATA, "object_metadata"),
-            (FLAG_ROW_ADDR_INDICES, "row_addr_indices"),
-            (FLAG_INLINE_DELETIONS, "inline_deletions"),
-            (FLAG_LOCAL_FRAGMENT_ALIASES, "local_fragment_aliases"),
-            (FLAG_DELETION_FILE_PATHS, "deletion_file_paths"),
-            (FLAG_BTREE_KEY_LAYOUT, "btree_key_layout"),
-            (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
-            (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
-            (FLAG_TABLE_UUID, "table_uuid"),
-        ];
-        let rendered = format_feature_flags(FLAG_UNKNOWN - 1);
-        for (_, name) in known_flags {
-            assert!(
-                rendered.contains(name),
-                "missing flag name {name}: {rendered}"
-            );
-        }
-        assert!(!rendered.contains("unknown"), "{rendered}");
-
-        let future = format_feature_flags(FLAG_UNKNOWN);
-        assert!(future.contains("unknown"), "{future}");
-    }
-
-    #[test]
     fn test_render_row_lineage_column_metadata() {
         let schema = Schema::default();
         let mut fragment = Fragment::with_file_legacy(7, "row-lineage.lance", &schema, Some(3));
@@ -1675,6 +1577,8 @@ mod tests {
             dataset_base: Some(Path::from("dataset")),
             has_timestamp: false,
             has_data_format: true,
+            reader_feature_flags: 0,
+            writer_feature_flags: 0,
             manifest,
             indices: OptionalSection::NotPresent,
             transaction: OptionalSection::NotPresent,
@@ -1724,6 +1628,8 @@ mod tests {
             dataset_base: Some(Path::from("dataset")),
             has_timestamp: false,
             has_data_format: true,
+            reader_feature_flags: 0,
+            writer_feature_flags: 0,
             manifest: empty_manifest(),
             indices: OptionalSection::Loaded(vec![IndexView {
                 raw: raw_index,

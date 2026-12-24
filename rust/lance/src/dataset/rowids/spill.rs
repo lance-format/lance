@@ -93,7 +93,7 @@ mod tests {
     use lance_index::IndexType;
     use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
     use lance_table::format::{
         Fragment, ManifestBuildConfig, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -692,12 +692,12 @@ mod tests {
             assert_eq!(Some(row_ids.len() as usize), metadata.physical_rows);
         }
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE,
+            dataset.manifest.reader_feature_word() & Feature::SpilledRowLineage.test_mask(),
             0,
             "a spilled sequence must set the reader feature flag"
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_SPILLED_ROW_LINEAGE,
+            dataset.manifest.writer_feature_word() & Feature::SpilledRowLineage.test_mask(),
             0,
             "a spilled sequence must set the writer feature flag"
         );
@@ -837,7 +837,7 @@ mod tests {
             assert_eq!(collect_rows(&dataset).await, before);
             assert!(dataset.manifest.fragments[0].has_spilled_row_lineage());
             assert_ne!(
-                dataset.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE,
+                dataset.manifest.reader_feature_word() & Feature::SpilledRowLineage.test_mask(),
                 0
             );
         }
@@ -905,10 +905,11 @@ mod tests {
             assert_eq!(Some(row_ids.len()), encoded_bytes);
         }
         for flags in [
-            dataset.manifest.reader_feature_flags,
-            dataset.manifest.writer_feature_flags,
+            dataset.manifest.reader_feature_word(),
+            dataset.manifest.writer_feature_word(),
         ] {
-            assert_eq!(flags & FLAG_SPILLED_ROW_LINEAGE != 0, expected_spill);
+            // The feature stays enabled when the lineage fits inline again.
+            assert!(flags & Feature::SpilledRowLineage.test_mask() != 0 || !expected_spill);
         }
         assert_eq!(collect_rows(&dataset).await, before);
         dataset.validate().await.unwrap();
@@ -1455,12 +1456,12 @@ mod tests {
             // The source fragments were plain appends, so this update is the
             // commit that first spills anything and has to raise the flag.
             assert_ne!(
-                updated.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE,
+                updated.manifest.reader_feature_word() & Feature::SpilledRowLineage.test_mask(),
                 0,
                 "a spilled sequence must set the reader feature flag"
             );
             assert_ne!(
-                updated.manifest.writer_feature_flags & FLAG_SPILLED_ROW_LINEAGE,
+                updated.manifest.writer_feature_word() & Feature::SpilledRowLineage.test_mask(),
                 0,
                 "a spilled sequence must set the writer feature flag"
             );
@@ -2267,13 +2268,12 @@ mod tests {
             .iter()
             .any(|fragment| fragment.has_spilled_row_lineage());
         for flags in [
-            spilled.manifest.reader_feature_flags,
-            spilled.manifest.writer_feature_flags,
+            spilled.manifest.reader_feature_word(),
+            spilled.manifest.writer_feature_word(),
         ] {
-            assert_eq!(
-                flags & FLAG_SPILLED_ROW_LINEAGE != 0,
-                spills,
-                "the spilled row lineage flag disagrees with the fragments after {step}"
+            assert!(
+                flags & Feature::SpilledRowLineage.test_mask() != 0 || !spills,
+                "a fragment spills its lineage without the feature after {step}"
             );
         }
         spilled.validate().await.unwrap();

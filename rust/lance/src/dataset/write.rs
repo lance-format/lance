@@ -787,7 +787,7 @@ mod tests {
         #[case] expect_active: bool,
     ) {
         use crate::dataset::NewColumnTransform;
-        use lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+        use lance_table::feature_flags::Feature;
 
         let tmp = TempStrDir::default();
         let uri = tmp.as_str();
@@ -818,7 +818,7 @@ mod tests {
             expect_active
         );
         assert_eq!(
-            dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS != 0,
+            dataset.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask() != 0,
             expect_active
         );
 
@@ -948,7 +948,7 @@ mod tests {
     #[tokio::test]
     async fn test_disable_transaction_file_applies_to_its_commit_only() {
         use crate::dataset::transaction::Operation;
-        use lance_table::feature_flags::FLAG_DISABLE_TRANSACTION_FILE;
+        use lance_table::feature_flags::Feature;
 
         let tmp = TempStrDir::default();
         let uri = tmp.as_str();
@@ -971,7 +971,7 @@ mod tests {
         assert!(dataset.manifest.transaction_file.is_none());
         assert!(dataset.manifest.transaction_section.is_some());
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_DISABLE_TRANSACTION_FILE,
+            dataset.manifest.writer_feature_word() & Feature::DisableTransactionFile.test_mask(),
             0
         );
         assert_eq!(transaction_file_count(), 0);
@@ -989,7 +989,7 @@ mod tests {
         let dataset = Dataset::write(data(), uri, Some(params)).await.unwrap();
         assert!(dataset.manifest.transaction_file.is_some());
         assert_eq!(
-            dataset.manifest.writer_feature_flags & FLAG_DISABLE_TRANSACTION_FILE,
+            dataset.manifest.writer_feature_word() & Feature::DisableTransactionFile.test_mask(),
             0
         );
         assert_eq!(transaction_file_count(), 1);
@@ -4378,7 +4378,16 @@ mod tests {
         let reader = gen_batch()
             .col("val", array::step::<Int32Type>())
             .into_reader_rows(RowCount::from(100), BatchCount::from(1));
-        let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 
         // Step 2: Create a zone map index with seeds explicitly enabled (Int32 defaults to off).
         let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::ZoneMap)
@@ -4575,9 +4584,16 @@ mod tests {
 
         let tmpdir = lance_core::utils::tempfile::TempStrDir::default();
         let uri = tmpdir.as_str();
-        let mut dataset = Dataset::write(reader(vectors(40)), uri, None)
-            .await
-            .unwrap();
+        let mut dataset = Dataset::write(
+            reader(vectors(40)),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
             .with_params(&serde_json::json!({"use_seeds": use_seeds, "rows_per_zone": 8}));
         dataset

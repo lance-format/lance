@@ -36,7 +36,7 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{
     Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
-    format_field_path_minimal,
+    first_decimal32_or_decimal64_field, format_field_path_minimal,
 };
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_datafusion::utils::StreamingWriteSource;
@@ -49,6 +49,7 @@ use lance_encoding::constants::{
 };
 #[cfg(test)]
 use lance_file::version::ConcreteFileVersion;
+use lance_table::feature_flags::Feature;
 use lance_table::format::{
     Fragment, apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID,
     plan_metadata_alter_columns,
@@ -460,7 +461,14 @@ pub(super) async fn add_columns_to_fragments(
     let check_names = |output_schema: &ArrowSchema| {
         // Invalid output names can fail field-path resolution while staging
         // columns, before the manifest write boundary validates the full schema.
-        Schema::try_from(output_schema)?.validate_writable()?;
+        let new_columns = Schema::try_from(output_schema)?;
+        new_columns.validate_writable()?;
+        if first_decimal32_or_decimal64_field(&new_columns).is_some() {
+            dataset.features().ensure_enabled(
+                &[Feature::Decimal32AndDecimal64],
+                "Adding a decimal32 or decimal64 column",
+            )?;
+        }
         for field in &dataset.schema().fields {
             if let Ok(out_field) = output_schema.field_with_name(&field.name) {
                 let ds_field = ArrowField::from(field);
