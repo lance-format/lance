@@ -72,6 +72,13 @@ except (ImportError, AttributeError):
     FieldInfo = None
     _CONSTRAINT_TYPES = frozenset()
 
+# Base types a constrained type nested in Optional or List may wrap. Exact
+# builtin scalars only: a model, list, enum or custom class has serialization of
+# its own, which the checks on the enclosing field do not cover.
+_CONSTRAINED_BASES: frozenset = frozenset(
+    [int, float, str, bool, bytes, date, datetime]
+)
+
 # True while converting a field whose dumped value may differ from its annotation
 # because of custom serialization on the field or on its model.
 _CUSTOM_SERIALIZER = contextvars.ContextVar("_CUSTOM_SERIALIZER", default=False)
@@ -351,6 +358,7 @@ def _has_custom_serializer(model: Type[pydantic.BaseModel], name: str) -> bool:
         return False
     if (
         decorators.model_serializers
+        or decorators.field_serializers
         or decorators.computed_fields
         or model.model_dump is not pydantic.BaseModel.model_dump
         or model.model_config.get("extra") == "allow"
@@ -362,12 +370,7 @@ def _has_custom_serializer(model: Type[pydantic.BaseModel], name: str) -> bool:
     ):
         return True
     # Pydantic moves the metadata of an outer Annotated to the field.
-    if not all(_is_constraint(item) for item in _model_fields(model)[name].metadata):
-        return True
-    return any(
-        name in decorator.info.fields or "*" in decorator.info.fields
-        for decorator in decorators.field_serializers.values()
-    )
+    return not all(_is_constraint(item) for item in _model_fields(model)[name].metadata)
 
 
 @contextlib.contextmanager
@@ -402,9 +405,15 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         # strips that wrapper from a top-level annotation but keeps it on a type
         # nested inside Optional or List.
         # The base type describes the written data only when nothing changes how
-        # the value is dumped, so accept constraint-only metadata and nothing else
-        # (a PlainSerializer or SerializeAsAny, for example, is rejected).
+        # the value is dumped, so accept a builtin scalar with constraint-only
+        # metadata and nothing else (a PlainSerializer, SerializeAsAny or a
+        # constrained list of models, for example, is rejected).
         base, *metadata = get_args(tp)
+        if base not in _CONSTRAINED_BASES:
+            raise TypeError(
+                f"Converting Pydantic type to Arrow Type: {tp} constrains a type "
+                "other than a builtin scalar, so its Arrow type cannot be inferred."
+            )
         if not all(_is_constraint(m) for m in metadata):
             raise TypeError(
                 f"Converting Pydantic type to Arrow Type: {tp} has metadata other "
@@ -415,7 +424,7 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
                 f"Converting Pydantic type to Arrow Type: {tp} is in a field with "
                 "custom serialization, so its Arrow type cannot be inferred."
             )
-        return _pydantic_type_to_arrow_type(base, field)
+        return _py_type_to_arrow_type(base, field)
 
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):

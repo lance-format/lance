@@ -283,8 +283,8 @@ def test_constrained_type_with_decorator_serializer_is_rejected():
     table = _pydantic_table_with_schema(Child, [Child(amount=175)], ints)
     assert table.to_pylist() == [{"amount": 175}]
 
-    # The serializer on one field does not affect the others, and a model
-    # converted afterwards is not affected either.
+    # Any serializer on the model is enough, even one for another field. A
+    # model converted afterwards is not affected.
     class Mixed(BaseModel):
         name: str
         amounts: List[PositiveInt]
@@ -293,7 +293,8 @@ def test_constrained_type_with_decorator_serializer_is_rejected():
         def upper(self, name):
             return name.upper()
 
-    assert pydantic_to_schema(Mixed).field("amounts").type == pa.list_(pa.int64())
+    with pytest.raises(TypeError, match="custom serialization"):
+        pydantic_to_schema(Mixed)
     assert pydantic_to_schema(Child).field("amount").type == pa.int64()
 
 
@@ -359,6 +360,47 @@ def test_constrained_type_with_serialization_on_field_path_is_rejected():
         assert Hidden(amount=175).model_dump() == {"amount": 1.75}
         with pytest.raises(TypeError, match="other than constraints"):
             pydantic_to_schema(Hidden)
+
+
+def test_constrained_non_scalar_type_is_rejected():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Child(BaseModel):
+        amount: int
+
+        @pydantic.field_serializer("amount")
+        def dollars(self, value):
+            return value / 100
+
+    class Plain(BaseModel):
+        amount: int
+
+    class Level(int, Enum):
+        LOW = 1
+
+    class ListOfSerialized(BaseModel):
+        children: Optional[pydantic.conlist(Child, min_length=1)] = None
+
+    class ListOfModels(BaseModel):
+        children: Optional[pydantic.conlist(Plain, min_length=1)] = None
+
+    class ListOfInts(BaseModel):
+        amounts: Optional[pydantic.conlist(int, min_length=1)] = None
+
+    class ConstrainedEnum(BaseModel):
+        levels: List[Annotated[Level, Field(ge=1)]]
+
+    # The child serializer dumps 175 as 1.75; an inferred int64 would store 1.
+    row = ListOfSerialized(children=[Child(amount=175)])
+    assert row.model_dump() == {"children": [{"amount": 1.75}]}
+    for model in (ListOfSerialized, ListOfModels, ListOfInts, ConstrainedEnum):
+        with pytest.raises(TypeError, match="other than a builtin scalar"):
+            pydantic_to_schema(model)
+    floats = pa.schema(
+        [pa.field("children", pa.list_(pa.struct([("amount", pa.float64())])))]
+    )
+    with pytest.raises(TypeError, match="other than a builtin scalar"):
+        _pydantic_table_with_schema(ListOfSerialized, [row], floats)
 
 
 def test_v1_style_field_nullable_vector_overrides_allow_none():
