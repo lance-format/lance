@@ -1428,6 +1428,107 @@ async fn retention_must_not_finalize_a_staged_commit(
     Ok(())
 }
 
+async fn write_inline_table(
+    uri: &str,
+    id: i32,
+    handler: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
+) -> Result<Dataset> {
+    let params = || WriteParams {
+        enable_table_uuid: false,
+        disable_transaction_file: true,
+        commit_handler: handler.clone(),
+        ..Default::default()
+    };
+    let rows = arrow_array::record_batch!(("id", Int32, [id]))?;
+    let batch = || RecordBatchIterator::new([Ok(rows.clone())], rows.schema());
+    let mut ds = Dataset::write(batch(), uri, Some(params())).await?;
+    ds.append(batch(), Some(params())).await?;
+    Ok(ds)
+}
+
+#[tokio::test]
+async fn retention_generation_is_local_to_the_backend() -> Result<()> {
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let first = format!("shared-memory://{}/table", Uuid::new_v4());
+    let second = format!("shared-memory://{}/table", Uuid::new_v4());
+    let _first = write_inline_table(&first, 1, None).await?;
+    let _second = write_inline_table(&second, 2, None).await?;
+    let a = Dataset::open(&first).await?;
+    let b = Dataset::open(&second).await?;
+    assert_ne!(
+        a.scan().try_into_batch().await?,
+        b.scan().try_into_batch().await?
+    );
+    assert_eq!(a.manifest_location().path, b.manifest_location().path);
+    assert!(a.manifest_location().e_tag.is_some());
+    assert_eq!(a.manifest_location().e_tag, b.manifest_location().e_tag);
+
+    let rebound = a.with_storage(b.table_state.storage.clone(), None);
+    assert!(matches!(
+        rebound.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(b.count_versions().await?, 2);
+    let same = b.with_storage(Arc::new(b.table_state.storage.as_ref().clone()), None);
+    assert_eq!(
+        same.cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_generation_cannot_borrow_a_new_registration() -> Result<()> {
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let dir = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: catalog.clone(),
+    });
+    let reader = DatasetBuilder::from_uri(dir.as_str())
+        .with_commit_handler(handler.clone())
+        .with_session(Arc::new(crate::session::Session::default()));
+    write_inline_table(dir.as_str(), 1, Some(handler.clone())).await?;
+    let old = reader.clone().load().await?;
+    assert!(old.manifest_location().e_tag.is_none());
+    old.table_state
+        .storage
+        .remove_dir_all(old.table_state.base.clone())
+        .await?;
+    catalog.rows.lock().unwrap().clear();
+    let replacement = write_inline_table(dir.as_str(), 2, Some(handler)).await?;
+    let fresh = reader.load().await?;
+    assert_ne!(
+        old.manifest_location().identity,
+        fresh.manifest_location().identity
+    );
+    assert!(matches!(
+        old.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(replacement.count_versions().await?, 2);
+    assert_eq!(fresh.manifest.fragments, replacement.manifest.fragments);
+    assert_eq!(
+        fresh.scan().try_into_batch().await?,
+        replacement.scan().try_into_batch().await?
+    );
+    assert_eq!(
+        fresh
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn managed_namespace_allows_only_an_empty_sweep() -> Result<()> {
     let uri = TempStrDir::default();

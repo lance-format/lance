@@ -1149,9 +1149,11 @@ impl Table {
             }
             Self::load_manifest_sections(storage, location, uri, session, read).await
         };
-        if session.require_manifest_etag && manifest_location.e_tag.is_none() {
-            // A live branch can reuse a deleted version number. Keep the manifest
-            // and its inline transaction and index metadata out of the shared caches.
+        if (session.require_manifest_etag || manifest_location.identity.is_some())
+            && !manifest_location.e_tag.as_deref().is_some_and(strong_etag)
+        {
+            // Branch recreation and catalog re-registration can both reuse a version.
+            // The shared manifest key does not include the registration identity.
             let isolated = session.with_cache_identity(None);
             let sections = load(manifest_location, &isolated).await?;
             return Ok((Arc::new(sections.manifest), None));

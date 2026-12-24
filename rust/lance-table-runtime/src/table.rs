@@ -109,6 +109,8 @@ pub struct TableState {
     pub base: Path,
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
+    // A replacement backend can issue the same ETag for different bytes at the same path.
+    snapshot_backend: lance_io::storage::BackendIdentity,
     /// A cold cursor snapshot's manifest and table binding share one lease.
     pub(crate) _admitted_snapshot: Option<Arc<dyn Send + Sync>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
@@ -164,6 +166,7 @@ impl TableState {
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
         Self {
+            snapshot_backend: storage.backend_identity(),
             storage,
             base,
             uri,
@@ -264,7 +267,11 @@ impl TableState {
 
     /// Whether the manifest came from storage together with this snapshot's location.
     pub fn is_stored_manifest(&self, manifest: &Manifest) -> bool {
-        self.manifest_source == ManifestSource::Storage && self.is_same_manifest(manifest)
+        self.manifest_source == ManifestSource::Storage
+            && self.is_same_manifest(manifest)
+            && self
+                .snapshot_backend
+                .ptr_eq(&self.storage.backend_identity())
     }
 
     /// Replace the manifest and location together and refresh derived metadata.
@@ -277,6 +284,7 @@ impl TableState {
         self.update_fragment_and_base_state(current, &manifest);
         *current = manifest;
         self.manifest_location = manifest_location;
+        self.snapshot_backend = self.storage.backend_identity();
         self.manifest_source = ManifestSource::Storage;
     }
 

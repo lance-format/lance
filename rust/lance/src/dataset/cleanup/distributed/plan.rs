@@ -604,8 +604,11 @@ mod tests {
         )
         .await?;
         let mut ds = ds.with_storage(store, Some(options));
-        ds.table_state.manifest_location.e_tag = Some("0x123".into());
-        let listed = ds.manifest_location().clone();
+        let mut listed = ds.manifest_location().clone();
+        listed.e_tag = Some("0x123".into());
+        let manifest = ds.manifest.clone();
+        ds.table_state
+            .set_manifest(&mut ds.manifest, manifest, listed.clone());
         let id = owner_id(&ds)?;
         ds.table_state.manifest_location.e_tag = Some("\"0x123\"".into());
         assert_eq!(id, owner_id(&ds)?);
