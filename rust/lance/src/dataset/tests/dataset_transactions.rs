@@ -1206,6 +1206,270 @@ async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool
     }
 }
 
+#[rstest::rstest]
+#[case::v1(false, false)]
+#[case::v2_inline_only(true, true)]
+#[tokio::test]
+async fn transaction_history_rejects_a_replaced_table(
+    #[case] enable_v2_manifest_paths: bool,
+    #[case] disable_transaction_file: bool,
+) -> Result<()> {
+    let dir = TempStrDir::default();
+    let params = || {
+        Some(WriteParams {
+            enable_table_uuid: true,
+            enable_v2_manifest_paths,
+            disable_transaction_file,
+            ..Default::default()
+        })
+    };
+    let mut original = Dataset::write(gen_rows(), &dir, params()).await?;
+    original.append(gen_rows(), params()).await?;
+    let reader = DatasetBuilder::from_uri(&dir).with_session(Arc::new(Session::default()));
+    let held = reader.clone().load().await?;
+    let history = held.get_transactions(2).await?;
+    let supplied = reader
+        .clone()
+        .with_serialized_manifest(&held.manifest().serialized())?
+        .load()
+        .await?;
+    assert_eq!(supplied.read_transaction().await?, history[0]);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], held.read_transaction().await?);
+    assert_eq!(history[1], held.read_transaction_by_version(1).await?);
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    let mut replacement = Dataset::write(gen_rows(), &dir, params()).await?;
+    replacement.append(gen_rows(), params()).await?;
+    assert_ne!(
+        held.manifest().table_uuid,
+        replacement.manifest().table_uuid
+    );
+
+    let cold = held.read_version_transaction(1).await;
+    let current = reader.clone().load().await?;
+    let first = current.checkout_version(1).await?;
+    assert_ne!(first.read_transaction().await?, history[1]);
+    let warm = held.read_transaction_by_version(1).await;
+    let recent = held.get_transactions(2).await;
+    let same = held.read_version_transaction(2).await;
+    let supplied = reader
+        .with_serialized_manifest(&held.manifest().serialized())?
+        .load()
+        .await?;
+    assert!(matches!(
+        supplied.read_transaction().await,
+        Err(Error::CorruptFile { .. })
+    ));
+    assert!(matches!(
+        same,
+        Err(Error::RefConflict { .. } | Error::CorruptFile { .. })
+    ));
+    assert!(matches!(cold, Err(Error::CorruptFile { .. })));
+    assert!(matches!(warm, Err(Error::CorruptFile { .. })));
+    assert!(matches!(recent, Err(Error::CorruptFile { .. })));
+    assert_eq!(held.get_transactions(1).await?, &history[..1]);
+    assert_eq!(
+        current.get_transactions(2).await?,
+        [
+            current.read_transaction().await?,
+            first.read_transaction().await?
+        ]
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn transaction_history_after_storage_rebind(
+    #[values(false, true)] wrap: bool,
+    #[values(false, true)] tagged: bool,
+) -> Result<()> {
+    use lance_io::storage::BackendWrapper;
+    use lance_io::utils::testing::TestBackendWrapper;
+
+    async fn write(tagged: bool) -> Result<Dataset> {
+        let uri = format!("shared-memory://{}/table", uuid::Uuid::new_v4());
+        let params = WriteParams {
+            enable_table_uuid: true,
+            enable_v2_manifest_paths: true,
+            ..Default::default()
+        };
+        let mut ds = Dataset::write(gen_rows(), &uri, Some(params)).await?;
+        if tagged {
+            let mut branch = ds.create_branch("dev", 1, None).await?;
+            branch.append(gen_rows(), None).await?;
+            branch.tags().create("release", 2).await?;
+            return DatasetBuilder::from_uri(&uri)
+                .with_session(Arc::new(Session::new(0, 0, ds.session.store_registry())))
+                .with_tag("release")
+                .load()
+                .await;
+        }
+        ds.append(gen_rows(), None).await?;
+        Ok(ds)
+    }
+
+    let a = write(tagged).await?;
+    let b = write(tagged).await?;
+    let (first, other) = if tagged {
+        (a.clone(), b.clone())
+    } else {
+        (a.checkout_version(1).await?, b.checkout_version(1).await?)
+    };
+    assert_ne!(first.manifest().table_uuid, other.manifest().table_uuid);
+    assert_eq!(
+        first.manifest_location().path,
+        other.manifest_location().path
+    );
+    assert!(first.manifest_location().e_tag.is_some());
+    assert_eq!(
+        first.manifest_location().e_tag,
+        other.manifest_location().e_tag
+    );
+
+    let rebound = if wrap {
+        let target = std::sync::OnceLock::new();
+        let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(move |backend| {
+            target.get_or_init(|| backend).clone()
+        }));
+        let _ = b.with_backend_wrappers([wrapper.clone()]);
+        a.with_backend_wrappers([wrapper])
+    } else {
+        a.with_storage(b.table_state.storage.clone(), None)
+    };
+    if tagged {
+        assert!(matches!(
+            rebound.get_transactions(1).await,
+            Err(Error::CorruptFile { .. } | Error::RefConflict { .. })
+        ));
+        return Ok(());
+    }
+    assert!(matches!(
+        rebound.read_version_transaction(1).await,
+        Err(Error::CorruptFile { .. })
+    ));
+    assert_eq!(
+        a.read_transaction_by_version(1).await?,
+        first.read_transaction().await?
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn rebound_branch_tag_rejects_replaced_transaction(
+    #[values(false, true)] etag: bool,
+) -> Result<()> {
+    use lance_io::storage::BackendWrapper;
+    use lance_io::utils::testing::TestBackendWrapper;
+
+    let dir = TempStrDir::default();
+    let mut root = Dataset::write(gen_rows(), &dir, None).await?;
+    let mut branch = root.create_branch("dev", 1, None).await?;
+    branch
+        .append(
+            gen_rows(),
+            Some(WriteParams {
+                disable_transaction_file: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    branch.tags().create("release", 2).await?;
+    let mut policy = ProxyBackendPolicy::new();
+    if !etag {
+        policy.set_obj_meta_policy(
+            "no_etag",
+            Arc::new(|_, mut meta| {
+                meta.e_tag = None;
+                Ok(meta)
+            }),
+        );
+    }
+    let policy = Arc::new(Mutex::new(policy));
+    let held = DatasetBuilder::from_uri(&dir)
+        .with_metadata_cache_size_bytes(0)
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |backend| {
+                Arc::new(ProxyBackend::new(backend, policy.clone()))
+            }))],
+            ..Default::default()
+        })
+        .with_tag("release")
+        .load()
+        .await?;
+    assert_eq!(held.manifest_location().e_tag.is_some(), etag);
+    let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(|backend| {
+        Arc::new(ProxyBackend::new(
+            backend,
+            Arc::new(Mutex::new(ProxyBackendPolicy::new())),
+        ))
+    }));
+    let rebound = held.with_backend_wrappers([wrapper]);
+    assert!(
+        !held
+            .table_state
+            .storage
+            .same_backend(&rebound.table_state.storage)
+    );
+    let mut tx = branch.read_transaction().await?.unwrap();
+    assert_eq!(rebound.read_transaction().await?, Some(tx.clone()));
+    tx.uuid = uuid::Uuid::new_v4().to_string();
+    rewrite_inline_transaction(
+        &branch,
+        &lance_table::format::pb::Transaction::try_from(&tx)?,
+        false,
+    )
+    .await;
+    assert_eq!(
+        root.checkout_version("release")
+            .await?
+            .read_transaction()
+            .await?,
+        Some(tx)
+    );
+    assert!(matches!(
+        rebound.get_transactions(1).await,
+        Err(Error::RefConflict { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_history_with_legacy_dictionary() -> Result<()> {
+    let dir = TempStrDir::default();
+    let values = arrow_array::Int32DictionaryArray::from_iter(["a", "b"]);
+    let rows = RecordBatch::try_from_iter([("key", Arc::new(values) as arrow_array::ArrayRef)])?;
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::Legacy),
+        enable_v2_manifest_paths: false,
+        ..Default::default()
+    };
+    let input = || RecordBatchIterator::new([Ok(rows.clone())], rows.schema());
+    Dataset::write(input(), &dir, Some(params.clone())).await?;
+    let ds = Dataset::open(&dir).await?;
+    let expected = ds.read_transaction().await?;
+    assert!(expected.is_some());
+    let supplied = DatasetBuilder::from_uri(&dir)
+        .with_serialized_manifest(&ds.manifest().serialized())?
+        .load()
+        .await?;
+    assert_eq!(supplied.read_transaction().await?, expected);
+    let path_only = DatasetBuilder::from_uri(&dir)
+        .with_version(1)
+        .load()
+        .await?;
+    assert_eq!(path_only.read_transaction_by_version(1).await?, expected);
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    Dataset::write(input(), &dir, Some(params)).await?;
+    assert!(matches!(
+        supplied.read_transaction().await,
+        Err(Error::RefConflict { .. })
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_read_transaction_recovers_from_stale_manifest_size() {
     let test_uri = TempStrDir::default();
@@ -1251,7 +1515,7 @@ async fn test_read_version_transaction_v1_manifest_naming() {
 }
 
 #[tokio::test]
-async fn test_historical_inline_transaction_reuses_manifest_size() {
+async fn test_historical_inline_transaction_uses_one_tail_read() {
     let ds = write_versions("memory://", 3, false).await;
     let store = &ds.table_state.storage;
     store.io_stats_incremental();
@@ -1261,12 +1525,9 @@ async fn test_historical_inline_transaction_reuses_manifest_size() {
     assert_eq!(record.version, 2);
     assert!(record.transaction.is_some());
     let path = ManifestNamingScheme::V1.manifest_path(&ds.table_state.base, 2);
-    let heads = stats
-        .requests
-        .iter()
-        .filter(|r| r.method == "head" && r.path == path)
-        .count();
-    assert_eq!(heads, 1, "{:?}", stats.requests);
+    assert_eq!(stats.requests.len(), 1, "{:?}", stats.requests);
+    assert_eq!(stats.requests[0].path, path);
+    assert_eq!(stats.requests[0].method, "get_opts");
 
     let historical = ds.checkout_version(2).await.unwrap();
     assert!(historical.manifest().transaction_section.is_some());
