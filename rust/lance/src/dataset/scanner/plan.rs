@@ -2388,7 +2388,9 @@ mod tests {
             .await?;
         scan.limit(Some(4), Some(2))?;
         let plan = scan.create_native_plan().await?;
-        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        // The uncovered fragment defers `payload` to a take above the paged index read.
+        let take = find_filtered_read(plan.as_ref()).expect("payload take");
+        let read = find_filtered_read(take.children()[0].as_ref()).expect("native scalar read");
         let selected = read
             .get_or_create_plan(Arc::new(TaskContext::default()))
             .await?;
