@@ -550,7 +550,9 @@ public class CompactionTest {
     Map<String, String> metadata = hasMetadata ? Map.of("example.region", "west") : Map.of();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      fixture.createEmptyDataset().close();
+      try (Dataset empty = fixture.createEmptyDataset()) {
+        TestUtils.enableFeatures(empty, "object_metadata");
+      }
       fixture.write(1, 10).close();
       try (Dataset input = fixture.write(2, 10);
           Transaction update =
