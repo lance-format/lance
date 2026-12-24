@@ -761,7 +761,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
             // Inspect those references in the same listing as canonical objects.
             let versions = base.clone().join(super::VERSIONS_DIR);
             Ok(storage
-                .read_dir_all(&versions, None)
+                .list(Some(&versions))
                 .map_err(Error::from)
                 .try_filter_map(move |meta| async move {
                     let Some(version) = meta
