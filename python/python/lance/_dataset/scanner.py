@@ -1076,7 +1076,7 @@ def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> p
     ``ScannerBuilder.nearest`` queries get this cast in Rust. Vector search filters
     reach the distance kernels as they are, and those reject any other type.
     """
-    if query.type == element_type or pa.types.is_nested(query.type):
+    if query.type == element_type:
         return query
     if pa.types.is_float16(element_type):
         # Older PyArrow versions cannot cast to float16.
@@ -2952,6 +2952,9 @@ class LanceScanner(pa.dataset.Scanner):
 class VectorSearchQuery:
     """Vector search parameters, including continuous ``search_effort`` in [0, 1].
 
+    For a multivector column, ``q`` holds one or more vectors, as a 2-D input or
+    joined into a flat one. For any other column it holds a single vector.
+
     If metric is omitted and use_index is True, use the column's index metric
     when an index exists. Otherwise, use the default for the vector's element type.
 
@@ -3019,20 +3022,41 @@ class VectorSearchQuery:
             and pa.types.is_list(vector_type)
             and pa.types.is_fixed_size_list(vector_type.value_type)
         )
-        # A flat multivector query may hold several vectors, so the single-vector
-        # width check that comes with the dataset only applies to single-vector columns.
-        inner = _build_vector_search_query(
-            dataset=None if is_multivector else dataset, **self._params
-        )
+        params = dict(self._params)
+        q = params["q"]
+        # `is_nested` does not know fixed-size lists in PyArrow 14.
+        is_nested = pa.types.is_nested(q.type) or pa.types.is_fixed_size_list(q.type)
+        # Like `nearest`, refuse nulls. Joining the vectors would drop a null one.
+        if q.null_count or (is_nested and q.flatten().null_count):
+            raise ValueError("Query vector values must be non-null")
         if is_multivector:
             vector_type = vector_type.value_type
             dim = vector_type.list_size
-            q = inner["q"]
-            if not pa.types.is_nested(q.type) and (len(q) == 0 or len(q) % dim != 0):
+            if is_nested:
+                for size in pc.list_value_length(q).to_pylist():
+                    if size != dim:
+                        raise ValueError(
+                            f"Query vector size {size} does not match the "
+                            f"multivector column size {dim}"
+                        )
+                # The search takes the vectors joined into a flat array. Join the
+                # exact values: without a dataset a nested query becomes Float32.
+                q = params["q"] = q.flatten()
+            if len(q) == 0 or len(q) % dim != 0:
                 raise ValueError(
                     f"Query vector size {len(q)} is not a positive multiple of "
                     f"the multivector column size {dim}"
                 )
+        # A flat multivector query may hold several vectors, so the single-vector
+        # width check that comes with the dataset only applies to single-vector columns.
+        inner = _build_vector_search_query(
+            dataset=None if is_multivector else dataset, **params
+        )
+        if is_nested and not is_multivector:
+            raise ValueError(
+                f"Column '{column}' holds one vector per row, so a VectorSearchQuery "
+                f"on it takes a single query vector, got {q.type}"
+            )
         inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
         return inner
 
