@@ -5220,6 +5220,10 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["document_granularity"] = document_granularity.value
         if covering_columns is not None:
             kwargs["covering_columns"] = covering_columns
+        # Set before the request is prepared so that it also overrides the
+        # parameters of an IndexConfig.
+        if format_version is not None:
+            kwargs["format_version"] = format_version
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
         )
@@ -5245,8 +5249,6 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["index_uuid"] = index_uuid
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
-        if format_version is not None:
-            kwargs["format_version"] = format_version
         self._ds.create_index(
             [column],
             index_type,

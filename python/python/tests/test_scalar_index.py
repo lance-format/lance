@@ -5059,6 +5059,27 @@ def test_fts_index_config_explicit_options(tmp_path, index_type):
     assert (phrase, match) == expected[1:]
 
 
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+@pytest.mark.parametrize(("config_version", "explicit_version"), [(1, 2), (2, 1)])
+def test_fts_index_config_explicit_format_version(
+    tmp_path, index_type, config_version, explicit_version
+):
+    ds = lance.write_dataset(pa.table({"text": ["hello world"]}), tmp_path)
+
+    def build(config):
+        ds.create_scalar_index(
+            "text", config, name="text_idx", format_version=explicit_version
+        )
+        (index,) = ds.describe_indices()
+        return index.segments[0].index_version
+
+    # The same call with a string index type is the reference.
+    assert build("INVERTED") == explicit_version
+    # An explicit format_version overrides the one in the config.
+    config = IndexConfig(index_type, {"format_version": config_version})
+    assert build(config) == explicit_version
+
+
 @pytest.mark.parametrize(
     "list_type",
     [
