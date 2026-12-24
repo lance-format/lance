@@ -898,6 +898,17 @@ impl Scanner {
             } else {
                 eager.with_row_id()
             }
+        } else if effective_filter.has_index_query()
+            && !effective_filter.skip_recheck
+            && self.ordering.is_none()
+            && self.dataset.supports_physical_row_selection()
+        {
+            // An inexact index only narrows the candidates: the read normally evaluates the
+            // whole filter on them, so it pays to defer expensive columns as for a refine.
+            // Ordered scans are left to the top-k rules below, and legacy files keep their
+            // one-pass read.
+            let eager = self.calc_eager_projection(&effective_filter, &effective_projection)?;
+            self.defer_columns(eager, effective_projection)?
         } else if let Some(ordering) = &self.ordering
             && let Some(limit) = self.limit
             && !self.include_deleted_rows
@@ -923,18 +934,7 @@ impl Scanner {
                     ordering.iter().map(|col| &col.column_name),
                     OnMissing::Error,
                 )?;
-            // Compare as the take does: a blob's descriptor children can differ in field ids
-            // while the read already returns everything the take would fetch.
-            let deferred = effective_projection
-                .clone()
-                .subtract_arrow_schema(&eager.to_arrow_schema(), OnMissing::Ignore)?;
-            if deferred.is_empty() {
-                effective_projection
-            } else if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
-                eager
-            } else {
-                eager.with_row_id()
-            }
+            self.defer_columns(eager, effective_projection)?
         } else {
             // If the filter plan only has one step then we just do a filtered read of all the
             // columns that the user asked for.
@@ -980,6 +980,23 @@ impl Scanner {
             session,
         )
         .await
+    }
+
+    /// The projection of a read that leaves the columns outside `eager` to a later take,
+    /// or `full` when that would leave nothing out.
+    fn defer_columns(&self, eager: Projection, full: Projection) -> Result<Projection> {
+        // Compare as the take does: a blob's descriptor children can differ in field ids
+        // while the read already returns everything the take would fetch.
+        let deferred = full
+            .clone()
+            .subtract_arrow_schema(&eager.to_arrow_schema(), OnMissing::Ignore)?;
+        Ok(if deferred.is_empty() {
+            full
+        } else if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+            eager
+        } else {
+            eager.with_row_id()
+        })
     }
 
     /// Whether a top-k keeps every row of the scanned fragments, decided as

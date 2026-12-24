@@ -28,7 +28,7 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::test_dataset::{
     append_scalar_filter_test_data, assert_plan_equals, make_scalar_filter_test_dataset,
 };
-use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
+use crate::dataset::scanner::{ColumnOrdering, MaterializationStyle, RowAddrMask, RowAddrTreeMap};
 use crate::dataset::{Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -847,6 +847,60 @@ ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(N
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn test_inexact_scalar_index_late_materialization() {
+    // Each fragment is a single zone with a match, so every row stays a candidate.
+    let data = gen_batch()
+        .col("key", array::step::<Int32Type>())
+        .col("wide", array::rand_fixedbin(ByteCount::from(1024), false))
+        .into_reader_rows(RowCount::from(2048), BatchCount::from(1));
+    let params = WriteParams {
+        max_rows_per_file: 1024,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(data, "memory://", Some(params))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["key"],
+            IndexType::ZoneMap,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let filter = "key IN (7, 1500)";
+    let read = async |style| {
+        let mut scan = dataset.scan();
+        scan.project(&["wide"]).unwrap().filter(filter).unwrap();
+        scan.materialization_style(style);
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let store = &dataset.table_state.storage;
+        store.io_stats_incremental();
+        let batch = scan.try_into_batch().await.unwrap();
+        (batch, store.io_stats_incremental().read_bytes)
+    };
+    let (expected, eager_bytes) = read(MaterializationStyle::AllEarly).await;
+    let (batch, late_bytes) = read(MaterializationStyle::Heuristic).await;
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(batch, expected);
+    // Only the matching rows' wide values are read, not every candidate's.
+    assert!(late_bytes * 10 < eager_bytes, "{late_bytes} {eager_bytes}");
+
+    // A sort key stays in the read, since the sort would take it for every match.
+    let mut scan = dataset.scan();
+    let ordering = ColumnOrdering::asc_nulls_first("wide".to_string());
+    scan.filter(filter).unwrap();
+    scan.order_by(Some(vec![ordering])).unwrap();
+    scan.limit(Some(1), None).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("source=stream"), "{plan}");
 }
 
 #[rstest]
