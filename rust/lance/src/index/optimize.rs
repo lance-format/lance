@@ -1859,6 +1859,17 @@ async fn merge_vector_segments(
     // A task result passed twice (a retried task, say) would index its rows
     // twice; the scalar merge refuses overlapping inputs the same way.
     let covered_fragments = validate_segment_metadata(&last.name, &inputs)?;
+    let live_coverage = &covered_fragments & dataset.table_state.fragment_bitmap.as_ref();
+    if let Some(merged) = super::vector::merge::refresh_merge(
+        dataset,
+        &inputs,
+        &live_coverage,
+        &OptimizeOptions::merge(inputs.len()).progress(progress.clone()),
+    )
+    .await?
+    {
+        return Ok(merged);
+    }
     let field_path = dataset.schema().field_path(field_id)?;
     let mut pairs = Vec::with_capacity(inputs.len());
     for metadata in &inputs {

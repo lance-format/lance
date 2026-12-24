@@ -690,7 +690,10 @@ pub(crate) fn vector_segment_compatibility(
     })
 }
 
-fn validate_shared_vector_model(indices: &[Arc<dyn VectorIndex>], operation: &str) -> Result<()> {
+pub(super) fn validate_shared_vector_model(
+    indices: &[Arc<dyn VectorIndex>],
+    operation: &str,
+) -> Result<()> {
     validate_vector_query_compatibility(indices, operation)?;
     match vector_model_mismatch(indices) {
         Some(VectorModelMismatch::StorageFormat) => Err(Error::index(format!(

@@ -2236,6 +2236,44 @@ async fn merge_indices_impl<'a>(
                     )?;
                     let merge_ivf_view = merge_logical_index.as_ivf()?;
 
+                    if dataset
+                        .manifest
+                        .fragments
+                        .iter()
+                        .any(|f| !f.overlays.is_empty())
+                    {
+                        let sources = merge_ivf_view
+                            .segments()
+                            .map(|(metadata, _)| metadata.clone())
+                            .collect::<Vec<_>>();
+                        let mut coverage = base_unindexed_bitmap.clone();
+                        for source in &sources {
+                            if let Some(live) = tagged_coverage
+                                .as_ref()
+                                .and_then(|coverage| coverage.get(&source.uuid))
+                            {
+                                coverage |= live;
+                            } else if let Some(live) = source
+                                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                            {
+                                coverage |= live;
+                            }
+                        }
+                        if let Some(merged) = super::vector::merge::refresh_merge(
+                            &dataset, &sources, &coverage, options,
+                        )
+                        .await?
+                        {
+                            return fresh_vector_segment_result(
+                                merged,
+                                &coverage,
+                                old_indices[old_indices.len() - sources.len()..].to_vec(),
+                                false,
+                            )
+                            .map(Some);
+                        }
+                    }
+
                     let new_data_stream = if unindexed.is_empty() {
                         None
                     } else {

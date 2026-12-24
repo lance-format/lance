@@ -1708,6 +1708,112 @@ async fn vector_query_ids(dataset: &Dataset, k: usize, fast_search: bool) -> Vec
     ids_from_batches(&results)
 }
 
+#[rstest]
+#[case::explicit(true, false)]
+#[case::optimize(false, false)]
+#[case::distributed(false, true)]
+#[tokio::test]
+async fn test_vector_merge_preserves_indexed_overlays(
+    #[case] explicit: bool,
+    #[case] distributed: bool,
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] refresh_old: bool,
+) {
+    let mut dataset = create_vector_index_dataset(stable_row_ids).await;
+    dataset.drop_index("vec_idx").await.unwrap();
+    // Both sources must use the same trained model for a physical merge.
+    let mut ivf = lance_index::vector::ivf::IvfBuildParams::new(1);
+    ivf.centroids = Some(Arc::new(
+        fsl(vec![vec_query()], VEC_DIM).as_fixed_size_list().clone(),
+    ));
+    let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf);
+    let old = CreateIndexBuilder::new(&mut dataset, &["vec"], IndexType::Vector, &params)
+        .name("vec_idx".into())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("vec_idx", "vec", vec![old.clone()])
+        .await
+        .unwrap();
+    let far = vec![0.0_f32, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    if refresh_old {
+        dataset = commit_overlay(
+            dataset,
+            "old_vector",
+            0,
+            &[1],
+            OverlayCoverage::dense([0, 1].into_iter().collect()),
+            vec![fsl(vec![far.clone(), vec_query()], VEC_DIM)],
+        )
+        .await;
+    }
+    let query_vector = fsl(vec![vec_query()], VEC_DIM);
+    let null_vector = arrow_array::new_null_array(query_vector.data_type(), 1);
+    dataset = commit_overlay(
+        dataset,
+        "fresh_vector",
+        1,
+        &[1],
+        OverlayCoverage::dense([3, 8].into_iter().collect()),
+        vec![arrow_select::concat::concat(&[null_vector.as_ref(), query_vector.as_ref()]).unwrap()],
+    )
+    .await;
+    let fresh = CreateIndexBuilder::new(&mut dataset, &["vec"], IndexType::Vector, &params)
+        .name("vec_idx".into())
+        .replace(true)
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("vec_idx", "vec", vec![old, fresh])
+        .await
+        .unwrap();
+    let before = vector_query_ids(&dataset, 1, true).await;
+    assert_eq!(before, vec![40]);
+    let merge_version = dataset.version_id();
+    if explicit {
+        let sources = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        let merged = dataset
+            .merge_existing_index_segments(sources)
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("vec_idx", "vec", vec![merged])
+            .await
+            .unwrap();
+    } else {
+        let options = OptimizeOptions::merge(2).max_rows_per_task(distributed.then_some(32));
+        dataset.optimize_indices(&options).await.unwrap();
+    }
+    let expected = if refresh_old { vec![1, 40] } else { vec![40] };
+    let mut actual = vector_query_ids(&dataset, expected.len(), true).await;
+    actual.sort_unstable();
+    // A one-partition FLAT index has recall 1 for these exact nearest neighbors.
+    assert_eq!(actual, expected);
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, merge_version);
+    assert_eq!(
+        segments[0].fragment_bitmap,
+        Some([0, 1].into_iter().collect())
+    );
+
+    // The merged watermark must still mask a later, never-indexed update.
+    dataset = commit_overlay(
+        dataset,
+        "later_vector",
+        1,
+        &[1],
+        OverlayCoverage::dense([8].into_iter().collect()),
+        vec![fsl(vec![far], VEC_DIM)],
+    )
+    .await;
+    assert!(!vector_query_ids(&dataset, 3, true).await.contains(&40));
+}
+
 /// A vector index masks overlays: a row whose vector was moved (by a newer overlay) away
 /// from the query is dropped from results, and a row moved *onto* the query is found by
 /// re-scoring its current vector on the flat path — even though the index never saw it.
