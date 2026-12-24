@@ -66,7 +66,6 @@ pub mod retention;
 mod telemetry;
 
 use branches::cascade_branch_task;
-pub(crate) use deletion::calculate_duration;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 use expiry::VersionExpiry;
 pub use external_merge::PayloadMergeConfig;
@@ -958,7 +957,7 @@ impl<'a> CleanupTask<'a> {
 
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
-        let tags = RetentionTags::resolve(self.dataset).await?;
+        let tags = RetentionTags::resolve(self.dataset.table_view()).await?;
         let tags = Arc::new(tags);
         self.run_with_tags(tags).boxed().await
     }

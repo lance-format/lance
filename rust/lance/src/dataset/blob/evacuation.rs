@@ -50,7 +50,8 @@ async fn discover_branch_targets(
     } else {
         dataset.checkout_branch(&name).await?
     };
-    let protected = ProtectedVersions::from_tags_and_branches(&head, tags, branches).await?;
+    let protected =
+        ProtectedVersions::from_tags_and_branches(head.table_view(), tags, branches).await?;
     let mut versions: BTreeSet<u64> = protected.tagged.into_iter().collect();
     versions.extend(protected.branch_referenced);
     if let Some(floor) = protected.hint_floor
@@ -109,7 +110,7 @@ async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
 
 async fn retained_objects(dataset: &Dataset) -> Result<PinnedObjects> {
     let branches = dataset.list_branches().await?;
-    let tags = RetentionTags::resolve(dataset).await?;
+    let tags = RetentionTags::resolve(dataset.table_view()).await?;
     let mut names = branches.keys().cloned().collect::<BTreeSet<_>>();
     names.insert("main".to_string());
     let current_branch = dataset.manifest.branch.as_deref().unwrap_or("main");

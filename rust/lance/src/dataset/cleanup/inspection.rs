@@ -518,7 +518,7 @@ impl<'a> CleanupTask<'a> {
             )
             .await?;
         if !inspection.lock().unwrap().verified_read_version {
-            return Err(invalid_cleanup_snapshot(self.dataset));
+            return Err(invalid_cleanup_snapshot(self.dataset.table_view()));
         }
         self.dataset.table_view().ensure_branch_exists().await?;
         // Keep every copy of a winning version. Either the registered staging
@@ -762,7 +762,7 @@ impl<'a> CleanupTask<'a> {
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         if location.version == self.read_version
-            && check_cleanup_snapshot(self.dataset, &location, Some(&manifest)).await?
+            && check_cleanup_snapshot(self.dataset.table_view(), &location, Some(&manifest)).await?
         {
             inspection.lock().unwrap().verified_read_version = true;
         }

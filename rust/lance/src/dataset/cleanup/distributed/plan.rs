@@ -23,7 +23,7 @@ fn owner_id(dataset: &Dataset) -> Result<Uuid> {
         dataset.manifest.table_uuid,
         &dataset.manifest.transaction_file,
         &dataset.manifest_location().identity,
-        cleanup_generation(dataset).map(|loc| {
+        cleanup_generation(dataset.table_view()).map(|loc| {
             (
                 loc.path.as_ref(),
                 dataset.table_view().manifest_generation(loc),
@@ -208,7 +208,7 @@ impl CleanupOperation<'_> {
         let _phase = telemetry::PhaseTimer::start("discovery");
         let mut root = CleanupTask::new(self, CleanupAction::DistributedScan)?;
         root.fast_path &= inventory.is_none();
-        root.tags = Arc::new(RetentionTags::resolve(self.dataset).await?);
+        root.tags = Arc::new(RetentionTags::resolve(self.dataset.table_view()).await?);
         let concurrency = self
             .delete_concurrency
             .unwrap_or_else(|| self.dataset.table_state.storage.io_parallelism());
@@ -333,7 +333,7 @@ impl DistributedCleanupPlan {
         };
         let dataset = task.dataset;
         crate::dataset::version_retention::verify_cleanup_snapshot(
-            dataset,
+            dataset.table_view(),
             locations(&dataset.table_state.base)?,
         )
         .await?;
