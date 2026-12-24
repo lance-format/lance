@@ -1082,7 +1082,11 @@ replaced by the encoded snapshot. Filters use no scalar indices, the
 session caches are neither read nor filled, and <code>_rowoffset</code> is rejected.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
-storage are rejected, and the fragment slice restrictions above apply.</p>
+storage are rejected, and the fragment slice restrictions above apply.
+<code>serialize_partial_state</code> rejects a slice of a fragment that is not in the
+snapshot. It also rejects a slice that ends past its fragment when the
+manifest has a trusted physical row count for it, which needs a writer
+version; otherwise the worker does.</p>
 <h3 id="aggregate-scan-splits-in-rust">Aggregate scan splits in Rust<a class="headerlink" href="#aggregate-scan-splits-in-rust" title="Permanent link">&para;</a></h3>
 <p>Use <code>Scanner::plan_aggregate_splits</code> for <code>COUNT(*)</code>, <code>COUNT(column)</code>,
 <code>SUM</code>, <code>MIN</code>, <code>MAX</code> and <code>AVG</code>, with or without <code>GROUP BY</code>. The byte cap
