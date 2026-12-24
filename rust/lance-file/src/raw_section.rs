@@ -179,7 +179,7 @@ pub(crate) async fn read_range_parallel(
     let c = max_concurrency.clamp(1, 32);
     let base_chunk = chunk_bytes.max(64 * 1024);
     if total <= base_chunk || c == 1 {
-        let bytes = store.read_range(path, range.clone()).await?;
+        let bytes = store.read_range_raw(path, range.clone()).await?;
         verify_exact_len(&range, &bytes)?;
         return Ok(bytes);
     }
@@ -198,7 +198,7 @@ pub(crate) async fn read_range_parallel(
 
     let mut chunks: Vec<(usize, Bytes)> = stream::iter(ranges)
         .map(|(idx, chunk)| async move {
-            let b = store.read_range(path, chunk.clone()).await?;
+            let b = store.read_range_raw(path, chunk.clone()).await?;
             verify_exact_len(&chunk, &b)?;
             Ok::<_, Error>((idx, b))
         })
@@ -869,7 +869,10 @@ impl RawSectionReader {
             return Ok(Bytes::new());
         }
         let _lease = check_and_acquire_budget(self.budget.as_deref(), len, None).await?;
-        let got = self.store.read_range(&self.path, abs_range.clone()).await?;
+        let got = self
+            .store
+            .read_range_raw(&self.path, abs_range.clone())
+            .await?;
         verify_exact_len(&abs_range, &got)?;
         Ok(got)
     }
@@ -919,7 +922,7 @@ impl RawSectionReader {
                         return Ok::<_, Error>((idx, Bytes::new()));
                     }
                     let _lease = check_and_acquire_budget(budget.as_deref(), len, None).await?;
-                    let got = store.read_range(&path, abs.clone()).await?;
+                    let got = store.read_range_raw(&path, abs.clone()).await?;
                     verify_exact_len(&abs, &got)?;
                     Ok((idx, got))
                 }
@@ -2144,7 +2147,7 @@ mod tests {
 
         // Decode footer directly to get exact `[column_meta_start..column_meta_offsets_start)`.
         let footer_bytes = store
-            .read_range(&path, (file_size - FOOTER_LEN as u64)..file_size)
+            .read_range_raw(&path, (file_size - FOOTER_LEN as u64)..file_size)
             .await
             .unwrap();
         let footer = FileReader::decode_footer(&footer_bytes).unwrap();
@@ -2272,7 +2275,7 @@ mod tests {
         writer.write_batch(&batch).await.unwrap();
         let res = writer.finish_with_metadata_size().await.unwrap();
         let valid_bytes = store
-            .read_range(&base_path, 0..res.summary().size_bytes)
+            .read_range_raw(&base_path, 0..res.summary().size_bytes)
             .await
             .unwrap();
         let file_size = valid_bytes.len() as u64;

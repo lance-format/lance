@@ -472,11 +472,7 @@ mod tests {
         tags.protect_manifests(&store, vec![(MAIN_BRANCH.into(), manifest)])
             .await
             .unwrap();
-        let listed = store
-            .list_objects(None)
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
+        let listed = store.list(None).try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(listed.len(), 2);
         for meta in listed {
             let bytes = store.read_one_all(&meta.location).await.unwrap();

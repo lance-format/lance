@@ -542,7 +542,7 @@ impl CleanupInspection {
         }
     }
 
-    /// Retained-manifest floor of the cutoff for `read_dir_all(..., unmodified_since)`.
+    /// Retained-manifest floor of the cutoff for `ListOptions::with_unmodified_since`.
     ///
     /// When every retained version is newer than every deleted one, the files of
     /// deleted versions are all at or below this floor. A tagged old version (or

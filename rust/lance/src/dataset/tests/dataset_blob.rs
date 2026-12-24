@@ -700,7 +700,7 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
     let before = dataset
         .table_state
         .storage
-        .read_dir_all(&dataset.table_state.base, None)
+        .list(Some(&dataset.table_state.base))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -739,7 +739,7 @@ async fn managed_compaction_preserves_sidecars_after_source_gc(
     let after = dataset
         .table_state
         .storage
-        .read_dir_all(&dataset.table_state.base, None)
+        .list(Some(&dataset.table_state.base))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -1899,7 +1899,7 @@ async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
     .unwrap();
     assert!(
         preview_target
-            .read_dir_all(&preview_root, None)
+            .list(Some(&preview_root))
             .next()
             .await
             .is_none()

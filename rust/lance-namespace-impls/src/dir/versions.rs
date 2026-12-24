@@ -7,7 +7,8 @@ use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use lance_core::Result;
 use lance_core::utils::parse::str_is_truthy;
 use lance_io::storage::{
-    Error as StorageError, ObjectMeta, Path, PutMode, PutOptions, Result as StorageResult,
+    Error as StorageError, ListOptions, ObjectMeta, Path, PutMode, PutOptions,
+    Result as StorageResult,
 };
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -408,7 +409,7 @@ impl DirectoryNamespace {
         let v1_end = ManifestNamingScheme::V1.manifest_path(table_path, high);
         if self
             .storage
-            .list_with_offset(Some(&dir), &v1_start)
+            .list_with_options(Some(&dir), ListOptions::default().with_offset(v1_start))
             .try_next()
             .await?
             .is_some_and(|meta| meta.location <= v1_end)
@@ -420,7 +421,9 @@ impl DirectoryNamespace {
         // This also works when cleanup has removed either endpoint.
         let start = dir.clone().join(format!("{:020}", u64::MAX - high));
         let end = ManifestNamingScheme::V2.manifest_path(table_path, low);
-        let mut objects = self.storage.list_with_offset(Some(&dir), &start);
+        let mut objects = self
+            .storage
+            .list_with_options(Some(&dir), ListOptions::default().with_offset(start));
         let mut versions = Vec::new();
         let mut expected = high;
         while let Some(meta) = objects.try_next().await? {
@@ -479,7 +482,7 @@ impl DirectoryNamespace {
                 ..Default::default()
             });
         }
-        let mut manifests = self.storage.list_objects(Some(&versions_dir));
+        let mut manifests = self.storage.list(Some(&versions_dir));
         let mut versions = Vec::new();
         let keep = limit.map(|n| n + 1);
         while let Some(meta) =
@@ -633,7 +636,7 @@ impl DirectoryNamespace {
         let versions_dir = table_path.clone().join(VERSIONS_DIR);
         let mut stream = self
             .storage
-            .read_dir_all(&versions_dir, None)
+            .list(Some(&versions_dir))
             .try_filter_map(|meta| {
                 let manifest = Self::committed_manifest(table_path, &meta.location)
                     .map(|(scheme, version)| (scheme, table_version(version, meta)));
@@ -743,7 +746,7 @@ impl DirectoryNamespace {
             // Match listed files, not constructed names (`{version}.manifest` misses V2).
             let manifest_metas: Vec<_> = self
                 .storage
-                .read_dir_all(&versions_dir_path, None)
+                .list(Some(&versions_dir_path))
                 .try_collect()
                 .await
                 .map_err(|e| {

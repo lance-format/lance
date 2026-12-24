@@ -819,7 +819,7 @@ async fn check_partition_artifact(from_uri: bool, bounded: bool) {
             panic!("IVF partition artifact builder bypassed admission");
         };
         assert_unsupported(error, "IVF partition artifact build");
-        assert!(store.list(Some(root)).try_next().await.unwrap().is_none());
+        assert!(store.list(Some(&root)).try_next().await.unwrap().is_none());
         assert_eq!(
             index_build_admission_stats().unwrap().granted_memory_bytes,
             0

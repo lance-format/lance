@@ -2623,7 +2623,7 @@ impl ManifestNamespace {
         // `_versions/` should only contain manifest files, so probing the first entry is enough
         // to distinguish declared-only tables (empty `_versions/`) from created tables.
         Ok(storage
-            .list(Some(versions_path))
+            .list(Some(&versions_path))
             .try_next()
             .await?
             .is_some())
@@ -4818,7 +4818,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_DATA_DIR);
-        let mut stream = manifest_ns.storage.read_dir_all(&data_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&data_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());
@@ -4832,7 +4832,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_INDICES_DIR);
-        let mut stream = manifest_ns.storage.read_dir_all(&index_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&index_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());

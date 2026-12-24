@@ -886,7 +886,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
         !latest
             .state
             .storage
-            .list(Some(latest.state.base.clone().join("_versions")))
+            .list(Some(&latest.state.base.clone().join("_versions")))
             .map_ok(|meta| ManifestLocation::try_from(meta).unwrap().naming_scheme)
             .try_any(|scheme| futures::future::ready(scheme == ManifestNamingScheme::V1))
             .await
@@ -1645,7 +1645,7 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
     let landed: Vec<Path> = initial
         .state
         .storage
-        .list(Some(versions))
+        .list(Some(&versions))
         .filter_map(|meta| async move {
             let meta = meta.ok()?;
             let filename = meta.location.filename()?;
@@ -1974,7 +1974,7 @@ async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached:
         initial
             .state
             .storage
-            .list(Some(initial.transactions_dir()))
+            .list(Some(&initial.transactions_dir()))
             .map_ok(|meta| meta.location)
             .try_collect::<std::collections::BTreeSet<_>>()
             .await

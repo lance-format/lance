@@ -761,7 +761,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
             // Inspect those references in the same listing as canonical objects.
             let versions = base.clone().join(super::VERSIONS_DIR);
             Ok(storage
-                .read_dir_all(&versions, None)
+                .list(Some(&versions))
                 .map_err(Error::from)
                 .try_filter_map(move |meta| async move {
                     let Some(version) = meta
@@ -2580,7 +2580,7 @@ mod tests {
 
     async fn versions_dir_files(storage: &Storage, base_path: &Path) -> Vec<String> {
         let mut files: Vec<String> = storage
-            .list_objects(Some(&base_path.clone().join(VERSIONS_DIR)))
+            .list(Some(&base_path.clone().join(VERSIONS_DIR)))
             .map_ok(|meta| meta.location.filename().unwrap().to_string())
             .try_collect()
             .await

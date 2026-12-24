@@ -1423,7 +1423,7 @@ async fn cleanup_local_storage_staging_files(
     let listed = dataset
         .table_state
         .storage
-        .read_dir_all(&dataset.table_state.base, None)
+        .list(Some(&dataset.table_state.base))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
