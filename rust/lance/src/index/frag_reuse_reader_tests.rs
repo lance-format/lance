@@ -7,6 +7,7 @@ use super::tests::{
 };
 use super::*;
 use crate::dataset::WriteParams;
+use crate::dataset::retrieval::evaluate_assigned_scalar_filter;
 use crate::dataset::scanner::QueryFilter;
 use crate::index::create::CreateIndexBuilder;
 use crate::index::frag_reuse::{FriQueryPlanKey, resolve_query_segment_coverages};
@@ -18,7 +19,7 @@ use crate::session::index_caches::{
     DerivedIndexListingKey, IndexMetadataKey, QueryIndexListing, QueryIndexListingKey,
 };
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-use arrow_array::types::{Float32Type, Int32Type};
+use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
 use arrow_array::{
     Array, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, cast::AsArray,
 };
@@ -30,18 +31,22 @@ use geoarrow_array::{GeoArrowArray, builder::LineStringBuilder};
 #[cfg(feature = "geo")]
 use geoarrow_schema::{Dimension, LineStringType};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::ROW_ADDR;
 use lance_datagen::ArrayGeneratorExt;
 use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
+use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
+use lance_select::result::IndexExprResultWireFormat;
+use lance_select::{IndexExprResult, MaskDomain, RowAddrMask};
 use lance_table::format::pb;
 use lance_table::format::pb::fragment_reuse_index_details::{
     FragmentDigest, InlineContent, StablePartition, Transition, transition,
 };
 use lance_table::system_index::frag_reuse::ledger::Mapping;
 use prost::Message;
+use std::ops::Not;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -770,6 +775,189 @@ async fn selected_vector_overlay_replay(
                 );
             }
         }
+    }
+}
+
+#[rstest::rstest]
+#[case::membership(false)]
+#[case::deleted_not(true)]
+#[test_log::test(tokio::test)]
+async fn assigned_bitmap_tagged_overlapping_contributors(#[case] delete_match: bool) {
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+    let original = dataset.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in original.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["i"], IndexType::Bitmap, &params)
+                .name("i_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("i_idx", "i", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|s| {
+        s.index_version == 0
+            && s.index_details
+                .as_ref()
+                .unwrap()
+                .type_url
+                .ends_with("BitmapIndexDetails")
+            && s.fragment_bitmap.as_ref().unwrap().len() == 1
+    }));
+    assert!(
+        stored[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(stored[1].fragment_bitmap.as_ref().unwrap())
+    );
+    assert_eq!(
+        stored[0].fragment_bitmap.as_ref().unwrap() | stored[1].fragment_bitmap.as_ref().unwrap(),
+        original
+    );
+    if delete_match {
+        dataset.delete("i = 6").await.unwrap();
+    }
+    let (transition, destinations) = prepare(&dataset).await;
+    let scope: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    assert!(!scope.is_empty() && scope.is_disjoint(&original));
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+    // Persist the supported reader fixture with its original, disjoint stored
+    // provenance; derived destination coverage must never be written back.
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    let derived = crate::index::scalar_logical::load_named_scalar_segments(&dataset, "i", "i_idx")
+        .await
+        .unwrap();
+    assert_eq!(derived.len(), 2);
+    for segment in &derived {
+        assert!(stored.iter().any(|s| s.uuid == segment.uuid));
+        assert_eq!(segment.fragment_bitmap.as_ref().unwrap(), &scope);
+    }
+    assert!(
+        !derived[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(derived[1].fragment_bitmap.as_ref().unwrap())
+    );
+    assert_eq!(dataset.fragment_bitmap().as_ref(), &scope);
+    let dataset = Arc::new(dataset);
+    let (sql, expr, expected_values) = if delete_match {
+        (
+            "NOT (i = 1 OR i = 6)",
+            datafusion_expr::col("i")
+                .eq(datafusion_expr::lit(1i32))
+                .or(datafusion_expr::col("i").eq(datafusion_expr::lit(6i32)))
+                .not(),
+            vec![0, 2, 3, 4, 5, 7],
+        )
+    } else {
+        (
+            "i >= 0",
+            datafusion_expr::col("i").gt_eq(datafusion_expr::lit(0i32)),
+            (0..8).collect::<Vec<_>>(),
+        )
+    };
+    assert!(expected_values.iter().any(|v| *v < 4) && expected_values.iter().any(|v| *v >= 4));
+    let mut scan = dataset.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut values = oracle["i"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    assert_eq!(values, expected_values);
+    let mut expected = oracle[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(expected.len(), expected_values.len());
+    let universe = dataset
+        .fragments()
+        .iter()
+        .flat_map(|f| {
+            (0..f.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    f.id as u32,
+                    offset,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    let membership = |mask: &RowAddrMask| {
+        universe
+            .iter()
+            .copied()
+            .filter(|a| mask.selected(*a))
+            .collect::<Vec<_>>()
+    };
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+        let (bounds, evaluated) =
+            evaluate_assigned_scalar_filter(&dataset, "i_idx", &expr, &scope, assignment, &[])
+                .await
+                .unwrap();
+        log::info!(
+            "Tagged Bitmap contributor evaluation: original={original:?} stored={:?} derived={:?} R={scope:?} A={assignment:?} predicate={sql} exact={} E={evaluated:?} L={:?} H={:?}",
+            stored
+                .iter()
+                .map(|s| (s.uuid, s.fragment_bitmap.clone()))
+                .collect::<Vec<_>>(),
+            derived
+                .iter()
+                .map(|s| (s.uuid, s.fragment_bitmap.clone()))
+                .collect::<Vec<_>>(),
+            bounds.is_exact(),
+            membership(&bounds.lower),
+            membership(&bounds.upper),
+        );
+        assert_eq!(bounds.domain, MaskDomain::RowAddress);
+        if assignment.len() == 2 {
+            assert!(bounds.is_exact());
+            assert_eq!(evaluated, scope);
+            assert_eq!(membership(&bounds.lower), expected);
+            assert_eq!(membership(&bounds.upper), expected);
+        } else {
+            assert!(!bounds.is_exact());
+            assert!(evaluated.is_empty());
+            assert!(membership(&bounds.lower).is_empty());
+            assert_eq!(membership(&bounds.upper), universe);
+        }
+        let batch = bounds
+            .serialize(&evaluated, IndexExprResultWireFormat::TwoMask)
+            .unwrap();
+        let (decoded, coverage) = IndexExprResult::deserialize(&batch).unwrap();
+        assert_eq!(decoded.lower, bounds.lower);
+        assert_eq!(decoded.upper, bounds.upper);
+        assert_eq!(decoded.domain, MaskDomain::RowAddress);
+        assert_eq!(coverage, evaluated);
     }
 }
 
