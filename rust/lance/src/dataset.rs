@@ -1831,6 +1831,29 @@ impl Dataset {
         take::take_rows(self, row_ids, projection.into()).await
     }
 
+    /// Translate row addresses across the compactions the fragment reuse index
+    /// still records.
+    ///
+    /// A compaction with deferred index remapping moves rows without rewriting
+    /// the indices that store their addresses; this gives each address's
+    /// location in this version. A row the compaction dropped maps to `None`.
+    /// An address no recorded compaction touched comes back unchanged. That
+    /// includes an address whose round the index has since pruned, so remap
+    /// promptly. Without a fragment reuse index every address comes back
+    /// unchanged.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn test(dataset: &Dataset) -> Result<()> {
+    /// let current = dataset.remap_row_addrs(&[0, 1 << 32]).await?;
+    /// assert_eq!(current.len(), 2);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn remap_row_addrs(&self, row_addrs: &[u64]) -> Result<Vec<Option<u64>>> {
+        crate::index::frag_reuse_reader::remap_row_addrs(self, row_addrs).await
+    }
+
     pub fn take_builder(
         self: &Arc<Self>,
         row_ids: &[u64],

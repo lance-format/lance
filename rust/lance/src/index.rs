@@ -17,7 +17,7 @@ pub(crate) mod append;
 mod create;
 pub(crate) mod field_dependencies;
 pub mod frag_reuse;
-pub mod frag_reuse_reader;
+pub(crate) mod frag_reuse_reader;
 mod frag_reuse_remapping;
 mod frag_reuse_v0_cache;
 pub(crate) mod frag_reuse_with_stable_row_ids;

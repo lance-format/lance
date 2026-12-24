@@ -5667,3 +5667,92 @@ async fn raw_vector_commit_opens_legacy_segments_on_the_identity_plan(
         );
     }
 }
+
+fn addr(fragment_id: u32, offset: u32) -> u64 {
+    u64::from(RowAddress::new_from_parts(fragment_id, offset))
+}
+
+#[tokio::test]
+async fn remap_row_addrs_without_fri_returns_its_input() {
+    let dataset = fixture().await;
+    let inputs = [addr(0, 3), addr(1, 0), addr(42, 7)];
+    assert_eq!(
+        dataset.remap_row_addrs(&inputs).await.unwrap(),
+        inputs.map(Some).to_vec()
+    );
+}
+
+#[tokio::test]
+async fn remap_row_addrs_follows_a_tagged_history() {
+    let mut dataset = fixture().await;
+    dataset.delete("i = 3").await.unwrap();
+    let (transition, destinations) = prepare(&dataset).await;
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+
+    assert_eq!(
+        dataset
+            .remap_row_addrs(&[addr(1, 3), addr(0, 2), addr(0, 3), addr(10, 0)])
+            .await
+            .unwrap(),
+        vec![
+            Some(addr(11, 2)),
+            Some(addr(10, 1)),
+            // Deleted before the compaction, so the compaction dropped it.
+            None,
+            // A destination fragment: no recorded compaction consumed it.
+            Some(addr(10, 0)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn remap_row_addrs_follows_a_legacy_history() {
+    let mut dataset = fixture().await;
+    dataset.delete("i = 3").await.unwrap();
+    crate::dataset::optimize::compact_files(
+        &mut dataset,
+        crate::dataset::optimize::CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let fri = dataset
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fri.index_version, 0);
+    let compacted = dataset.fragments()[0].id as u32;
+    let appended = arrow_array::record_batch!(("i", Int32, [8])).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let untouched = dataset.fragments().last().unwrap().id as u32;
+
+    assert_eq!(
+        dataset
+            .remap_row_addrs(&[addr(0, 0), addr(1, 0), addr(0, 3), addr(untouched, 0)])
+            .await
+            .unwrap(),
+        vec![
+            Some(addr(compacted, 0)),
+            // Row i = 4 lands after the three surviving rows of fragment 0.
+            Some(addr(compacted, 3)),
+            None,
+            Some(addr(untouched, 0)),
+        ]
+    );
+}

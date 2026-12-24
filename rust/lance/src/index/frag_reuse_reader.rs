@@ -6,6 +6,7 @@
 use super::lifecycle::DerivedIndexListing;
 use crate::Dataset;
 use crate::index::frag_reuse::MissingCoverageReason;
+use crate::index::loading::{DatasetIndexInternalExt, find_frag_reuse_index_meta};
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_table::format::IndexMetadata;
@@ -18,7 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod cache;
-pub(crate) use cache::{CachedMapping, open_mapping};
+pub use cache::{CachedMapping, open_mapping};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -202,7 +203,7 @@ fn batch_remapping_is_decided_by_type(index: &IndexMetadata) -> bool {
 /// Whether this build can translate `index`'s stored addresses in batches:
 /// `Some(true)` when its type has a batch remapper, `Some(false)` when it
 /// does not, `None` when its details are missing or cannot be interpreted.
-pub(crate) async fn segment_supports_batch_remapping(
+pub async fn segment_supports_batch_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<Option<bool>> {
@@ -235,7 +236,7 @@ pub struct FragmentReuseIndex {
 
 impl FragmentReuseIndex {
     /// Open the history for this dataset snapshot without reading mapping labels.
-    pub async fn open(dataset: &Dataset, index: &IndexMetadata) -> Result<Arc<Self>> {
+    pub(crate) async fn open(dataset: &Dataset, index: &IndexMetadata) -> Result<Arc<Self>> {
         #[cfg(test)]
         check_reader_path()?;
         let ledger = cache::open_ledger(dataset, index).await?;
@@ -300,6 +301,27 @@ impl FragmentReuseIndex {
             )
             .await
     }
+}
+
+/// See [`Dataset::remap_row_addrs`].
+pub async fn remap_row_addrs(dataset: &Dataset, row_addrs: &[u64]) -> Result<Vec<Option<u64>>> {
+    let Some(fri) = find_frag_reuse_index_meta(dataset).await? else {
+        return Ok(row_addrs.iter().copied().map(Some).collect());
+    };
+    // Version-zero histories stay on the frozen legacy reader; the call
+    // returns `None` only for a tagged history and errors on unknown versions.
+    if let Some(legacy) = dataset
+        .open_frag_reuse_index(&lance_index::metrics::NoOpMetricsCollector)
+        .await?
+    {
+        let mut remapped: Vec<Option<u64>> = row_addrs.iter().copied().map(Some).collect();
+        legacy.remap_row_ids_in_place(&mut remapped);
+        return Ok(remapped);
+    }
+    FragmentReuseIndex::open(dataset, &fri)
+        .await?
+        .translate(row_addrs, &RoaringBitmap::new(), None)
+        .await
 }
 
 /// What planning needs of `index`; `translatable` matters only when it is not
