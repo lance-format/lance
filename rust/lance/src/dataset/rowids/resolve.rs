@@ -19,19 +19,17 @@ use lance_table::rowids::prepared::{
 use lance_table::rowids::{
     is_first_segment_wire_range, lookup_inline_row_ids, parse_single_inline_range,
 };
+use lance_table_runtime::rowids::cache::{
+    PreparedRowIdFragmentKey, deletion_identity, load_deletions, precompute_inline_digests,
+    sequence_identity, validate_deletion_base_id,
+};
 use lance_table_runtime::rowids::{
     INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, cached_inline_row_id_spans, try_resolve_point_take_row_id,
 };
 
-use crate::session::index_caches::{
-    PreparedRowIdFragmentKey, RowIdFragmentAliasKey, RowIdFragmentSpanKey, RowIdIndexKey,
-};
+use crate::session::index_caches::{RowIdFragmentAliasKey, RowIdFragmentSpanKey, RowIdIndexKey};
 use crate::{Dataset, Error, Result};
 
-use super::cache::{
-    deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
-    validate_deletion_base_id,
-};
 use super::{get_row_id_index_with, read_row_id_sequence};
 
 /// Small encoded inline sources need no CPU-pool dispatch to prepare a lookup.
@@ -133,7 +131,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     let fragments = dataset.table_view().load_all_fragments().await?;
     for fragment in fragments.iter() {
         let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
-        validate_deletion_base_id(dataset, fragment)?;
+        validate_deletion_base_id(dataset.table_view(), fragment)?;
     }
 
     // Step 4: Load cached declared-bound spans for eligible inline snapshots.
@@ -172,11 +170,13 @@ pub(super) async fn try_resolve_inline_take_row_ids(
                 };
                 offsets[0]
             };
-            let deletion = deletion_identity(dataset, fragment, true)?;
+            let deletion = deletion_identity(dataset.table_view(), fragment, true)?;
             let address = offset.map(|off| RowAddress::new_from_parts(fragment.id as u32, off));
             lookups.push(async move {
                 let deleted = match deletion {
-                    Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                    Some(identity) => {
+                        Some(load_deletions(dataset.table_view(), fragment, identity).await?)
+                    }
                     None => None,
                 };
                 let Some(address) = address else {
@@ -247,10 +247,12 @@ pub(super) async fn try_resolve_inline_take_row_ids(
             };
             offsets
         };
-        let deletion = deletion_identity(dataset, fragment, true)?;
+        let deletion = deletion_identity(dataset.table_view(), fragment, true)?;
         lookups.push(async move {
             let deleted = match deletion {
-                Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                Some(identity) => {
+                    Some(load_deletions(dataset.table_view(), fragment, identity).await?)
+                }
                 None => None,
             };
             let matches: Vec<(usize, Option<RowAddress>)> = u_indices
@@ -370,7 +372,7 @@ pub(super) async fn resolve_fragments(
             // even on span-exterior misses (matching `sequence_identity` +
             // `deletion_identity` on the general path).
             let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
-            validate_deletion_base_id(dataset, fragment)?;
+            validate_deletion_base_id(dataset.table_view(), fragment)?;
             if range.is_empty() {
                 excluded_fragments += 1;
                 continue;
@@ -380,7 +382,7 @@ pub(super) async fn resolve_fragments(
                 excluded_fragments += 1;
                 continue;
             }
-            let deletion = deletion_identity(dataset, fragment, true)?;
+            let deletion = deletion_identity(dataset.table_view(), fragment, true)?;
             single_range_hits.push((fragment, fragment_id, range.start, deletion, q_range));
             cached_fragments += 1;
             continue;
@@ -395,8 +397,8 @@ pub(super) async fn resolve_fragments(
     // must not evict a useful resident entry before this request has queried it.
     for fragment in general_fragments {
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(dataset, fragment)?,
-            deletion: deletion_identity(dataset, fragment, true)?,
+            source: sequence_identity(dataset.table_view(), fragment)?,
+            deletion: deletion_identity(dataset.table_view(), fragment, true)?,
         };
         let mut range = 0..unique_ids.len();
         if let Some(cached) = cached_fragment(dataset, fragment, &key).await {
@@ -432,7 +434,9 @@ pub(super) async fn resolve_fragments(
             let ids = unique_ids;
             range_queries.push(async move {
                 let deleted = match deletion {
-                    Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                    Some(identity) => {
+                        Some(load_deletions(dataset.table_view(), fragment, identity).await?)
+                    }
                     None => None,
                 };
                 let addresses = ids[range.clone()]
@@ -540,7 +544,7 @@ async fn prepare_shared(
         source: key.source,
         deletion: None,
     };
-    let registry = &dataset.session.row_id_fragment_registry;
+    let registry = dataset.session.table_session.row_id_fragment_registry();
     let namespace = dataset.index_cache.namespace();
     let build = registry.for_fragment(namespace, &source_key)?;
     let mut slot = build.lock().await;
@@ -572,7 +576,7 @@ async fn prepare_shared(
         && !deleted_row_count(fragment).is_some_and(|count| previous.should_rebuild(count))
     {
         let deleted = match key.deletion {
-            Some(identity) => load_deletions(dataset, fragment, identity).await?,
+            Some(identity) => load_deletions(dataset.table_view(), fragment, identity).await?,
             None => Arc::new(DeletionVector::default()),
         };
         if previous.has_lookup()
@@ -681,7 +685,7 @@ async fn lookup_fragment(
     // missing deletion file is reported whether or not a row matches.
     let deleted = match deletion {
         Some(identity) if prepared.deletion() != deletion => {
-            Some(load_deletions(dataset, fragment, identity).await?)
+            Some(load_deletions(dataset.table_view(), fragment, identity).await?)
         }
         _ => None,
     };
@@ -729,7 +733,7 @@ async fn prepare_fragment(
         && deleted.is_none()
         && let Some(identity) = key.deletion
     {
-        deleted = Some(load_deletions(dataset, fragment, identity).await?);
+        deleted = Some(load_deletions(dataset.table_view(), fragment, identity).await?);
     }
     let deletions = key.deletion.zip(deleted);
     let is_small_inline = matches!(&fragment.row_id_meta,
@@ -814,7 +818,7 @@ mod tests {
     }
 
     async fn shuffled_dataset(spilled: bool, overlapping: bool) -> Dataset {
-        let mut dataset = super::super::cache::tests::dataset(false).await;
+        let mut dataset = super::super::snapshots::dataset(false).await;
         if spilled {
             dataset
                 .update_config([
@@ -909,7 +913,8 @@ mod tests {
         let old = dataset.clone();
         let fragment_id = dataset.manifest.fragments[0].id as u32;
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, &dataset.manifest.fragments[0]).unwrap(),
+            source: sequence_identity(dataset.table_view(), &dataset.manifest.fragments[0])
+                .unwrap(),
             deletion: None,
         };
         let ids = [0, 80, 2053, 4096, 0];
@@ -936,7 +941,8 @@ mod tests {
                 .map(|offset| offset.map(|offset| RowAddress::new_from_parts(fragment_id, offset)))
         );
         let pruned_key = PreparedRowIdFragmentKey {
-            deletion: deletion_identity(&dataset, &dataset.manifest.fragments[0], true).unwrap(),
+            deletion: deletion_identity(dataset.table_view(), &dataset.manifest.fragments[0], true)
+                .unwrap(),
             ..key
         };
         let compacted = dataset.index_cache.get_with_key(&pruned_key).await.unwrap();
@@ -948,9 +954,9 @@ mod tests {
         dataset.delete("i = 16").await.unwrap();
         let fragment = &dataset.manifest.fragments[0];
         load_deletions(
-            &dataset,
+            dataset.table_view(),
             fragment,
-            deletion_identity(&dataset, fragment, true)
+            deletion_identity(dataset.table_view(), fragment, true)
                 .unwrap()
                 .unwrap(),
         )
@@ -975,7 +981,7 @@ mod tests {
             &dataset,
             fragment,
             &PreparedRowIdFragmentKey {
-                deletion: deletion_identity(&dataset, fragment, true).unwrap(),
+                deletion: deletion_identity(dataset.table_view(), fragment, true).unwrap(),
                 ..key
             },
         )
@@ -990,7 +996,7 @@ mod tests {
         dataset.delete("i % 32 != 0").await.unwrap();
         let fragment = &dataset.manifest.fragments[0];
         let final_key = PreparedRowIdFragmentKey {
-            deletion: deletion_identity(&dataset, fragment, true).unwrap(),
+            deletion: deletion_identity(dataset.table_view(), fragment, true).unwrap(),
             ..key
         };
         resolve_row_ids(&dataset, &[0, 160], true).await.unwrap();
@@ -1154,7 +1160,8 @@ mod tests {
             assert!(after.read_bytes > before.read_bytes);
         }
         let first_key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, &dataset.manifest.fragments[0]).unwrap(),
+            source: sequence_identity(dataset.table_view(), &dataset.manifest.fragments[0])
+                .unwrap(),
             deletion: None,
         };
         let first = dataset.index_cache.get_with_key(&first_key).await.unwrap();
@@ -1489,7 +1496,7 @@ mod tests {
         );
         for (position, fragment) in dataset.manifest.fragments.iter().enumerate() {
             let key = PreparedRowIdFragmentKey {
-                source: sequence_identity(&dataset, fragment).unwrap(),
+                source: sequence_identity(dataset.table_view(), fragment).unwrap(),
                 deletion: None,
             };
             assert_eq!(
@@ -1534,7 +1541,8 @@ mod tests {
             vec![Some(expected)]
         );
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, &dataset.manifest.fragments[0]).unwrap(),
+            source: sequence_identity(dataset.table_view(), &dataset.manifest.fragments[0])
+                .unwrap(),
             deletion: None,
         };
         let cached = dataset.index_cache.get_with_key(&key).await.unwrap();
@@ -1544,7 +1552,7 @@ mod tests {
         let mut spans = Vec::new();
         for fragment in dataset.manifest.fragments.iter() {
             let span_key = RowIdFragmentSpanKey {
-                source: sequence_identity(&dataset, fragment).unwrap(),
+                source: sequence_identity(dataset.table_view(), fragment).unwrap(),
             };
             spans.push((
                 span_key,
@@ -1603,8 +1611,8 @@ mod tests {
         let fragment = &dataset.manifest.fragments[3];
         let sequence = Arc::new(read_row_id_sequence(&dataset, fragment).await.unwrap());
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, fragment).unwrap(),
-            deletion: deletion_identity(&dataset, fragment, true).unwrap(),
+            source: sequence_identity(dataset.table_view(), fragment).unwrap(),
+            deletion: deletion_identity(dataset.table_view(), fragment, true).unwrap(),
         };
         assert!(key.deletion.is_none());
         let prepared = Arc::new(
@@ -1697,7 +1705,7 @@ mod tests {
     #[case::deleted_old_copy(true)]
     #[tokio::test]
     async fn all_fragment_candidates_validate_live_copies(#[case] deleted_old: bool) {
-        let mut dataset = super::super::cache::tests::dataset(false).await;
+        let mut dataset = super::super::snapshots::dataset(false).await;
         let expected = scan_address(&dataset, 17).await;
         if deleted_old {
             dataset.delete("i = 7").await.unwrap();
@@ -1741,7 +1749,7 @@ mod tests {
     #[tokio::test]
     async fn fragment_answers_follow_deletions_and_old_snapshots() {
         let old = cold_dataset(
-            super::super::cache::tests::dataset(true).await,
+            super::super::snapshots::dataset(true).await,
             1 << 20,
             1 << 20,
         );
@@ -1833,8 +1841,8 @@ mod tests {
             .find(|fragment| fragment.id == u64::from(expected_7.fragment_id()))
             .unwrap();
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, fragment).unwrap(),
-            deletion: deletion_identity(&dataset, fragment, true).unwrap(),
+            source: sequence_identity(dataset.table_view(), fragment).unwrap(),
+            deletion: deletion_identity(dataset.table_view(), fragment, true).unwrap(),
         };
         let cached = dataset.index_cache.get_with_key(&key).await.unwrap();
         let held = cached.clone();
@@ -1874,11 +1882,11 @@ mod tests {
                 .unwrap(),
             vec![Some(expected)]
         );
-        let registry = &dataset.session.row_id_fragment_registry;
+        let registry = dataset.session.table_session.row_id_fragment_registry();
         let fragment = &dataset.manifest.fragments[3];
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, fragment).unwrap(),
-            deletion: deletion_identity(&dataset, fragment, true).unwrap(),
+            source: sequence_identity(dataset.table_view(), fragment).unwrap(),
+            deletion: deletion_identity(dataset.table_view(), fragment, true).unwrap(),
         };
         let cold = registry
             .for_fragment(dataset.index_cache.namespace(), &key)
@@ -1911,8 +1919,8 @@ mod tests {
         let dataset = cold_dataset(shuffled_dataset(true, false).await, 0, 0);
         let fragment = &dataset.manifest.fragments[0];
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&dataset, fragment).unwrap(),
-            deletion: deletion_identity(&dataset, fragment, true).unwrap(),
+            source: sequence_identity(dataset.table_view(), fragment).unwrap(),
+            deletion: deletion_identity(dataset.table_view(), fragment, true).unwrap(),
         };
         let held = prepare_shared(&dataset, fragment, &key, one_id(7).ids())
             .await
@@ -1927,7 +1935,8 @@ mod tests {
             drop(
                 dataset
                     .session
-                    .row_id_fragment_registry
+                    .table_session
+                    .row_id_fragment_registry()
                     .for_fragment(dataset.index_cache.namespace(), &unrelated)
                     .unwrap(),
             );
@@ -1951,7 +1960,7 @@ mod tests {
     #[tokio::test]
     async fn active_fragment_preparation_respects_cache_identity() {
         // Disable admission so sharing requires the active preparation registry.
-        let dataset = cold_dataset(super::super::cache::tests::dataset(false).await, 0, 0);
+        let dataset = cold_dataset(super::super::snapshots::dataset(false).await, 0, 0);
         let session = dataset.session();
         let prepare = async |session| {
             let dataset = dataset
@@ -1963,7 +1972,7 @@ mod tests {
                 .unwrap();
             let fragment = &dataset.manifest.fragments[0];
             let key = PreparedRowIdFragmentKey {
-                source: sequence_identity(&dataset, fragment).unwrap(),
+                source: sequence_identity(dataset.table_view(), fragment).unwrap(),
                 deletion: None,
             };
             let prepared = prepare_shared(&dataset, fragment, &key, one_id(0).ids())
@@ -1996,7 +2005,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_deletion_modes_preserve_their_public_contracts() {
-        let mut dataset = super::super::cache::tests::dataset(true).await;
+        let mut dataset = super::super::snapshots::dataset(true).await;
         let expected = scan_address(&dataset, 7).await;
         dataset.delete("i = 7").await.unwrap();
         let dataset = cold_dataset(dataset, 1 << 20, 1 << 20);
@@ -2017,7 +2026,7 @@ mod tests {
 
     #[tokio::test]
     async fn allocation_bound_rejects_only_out_of_range_requests_without_io() {
-        let dataset = super::super::cache::tests::dataset(true).await;
+        let dataset = super::super::snapshots::dataset(true).await;
         let bound = dataset.manifest.next_row_id;
         let before = dataset.table_state.storage.io_stats_snapshot();
         for ids in [vec![bound, bound], vec![bound, u64::MAX], vec![]] {
@@ -2050,7 +2059,7 @@ mod tests {
     async fn duplicate_ids_in_one_array_do_not_trigger_a_deletion_retry(
         #[case] with_deletions: bool,
     ) {
-        let mut dataset = super::super::cache::tests::dataset(false).await;
+        let mut dataset = super::super::snapshots::dataset(false).await;
         dataset.delete("i = 0").await.unwrap();
         // An update writes its replacement into another fragment. This invalid
         // array repeats an ID inside one fragment; hiding the first copy with
@@ -2106,8 +2115,11 @@ mod tests {
         dataset.delete(predicate).await.unwrap();
         let dataset = cold_dataset(dataset, 1 << 20, 0);
         for fragment in dataset.manifest.fragments.iter() {
-            if let Some(identity) = deletion_identity(&dataset, fragment, true).unwrap() {
-                load_deletions(&dataset, fragment, identity).await.unwrap();
+            if let Some(identity) = deletion_identity(dataset.table_view(), fragment, true).unwrap()
+            {
+                load_deletions(dataset.table_view(), fragment, identity)
+                    .await
+                    .unwrap();
             }
         }
         let before = dataset.table_state.storage.io_stats_snapshot();
@@ -2127,7 +2139,7 @@ mod tests {
 
     #[tokio::test]
     async fn stable_id_resolution_shares_external_deletion_vector_with_fragment_reads() {
-        let mut written = super::super::cache::tests::dataset(false).await;
+        let mut written = super::super::snapshots::dataset(false).await;
         written.delete("i = 1 OR i = 11").await.unwrap();
         let dataset = cold_dataset(written.clone(), 1 << 20, 1 << 20);
         let fragment = dataset.get_fragment(0).unwrap();
@@ -2146,10 +2158,12 @@ mod tests {
         let resolved = store.io_stats_snapshot();
         assert_eq!(resolved.read_iops - before.read_iops, 1);
 
-        let identity = deletion_identity(&dataset, metadata, true)
+        let identity = deletion_identity(dataset.table_view(), metadata, true)
             .unwrap()
             .unwrap();
-        let from_resolver = load_deletions(&dataset, metadata, identity).await.unwrap();
+        let from_resolver = load_deletions(dataset.table_view(), metadata, identity)
+            .await
+            .unwrap();
         let from_fragment = fragment.get_deletion_vector().await.unwrap().unwrap();
         assert_eq!(store.io_stats_snapshot().read_iops, resolved.read_iops);
         assert!(Arc::ptr_eq(&from_resolver, &from_fragment));
@@ -2157,13 +2171,13 @@ mod tests {
         let dataset = cold_dataset(written, 1 << 20, 1 << 20);
         let fragment = dataset.get_fragment(0).unwrap();
         let metadata = fragment.metadata();
-        let identity = deletion_identity(&dataset, metadata, true)
+        let identity = deletion_identity(dataset.table_view(), metadata, true)
             .unwrap()
             .unwrap();
         let store = &dataset.table_state.storage;
         let before = store.io_stats_snapshot();
         let (from_resolver, from_fragment) = tokio::try_join!(
-            load_deletions(&dataset, metadata, identity),
+            load_deletions(dataset.table_view(), metadata, identity),
             fragment.get_deletion_vector(),
         )
         .unwrap();
@@ -2320,7 +2334,7 @@ mod tests {
         let inline = encode_inline_ranges(&ranges);
         assert!(inline.len() > INLINE_PREPARE_BYTES);
 
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let make_ds = |deletion: Option<lance_table::format::DeletionFile>| {
             let mut ds = cold_dataset(base.clone(), 4 << 20, 4 << 20);
             let mut frag = ds.manifest.fragments[0].clone();
@@ -2376,7 +2390,7 @@ mod tests {
         let inline1 = encode_inline_ranges(&ranges1);
         assert!(inline0.len() > INLINE_PREPARE_BYTES && inline1.len() > INLINE_PREPARE_BYTES);
 
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let build_ds = |delete_old: bool| {
             let mut ds = cold_dataset(base.clone(), 4 << 20, 4 << 20);
             let mut f0 = ds.manifest.fragments[0].clone();
@@ -2409,7 +2423,7 @@ mod tests {
         // Confirm both fragments actually used InlineRangeWireIndex.
         for frag in valid.manifest.fragments.iter() {
             let key = PreparedRowIdFragmentKey {
-                source: sequence_identity(&valid, frag).unwrap(),
+                source: sequence_identity(valid.table_view(), frag).unwrap(),
                 deletion: None,
             };
             let cached = valid.index_cache.get_with_key(&key).await.unwrap();
@@ -2434,7 +2448,7 @@ mod tests {
         //    - span-exterior miss (9_999) succeeds once span is known
         let ranges: Vec<Range<u64>> = (0..4096u64).map(|i| (i * 2)..(i * 2 + 1)).collect();
         let inline = encode_inline_ranges(&ranges);
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let missing_del = lance_table::format::DeletionFile {
             read_version: 1,
             id: 999,
@@ -2516,7 +2530,7 @@ mod tests {
         let inline = encode_inline_ranges(&ranges);
         assert!(inline.len() > INLINE_PREPARE_BYTES);
 
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         // metadata_cache = 0 ensures the manifest is not retained by metadata cache.
         let mut ds = cold_dataset(base, 4 << 20, 0);
         let mut f0 = ds.manifest.fragments[0].clone();
@@ -2529,7 +2543,7 @@ mod tests {
 
         let index_cache = ds.index_cache.clone();
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&ds, &ds.manifest.fragments[0]).unwrap(),
+            source: sequence_identity(ds.table_view(), &ds.manifest.fragments[0]).unwrap(),
             deletion: None,
         };
         assert_eq!(
@@ -2561,7 +2575,7 @@ mod tests {
         let expected_seq = lance_table::rowids::read_row_ids(&padded).unwrap();
         assert_eq!(expected_seq.len(), 4_096);
 
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let mut ds = cold_dataset(base, 4 << 20, 0);
         let mut f0 = ds.manifest.fragments[0].clone();
         f0.id = 0;
@@ -2588,7 +2602,7 @@ mod tests {
 
     #[tokio::test]
     async fn dataset_inline_take_matches_oracle_on_bitmap_and_sorted_array_batches() {
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
 
         // Fragment 0: RangeWithBitmap over 0..1000 with 10% deleted + 1% updated (90, 190, ...).
@@ -2648,7 +2662,7 @@ mod tests {
 
     #[tokio::test]
     async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolation() {
-        let mut base = super::super::cache::tests::dataset(false).await;
+        let mut base = super::super::snapshots::dataset(false).await;
         let table_dir = tempfile::tempdir().unwrap();
         let base = base
             .deep_clone(table_dir.path().to_str().unwrap(), base.version_id(), None)
@@ -2836,7 +2850,7 @@ mod tests {
     #[tokio::test]
     async fn dataset_ignore_deletions_uses_declared_bitmap_bounds_for_overlap() {
         use prost::Message;
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
         // Fragment 0 declares RangeWithBitmap 10..13 with endpoint hole at 10 (contains 11, 12).
         let seq0_bytes = lance_table::format::pb::RowIdSequence {
@@ -2896,7 +2910,7 @@ mod tests {
         let inline = encode_inline_ranges(&ranges);
         assert!(inline.len() > INLINE_PREPARE_BYTES);
 
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
         let mut f0 = ds.manifest.fragments[0].clone();
         f0.id = 0;
@@ -2915,7 +2929,7 @@ mod tests {
             vec![Some(RowAddress::new_from_parts(0, 4_095))]
         );
         let key = PreparedRowIdFragmentKey {
-            source: sequence_identity(&ds, &ds.manifest.fragments[0]).unwrap(),
+            source: sequence_identity(ds.table_view(), &ds.manifest.fragments[0]).unwrap(),
             deletion: None,
         };
         let cached = ds.index_cache.get_with_key(&key).await.unwrap();
@@ -3187,7 +3201,7 @@ mod tests {
         let dst_b = lance_table::io::deletion::deletion_file_path(&root, 0, &del_a);
         store_b.copy(&src_b, &dst_b).await.unwrap();
 
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let session = Arc::new(Session::new(4 << 20, 4 << 20, registry));
         let mut view_a = base;
         view_a.index_cache = Arc::new(session.index_cache.for_dataset(&view_a.table_state.uri));
@@ -3278,7 +3292,7 @@ mod tests {
 
     #[tokio::test]
     async fn dataset_warm_row_id_index_honors_next_row_id_upper_bound() {
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
         let mut f0 = ds.manifest.fragments[0].clone();
         f0.id = 0;
@@ -3325,7 +3339,7 @@ mod tests {
     async fn dataset_ignore_deletions_bitmap_snapshot_preserves_overlapping_missing_deletion_error()
     {
         use prost::Message;
-        let base = super::super::cache::tests::dataset(false).await;
+        let base = super::super::snapshots::dataset(false).await;
         let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
         let bitmap_bytes = lance_table::format::pb::RowIdSequence {
             segments: vec![lance_table::format::pb::U64Segment {

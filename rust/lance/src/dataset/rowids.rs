@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-pub(crate) mod cache;
 pub(crate) mod group;
 pub(crate) mod resolve;
+#[cfg(test)]
+mod snapshots;
 mod spill;
 #[cfg(test)]
 mod validate;
