@@ -778,8 +778,8 @@ pub struct ConfigUpdate {
     ///
     /// Per-field metadata updates, keyed by Ref so a field minted in the same
     /// operation (Local) can receive metadata. For each field id present in both
-    /// the target and resulting manifests, preserve the presence and exact value
-    /// of each packing key (`packed` and `lance-encoding:packed`).
+    /// the target snapshot and the resulting schema, preserve the metadata keys
+    /// that decide how stored data decodes. The transaction spec lists them.
     #[prost(message, repeated, tag = "4")]
     pub field_metadata: ::prost::alloc::vec::Vec<config_update::FieldMetadata>,
 }
