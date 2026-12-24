@@ -574,6 +574,7 @@ pub struct CommitTransactionOptions<'a> {
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     read_snapshot: Option<&'a super::ReadSnapshot>,
+    pub(super) restore_source: Option<&'a Table>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -597,6 +598,7 @@ impl<'a> CommitTransactionOptions<'a> {
             allow_overwrite_rebase: false,
             pending_data_uploads: None,
             read_snapshot: None,
+            restore_source: None,
             publication: None,
         }
     }
@@ -1163,8 +1165,10 @@ async fn commit_transaction_inner(
         allow_overwrite_rebase,
         pending_data_uploads,
         read_snapshot,
+        restore_source,
         ..
     } = options;
+    let restore_source = restore_source.unwrap_or(dataset);
     commit_handler.check_can_commit()?;
     // Direct callers can supply a distinct publication handler. Only a
     // reader bound to the same catalog can select its commit history.
@@ -1480,14 +1484,14 @@ async fn commit_transaction_inner(
             Operation::Restore { version } => {
                 // A restore reinstates its snapshot's index list and entry
                 // whole; nothing is prepared or withdrawn a second time.
-                Transaction::restore_old_manifest(
+                super::transactions::restore_manifest(
+                    restore_source,
+                    &dataset,
                     storage,
                     commit_handler,
-                    &dataset.state.base,
                     version,
                     &attempt_build_config,
                     transaction_file,
-                    &dataset.manifest,
                 )
                 .await?
             }
