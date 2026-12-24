@@ -2767,6 +2767,26 @@ async fn test_create_branch_and_shallow_clone_from_other_branch() {
     );
 }
 
+/// A branch reads the files it inherits through its parent's registered base.
+/// On `memory://` that base must resolve to the store the table was written
+/// to, which holds the only copy of the files.
+#[rstest]
+#[case::root("memory://")]
+#[case::path("memory://table")]
+#[tokio::test]
+async fn test_memory_branch_reads_inherited_data(#[case] uri: &str) {
+    let mut root = Dataset::write(id_rows(0, 2), uri, None).await.unwrap();
+    root.append(id_rows(2, 2), None).await.unwrap();
+    let mut branch = root.create_branch("exp", 2, None).await.unwrap();
+
+    let ids = branch.scan().try_into_batch().await.unwrap();
+    let ids = ids["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, vec![0, 1, 2, 3]);
+
+    branch.delete("id = 0").await.unwrap();
+    assert_eq!(branch.count_rows(None).await.unwrap(), 3);
+}
+
 #[tokio::test]
 async fn test_main_branch_management() {
     let tempdir = TempDir::default();
