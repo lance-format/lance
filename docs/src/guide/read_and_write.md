@@ -889,6 +889,10 @@ session caches are neither read nor filled, and `_rowoffset` is rejected.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.
+`serialize_partial_state` rejects a slice of a fragment that is not in the
+snapshot. It also rejects a slice that ends past its fragment when the
+manifest has a trusted physical row count for it, which needs a writer
+version; otherwise the worker does.
 
 ### Aggregate scan splits in Rust
 

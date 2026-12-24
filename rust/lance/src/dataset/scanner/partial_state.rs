@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use lance_core::ROW_OFFSET;
+use lance_core::utils::address::RowAddress;
 use lance_table::format::pb;
+use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use prost::Message;
 use roaring::RoaringBitmap;
 
@@ -37,6 +39,11 @@ impl Dataset {
     /// The bytes are opaque and valid only for the same Lance version. See
     /// [`scan_partial_state`] for the limits of this step.
     ///
+    /// Returns [`Error::InvalidInput`] for a slice whose fragment is not in this
+    /// snapshot, whose end overflows, or that ends past the fragment's trusted
+    /// physical row count, which needs a manifest writer version. Without a
+    /// trusted count, the worker checks the range.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::scanner::FragmentSlice;
@@ -53,6 +60,34 @@ impl Dataset {
                 "partial table state does not support the legacy (0.1) file format, dataset version {}",
                 self.manifest.version
             )));
+        }
+        let version = self.manifest.version;
+        for &FragmentSlice {
+            fragment_id,
+            row_offset,
+            row_count,
+        } in slices
+        {
+            let error = |reason: &str, physical_rows: Option<usize>| {
+                let physical_row_count =
+                    physical_rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string());
+                Error::invalid_input(format!(
+                    "fragment slice {reason}: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={version}"
+                ))
+            };
+            let fragment = self
+                .find_fragment(u64::from(fragment_id))
+                .ok_or_else(|| error("references a fragment that is not present", None))?;
+            let physical_rows = trusted_manifest_physical_rows(&self.manifest, fragment);
+            let end = row_offset
+                .checked_add(row_count)
+                .ok_or_else(|| error("end overflow", physical_rows))?;
+            // Without a trusted count, the worker reads one from a data file.
+            if let Some(rows) = physical_rows
+                && (end > rows as u64 || end > RowAddress::FRAGMENT_SIZE)
+            {
+                return Err(error("is outside fragment bounds", physical_rows));
+            }
         }
         let fragment_ids = slices
             .iter()
@@ -400,5 +435,90 @@ mod tests {
                 "{len}: {error}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::unknown_fragment(99, 0, 5, "not present", "unknown")]
+    #[case::end_past_fragment(0, 5, 100, "outside fragment bounds", "10")]
+    #[case::offset_past_fragment(0, 50, 5, "outside fragment bounds", "10")]
+    #[case::overflowing_end(0, 1, u64::MAX, "end overflow", "10")]
+    #[tokio::test]
+    async fn serialize_partial_state_rejects_unreadable_slice(
+        #[case] fragment_id: u32,
+        #[case] row_offset: u64,
+        #[case] row_count: u64,
+        #[case] reason: &str,
+        #[case] physical_row_count: &str,
+    ) {
+        let (_dir, dataset) = fixture(false).await;
+        let valid = FragmentSlice {
+            fragment_id: 1,
+            row_offset: 0,
+            row_count: 10,
+        };
+        let unreadable = FragmentSlice {
+            fragment_id,
+            row_offset,
+            row_count,
+        };
+        let error = dataset
+            .serialize_partial_state(&[valid, unreadable])
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(reason), "{message}");
+        let fields = format!(
+            "fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}",
+            dataset.version().version
+        );
+        assert!(message.contains(&fields), "{message}");
+    }
+
+    #[tokio::test]
+    async fn partial_scan_of_empty_slices_returns_no_rows() {
+        let (dir, dataset) = fixture(false).await;
+        let empty_at_end = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 10,
+            row_count: 0,
+        };
+        for slices in [&[][..], &[empty_at_end]] {
+            let state = dataset.serialize_partial_state(slices).unwrap();
+            let ids = scan_ids(DatasetBuilder::from_uri(&dir), &state, None).await;
+            assert!(ids.is_empty(), "{slices:?}: {ids:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn serialize_partial_state_leaves_bounds_to_worker_without_trusted_count() {
+        let (dir, mut dataset) = fixture(false).await;
+        Arc::make_mut(&mut dataset.manifest).writer_version = None;
+        let past_end = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 5,
+            row_count: 100,
+        };
+        let state = dataset.serialize_partial_state(&[past_end]).unwrap();
+        let error = scan_error(&dir, &state, &["id"], None).await;
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains(
+                "outside fragment bounds: fragment_id=0, row_offset=5, row_count=100, physical_row_count=10"
+            ),
+            "{error}"
+        );
+
+        let overflowing = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 1,
+            row_count: u64::MAX,
+        };
+        let error = dataset.serialize_partial_state(&[overflowing]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let expected = format!(
+            "end overflow: fragment_id=0, row_offset=1, row_count={}, physical_row_count=unknown",
+            u64::MAX
+        );
+        assert!(error.to_string().contains(&expected), "{error}");
     }
 }
