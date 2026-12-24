@@ -1,6 +1,6 @@
 # Pluggable indices
 
-Status: proposal for discussion. Nothing here is implemented in Lance.
+Status: proposal for discussion. This branch has a [prototype](#what-has-been-tested-and-what-hasnt) that runs BTREE, RTREE, IVF_RQ and FTS inside Lance through these traits. It is off by default and not meant to be merged.
 
 This is meant as input to the training and query stages of the [index plugin plan](https://github.com/westonpace/lance-index-plugins) led by Weston Pace. It keeps the plan's goals and order of work, and challenges a few of its choices. Comparisons are with the [roadmap](https://github.com/westonpace/lance-index-plugins/blob/main/ROADMAP.md) as of 2026-12-11.
 
@@ -24,7 +24,7 @@ The proposal needs no table format change.
 ## Where this challenges the plan
 
 1. **Lance splits the query, not the index.** In the plan, an index receives the query plan and returns a rewritten one, and the row-filtering code (`PreFilter`) moves out of `lance`. Every optimizer would then need to know about coverage, deleted rows and changed rows. Lance's scanner already handles all three, so I would leave them there. The cost is that `lance` calls the query traits directly and depends on the crate that defines them.
-2. **The traits avoid DataFusion types.** The plan puts them in `lance-index-datafusion`. If they use `Expr` or DataFusion streams, a plugin can't implement them over a C ABI, which the plan wants eventually.
+2. **The traits avoid DataFusion types.** The plan puts them in `lance-index-datafusion`. If they use `Expr` or DataFusion streams, a plugin can't implement them over a stable C ABI, which the plan wants eventually.
 3. **The traits have their own release schedule.** Otherwise every plugin needs an update for every Lance release. They need their own crate, because `lance-index-core` depends on other Lance crates.
 4. **Builds are made of stages.** The plan doesn't mention distributed builds. One `train` step followed by `build` is too rigid for them.
 5. **Lance passes file access with each call.** In the plan, a plugin gets an index UUID and finds the files through a factory. How it finds the directory is [still open](https://github.com/westonpace/lance-index-plugins/issues/14). Passing access in avoids the question and suits a C ABI, but reopens [a decision already made](https://github.com/westonpace/lance-index-plugins/issues/10).
@@ -49,17 +49,19 @@ pub trait QueryIndex: Send + Sync {
     fn operators(&self, seg: &SegmentMeta) -> Result<Vec<OperatorPattern>>;
     fn plan_filter(&self, seg: &SegmentMeta, clauses: &[Clause]) -> Result<Option<FilterPlan>>;
     fn plan_ordered(&self, seg: &SegmentMeta) -> Result<bool>;
-    fn plan_rank(&self, seg: &SegmentMeta, clause: &Clause) -> Result<Option<RankPlan>>;
+    fn plan_rank(&self, seg: &SegmentMeta, clause: &Clause, hints: &Hints)
+        -> Result<Option<RankPlan>>;
 
-    async fn open(&self, seg: &SegmentMeta, files: Arc<dyn SegmentReader>)
+    /// `context` holds this segment's files, and cache space lent by Lance.
+    async fn open(&self, seg: &SegmentMeta, context: OpenContext)
         -> Result<Arc<dyn IndexSegment>>;
 }
 
 pub trait IndexSegment: Send + Sync {
     async fn filter(&self, query: Bytes) -> Result<FilterResult>;  // matching rows, NULL rows
-    async fn ordered(&self) -> Result<BatchStream>;                // (value, row address)
-    async fn rank_state(&self, query: Bytes) -> Result<Option<Bytes>>;
-    async fn rank(&self, req: RankRequest) -> Result<BatchStream>; // (row address, score)
+    async fn ordered(&self, req: OrderedRequest) -> Result<BatchStream>; // (value, row)
+    async fn rank_state(&self, query: Bytes) -> Result<Bytes>;
+    async fn rank(&self, req: RankRequest) -> Result<BatchStream>;       // (row, score)
 }
 
 pub trait BuildIndex: Send + Sync {
@@ -73,7 +75,7 @@ pub trait BuildIndex: Send + Sync {
 
 The planning and segment methods default to "not supported". (`#[async_trait]` is omitted here.)
 
-A `Clause` is a function name, the position of the indexed column, and the constant arguments. `SegmentMeta` is the type URL, details, version and flags from the manifest. Plans are plain data, so they can be sent to another machine. Each carries an opaque `query` that comes back at execution.
+A `Clause` is a function name, the position of the indexed column, and the constant arguments. `SegmentMeta` is the type URL, details, version and flags from the manifest. Plans are plain data, so they can be sent to another machine. Each carries an opaque `query` that comes back at execution. `Hints` are tuning settings such as the number of partitions to probe. They may change speed or recall, never the meaning of the query, so a plugin ignores the ones it doesn't know.
 
 | | BTREE | RTREE | IVF_RQ | FTS |
 |---|---|---|---|---|
@@ -106,7 +108,7 @@ Three things have to cross the split:
 
 - **Lance gives the index a row mask.** It covers deleted rows, changed rows and any filter. Filtering after a top-k search could return fewer than k rows.
 - **The index gives back its defaults.** If the query names no metric, the index's metric applies to scanned rows too, as it does today. Otherwise the two sets of scores can't be compared.
-- **Statistics go both ways.** BM25 depends on counts over the whole table. Lance collects `rank_state` from each segment, computes the same for scanned rows, merges them, and passes the total to `rank`. FTS already does a version of this in `SharedFtsScorerExec`.
+- **Statistics go both ways.** BM25 depends on counts over the whole table. Lance collects `rank_state` from each segment, computes the same for scanned rows, merges them, and passes the total to `rank`. FTS already does a version of this in `SharedFtsScorerExec`. The encoding of those counts is therefore part of the contract, not private to the plugin.
 
 **Escape hatch.** Some queries won't fit, such as FTS across several columns. For these, a plugin can supply its own optimizer, as in the plan, but it receives only the covered part. It uses DataFusion types, so it must be compiled with the same Lance version and isn't available over FFI.
 
@@ -233,22 +235,39 @@ It follows the conventions in `lance-io-ffi`: versioned headers, optional functi
 ## Next steps
 
 - **Storage stage (now):** nothing here changes it, unless file access is reopened.
-- **Training stage:** start from `BuildIndex`. Check it by expressing today's distributed IVF_PQ build as stages.
-- **Query stage:** start from `QueryIndex`, and keep the current fast paths for vector search and FTS until benchmarks match. Try the FTS statistics exchange on real code first. It is the riskiest part, and the plan reaches FTS last.
+- **Training stage:** start from `BuildIndex`. Express today's distributed IVF_PQ build as stages, including the parallel merge into one segment.
+- **Query stage:** start from `QueryIndex`, and keep the current fast paths for vector search and FTS until benchmarks match.
 - **Afterwards:** release the C ABI as experimental. Call it stable once a plugin outside this repository has shipped.
 
 ## What has been tested, and what hasn't
 
-I built a throwaway prototype of about 3,700 lines (not committed). It has toy versions of all four indices, a small host that names none of them, and the C ABI adapter.
+**In Lance.** The prototype on this branch has the traits (`rust/lance-index-api`), plugins that wrap the real BTREE, RTREE, IVF_RQ and FTS code (`rust/lance-index-plugins`), and the table side (`rust/lance/src/index/plugin`). Queries go through the normal scanner. The test tables are small (150 rows) and have unindexed, deleted and updated rows.
 
-- **Queries:** filters, ordering and BM25 scores matched brute force, and IVF_RQ reached at least 90% recall when probing every partition. This held for direct calls, the in-process C ABI and a `dlopen`ed library. Changed rows were handled without telling the index.
-- **Builds:** each task ran in its own process, using a plugin loaded from a shared library. The coordinator's state was saved and reloaded between stages, and a crashed worker was retried. This covered shared models, one segment built in parallel, merging chosen segments, and supplied centroids. All processes ran on one machine.
+| Tested | Result |
+|---|---|
+| BTREE and RTREE filters, BTREE ordered reads | Same rows as a scan |
+| IVF_RQ search, with filters and refine | Same rows and distances as Lance's parallel search mode |
+| FTS `match` queries | Same rows as the built-in index. Scores match a table where every row is indexed |
+| FTS queries the plugin declines (phrase, fuzzy, some boolean) | Lance answers them as it does today |
+| Staged builds of all four, with a separate session per task and one lost attempt per stage | Queries give the expected rows. Lance without the plugin reads the BTREE, RTREE and IVF_RQ files and gets the same answers |
+| Centroids supplied by the caller | That stage is skipped |
+
+**In a throwaway prototype outside Lance**, with toy indices: the C ABI, both in process and as a `dlopen`ed library. Also builds where each task was its own process, a crashed worker was retried, one segment was built in parallel, and chosen segments were merged. The Lance prototype has no C ABI and no merging yet.
+
+What putting it in Lance taught us:
+
+- **Filters and ordered reads were easy.** Two small hooks were enough. The boolean, coverage and merge logic didn't change.
+- **FTS was the hardest.** Its execution nodes open the inverted index directly, and score sharing is tied to specific node types. The prototype needed hooks in two planner paths and the scan node.
+- **Opening and building an IVF_RQ segment doesn't need a dataset**, although that code is in `lance` today. It could move to an index crate.
+- **Lance's choice of how many partitions to probe belongs with the index.** It lives in an execution node, but uses only the index's centroids and the row mask. The plugin had to call it to match Lance's recall.
+- **An index needs cache space from Lance.** Otherwise each plugin would have its own memory budget. The toy version missed this.
 
 Still open:
 
 - **Performance.** Nothing was benchmarked. Segments search independently, so sharing the current k-th best score between them would need an addition to `RankRequest`.
-- **DataFusion.** The prototype's host doesn't use it, so Lance's scanner driving these traits is unproven.
+- **Row identity.** A segment stores either row addresses or stable row IDs, and Lance works out which from a list of known index types. A plugin's type isn't on the list, so the segment's metadata should record it.
+- **Tokenizers.** Lance still reads the tokenizer from its own FTS details message. A full-text index from another vendor needs tokenizers registered as functions first.
 - **Large builds.** `finish` still writes the whole segment on one machine. Fixed tasks aren't balanced by size. Shared files add I/O to local builds.
 - **BM25 statistics.** Deleting or changing rows after building shifts scores slightly compared with a scan, and the function's contract has to allow this. Fuzzy and prefix queries also draw terms from fragments outside the search, which I haven't modelled.
-- **Untested behaviour.** Cancellation, concurrent commits, remote storage, covering columns, moved rows, and OR or NOT in filters.
-- **Not covered.** Indices on expressions such as JSON paths and list elements, caching, statistics, in-memory indices, and build progress reporting.
+- **Untested behaviour.** Cancellation, concurrent commits, remote storage and covering columns.
+- **Not covered.** Rows moved by compaction, indices on expressions such as JSON paths and list elements, in-memory indices, and build progress reporting.
