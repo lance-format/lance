@@ -97,8 +97,6 @@ pub struct Session {
 
     pub(crate) table_session: Arc<TableSession>,
 
-    pub(crate) row_id_fragment_registry: Arc<crate::dataset::rowids::cache::RowIdFragmentRegistry>,
-
     pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
 
     /// The origin latency class the process declares for the IVF_RQ indexes
@@ -139,7 +137,10 @@ impl DeepSizeOf for Session {
         // Measure the actual cache contents through the wrapper types
         size += self.index_cache.deep_size_of_children(context);
         size += self.metadata_cache().deep_size_of_children(context);
-        size += self.row_id_fragment_registry.deep_size_of_children(context);
+        size += self
+            .table_session
+            .row_id_fragment_registry()
+            .deep_size_of_children(context);
         for ext in self.index_extensions.values() {
             size += ext.deep_size_of_children(context);
         }
@@ -602,7 +603,6 @@ impl Session {
             vector_index_opens: Default::default(),
             fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
-            row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
@@ -724,10 +724,6 @@ impl Session {
         let mut session = self.clone();
         session.index_cache = GlobalIndexCache(table_session.index_cache().clone());
         session.table_session = Arc::new(table_session);
-        if identity.is_none() {
-            // Disabled caches start at the root namespace on a fresh backend.
-            session.row_id_fragment_registry = Arc::default();
-        }
         session
     }
 

@@ -5560,6 +5560,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rand 0.9.5",
+ "rayon",
  "roaring",
  "rstest",
  "semver",
