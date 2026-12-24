@@ -3804,6 +3804,51 @@ def test_count_rows_with_saved_row_scope(tmp_path, scope, expected_ids):
     assert scoped.count_rows(filter=sql) == expected
 
 
+@pytest.mark.parametrize("include_deleted", [None, False, True])
+def test_count_rows_with_saved_include_deleted_rows(tmp_path, include_deleted):
+    dataset = lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    dataset.delete("id IN (0, 2, 3)")
+    defaults = {"with_row_id": True, "include_deleted_rows": include_deleted}
+    reopened = lance.dataset(tmp_path, default_scan_options=defaults)
+    sql = "id >= 1"
+    expected_ids = [1, 2, 3, 4, 5] if include_deleted else [1, 4, 5]
+
+    assert reopened.to_table(filter=sql)["id"].to_pylist() == expected_ids
+    assert reopened.count_rows(filter=pc.field("id") >= 1) == len(expected_ids)
+    assert reopened.count_rows(filter=sql) == len(expected_ids)
+    assert reopened.count_rows() == 3
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        pytest.param({"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}}, 2),
+        pytest.param({"full_text_query": "odd"}, 4),
+        pytest.param({"full_text_query": "odd", "fast_search": True}, 3),
+        pytest.param({"fast_search": True}, 5),
+        pytest.param({"fast_search": False}, 7),
+        pytest.param({"prefilter": True, "use_scalar_index": False}, 7),
+    ],
+    ids=["nearest", "text", "text-fast", "fast", "not-fast", "neutral"],
+)
+def test_count_rows_with_saved_search(tmp_path, options, expected):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(16), pa.float32()), 2)
+    text = ["even", "odd"] * 4
+    data = pa.table({"id": range(8), "text": text, "vector": vectors})
+    dataset = lance.write_dataset(data.slice(0, 6), tmp_path)
+    dataset.create_scalar_index("id", "BTREE")
+    dataset.create_scalar_index("text", "INVERTED")
+    # Fast search leaves out these two rows, which no index covers.
+    lance.write_dataset(data.slice(6), tmp_path, mode="append")
+    reopened = lance.dataset(tmp_path, default_scan_options=options)
+    sql = "id >= 1"
+
+    assert reopened.to_table(filter=sql).num_rows == expected
+    assert reopened.count_rows(filter=pc.field("id") >= 1) == expected
+    assert reopened.count_rows(filter=sql) == expected
+    assert reopened.count_rows() == 8
+
+
 @pytest.mark.parametrize(
     "predicate", ["id >= 1", pc.field("id") >= 1], ids=["sql", "arrow"]
 )

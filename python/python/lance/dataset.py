@@ -194,6 +194,40 @@ def _check_cleanup_args(
             _check_non_negative("versions", version)
 
 
+# Saved scan options that cannot change how many rows match the filter that is
+# passed to ``count_rows``. That filter replaces a saved one.
+_ROW_NEUTRAL_SCAN_OPTIONS = frozenset(
+    {
+        "batch_readahead",
+        "batch_size",
+        "batch_size_bytes",
+        "blob_handling",
+        "columns",
+        "disable_scoring_autoprojection",
+        "filter",
+        "fragment_readahead",
+        "ignored_scalar_indices",
+        "index_segments",
+        "io_buffer_size",
+        "late_materialization",
+        "limit",
+        "offset",
+        "order_by",
+        "ordered_index",
+        "ordered_results",
+        "prefilter",
+        "scan_in_order",
+        "scan_stats_callback",
+        "strict_batch_size",
+        "substrait_aggregate",
+        "use_scalar_index",
+        "use_stats",
+        "with_row_address",
+        "with_row_id",
+    }
+)
+
+
 def _snapshot_scan_scope_defaults(
     options: Optional[Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
@@ -3276,9 +3310,10 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Filtered counts honor saved fragment, fragment-slice and row address
-        selections. Counts on ordinary scans ignore saved ``limit``,
-        ``offset``, and ``order_by``.
+        A filtered count uses the saved scan options that choose rows, for
+        example ``fragments``, ``nearest`` or ``include_deleted_rows``. Counts on
+        ordinary scans ignore saved ``limit``, ``offset``, and ``order_by``. A
+        count without a filter covers every live row of the dataset.
 
         Parameters
         ----------
@@ -3303,7 +3338,7 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        # The native count path cannot carry a saved selection of stored rows.
+        # The native count path cannot carry a saved option that chooses rows.
         defaults = self._default_scan_options or {}
         if (
             isinstance(filter, pa.compute.Expression)
@@ -3311,14 +3346,10 @@ class LanceDataset(pa.dataset.Dataset):
             or (
                 filter is not None
                 and any(
-                    defaults.get(option) is not None
-                    for option in (
-                        "scalar_index_policy",
-                        "fragments",
-                        "fragment_slices",
-                        "row_addr_allowlist",
-                        "row_addr_blocklist",
-                    )
+                    value is not None
+                    and value is not False
+                    and option not in _ROW_NEUTRAL_SCAN_OPTIONS
+                    for option, value in defaults.items()
                 )
             )
         ):
