@@ -32,6 +32,7 @@ bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
+humantime.workspace = true
 log.workspace = true
 num-traits.workspace = true
 object_store = { workspace = true, optional = true }

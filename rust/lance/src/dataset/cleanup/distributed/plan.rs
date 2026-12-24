@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Freeze global retention decisions before handing out independent scans.
-use super::super::expiry::{ThinningSurvivors, Verdict};
 use super::super::inspection::read_listed_manifest;
 use super::super::locations::remove_prefix;
 use super::*;
 use crate::dataset::refs::{BranchContents, MAIN_BRANCH};
 use crate::dataset::version_retention::cleanup_generation;
+use lance_table::cleanup::expiry::{ThinningSurvivors, Verdict};
 
 fn owner_id(dataset: &Dataset) -> Result<Uuid> {
     let state = &dataset.table_state;

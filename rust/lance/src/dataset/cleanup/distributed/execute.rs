@@ -5,6 +5,7 @@
 use super::super::deletion::{BULK_DELETE_BATCH_FILES, DeleteState};
 use super::*;
 use crate::dataset::version_retention::ensure_storage_cleanup_supported;
+use lance_table::cleanup::file_verdict::FileReference;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
 struct Sweep<'a> {
@@ -181,12 +182,9 @@ pub async fn execute_delete_plan(
                 let path = Path::parse(&record.path)?;
                 let classified = sweep.task.classify_path(&path).map(|f| f.reference);
                 let domain = match &classified {
-                    Some(file_verdict::FileReference::RowMapId(_)) => b'r',
-                    Some(file_verdict::FileReference::DataFile(_)) => b'd',
-                    Some(
-                        file_verdict::FileReference::ManagedBlob(_)
-                        | file_verdict::FileReference::BlobSidecar { .. },
-                    ) => b'p',
+                    Some(FileReference::RowMapId(_)) => b'r',
+                    Some(FileReference::DataFile(_)) => b'd',
+                    Some(FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }) => b'p',
                     _ => b'f',
                 };
                 let safety = &summary.owners[&record.owner];
@@ -194,10 +192,8 @@ pub async fn execute_delete_plan(
                 if safety.vetoes(domain, stage)
                     || (safety.skip_mem_wal_blobs_orphan_gc
                         && record.unverified
-                        && (matches!(
-                            classified,
-                            Some(file_verdict::FileReference::ManagedBlob(_))
-                        ) || path.prefix_matches(&blobs_dir)))
+                        && (matches!(classified, Some(FileReference::ManagedBlob(_)))
+                            || path.prefix_matches(&blobs_dir)))
                 {
                     continue;
                 }

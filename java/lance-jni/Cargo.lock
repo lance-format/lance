@@ -4644,6 +4644,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "humantime",
  "lance-arrow",
  "lance-core",
  "lance-derive",

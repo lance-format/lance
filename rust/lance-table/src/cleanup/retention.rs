@@ -10,7 +10,8 @@ use humantime::parse_duration;
 use lance_core::{Error, Result};
 use serde::{Deserialize, Deserializer};
 
-pub(super) const MIN_THINNING_AGE: Duration = Duration::from_secs(2 * 86_400);
+/// A rule may only thin versions at least this old, so recent history stays complete.
+pub const MIN_THINNING_AGE: Duration = Duration::from_secs(2 * 86_400);
 
 /// An age-based rule in a cleanup retention policy, ordered by increasing age.
 ///
@@ -47,11 +48,11 @@ fn deserialize_retention_duration<'de, D: Deserializer<'de>>(
 
 /// Ordered retention rules. By default, expire versions older than two weeks.
 ///
-/// Use with [`super::CleanupOperation::with_retention_policy`]. This is distinct
+/// Use with `CleanupOperation::with_retention_policy`. This is distinct
 /// from the dataset-level [`super::CleanupPolicy`], which selects manifests and
 /// controls file cleanup.
 /// ```
-/// # use lance::dataset::cleanup::{CleanupRule, RetentionPolicy};
+/// # use lance_table::cleanup::retention::{CleanupRule, RetentionPolicy};
 /// # use std::time::Duration;
 /// let policy = RetentionPolicy::new(vec![
 ///     CleanupRule::KeepOne { per_interval: Duration::from_secs(3600), older_than: Duration::from_secs(2 * 86_400) },
@@ -61,7 +62,7 @@ fn deserialize_retention_duration<'de, D: Deserializer<'de>>(
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionPolicy {
-    pub(super) rules: Vec<CleanupRule>,
+    rules: Vec<CleanupRule>,
 }
 
 impl RetentionPolicy {
@@ -98,12 +99,12 @@ pub type CleanupPolicy = RetentionPolicy;
 /// Parse a retention policy containing ordered rules with duration strings.
 ///
 /// ```
-/// # use lance::dataset::cleanup::parse_cleanup_policy;
+/// # use lance_table::cleanup::retention::parse_cleanup_policy;
 /// let policy = parse_cleanup_policy(r#"{"rules":[
 ///   {"type":"keep_one","per_interval":"1h","older_than":"2days"},
 ///   {"type":"remove_all","older_than":"30days"}
 /// ]}"#)?;
-/// # Ok::<_, lance::Error>(())
+/// # Ok::<_, lance_core::Error>(())
 /// ```
 pub fn parse_cleanup_policy(value: &str) -> Result<RetentionPolicy> {
     let policy: RetentionPolicy = serde_json::from_str(value).map_err(|error| {
@@ -113,7 +114,8 @@ pub fn parse_cleanup_policy(value: &str) -> Result<RetentionPolicy> {
     Ok(policy)
 }
 
-pub(super) fn validate_retention_policy(rules: &[CleanupRule]) -> Result<()> {
+/// Check that `rules` are ordered by increasing age, with any `RemoveAll` last.
+pub fn validate_retention_policy(rules: &[CleanupRule]) -> Result<()> {
     if rules.is_empty() {
         return Err(Error::invalid_input("retention policy must not be empty"));
     }

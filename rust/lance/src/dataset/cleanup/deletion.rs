@@ -3,7 +3,6 @@
 
 //! File deletion, shared limits, and removal accounting.
 
-use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
 use super::telemetry;
 use super::{
@@ -20,6 +19,7 @@ use lance_core::utils::tracing::{
 };
 use lance_core::{Error, Result};
 use lance_io::storage::{ListOptions, Path, Storage};
+use lance_table::cleanup::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 
 use std::collections::{HashMap, HashSet};

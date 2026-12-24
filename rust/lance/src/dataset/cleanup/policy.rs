@@ -4,55 +4,16 @@
 //! Cleanup policy construction and automatic configuration.
 
 use super::deletion::validate_delete_rate_limit;
-use super::retention::{MIN_THINNING_AGE, parse_cleanup_policy};
 use super::{CleanupOperation, CleanupPolicy, CleanupPolicyBuilder};
 use crate::Dataset;
 use crate::utils::temporal::utc_now;
 use chrono::{DateTime, TimeDelta, Utc};
 use humantime::parse_duration;
 use lance_core::{Error, Result};
+use lance_table::cleanup::retention::{MIN_THINNING_AGE, parse_cleanup_policy};
 use lance_table::feature_flags::validate_auto_cleanup_config;
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
-
-impl CleanupPolicy {
-    /// Whether this policy's manifest filters select `manifest`.
-    ///
-    /// This checks only this policy's `before_timestamp`, `before_version` and
-    /// `versions` filters. It does not decide by itself whether cleanup may
-    /// remove a version: cleanup also protects the cleanup read version and later
-    /// versions, tagged versions and branch dependencies, and the optional
-    /// [`super::RetentionPolicy`] applies its own expiry and thinning rules.
-    ///
-    /// A policy with no filters matches every manifest.
-    pub fn should_clean(&self, manifest: &Manifest) -> bool {
-        self.before_timestamp
-            .is_none_or(|timestamp| manifest.timestamp() < timestamp)
-            && self.matches_version_filters(manifest.version)
-    }
-
-    pub(super) fn matches_version_filters(&self, version: u64) -> bool {
-        self.before_version.is_none_or(|before| version < before)
-            && self
-                .versions
-                .as_ref()
-                .is_none_or(|versions| versions.contains(&version))
-    }
-}
-
-impl Default for CleanupPolicy {
-    fn default() -> Self {
-        Self {
-            before_timestamp: None,
-            before_version: None,
-            versions: None,
-            delete_unverified: false,
-            error_if_tagged_old_versions: true,
-            clean_referenced_branches: false,
-            delete_rate_limit: None,
-        }
-    }
-}
 
 impl CleanupPolicyBuilder {
     /// If auto clean referenced branches.
