@@ -360,6 +360,17 @@ impl MergeInsertJob {
         // Shared across the per-group tasks spawned below; only new fragments
         // are routed to target bases, column patches stay in primary storage.
         let target_bases_info = Arc::new(target_bases_info);
+        // Groups the rows by fragment. A table column can have this name too, and
+        // `with_column` would replace its values, so take a name no column has.
+        let mut fragment_column = "_fragment_id".to_string();
+        while dataset
+            .schema()
+            .fields
+            .iter()
+            .any(|field| field.name == fragment_column)
+        {
+            fragment_column.push('_');
+        }
         // Expected source schema: _rowaddr, updated_cols*
         use datafusion::logical_expr::{col, lit};
         let session_ctx =
@@ -372,7 +383,7 @@ impl MergeInsertJob {
         // a warning.
         let sorted = session_ctx
             .read_one_shot(source)?
-            .with_column("_fragment_id", col(ROW_ADDR) >> lit(32))?
+            .with_column(&fragment_column, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
         // Walk the physical plan and insert HardCapBatchSizeExec below every
@@ -405,14 +416,14 @@ impl MergeInsertJob {
         } else {
             capped_plan.execute(0, session_ctx.task_ctx())?
         };
-        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
 
         if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
             return adaptive::move_rows(
                 &dataset,
                 &source_schema,
                 on,
-                group_stream,
+                capped_stream,
+                &fragment_column,
                 write_version,
                 &write_params,
                 &target_bases_info,
@@ -421,6 +432,8 @@ impl MergeInsertJob {
             )
             .await;
         }
+
+        let mut group_stream = BatchStreamGrouper::new(capped_stream, fragment_column);
 
         // Can update the fragments in parallel.
         let rewritten = Arc::new(Mutex::new(Vec::<FragmentColumnRewrite>::new()));

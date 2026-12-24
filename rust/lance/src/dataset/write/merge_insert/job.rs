@@ -3074,7 +3074,7 @@ fn hash_join_build_bytes(rows: u64, data_bytes: u64) -> u64 {
 
 /// Bytes per row of a fixed-width Arrow type, or `None` for a type whose
 /// values vary in size. Booleans and validity bitmaps round up to a byte.
-fn fixed_width_bytes(data_type: &DataType) -> Option<u64> {
+pub(super) fn fixed_width_bytes(data_type: &DataType) -> Option<u64> {
     match data_type {
         DataType::Boolean => Some(1),
         DataType::FixedSizeBinary(width) => u64::try_from(*width).ok(),
