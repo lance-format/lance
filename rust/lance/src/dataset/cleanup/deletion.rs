@@ -9,8 +9,6 @@ use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
     DeleteExecution, ExpiredManifest,
 };
-use crate::dataset::refs::REFS_DIR;
-use crate::dataset::version_retention::{calculate_duration, ensure_storage_cleanup_supported};
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_core::utils::tracing::{
@@ -23,6 +21,10 @@ use lance_table::cleanup::file_verdict::{FileReference, ListedFile, Verdict as F
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 use lance_table_runtime::blob::is_local_scheme;
 use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
+use lance_table_runtime::refs::REFS_DIR;
+use lance_table_runtime::version_retention::{
+    calculate_duration, ensure_storage_cleanup_supported,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -651,7 +653,7 @@ impl<'a> CleanupTask<'a> {
         #[cfg(test)]
         if self.phase_barrier.is_some()
             && self.dataset.manifest.branch.is_some()
-            && let Ok(ready) = super::tests::FAIL_CHILD_SPILL.try_with(Arc::clone)
+            && let Ok(ready) = super::test_util::FAIL_CHILD_SPILL.try_with(Arc::clone)
         {
             ready.notified().await;
             payloads.corrupt_spill().await?;
@@ -865,8 +867,10 @@ impl<'a> CleanupTask<'a> {
                 if let Some(barrier) = barrier.take() {
                     #[cfg(test)]
                     if self.dataset.manifest.branch.is_none() {
-                        let _ = super::tests::FAIL_CHILD_PLAN.try_with(|ready| ready.notify_one());
-                        let _ = super::tests::FAIL_CHILD_SPILL.try_with(|ready| ready.notify_one());
+                        let _ =
+                            super::test_util::FAIL_CHILD_PLAN.try_with(|ready| ready.notify_one());
+                        let _ =
+                            super::test_util::FAIL_CHILD_SPILL.try_with(|ready| ready.notify_one());
                     }
                     barrier.wait().await;
                 }

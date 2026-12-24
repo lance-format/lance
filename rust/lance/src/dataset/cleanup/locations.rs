@@ -6,14 +6,14 @@
 use super::{
     BaseDataReferences, CleanupInspection, CleanupTask, LocalExternalData, ReferencedFiles,
 };
-use crate::dataset::blob::data_file_key_from_path;
-use crate::dataset::refs::normalize_branch;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::{Storage, StorageRegistry, uri_to_url};
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
 use lance_table_runtime::blob::is_local_scheme;
+use lance_table_runtime::blob::locate::data_file_key_from_path;
+use lance_table_runtime::refs::normalize_branch;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]

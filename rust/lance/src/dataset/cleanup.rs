@@ -66,16 +66,16 @@ pub mod retention {
     };
 }
 mod telemetry;
+#[cfg(test)]
+mod test_util;
 
 use branches::cascade_branch_task;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 pub use external_merge::PayloadMergeConfig;
 use inspection::ManifestBudget;
 use managed_blobs::ManagedScanKey;
-use policy::build_cleanup_operation;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
 
-use super::version_retention::RetentionTags;
 use crate::{Dataset, utils::temporal::utc_now};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, TryStreamExt, stream::FuturesUnordered};
@@ -99,6 +99,7 @@ use lance_table::{
     io::commit::ManifestLocation,
 };
 use lance_table_runtime::cleanup::{MemWalBlobProtection, blob_protection::MemWalBlobsGuard};
+use lance_table_runtime::version_retention::RetentionTags;
 use lance_table_runtime::{AsTableView, Table, TableView};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -393,6 +394,7 @@ async fn run_cascade_children<F: Future<Output = Result<CleanupRunResult>>>(
 
 #[derive(Clone, Debug)]
 struct CleanupTask<'a> {
+    clock: Clock,
     discovery_start: DateTime<Utc>,
     fast_path: bool,
     inventory: Option<Arc<inventory::Inventory>>,
@@ -528,6 +530,9 @@ impl CleanupInspection {
     }
 }
 
+/// Reads the current time.
+pub(crate) type Clock = fn() -> DateTime<Utc>;
+
 /// If a file cannot be verified then it will only be deleted if it is at least
 /// this many days old.
 const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
@@ -539,6 +544,7 @@ const DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES: usize = 1_000;
 /// remove, or [`Self::execute`] to re-evaluate the current dataset state and
 /// delete files.
 pub struct CleanupOperation<'a> {
+    clock: Clock,
     fast_path: bool,
     inventory: Option<Arc<inventory::Inventory>>,
     unverified_min_age: Duration,
@@ -562,6 +568,7 @@ impl<'a> CleanupOperation<'a> {
         blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
     ) -> Self {
         Self {
+            clock: Utc::now,
             dataset,
             blob_protection,
             policy,
@@ -575,6 +582,36 @@ impl<'a> CleanupOperation<'a> {
             delete_rate_limit: None,
             retention_policy: None,
         }
+    }
+
+    /// Read the current time from `clock`, so tests can control it.
+    #[doc(hidden)]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The equivalent policy, or `None` if a policy cannot express this operation's
+    /// retention rules. Operation-level concurrency is dropped.
+    #[doc(hidden)]
+    pub fn into_policy(self) -> Option<CleanupPolicy> {
+        self.retention_policy.is_none().then_some(self.policy)
+    }
+
+    /// Execute as part of cleaning a parent branch.
+    #[doc(hidden)]
+    pub async fn execute_as_cascade(self) -> Result<RemovalStats> {
+        let result = cascade_branch_task(
+            self,
+            CleanupAction::Execute,
+            ManifestPlan::default(),
+            None,
+            None,
+            None,
+        )?
+        .run()
+        .await?;
+        Ok(result.stats)
     }
 
     /// Derive data files and Managed payloads from expired snapshots without
@@ -820,7 +857,7 @@ impl<'a> CleanupOperation<'a> {
 }
 
 struct DiscoverySnapshot<'a> {
-    branches: &'a HashMap<String, super::refs::BranchContents>,
+    branches: &'a HashMap<String, lance_table_runtime::refs::BranchContents>,
     locations: &'a [ManifestLocation],
 }
 
@@ -898,7 +935,8 @@ impl<'a> CleanupTask<'a> {
                 && !operation.policy.delete_unverified
                 && operation.inventory.is_none(),
             inventory: operation.inventory.clone(),
-            discovery_start: utc_now(),
+            clock: operation.clock,
+            discovery_start: (operation.clock)(),
             unverified_min_age: TimeDelta::from_std(operation.unverified_min_age)
                 .map_err(|_| Error::invalid_input("Unverified minimum age is too large"))?,
             tags: Arc::default(),
@@ -947,7 +985,7 @@ impl<'a> CleanupTask<'a> {
             verification_threshold,
             referenced_branches,
             expiring_sources,
-        } = self.discover_at(utc_now(), None).await?;
+        } = self.discover_at((self.clock)(), None).await?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
         if self.include_referenced_branches || self.policy.clean_referenced_branches {
@@ -978,11 +1016,12 @@ impl<'a> CleanupTask<'a> {
                 let mut children = Vec::new();
                 let mut planned = CleanupRunResult::default();
                 for dataset in datasets.iter().map(TableView::from) {
-                    let Some(operation) = build_cleanup_operation(
+                    let Some(operation) = CleanupOperation::from_auto_cleanup_config(
                         dataset,
                         dataset.manifest.as_ref(),
                         true,
                         self.blob_protection.clone(),
+                        self.clock,
                     )
                     .await?
                     else {
@@ -1134,7 +1173,7 @@ impl<'a> CleanupTask<'a> {
             verification_threshold: threshold,
             referenced_branches: branches,
             expiring_sources: sources,
-        } = self.discover_at(utc_now(), None).await?;
+        } = self.discover_at((self.clock)(), None).await?;
         self.finish_cleanup(
             CleanupRunResult::default(),
             &branches,
@@ -1169,13 +1208,13 @@ impl<'a> CleanupTask<'a> {
         #[cfg(test)]
         if self.phase_barrier.is_some()
             && current_branch.is_some()
-            && let Ok(ready) = tests::FAIL_CHILD_PLAN.try_with(Arc::clone)
+            && let Ok(ready) = test_util::FAIL_CHILD_PLAN.try_with(Arc::clone)
         {
             ready.notified().await;
             inspection.column_plan.budget = Some(1);
         }
         #[cfg(test)]
-        if tests::FULL_BLOB_CACHES.try_with(|_| ()).is_ok() {
+        if test_util::FULL_BLOB_CACHES.try_with(|_| ()).is_ok() {
             inspection.cached_index_bytes = self.payload_merge.memory_budget_bytes / 8;
             inspection.cached_reference_bytes = self.payload_merge.memory_budget_bytes / 4;
         }
@@ -1236,6 +1275,24 @@ pub struct CleanupPolicyBuilder {
     policy: CleanupPolicy,
 }
 
+fn tagged_old_versions_cleanup_error<'a>(
+    tags: impl Iterator<Item = (&'a u64, &'a HashSet<String>)>,
+    tagged_old_versions: &HashSet<u64>,
+) -> Error {
+    let unreferenced_tags: std::collections::BTreeSet<_> = tags
+        .filter(|(version, _)| tagged_old_versions.contains(version))
+        .flat_map(|(version, names)| names.iter().map(move |name| (name, version)))
+        .collect();
+
+    Error::Cleanup {
+        message: format!(
+            "{} tagged version(s) have been marked for cleanup. Either set `error_if_tagged_old_versions=false` or delete the following tag(s) to enable cleanup: {:?}",
+            tagged_old_versions.len(),
+            unreferenced_tags
+        ),
+    }
+}
+
 /// Deletes old versions of a dataset, removing files that are no longer
 /// needed.
 ///
@@ -1267,11 +1324,12 @@ pub async fn auto_cleanup_hook(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(
+    let Some(operation) = CleanupOperation::from_auto_cleanup_config(
         dataset.table_view(),
         manifest,
         false,
         mem_wal_blob_protection(),
+        utc_now,
     )
     .await?
     else {
@@ -1287,27 +1345,18 @@ pub async fn cleanup_cascade_branch(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<RemovalStats>> {
-    let Some(operation) = build_cleanup_operation(
+    let Some(operation) = CleanupOperation::from_auto_cleanup_config(
         dataset.table_view(),
         manifest,
         false,
         mem_wal_blob_protection(),
+        utc_now,
     )
     .await?
     else {
         return Ok(None);
     };
-    let result = cascade_branch_task(
-        operation,
-        CleanupAction::Execute,
-        ManifestPlan::default(),
-        None,
-        None,
-        None,
-    )?
-    .run()
-    .await?;
-    Ok(Some(result.stats))
+    Ok(Some(operation.execute_as_cascade().await?))
 }
 
 /// Build the eligible automatic cleanup policy from the manifest configuration.
@@ -1329,40 +1378,22 @@ pub async fn build_cleanup_policy(
     dataset: &Dataset,
     manifest: &Manifest,
 ) -> Result<Option<CleanupPolicy>> {
-    let operation = build_cleanup_operation(
+    let operation = CleanupOperation::from_auto_cleanup_config(
         dataset.table_view(),
         manifest,
         false,
         mem_wal_blob_protection(),
+        utc_now,
     )
     .await?;
-    if operation
-        .as_ref()
-        .is_some_and(|operation| operation.retention_policy.is_some())
-    {
-        return Err(Error::not_supported(
+    let Some(operation) = operation else {
+        return Ok(None);
+    };
+    operation.into_policy().map(Some).ok_or_else(|| {
+        Error::not_supported(
             "build_cleanup_policy cannot represent keep_one retention; use auto_cleanup_hook instead",
-        ));
-    }
-    Ok(operation.map(|operation| operation.policy))
-}
-
-fn tagged_old_versions_cleanup_error<'a>(
-    tags: impl Iterator<Item = (&'a u64, &'a HashSet<String>)>,
-    tagged_old_versions: &HashSet<u64>,
-) -> Error {
-    let unreferenced_tags: std::collections::BTreeSet<_> = tags
-        .filter(|(version, _)| tagged_old_versions.contains(version))
-        .flat_map(|(version, names)| names.iter().map(move |name| (name, version)))
-        .collect();
-
-    Error::Cleanup {
-        message: format!(
-            "{} tagged version(s) have been marked for cleanup. Either set `error_if_tagged_old_versions=false` or delete the following tag(s) to enable cleanup: {:?}",
-            tagged_old_versions.len(),
-            unreferenced_tags
-        ),
-    }
+        )
+    })
 }
 
 #[cfg(test)]

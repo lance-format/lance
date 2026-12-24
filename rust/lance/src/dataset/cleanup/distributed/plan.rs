@@ -5,9 +5,9 @@
 use super::super::inspection::read_listed_manifest;
 use super::super::locations::remove_prefix;
 use super::*;
-use crate::dataset::refs::{BranchContents, MAIN_BRANCH};
-use crate::dataset::version_retention::cleanup_generation;
 use lance_table::cleanup::expiry::{ThinningSurvivors, Verdict};
+use lance_table_runtime::refs::{BranchContents, MAIN_BRANCH};
+use lance_table_runtime::version_retention::{cleanup_generation, verify_cleanup_snapshot};
 
 fn owner_id(dataset: TableView<'_>) -> Result<Uuid> {
     let state = dataset.state();
@@ -285,6 +285,7 @@ impl CleanupOperation<'_> {
                     None,
                     Some(root.manifest_budget.clone()),
                 )?;
+                child.clock = root.clock;
                 child.tags = root.tags.clone();
                 child.fast_path = root.fast_path && !child.policy.delete_unverified;
                 child.discovery_start = root.discovery_start;
@@ -331,11 +332,7 @@ impl DistributedCleanupPlan {
             })
         };
         let dataset = task.dataset;
-        crate::dataset::version_retention::verify_cleanup_snapshot(
-            dataset,
-            locations(&dataset.state().base)?,
-        )
-        .await?;
+        verify_cleanup_snapshot(dataset, locations(&dataset.state().base)?).await?;
         let id = owner_id(dataset)?;
         let mode = match inventory {
             Some(layout) => Mode::Inventory(layout),

@@ -4,8 +4,9 @@
 //! Reclaim session-cache entries whose dataset versions cleanup removes.
 
 use super::{CleanupInspection, CleanupTask};
-use crate::session::caches::{ManifestKey, ManifestTransactionKey, RowAddrMaskKey};
-use crate::session::index_caches::RowIdIndexKey;
+use lance_table_runtime::caches::{
+    ManifestKey, ManifestTransactionKey, RowAddrMaskKey, RowIdIndexKey,
+};
 
 impl<'a> CleanupTask<'a> {
     /// Evict known session-cache entries for versions selected by cleanup.

@@ -297,6 +297,7 @@ async fn cleanup_without_mem_wal_protection_keeps_every_blob(
             .build(),
         None,
     )
+    .with_clock(utc_now)
     .execute()
     .await?;
 

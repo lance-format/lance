@@ -4,9 +4,7 @@
 //! Cleanup policy construction and automatic configuration.
 
 use super::deletion::validate_delete_rate_limit;
-use super::{CleanupOperation, CleanupPolicy, CleanupPolicyBuilder};
-use crate::Dataset;
-use crate::utils::temporal::utc_now;
+use super::{CleanupOperation, CleanupPolicy, CleanupPolicyBuilder, Clock};
 use chrono::{DateTime, TimeDelta, Utc};
 use humantime::parse_duration;
 use lance_core::{Error, Result};
@@ -14,7 +12,7 @@ use lance_table::cleanup::retention::{MIN_THINNING_AGE, parse_cleanup_policy};
 use lance_table::feature_flags::validate_auto_cleanup_config;
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
-use lance_table_runtime::{TableView, cleanup::MemWalBlobProtection};
+use lance_table_runtime::{AsTableView, TableView, cleanup::MemWalBlobProtection};
 use std::sync::Arc;
 
 impl CleanupPolicyBuilder {
@@ -53,8 +51,8 @@ impl CleanupPolicyBuilder {
     /// # Errors
     ///
     /// Returns an error if `n` is zero or the dataset has no attached versions.
-    pub async fn retain_n_versions(self, dataset: &Dataset, n: usize) -> Result<Self> {
-        self.retain_at(dataset.table_view(), n, None).await
+    pub async fn retain_n_versions(self, dataset: &impl AsTableView, n: usize) -> Result<Self> {
+        self.retain_at(dataset.as_table_view(), n, None).await
     }
 
     async fn retain_at(
@@ -134,13 +132,23 @@ impl CleanupPolicyBuilder {
     }
 }
 
-pub(super) async fn build_cleanup_operation<'a>(
-    dataset: TableView<'a>,
-    manifest: &Manifest,
-    cascade: bool,
-    blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
-) -> Result<Option<CleanupOperation<'a>>> {
-    build_cleanup_operation_at(dataset, manifest, cascade, utc_now(), None, blob_protection).await
+impl<'a> CleanupOperation<'a> {
+    /// Build the automatic cleanup that `manifest`'s `lance.auto_cleanup` config
+    /// asks for at its version, or `None` if none is due. A `cascade` runs on a
+    /// branch as part of cleaning its parent, and ignores the delete rate limit.
+    #[doc(hidden)]
+    pub async fn from_auto_cleanup_config(
+        dataset: TableView<'a>,
+        manifest: &Manifest,
+        cascade: bool,
+        blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
+        clock: Clock,
+    ) -> Result<Option<Self>> {
+        let operation =
+            build_cleanup_operation_at(dataset, manifest, cascade, clock(), None, blob_protection)
+                .await?;
+        Ok(operation.map(|operation| operation.with_clock(clock)))
+    }
 }
 
 pub(super) async fn build_cleanup_operation_at<'a>(

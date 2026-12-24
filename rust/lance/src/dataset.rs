@@ -1556,6 +1556,7 @@ impl Dataset {
             policy,
             cleanup::mem_wal_blob_protection(),
         )
+        .with_clock(utc_now)
     }
 
     #[allow(clippy::too_many_arguments)]

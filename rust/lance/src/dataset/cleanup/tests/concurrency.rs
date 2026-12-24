@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::dataset::version_retention::calculate_duration;
+use lance_table_runtime::version_retention::calculate_duration;
 
 #[derive(Debug, Default)]
 struct SweepListingActivity {
