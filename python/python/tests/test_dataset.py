@@ -18341,6 +18341,59 @@ def test_deep_clone_rejects_invalid_sizes(tmp_path: Path, kwargs: dict):
     assert not (tmp_path / "clone").exists()
 
 
+@pytest.mark.parametrize("method", ["shallow_clone", "deep_clone"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "index_cache_size",
+        "metadata_cache_size",
+        "index_cache_size_bytes",
+        "metadata_cache_size_bytes",
+        "session",
+        "namespace_client_managed_versioning",
+    ],
+)
+@pytest.mark.parametrize("with_manifest", [False, True])
+def test_clone_treats_none_as_unset(
+    tmp_path: Path, method: str, option: str, with_manifest: bool
+):
+    table = pa.table({"id": [0, 1]})
+    session = lance.Session(index_cache_size_bytes=5 * 1024 * 1024)
+    src = lance.write_dataset(table, tmp_path / "src", session=session)
+    kwargs = {option: None}
+    if with_manifest:
+        kwargs["serialized_manifest"] = src._ds.serialized_manifest()
+    cloned = getattr(src, method)(tmp_path / "clone", src.version, **kwargs)
+    assert cloned.count_rows() == 2
+    # The clone keeps the source's session.
+    index_cache = cloned.session().cache_diagnostics()["index"]["backend"]
+    assert index_cache["capacity_bytes"] == 5 * 1024 * 1024
+
+
+@pytest.mark.parametrize("method", ["shallow_clone", "deep_clone"])
+@pytest.mark.parametrize(
+    ("cache", "bytes_per_entry"),
+    [("index", 20 * 1024 * 1024), ("metadata", 10 * 1024 * 1024)],
+)
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        {"cache_size": 3, "cache_size_bytes": None},
+        # The size in bytes does not fit the NumPy type.
+        {"cache_size": np.int8(3)},
+    ],
+    ids=["bytes_none", "numpy_int8"],
+)
+def test_clone_converts_deprecated_cache_sizes(
+    tmp_path: Path, method: str, cache: str, bytes_per_entry: int, sizes: dict
+):
+    src = lance.write_dataset(pa.table({"id": [0]}), tmp_path / "src")
+    kwargs = {f"{cache}_{name}": value for name, value in sizes.items()}
+    cloned = getattr(src, method)(tmp_path / "clone", src.version, **kwargs)
+    diagnostics = cloned.session().cache_diagnostics()
+    assert diagnostics[cache]["backend"]["capacity_bytes"] == 3 * bytes_per_entry
+
+
 def test_deep_clone_resume_reuses_completed_file(tmp_path: Path):
     expected = pa.table({"id": [1, 2]})
     source_dir = tmp_path / "source"
