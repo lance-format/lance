@@ -6,19 +6,20 @@ syntax = "proto3";
 package lance.table;
 
 import "fragment_metadata.proto";
+import "index_metadata.proto";
 
-/* Proposed Manifest LSM table metadata layout.
+/* Manifest LSM table metadata layout.
  *
  * See docs/src/format/table/manifest_lsm.md for the full specification.
- * The enclosing Manifest field tag, paired feature bit, and Transaction
- * operation tag are intentionally left unassigned pending format review.
+ * Wired onto Manifest.manifest_lsm (field 22), paired feature bit 12
+ * (FLAG_MANIFEST_LSM), and Transaction.compact_metadata (field 117).
  */
 
-/* Snapshot root embedded in the version manifest.
+/* Snapshot root embedded in Manifest.manifest_lsm (field 22).
  *
  * Replaces Manifest.fragments and Manifest.index_section with an LSM-backed
- * representation of both fragments and index segments while keeping exact
- * table-level counts directly readable from the manifest itself.
+ * representation of fragments and index segments while keeping exact
+ * table-level counts directly readable from the manifest.
  *
  * Manifest LSM requires known physical and deleted row counts on every live
  * fragment; zero unambiguously means zero rows.
@@ -68,8 +69,7 @@ message ManifestLsmMetadata {
 
 /* Reference to an immutable metadata object stored under `_meta/`.
  *
- * The content hash and byte length cover the exact stored object bytes before
- * any decompression.
+ * Byte length covers the exact stored object bytes before any decompression.
  */
 message RelativeObjectRef {
   /* Normalized relative path under `_meta/` from the resolved dataset root,
@@ -87,16 +87,11 @@ message RelativeObjectRef {
    */
   optional uint32 base_id = 2;
 
-  // 32-byte BLAKE3 digest of the exact stored bytes of the referenced object.
-  bytes content_hash = 3;
-
   // Exact stored byte length of the referenced object. Must be positive.
-  uint64 file_size_bytes = 4;
+  uint64 file_size_bytes = 3;
 }
 
-/* Identifies which independent LSM metadata domain a compaction operation
- * targets.
- */
+// Identifies which LSM metadata domain a CompactMetadata transaction targets.
 enum LsmDomain {
   LSM_DOMAIN_UNSPECIFIED = 0;
   // Fragment metadata (DataFragment records keyed by fragment ID).
@@ -110,19 +105,24 @@ enum LsmDomain {
  * `_meta/sb/<id>.sb`.
  */
 message LsmSuperblock {
-  // Fragment domain state (L2 packs, flat leaf directory, inline base, and L1 runs).
+  /* Fragment domain state (L2 packs, flat leaf directory, inline base, and L1
+   * runs). May be omitted when the fragment domain is empty; absent is treated
+   * identically to an empty FragmentDomainRoot with materialized_seq = 0.
+   */
   FragmentDomainRoot fragment_root = 1;
 
-  // Index domain state (L2 packs, inline base, and L1 runs).
+  /* Index domain state (L2 packs, inline base, and L1 runs). May be omitted
+   * when the index domain is empty; absent is treated identically to an empty
+   * IndexDomainRoot with materialized_seq = 0.
+   */
   IndexDomainRoot index_root = 2;
 }
 
 /* Metadata root for the fragment domain.
  *
  * Promotes the global L2 leaf directory (`l2_leaves`) into the superblock so a
- * reader can resolve a fragment ID or a logical row offset with one binary
- * search and fetch the target leaf byte range directly, without traversing
- * interior routing nodes.
+ * reader can resolve a fragment ID or logical row offset with one binary
+ * search and fetch the target leaf byte range directly.
  *
  * The base state is stored either externally in `l2_packs`/`l2_leaves` or
  * inline in `inline_fragments`, never both. An empty base has neither.
@@ -165,7 +165,7 @@ message FragmentDomainRoot {
  * in the trailer) because FragmentDomainRoot.l2_leaves is authoritative.
  */
 message FragmentBasePackRef {
-  // Immutable pack object location, size, and whole-object BLAKE3 hash.
+  // Immutable pack object location and stored byte length.
   RelativeObjectRef object = 1;
 
   // Inclusive lowest fragment ID stored in this pack.
@@ -182,22 +182,16 @@ message FragmentBasePackRef {
 
   /* Exact byte length of the contiguous footer suffix ending at EOF:
    * `[LayoutDictionary?][48-byte trailer]`. Must be at least 48 and strictly
-   * less than `object.file_size_bytes`.
+   * less than `object.file_size_bytes`. Enables 1-RTT cold footer range reads.
    */
   uint32 footer_size_bytes = 6;
-
-  /* 32-byte BLAKE3 digest of the exact stored footer suffix bytes
-   * `[file_size_bytes - footer_size_bytes, file_size_bytes)`. Enables verified
-   * cold range reads of the trailer and LayoutDictionary in one round trip.
-   */
-  bytes footer_hash = 7;
 }
 
 /* Reference to one fragment delta pack (`_meta/sst/<id>.sst`) used as an L1
  * partition or a spilled L0 entry.
  */
 message FragmentDeltaPackRef {
-  // Immutable pack object location, size, and whole-object BLAKE3 hash.
+  // Immutable pack object location and stored byte length.
   RelativeObjectRef object = 1;
 
   // Inclusive lowest fragment ID stored in this pack.
@@ -213,16 +207,11 @@ message FragmentDeltaPackRef {
   sint64 visible_rows_delta = 5;
 
   /* Exact byte length of the contiguous footer suffix ending at EOF:
-   * `[FragmentDeltaLeafDirectory][RoaringFilter?][48-byte trailer]`. Must be
-   * at least 48 and strictly less than `object.file_size_bytes`.
+   * `[LayoutDictionary?][FragmentDeltaLeafDirectory][RoaringFilter?][48-byte trailer]`.
+   * Must be at least 48 and strictly less than `object.file_size_bytes`.
+   * Enables 1-RTT cold footer range reads.
    */
   uint32 footer_size_bytes = 6;
-
-  /* 32-byte BLAKE3 digest of the exact stored footer suffix bytes
-   * `[file_size_bytes - footer_size_bytes, file_size_bytes)`. Enables verified
-   * cold range reads of the directory, filter, and trailer in one round trip.
-   */
-  bytes footer_hash = 7;
 }
 
 /* Entry in FragmentDomainRoot.l2_leaves pointing to one Arrow IPC leaf stream
@@ -249,9 +238,6 @@ message FragmentLeafPointer {
 
   // Exact sum of visible rows across all fragments in this leaf.
   uint64 leaf_visible_rows = 6;
-
-  // 32-byte BLAKE3 digest of the exact stored leaf bytes [offset, offset+length).
-  bytes content_hash = 7;
 }
 
 /* Metadata root for the index domain.
@@ -277,19 +263,17 @@ message IndexDomainRoot {
    */
   repeated IndexPackRef l2_packs = 3;
 
-  /* Inline base index segments, each a raw serialized IndexMetadata protobuf,
-   * ordered by strictly increasing encoded index key.
-   *
-   * Mutually exclusive with l2_packs.
+  /* Inline base index segments ordered by strictly increasing encoded index
+   * key. Mutually exclusive with l2_packs.
    */
-  repeated bytes inline_index_metadata = 4;
+  repeated IndexMetadata inline_index_metadata = 4;
 }
 
 /* Reference to one index pack (`_meta/sst/<id>.sst`), used for L2 index base
  * packs, L1 index delta partitions, and spilled L0 index packs.
  */
 message IndexPackRef {
-  // Immutable pack object location, size, and whole-object BLAKE3 hash.
+  // Immutable pack object location and stored byte length.
   RelativeObjectRef object = 1;
 
   // Inclusive lowest encoded index key in this pack. Must be non-empty.
@@ -303,15 +287,9 @@ message IndexPackRef {
 
   /* Exact byte length of the contiguous footer suffix ending at EOF:
    * `[IndexLeafDirectory][48-byte trailer]`. Must be at least 48 and strictly
-   * less than `object.file_size_bytes`.
+   * less than `object.file_size_bytes`. Enables 1-RTT cold footer range reads.
    */
   uint32 footer_size_bytes = 5;
-
-  /* 32-byte BLAKE3 digest of the exact stored footer suffix bytes
-   * `[file_size_bytes - footer_size_bytes, file_size_bytes)`. Enables verified
-   * cold range reads of the directory and trailer in one round trip.
-   */
-  bytes footer_hash = 6;
 }
 
 /* One flushed L1 fragment delta run covering an inclusive commit sequence
@@ -446,18 +424,19 @@ message IndexDeltaAction {
 
   // Exactly one action variant must be set.
   oneof action {
-    // Raw serialized IndexMetadata protobuf for an inserted or updated segment.
-    bytes upsert_index_metadata = 2;
+    // Full IndexMetadata for an inserted or updated segment.
+    IndexMetadata upsert_index_metadata = 2;
     // Removal of the segment identified by index_key.
     RemoveIndex remove_index = 3;
   }
 }
 
-/* Deduplicated file-layout dictionary stored once per L2 fragment base pack.
+/* Deduplicated file-layout dictionary stored optionally once per fragment
+ * `.sst` pack (L2 fragment base packs and fragment delta packs).
  *
  * Most fragments in a table share identical field-ID lists, column-index lists,
  * and file format versions. Factoring those tuples into this dictionary avoids
- * repeating them on every DataFile inside every L2 fragment leaf.
+ * repeating them on every DataFile inside every fragment leaf.
  */
 message LayoutDictionary {
   // Shapes indexed by zero-based layout_shape_id.
@@ -494,17 +473,14 @@ message FragmentDeltaLeafEntry {
   // Exact stored byte length of the Arrow IPC stream. Must be positive.
   uint32 length = 2;
 
-  // 32-byte BLAKE3 digest of the exact stored leaf bytes [offset, offset+length).
-  bytes content_hash = 3;
-
   // Inclusive lowest fragment ID in this leaf.
-  uint64 min_fragment_id = 4;
+  uint64 min_fragment_id = 3;
 
   // Inclusive highest fragment ID in this leaf.
-  uint64 max_fragment_id = 5;
+  uint64 max_fragment_id = 4;
 
   // Signed net visible-row change summed across all actions in this leaf.
-  sint64 visible_rows_delta = 6;
+  sint64 visible_rows_delta = 5;
 }
 
 /* Leaf directory stored Zstandard-compressed inside index base and index delta
@@ -522,18 +498,15 @@ message IndexLeafEntry {
   // Exact stored byte length of the Arrow IPC stream. Must be positive.
   uint32 length = 2;
 
-  // 32-byte BLAKE3 digest of the exact stored leaf bytes [offset, offset+length).
-  bytes content_hash = 3;
-
   // Inclusive lowest encoded index key in this leaf. Must be non-empty.
-  bytes min_key = 4;
+  bytes min_key = 3;
 
   // Inclusive highest encoded index key in this leaf. Must be non-empty.
-  bytes max_key = 5;
+  bytes max_key = 4;
 }
 
-/* Proposed Transaction operation for layout-only metadata compaction of one
- * LSM domain.
+/* Transaction operation (`Transaction.compact_metadata = 117`) for layout-only
+ * metadata compaction of one LSM domain.
  *
  * Preserves the logical table snapshot and leaves the sibling domain
  * untouched. Normal transactions treat a committed CompactMetadata as a
@@ -548,9 +521,11 @@ message CompactMetadata {
    */
   uint64 from_seq = 2;
 
-  /* Last L0 sequence consumed by this compaction. Must be >= from_seq. Equal
-   * to from_seq when only merging L1 runs or folding L1 runs into L2 without
-   * flushing L0 entries.
+  /* Last L0 sequence consumed by this compaction. Must satisfy
+   * `from_seq <= to_seq <= read_version < committed_version`, where
+   * `read_version` is the base snapshot this compaction read from and
+   * `committed_version` is the new version. Equal to `from_seq` when only
+   * merging L1 runs or folding L1 runs into L2 without flushing L0 entries.
    */
   uint64 to_seq = 3;
 }

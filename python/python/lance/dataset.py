@@ -4093,10 +4093,10 @@ class LanceDataset(pa.dataset.Dataset):
         that field existed. Physical row counts from those older writers are
         not trustworthy.
 
-        ``uses_fragment_tree`` follows reader feature flag bit 12. That bit
-        means fragment records live in the manifest fragment tree and the
-        fragments list is empty. This runtime keeps the flag only. It does
-        not keep the tree, so the other fields still describe the opened
+        ``uses_manifest_lsm`` follows reader feature flag bit 12. That bit
+        means fragment and index metadata live in ``manifest_lsm``, the
+        fragments list is empty, and ``index_section`` is absent. This runtime
+        keeps the flag only, so the other fields still describe the opened
         snapshot.
 
         ``index_section`` is the file position of the index metadata, or
@@ -4110,7 +4110,7 @@ class LanceDataset(pa.dataset.Dataset):
         ManifestInfo
             Writer version, reader and writer feature flags, fragment and row
             id high-water marks, index section position, and
-            ``uses_fragment_tree``.
+            ``uses_manifest_lsm``.
 
         Examples
         --------
@@ -4124,7 +4124,7 @@ class LanceDataset(pa.dataset.Dataset):
         'lance'
         >>> info.index_section is None
         True
-        >>> info.uses_fragment_tree
+        >>> info.uses_manifest_lsm
         False
         """
         return self._ds.manifest_info()

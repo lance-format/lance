@@ -422,6 +422,11 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
+            Some(pb::transaction::Operation::CompactMetadata(_)) => {
+                return Err(Error::not_supported(
+                    "CompactMetadata transaction is not yet supported",
+                ));
+            }
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
             None => Operation::Unknown {},

@@ -23,7 +23,7 @@ use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
 use crate::feature_flags::{
-    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+    FLAG_MANIFEST_LSM, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -211,16 +211,17 @@ impl Manifest {
         self.reader_feature_flags & crate::feature_flags::FLAG_MANAGED_BLOBS != 0
     }
 
-    /// Whether fragment records for this manifest live in a fragment tree.
+    /// Whether fragment and index metadata for this manifest live in Manifest LSM.
     ///
-    /// Reader feature flag bit 12 ([`FLAG_FRAGMENT_TREE`]) is the bit the format
-    /// assigns to that layout: the fragments list is empty and the records live
-    /// in the protobuf `fragment_tree`. This runtime does not keep the tree.
-    /// Readers reject the flag, and decoding a manifest drops the field, so the
-    /// value here is only that reader bit. The same bit on the writer flags is
-    /// the writer requirement and does not by itself relocate the records.
-    pub fn uses_fragment_tree(&self) -> bool {
-        self.reader_feature_flags & FLAG_FRAGMENT_TREE != 0
+    /// Reader feature flag bit 12 ([`FLAG_MANIFEST_LSM`]) is the bit the format
+    /// assigns to that layout: `fragments` is empty, `index_section` is absent,
+    /// and metadata lives in `manifest_lsm`. This runtime does not keep the LSM
+    /// metadata. Readers reject the flag, and decoding a manifest drops the
+    /// field, so the value here is only that reader bit. The same bit on the
+    /// writer flags is the writer requirement and does not by itself relocate
+    /// the records.
+    pub fn uses_manifest_lsm(&self) -> bool {
+        self.reader_feature_flags & FLAG_MANIFEST_LSM != 0
     }
 
     /// Whether this table has activated version 1 zone write seeds.
@@ -1553,7 +1554,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
                 build_metadata: wv.build_metadata.clone(),
             }),
         fragments: vec![],
-        fragment_tree: None,
+        manifest_lsm: None,
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),
@@ -1650,7 +1651,7 @@ impl SelfDescribingFileReader for V1FileReader {
 #[cfg(test)]
 mod tests {
     use crate::feature_flags::{
-        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_TREE,
+        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_MANIFEST_LSM,
         FLAG_NON_REUSABLE_FIELD_IDS, FLAG_USE_V2_FORMAT_DEPRECATED,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
@@ -2734,15 +2735,15 @@ mod tests {
     }
 
     #[test]
-    fn uses_fragment_tree_reads_the_reader_flag_bit() {
+    fn uses_manifest_lsm_reads_the_reader_flag_bit() {
         let mut manifest = manifest_with_fragments(vec![]);
-        assert!(!manifest.uses_fragment_tree());
+        assert!(!manifest.uses_manifest_lsm());
 
         // The writer bit is the writer requirement. It does not relocate records.
-        manifest.writer_feature_flags = FLAG_FRAGMENT_TREE;
-        assert!(!manifest.uses_fragment_tree());
+        manifest.writer_feature_flags = FLAG_MANIFEST_LSM;
+        assert!(!manifest.uses_manifest_lsm());
 
-        manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
-        assert!(manifest.uses_fragment_tree());
+        manifest.reader_feature_flags = FLAG_MANIFEST_LSM;
+        assert!(manifest.uses_manifest_lsm());
     }
 }

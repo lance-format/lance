@@ -11,8 +11,8 @@ use lance_table::feature_flags::{
     FLAG_BASE_PATHS, FLAG_BTREE_KEY_LAYOUT, FLAG_COVERED_INDEX_METADATA,
     FLAG_DECIMAL32_AND_DECIMAL64, FLAG_DELETION_FILE_PATHS, FLAG_DELETION_FILES,
     FLAG_DISABLE_TRANSACTION_FILE, FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
-    FLAG_INLINE_DELETIONS, FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_MANAGED_BLOBS,
+    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS, FLAG_INLINE_DELETIONS,
+    FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_MANAGED_BLOBS, FLAG_MANIFEST_LSM,
     FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
     FLAG_ROW_ADDR_INDICES, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG,
     FLAG_TABLE_UUID, FLAG_UNKNOWN, FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED,
@@ -1135,6 +1135,18 @@ fn write_transaction_operation(
                 .sum::<usize>();
             write_kv(f, indent, "actions", &action_count.to_string())
         }
+        pb::transaction::Operation::CompactMetadata(compact) => {
+            write_kv(f, indent, "operation", "compact_metadata")?;
+            let domain = match pb::LsmDomain::try_from(compact.domain) {
+                Ok(pb::LsmDomain::Fragment) => "fragment",
+                Ok(pb::LsmDomain::Index) => "index",
+                Ok(pb::LsmDomain::Unspecified) => "unspecified",
+                Err(_) => "unknown",
+            };
+            write_kv(f, indent, "domain", domain)?;
+            write_kv(f, indent, "from_seq", &compact.from_seq.to_string())?;
+            write_kv(f, indent, "to_seq", &compact.to_seq.to_string())
+        }
     }
 }
 
@@ -1333,7 +1345,7 @@ fn format_feature_flags(flags: u64) -> String {
         ),
         (FLAG_FRAGMENT_REUSE_INDEX, "fragment_reuse_index"),
         (FLAG_SPILLED_ROW_LINEAGE, "spilled_row_lineage"),
-        (FLAG_FRAGMENT_TREE, "fragment_tree"),
+        (FLAG_MANIFEST_LSM, "manifest_lsm"),
         (
             FLAG_INDEPENDENT_COVERING_FIELDS,
             "independent_covering_fields",
@@ -1615,7 +1627,7 @@ mod tests {
             ),
             (FLAG_FRAGMENT_REUSE_INDEX, "fragment_reuse_index"),
             (FLAG_SPILLED_ROW_LINEAGE, "spilled_row_lineage"),
-            (FLAG_FRAGMENT_TREE, "fragment_tree"),
+            (FLAG_MANIFEST_LSM, "manifest_lsm"),
             (
                 FLAG_INDEPENDENT_COVERING_FIELDS,
                 "independent_covering_fields",

@@ -1792,8 +1792,8 @@ def test_has_stable_row_ids_property(tmp_path: Path, enable_stable_row_ids: bool
 
 
 def test_manifest_info(tmp_path: Path):
-    # Bit 12 is FLAG_FRAGMENT_TREE. An ordinary table leaves it unset.
-    fragment_tree_flag = 1 << 12
+    # Bit 12 is FLAG_MANIFEST_LSM. An ordinary table leaves it unset.
+    manifest_lsm_flag = 1 << 12
     ds = lance.write_dataset(pa.table({"a": [1, 2, 3]}), tmp_path)
     info = ds.manifest_info()
 
@@ -1808,19 +1808,19 @@ def test_manifest_info(tmp_path: Path):
     assert isinstance(info.writer_feature_flags, int)
     assert info.reader_feature_flags >= 0
     assert info.writer_feature_flags >= 0
-    assert info.reader_feature_flags & fragment_tree_flag == 0
+    assert info.reader_feature_flags & manifest_lsm_flag == 0
     assert info.max_fragment_id == 0
     # Stable row ids are off, so the row-id high-water mark stays at zero.
     assert info.next_row_id == 0
     assert info.index_section is None
-    assert info.uses_fragment_tree is False
+    assert info.uses_manifest_lsm is False
 
     ds.create_scalar_index("a", "BTREE")
     indexed = lance.dataset(tmp_path).manifest_info()
     # The index section is the first protobuf in the manifest file, so its
     # position can be zero. Presence is the signal that an index exists.
     assert isinstance(indexed.index_section, int)
-    assert indexed.uses_fragment_tree is False
+    assert indexed.uses_manifest_lsm is False
     assert indexed.writer_version is not None
     assert indexed.writer_version.library == "lance"
     assert indexed.max_fragment_id == 0

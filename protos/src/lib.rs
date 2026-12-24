@@ -37,7 +37,9 @@ mod tests {
             "filtered_read.proto",
             "fragment_metadata.proto",
             "index.proto",
+            "index_metadata.proto",
             "index_old.proto",
+            "manifest_lsm.proto",
             "table.proto",
             "table_identifier.proto",
         ] {

@@ -90,10 +90,11 @@ pub const FLAG_SPILLED_ROW_LINEAGE: u64 = 1 << 11;
 /// Deprecated name for [`FLAG_SPILLED_ROW_LINEAGE`].
 #[deprecated(since = "14.0.0", note = "use FLAG_SPILLED_ROW_LINEAGE instead")]
 pub const FLAG_UNSTABLE_SPILLED_ROW_LINEAGE: u64 = FLAG_SPILLED_ROW_LINEAGE;
-/// Reserved for fragment trees. Readers and writers reject it until implemented.
+/// Reserved for Manifest LSM (`Manifest.manifest_lsm`). Readers and writers
+/// reject it until implemented.
 ///
 /// Bit 11 is spilled row lineage, so this takes the next free bit.
-pub const FLAG_FRAGMENT_TREE: u64 = 1 << 12;
+pub const FLAG_MANIFEST_LSM: u64 = 1 << 12;
 /// Index key fields and covering fields are declared independently.
 ///
 /// When this flag is set, `IndexMetadata.fields` contains only the columns the
@@ -215,7 +216,7 @@ const _: () = assert!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS >= 1 << 9);
 const _: () = assert!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_FRAGMENT_REUSE_INDEX < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_SPILLED_ROW_LINEAGE < FLAG_UNKNOWN);
-const _: () = assert!(FLAG_FRAGMENT_TREE < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_MANIFEST_LSM < FLAG_UNKNOWN);
 const _: () = assert!(FLAG_INDEPENDENT_COVERING_FIELDS < FLAG_UNKNOWN);
 
 const _: () = assert!(FLAG_MANAGED_BLOBS < FLAG_UNKNOWN);
@@ -243,6 +244,7 @@ const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
+    | FLAG_MANIFEST_LSM
     | FLAG_MANAGED_BLOBS
     | FLAG_ZONE_WRITE_SEEDS
     | FLAG_DECIMAL32_AND_DECIMAL64;
@@ -989,7 +991,7 @@ fn supported_flags_when(overlay_enabled: bool) -> u64 {
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     // Reserved, not implemented: see the flag's doc comment.
-    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
+    mark_supported(&mut supported, FLAG_MANIFEST_LSM, false);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
     mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
@@ -1023,7 +1025,7 @@ fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
         }
         let name = match flag {
             FLAG_UNSTABLE_DATA_OVERLAY_FILES => " (FLAG_UNSTABLE_DATA_OVERLAY_FILES)",
-            FLAG_FRAGMENT_TREE => " (FLAG_FRAGMENT_TREE)",
+            FLAG_MANIFEST_LSM => " (FLAG_MANIFEST_LSM)",
             FLAG_BTREE_KEY_LAYOUT => " (FLAG_BTREE_KEY_LAYOUT)",
             FLAG_INDEX_FEATURE_FLAGS => " (FLAG_INDEX_FEATURE_FLAGS)",
             _ => "",
@@ -1172,6 +1174,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
 
     for (flag, name) in [
         (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version"),
+        (FLAG_MANIFEST_LSM, "Manifest LSM"),
         (FLAG_MANAGED_BLOBS, "Managed Blob"),
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
         (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
@@ -2089,14 +2092,42 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_tree_flag_is_reserved_not_supported() {
-        assert_eq!(FLAG_FRAGMENT_TREE, 4096);
+    fn test_manifest_lsm_flag_is_reserved_not_supported() {
+        assert_eq!(FLAG_MANIFEST_LSM, 4096);
         assert_eq!(
-            FLAG_FRAGMENT_TREE & (FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX),
+            FLAG_MANIFEST_LSM & (FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS | FLAG_FRAGMENT_REUSE_INDEX),
             0
         );
-        assert!(!can_read_dataset(FLAG_FRAGMENT_TREE));
-        assert!(!can_write_dataset(FLAG_FRAGMENT_TREE));
+        assert!(!can_read_dataset(FLAG_MANIFEST_LSM));
+        assert!(!can_write_dataset(FLAG_MANIFEST_LSM));
+
+        for (reader, writer) in [(FLAG_MANIFEST_LSM, 0), (0, FLAG_MANIFEST_LSM)] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = reader;
+            manifest.writer_feature_flags = writer;
+            for error in [
+                validate_paired_feature_flags(&manifest).unwrap_err(),
+                ensure_can_read_manifest(&manifest).unwrap_err(),
+                ensure_can_write_manifest(&manifest).unwrap_err(),
+            ] {
+                assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+                assert!(error.to_string().contains("Manifest LSM"), "{error}");
+            }
+        }
+
+        let mut source = empty_manifest();
+        source.reader_feature_flags = FLAG_MANIFEST_LSM;
+        source.writer_feature_flags = FLAG_MANIFEST_LSM;
+        let mut destination = empty_manifest();
+        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
+        assert_eq!(
+            destination.reader_feature_flags & FLAG_MANIFEST_LSM,
+            FLAG_MANIFEST_LSM
+        );
+        assert_eq!(
+            destination.writer_feature_flags & FLAG_MANIFEST_LSM,
+            FLAG_MANIFEST_LSM
+        );
     }
 
     #[test]
@@ -2223,7 +2254,7 @@ mod tests {
         assert!(can_write_dataset(flags));
         for unsupported in [
             FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-            FLAG_FRAGMENT_TREE,
+            FLAG_MANIFEST_LSM,
             FLAG_UNKNOWN,
         ] {
             assert_ne!(unsupported & !supported, 0);

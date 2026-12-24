@@ -60,9 +60,9 @@ impl From<&WriterVersion> for ManifestWriterVersion {
 
 /// Selected fields from the manifest of one opened dataset snapshot.
 ///
-/// Schema, fragments, and the table UUID are omitted. [`Manifest::uses_fragment_tree`]
+/// Schema, fragments, and the table UUID are omitted. [`Manifest::uses_manifest_lsm`]
 /// reports reader feature flag bit 12 only; this runtime does not keep the
-/// fragment tree.
+/// Manifest LSM metadata.
 #[pyclass(name = "ManifestInfo", module = "_lib", from_py_object)]
 #[derive(Clone)]
 pub struct ManifestInfo {
@@ -84,11 +84,11 @@ pub struct ManifestInfo {
     /// File position of the index metadata. `None` when this snapshot has no index section.
     #[pyo3(get)]
     pub index_section: Option<usize>,
-    /// Reader feature flag bit 12: fragment records live in a fragment tree.
+    /// Reader feature flag bit 12: fragment and index metadata live in Manifest LSM.
     ///
-    /// The in-memory manifest does not keep that tree.
+    /// The in-memory manifest does not keep that metadata.
     #[pyo3(get)]
-    pub uses_fragment_tree: bool,
+    pub uses_manifest_lsm: bool,
 }
 
 #[pymethods]
@@ -100,13 +100,13 @@ impl ManifestInfo {
         };
         let max_fragment_id = py_opt_debug(&self.max_fragment_id);
         let index_section = py_opt_debug(&self.index_section);
-        let uses_fragment_tree = if self.uses_fragment_tree {
+        let uses_manifest_lsm = if self.uses_manifest_lsm {
             "True"
         } else {
             "False"
         };
         format!(
-            "ManifestInfo(writer_version={writer_version}, reader_feature_flags={}, writer_feature_flags={}, max_fragment_id={max_fragment_id}, next_row_id={}, index_section={index_section}, uses_fragment_tree={uses_fragment_tree})",
+            "ManifestInfo(writer_version={writer_version}, reader_feature_flags={}, writer_feature_flags={}, max_fragment_id={max_fragment_id}, next_row_id={}, index_section={index_section}, uses_manifest_lsm={uses_manifest_lsm})",
             self.reader_feature_flags, self.writer_feature_flags, self.next_row_id,
         )
     }
@@ -124,7 +124,7 @@ impl From<&Manifest> for ManifestInfo {
             max_fragment_id: manifest.max_fragment_id,
             next_row_id: manifest.next_row_id,
             index_section: manifest.index_section,
-            uses_fragment_tree: manifest.uses_fragment_tree(),
+            uses_manifest_lsm: manifest.uses_manifest_lsm(),
         }
     }
 }

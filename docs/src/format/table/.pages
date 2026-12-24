@@ -10,6 +10,5 @@ nav:
   - Row ID & Lineage: row_id_lineage.md
   - Data Overlay Files: data_overlay_file.md
   - Clustering Metadata: clustering.md
-  - Fragment Metadata Tree: fragment_metadata.md
   - Manifest LSM: manifest_lsm.md
   - MemTable & WAL: mem_wal.md
