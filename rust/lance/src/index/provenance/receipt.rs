@@ -119,19 +119,16 @@ struct FragmentInputs {
 }
 
 impl StagedCoverageRecord {
-    pub(super) fn proves_watermark(&self, segment: &IndexMetadata) -> bool {
-        self.inputs
-            .as_ref()
-            .is_some_and(|inputs| inputs.dataset_version == segment.dataset_version)
+    pub(super) fn original_watermark(&self) -> Option<u64> {
+        self.inputs.as_ref().map(|inputs| inputs.dataset_version)
     }
 
-    // A restamped direct build can be checked against its actual snapshot.
-    // A merge that copied older postings must keep their overlay watermark.
+    // Older merges could report the oldest input version. A build that
+    // incorporated its entire snapshot can be verified there even if its
+    // stamp changed. Copied postings must keep their original watermark.
     pub(super) fn allows_watermark(&self, segment: &IndexMetadata) -> bool {
-        self.inputs.as_ref().is_none_or(|inputs| {
-            inputs.dataset_version == segment.dataset_version
-                || (inputs.dataset_version == self.snapshot_version
-                    && self.snapshot_version < segment.dataset_version)
+        self.original_watermark().is_none_or(|version| {
+            version == segment.dataset_version || version == self.snapshot_version
         })
     }
 
