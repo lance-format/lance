@@ -2603,13 +2603,13 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             for &id in ids.values() {
                 let mut buf = [0u8; 4096];
                 let mut state = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                for chunk in buf.chunks_exact_mut(8) {
+                for chunk in buf.as_chunks_mut::<8>().0 {
                     state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
                     let mut z = state;
                     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
                     z ^= z >> 31;
-                    chunk.copy_from_slice(&z.to_le_bytes());
+                    *chunk = z.to_le_bytes();
                 }
                 wide.append_value(buf)?;
             }
@@ -2988,6 +2988,411 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
             "rejected remote copy must not have copied {posting_path}"
         );
     }
+
+    Ok(())
+}
+
+/// Regression test for constrained-cgroup upload parallelism and server-side
+/// cloud copy accounting:
+/// - In a 256 MiB cgroup with default settings, `ObjectWriter::new` caps
+///   in-flight multipart uploads to 2 (15 MiB total with 5 MiB parts), so a
+///   60 MiB cloud copy with 16 MiB read chunks charges 32 + 15 = 47 MiB
+///   (<= 64 MiB strict budget) instead of 32 + 55 = 87 MiB.
+/// - Same-client S3 with `LANCE_IO_SERVER_SIDE_COPY_ENABLED` charges 0 bytes
+///   for files <= 5 GiB and falls back to streaming above 5 GiB; cross-client
+///   cloud copies always charge the streaming bound.
+#[tokio::test]
+async fn test_index_file_copy_memory_bound_cloud_cgroup_and_server_side_copy() -> Result<()> {
+    use crate::scalar::lance_format::{
+        effective_object_writer_upload_parallelism_for,
+        index_file_copy_memory_bound_bytes_with_policy,
+    };
+    use lance_io::storage::providers::BackendConfig;
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+
+    #[derive(Debug)]
+    struct CloudMemoryProvider;
+
+    #[async_trait]
+    impl StorageProvider for CloudMemoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: url::Url,
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
+            let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+            config.scheme = "s3".to_string();
+            config.is_local = false;
+            config.is_remote = true;
+            config.io_parallelism = 64;
+            Ok(config)
+        }
+    }
+
+    let registry_a = Arc::new(StorageRegistry::default());
+    registry_a.insert("s3", Arc::new(CloudMemoryProvider));
+    let (cloud_a, _) = Storage::from_uri_and_params(
+        registry_a,
+        "s3://fts-copy-bound-a/",
+        &StorageParams::default(),
+    )
+    .await?;
+    let cloud_a = Arc::new(cloud_a.with_max_iop_size_for_test(16 << 20));
+
+    let registry_b = Arc::new(StorageRegistry::default());
+    registry_b.insert("s3", Arc::new(CloudMemoryProvider));
+    let (cloud_b, _) = Storage::from_uri_and_params(
+        registry_b,
+        "s3://fts-copy-bound-b/",
+        &StorageParams::default(),
+    )
+    .await?;
+    let cloud_b = Arc::new(cloud_b.with_max_iop_size_for_test(16 << 20));
+
+    let src_a = LanceIndexStore::new(
+        cloud_a.clone(),
+        lance_io::storage::Path::from("src"),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let dest_a = LanceIndexStore::new(
+        cloud_a,
+        lance_io::storage::Path::from("dest"),
+        Arc::new(LanceCache::no_cache()),
+    );
+    let dest_b = LanceIndexStore::new(
+        cloud_b,
+        lance_io::storage::Path::from("dest"),
+        Arc::new(LanceCache::no_cache()),
+    );
+
+    let initial_part = lance_io::object_writer::initial_upload_size();
+    let max_parallel = lance_io::object_writer::max_upload_parallelism();
+
+    // 256 MiB cgroup shrinks default 10 in-flight parts down to 2 (15 MiB total);
+    // explicit LANCE_UPLOAD_CONCURRENCY or >= 2 GiB / uncapped hosts keep full parallelism.
+    if initial_part == (5 << 20) && max_parallel == 10 {
+        let cgroup_256m_parallel =
+            effective_object_writer_upload_parallelism_for(10, false, Some(256 << 20), 5 << 20);
+        assert_eq!(cgroup_256m_parallel, 2);
+        assert_eq!(
+            effective_object_writer_upload_parallelism_for(10, true, Some(256 << 20), 5 << 20),
+            10
+        );
+        assert_eq!(
+            effective_object_writer_upload_parallelism_for(10, false, Some(2 << 30), 5 << 20),
+            10
+        );
+        assert_eq!(
+            effective_object_writer_upload_parallelism_for(10, false, None, 5 << 20),
+            10
+        );
+
+        // 60 MiB cloud copy in a 256 MiB cgroup: 32 MiB reads + 15 MiB upload = 47 MiB <= 64 MiB.
+        let cgroup_60m_bound = index_file_copy_memory_bound_bytes_with_policy(
+            &src_a,
+            &dest_a,
+            Some(60 << 20),
+            cgroup_256m_parallel,
+            false,
+        );
+        assert_eq!(cgroup_60m_bound, (32 << 20) + (15 << 20));
+        assert!(cgroup_60m_bound <= (64 << 20));
+
+        // Uncapped host (10 in-flight parts): 32 MiB reads + 55 MiB upload = 87 MiB.
+        let uncapped_60m_bound = index_file_copy_memory_bound_bytes_with_policy(
+            &src_a,
+            &dest_a,
+            Some(60 << 20),
+            10,
+            false,
+        );
+        assert_eq!(uncapped_60m_bound, (32 << 20) + (55 << 20));
+    }
+
+    // Same-client S3 with server-side copy enabled uses 0 streaming bytes <= 5 GiB,
+    // and falls back to streaming above 5 GiB.
+    assert_eq!(
+        index_file_copy_memory_bound_bytes_with_policy(&src_a, &dest_a, Some(60 << 20), 2, true),
+        0
+    );
+    assert_eq!(
+        index_file_copy_memory_bound_bytes_with_policy(&src_a, &dest_a, Some(5 << 30), 2, true),
+        0
+    );
+    assert!(
+        index_file_copy_memory_bound_bytes_with_policy(
+            &src_a,
+            &dest_a,
+            Some((5 << 30) + 1),
+            2,
+            true
+        ) > 0
+    );
+
+    // Cross-client cloud copy cannot use server-side copy even when enabled.
+    assert!(
+        index_file_copy_memory_bound_bytes_with_policy(&src_a, &dest_b, Some(60 << 20), 2, true)
+            > 0
+    );
+
+    Ok(())
+}
+
+/// Regression test for strict Fast Path 1 size lookup:
+/// - Single modern partitions already have `file_size_bytes()` on the opened
+///   posting, token, and doc readers, so strict 3-file copy and 2-file copy +
+///   doc rewrite must succeed without calling `list_files_with_sizes()`.
+/// - If a custom reader reports `file_size_bytes() == None` and the fallback
+///   `list_files_with_sizes()` fails, the real storage error must propagate
+///   instead of being turned into `Error::Backpressure`.
+#[tokio::test]
+async fn test_remap_strict_copy_uses_reader_sizes_and_propagates_list_error() -> Result<()> {
+    use std::ops::Range;
+
+    struct NoSizeReader {
+        inner: Arc<dyn IndexReader>,
+    }
+
+    #[async_trait]
+    impl IndexReader for NoSizeReader {
+        async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+            self.inner.read_record_batch(n, batch_size).await
+        }
+        async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+            self.inner.read_global_buffer(index).await
+        }
+        async fn read_range(
+            &self,
+            range: Range<usize>,
+            projection: Option<&[&str]>,
+        ) -> Result<RecordBatch> {
+            self.inner.read_range(range, projection).await
+        }
+        async fn num_batches(&self, batch_size: u64) -> u32 {
+            self.inner.num_batches(batch_size).await
+        }
+        fn num_rows(&self) -> usize {
+            self.inner.num_rows()
+        }
+        fn schema(&self) -> &lance_core::datatypes::Schema {
+            self.inner.schema()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct FailingListStore {
+        inner: Arc<dyn IndexStore>,
+        list_calls: Arc<AtomicUsize>,
+        hide_reader_sizes: bool,
+    }
+
+    impl DeepSizeOf for FailingListStore {
+        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+
+    #[async_trait]
+    impl IndexStore for FailingListStore {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(self.clone())
+        }
+        fn io_parallelism(&self) -> usize {
+            self.inner.io_parallelism()
+        }
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                list_calls: self.list_calls.clone(),
+                hide_reader_sizes: self.hide_reader_sizes,
+            })
+        }
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                list_calls: self.list_calls.clone(),
+                hide_reader_sizes: self.hide_reader_sizes,
+            })
+        }
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<Schema>,
+        ) -> Result<Box<dyn IndexWriter>> {
+            self.inner.new_index_file(name, schema).await
+        }
+        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+            let reader = self.inner.open_index_file(name).await?;
+            if self.hide_reader_sizes {
+                Ok(Arc::new(NoSizeReader { inner: reader }))
+            } else {
+                Ok(reader)
+            }
+        }
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            self.inner.copy_index_file(name, dest_store).await
+        }
+        async fn copy_index_file_to(
+            &self,
+            src_name: &str,
+            dest_name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            self.inner
+                .copy_index_file_to(src_name, dest_name, dest_store)
+                .await
+        }
+        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+        async fn delete_index_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+        async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::io("simulated LIST failure"))
+        }
+    }
+
+    let mem_obj = Arc::new(Storage::memory());
+    let src_store = Arc::new(LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("strict_reader_size_src"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let rows: Vec<(u64, String)> = (0..64u32)
+        .map(|d| {
+            (
+                u64::from(RowAddress::new_from_parts(0, d)),
+                format!("tok{d}"),
+            )
+        })
+        .collect();
+    let mut build = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    build
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    let identity_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(
+        rows.iter().map(|(addr, _)| (*addr, Some(*addr))).collect(),
+    );
+    let moved_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(
+        rows.iter()
+            .enumerate()
+            .map(|(idx, (addr, _))| {
+                (
+                    *addr,
+                    Some(u64::from(RowAddress::new_from_parts(2, idx as u32))),
+                )
+            })
+            .collect(),
+    );
+
+    // Subcase 1: 3-file copy succeeds without invoking list_files_with_sizes().
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let failing_src = Arc::new(FailingListStore {
+        inner: src_store.clone(),
+        list_calls: list_calls.clone(),
+        hide_reader_sizes: false,
+    });
+    let dest_copy = Arc::new(LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("strict_reader_size_dest_copy"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut remapper_copy = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(failing_src.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper_copy
+        .remap(&identity_map, failing_src.clone(), dest_copy.as_ref())
+        .await?;
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    // Subcase 2: 2-file copy + doc rewrite also succeeds without LIST.
+    let dest_rewrite = Arc::new(LanceIndexStore::new(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("strict_reader_size_dest_rewrite"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut remapper_rewrite = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(failing_src.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper_rewrite
+        .remap(&moved_map, failing_src, dest_rewrite.as_ref())
+        .await?;
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    // Subcase 3: custom readers without file_size_bytes() fall back to LIST and
+    // propagate the storage error rather than masking it as Backpressure.
+    let no_size_calls = Arc::new(AtomicUsize::new(0));
+    let no_size_src = Arc::new(FailingListStore {
+        inner: src_store,
+        list_calls: no_size_calls.clone(),
+        hide_reader_sizes: true,
+    });
+    let dest_err = Arc::new(LanceIndexStore::new(
+        mem_obj,
+        lance_io::storage::Path::from("strict_reader_size_dest_err"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut remapper_err = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(no_size_src.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = remapper_err
+        .remap(&identity_map, no_size_src, dest_err.as_ref())
+        .await
+        .expect_err("failed LIST must propagate when reader sizes are unavailable");
+    assert_eq!(no_size_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(err, Error::IO { .. }),
+        "expected IO error from failed LIST, got {err:?}"
+    );
 
     Ok(())
 }

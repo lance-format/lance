@@ -203,6 +203,9 @@ const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
 /// Pinned Tokio `tokio::fs::File::DEFAULT_MAX_BUF_SIZE` (2 MiB) copied per
 /// `poll_write` call when `BufWriter` bypasses its 256 KiB buffer on large writes.
 const TOKIO_FS_FILE_MAX_BUF_SIZE: usize = 2 * 1024 * 1024;
+/// Mirrors `Storage::MAX_SINGLE_COPY_BYTES` (5 GiB): S3 and GCS single-shot
+/// server-side copies above this threshold fall back to streaming multipart writes.
+const MAX_SERVER_SIDE_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 fn local_writer_memory_bound_bytes(file_size: Option<u64>) -> u64 {
     let tokio_copy_buf = file_size
@@ -213,6 +216,38 @@ fn local_writer_memory_bound_bytes(file_size: Option<u64>) -> u64 {
 
 fn is_in_memory_storage(storage: &Storage) -> bool {
     matches!(storage.scheme(), "memory" | "shared-memory")
+}
+
+/// Mirrors `lance_io::object_writer::effective_upload_parallelism`: under
+/// constrained Linux cgroups (< 2 GiB) without an explicit
+/// `LANCE_UPLOAD_CONCURRENCY` override, `ObjectWriter::new` shrinks in-flight
+/// multipart uploads so staging + in-flight buffers stay within ~1/16 of the
+/// container limit (e.g. 2 in-flight parts = 15 MiB total at 256 MiB with
+/// 5 MiB parts, down from 10 in-flight = 55 MiB).
+pub(crate) fn effective_object_writer_upload_parallelism_for(
+    configured: usize,
+    explicit_env: bool,
+    memory_limit: Option<u64>,
+    part_bytes: usize,
+) -> u64 {
+    if explicit_env || configured == 0 {
+        return configured as u64;
+    }
+    let Some(limit) = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) else {
+        return configured as u64;
+    };
+    let total_parts = (limit / 16) / (part_bytes.max(1) as u64);
+    let in_flight = total_parts.saturating_sub(1).max(1) as usize;
+    configured.min(in_flight) as u64
+}
+
+fn effective_object_writer_upload_parallelism() -> u64 {
+    effective_object_writer_upload_parallelism_for(
+        lance_io::object_writer::max_upload_parallelism(),
+        std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        lance_io::object_writer::initial_upload_size(),
+    )
 }
 
 /// Returns `true` when `Storage::create` / `create_with_diagnostics`
@@ -255,8 +290,32 @@ pub(crate) fn index_file_copy_uses_native_local_copy(
         && dest.native_initial_manifest_fsync() == Some(false)
 }
 
+/// Returns `true` when `Storage::copy_bulk` executes a same-client cloud
+/// server-side copy without streaming buffers (`LANCE_IO_SERVER_SIDE_COPY_ENABLED`
+/// enabled and `file_size <= 5 GiB`, mirroring `Storage::uses_server_side_copy`
+/// and `Storage::copy_impl`).
+fn index_file_copy_uses_server_side_copy_with_flag(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+    file_size: u64,
+    server_side_copy_enabled: bool,
+) -> bool {
+    if !server_side_copy_enabled || file_size > MAX_SERVER_SIDE_COPY_BYTES {
+        return false;
+    }
+    let (Some(src_lance), Some(dest_lance)) = (
+        src_store.as_any().downcast_ref::<LanceIndexStore>(),
+        dest_store.as_any().downcast_ref::<LanceIndexStore>(),
+    ) else {
+        return false;
+    };
+    let src = &src_lance.storage;
+    let dest = &dest_lance.storage;
+    src.is_cloud() && dest.is_cloud() && src.same_backend(dest)
+}
+
 /// Computes `(write_loop_peak, complete_peak)` for an `ObjectWriter` writing
-/// `file_size` bytes to `dest`.
+/// `file_size` bytes to `dest` with `effective_parallelism` in-flight parts.
 ///
 /// - When `single_write_chunk` is `Some(read_chunk)` and `file_size <= read_chunk`,
 ///   single-PUT `ObjectWriter` allocates `file_size` once; otherwise incremental
@@ -270,6 +329,7 @@ fn object_writer_upload_peaks(
     dest: Option<&Storage>,
     file_size: u64,
     single_write_chunk: Option<u64>,
+    effective_parallelism: u64,
 ) -> (u64, u64) {
     if file_size == 0 {
         return (0, 0);
@@ -286,14 +346,16 @@ fn object_writer_upload_peaks(
         Some(obj) => obj.upload_memory_bound_bytes(file_size),
         None => lance_io::object_writer::upload_memory_bound_bytes(file_size, false),
     };
-    let max_slots = (lance_io::object_writer::max_upload_parallelism() as u64)
+    let configured_slots = (lance_io::object_writer::max_upload_parallelism() as u64)
         .saturating_add(1)
         .max(1);
-    let part_size_upper = full_upload_bound.div_ceil(max_slots);
+    let part_size_upper = full_upload_bound.div_ceil(configured_slots);
+    let effective_slots = effective_parallelism.saturating_add(1).max(1);
+    let effective_upload_bound = part_size_upper.saturating_mul(effective_slots);
     let max_buffers_needed = (file_size / initial_part).saturating_add(1);
     let standard_peak = max_buffers_needed
         .saturating_mul(part_size_upper)
-        .min(full_upload_bound);
+        .min(effective_upload_bound);
     let is_in_memory = dest.is_some_and(is_in_memory_storage);
     if is_in_memory {
         let retained_parts_cap = file_size.saturating_add(part_size_upper);
@@ -322,7 +384,12 @@ pub(crate) fn index_file_write_upload_bound_bytes(
     let Some(file_size) = output_size_bytes else {
         return usize::MAX;
     };
-    let (write_peak, complete_peak) = object_writer_upload_peaks(dest_obj, file_size, None);
+    let (write_peak, complete_peak) = object_writer_upload_peaks(
+        dest_obj,
+        file_size,
+        None,
+        effective_object_writer_upload_parallelism(),
+    );
     usize::try_from(write_peak.max(complete_peak)).unwrap_or(usize::MAX)
 }
 
@@ -333,7 +400,7 @@ pub(crate) fn index_file_write_upload_bound_bytes(
 /// - Local stores (`LocalWriter`) stay bounded to `256 KiB + 2 MiB`.
 /// - In-memory stores (`memory://`, `shared-memory://`) fail closed (`usize::MAX`)
 ///   because `InMemoryUpload` buffers `2 * output_size` in RAM.
-/// - Cloud / remote stores charge their full concurrent multipart upload bound.
+/// - Cloud / remote stores charge their effective concurrent multipart upload bound.
 pub(crate) fn index_file_write_unknown_covering_upload_bound_bytes(
     dest_store: &dyn IndexStore,
     min_known_bytes: u64,
@@ -349,25 +416,35 @@ pub(crate) fn index_file_write_unknown_covering_upload_bound_bytes(
         return usize::MAX;
     }
     let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
-    let max_slots = (lance_io::object_writer::max_upload_parallelism() as u64)
+    let configured_slots = (lance_io::object_writer::max_upload_parallelism() as u64)
         .saturating_add(1)
         .max(1);
-    let probe_size = initial_part.saturating_mul(max_slots).max(min_known_bytes);
-    let bound = match dest_obj {
+    let effective_slots = effective_object_writer_upload_parallelism()
+        .saturating_add(1)
+        .max(1);
+    let probe_size = initial_part
+        .saturating_mul(effective_slots)
+        .max(min_known_bytes);
+    let full_bound = match dest_obj {
         Some(obj) => obj.upload_memory_bound_bytes(probe_size),
         None => lance_io::object_writer::upload_memory_bound_bytes(probe_size, false),
     };
+    let part_size_upper = full_bound.div_ceil(configured_slots);
+    let bound = part_size_upper.saturating_mul(effective_slots);
     usize::try_from(bound).unwrap_or(usize::MAX)
 }
 
 /// Upper bound on user-space memory held during a single `copy_index_file_to`
 /// of `file_size_bytes` from `src_store` to `dest_store`.
 ///
-/// Mirrors `Storage::copy_via_stream_inner`, `create_with_diagnostics`,
+/// Mirrors `Storage::copy_bulk`, `copy_via_stream_inner`, `create_with_diagnostics`,
 /// `LocalWriter` (including Tokio's 2 MiB `fs::File` copy buffer),
-/// `ObjectWriter::poll_write`, and `InMemoryUpload`:
+/// `ObjectWriter::new` / `poll_write` (including constrained-cgroup upload
+/// parallelism capping), and `InMemoryUpload`:
 /// - Native local-to-local copies without `local_fsync` use `std::fs::copy`
 ///   with negligible user-space buffering (`0`).
+/// - Same-client cloud copies with `LANCE_IO_SERVER_SIDE_COPY_ENABLED` enabled
+///   and `file_size <= 5 GiB` use server-side copy without streaming buffers (`0`).
 /// - Durable local copies (`local_fsync = true`, `LocalIo::Direct`) stream into
 ///   `LocalWriter` (`256 KiB` `BufWriter` + `min(file_size, 2 MiB)` Tokio
 ///   `fs::File` copy buffer) instead of `ObjectWriter` multipart buffers.
@@ -381,12 +458,36 @@ pub(crate) fn index_file_copy_memory_bound_bytes(
     dest_store: &dyn IndexStore,
     file_size_bytes: Option<u64>,
 ) -> usize {
+    index_file_copy_memory_bound_bytes_with_policy(
+        src_store,
+        dest_store,
+        file_size_bytes,
+        effective_object_writer_upload_parallelism(),
+        lance_core::utils::parse::parse_env_as_bool("LANCE_IO_SERVER_SIDE_COPY_ENABLED", false),
+    )
+}
+
+pub(crate) fn index_file_copy_memory_bound_bytes_with_policy(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+    file_size_bytes: Option<u64>,
+    effective_upload_parallelism: u64,
+    server_side_copy_enabled: bool,
+) -> usize {
     if index_file_copy_uses_native_local_copy(src_store, dest_store) {
         return 0;
     }
     let Some(file_size) = file_size_bytes else {
         return usize::MAX;
     };
+    if index_file_copy_uses_server_side_copy_with_flag(
+        src_store,
+        dest_store,
+        file_size,
+        server_side_copy_enabled,
+    ) {
+        return 0;
+    }
     let src_obj = src_store
         .as_any()
         .downcast_ref::<LanceIndexStore>()
@@ -406,8 +507,12 @@ pub(crate) fn index_file_copy_memory_bound_bytes(
         )
         .unwrap_or(usize::MAX);
     }
-    let (write_peak, complete_peak) =
-        object_writer_upload_peaks(dest_obj, file_size, Some(read_chunk));
+    let (write_peak, complete_peak) = object_writer_upload_peaks(
+        dest_obj,
+        file_size,
+        Some(read_chunk),
+        effective_upload_parallelism,
+    );
     let total_peak = read_peak.saturating_add(write_peak).max(complete_peak);
     usize::try_from(total_peak).unwrap_or(usize::MAX)
 }

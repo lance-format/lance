@@ -1846,7 +1846,17 @@ impl InvertedIndexBuilder {
                     if source_posting_schema == *target_posting_schema {
                         let token_reader = src_store.open_index_file(&token_src).await?;
                         if token_schema_matches_format(token_reader.as_ref(), token_set_format) {
+                            let token_reader_size = token_reader.file_size_bytes();
                             drop(token_reader);
+                            let posting_size_known = known_posting_file_bytes
+                                .map(|b| b as u64)
+                                .or_else(|| posting_reader_raw.file_size_bytes());
+                            let token_size_known = known_tokens_file_bytes
+                                .map(|b| b as u64)
+                                .or(token_reader_size);
+                            let doc_size_known = known_doc_file_bytes
+                                .map(|b| b as u64)
+                                .or_else(|| doc_reader.file_size_bytes());
                             if !row_ids_changed
                                 && doc_schema_matches_for_copy(
                                     doc_reader.as_ref(),
@@ -1867,27 +1877,30 @@ impl InvertedIndexBuilder {
                                         [0usize; 3]
                                     } else {
                                         let (p_sz, t_sz, d_sz) = match (
-                                            known_posting_file_bytes,
-                                            known_tokens_file_bytes,
-                                            known_doc_file_bytes,
+                                            posting_size_known,
+                                            token_size_known,
+                                            doc_size_known,
                                         ) {
                                             (Some(p), Some(t), Some(d)) => {
-                                                (Some(p as u64), Some(t as u64), Some(d as u64))
+                                                (Some(p), Some(t), Some(d))
                                             }
-                                            _ => match src_store.list_files_with_sizes().await {
-                                                Ok(files) => {
-                                                    let sizes: HashMap<String, u64> = files
-                                                        .into_iter()
-                                                        .map(|f| (f.path, f.size_bytes))
-                                                        .collect();
-                                                    (
-                                                        sizes.get(&posting_src).copied(),
-                                                        sizes.get(&token_src).copied(),
-                                                        sizes.get(&doc_src).copied(),
-                                                    )
-                                                }
-                                                Err(_) => (None, None, None),
-                                            },
+                                            _ => {
+                                                let files =
+                                                    src_store.list_files_with_sizes().await?;
+                                                let sizes: HashMap<String, u64> = files
+                                                    .into_iter()
+                                                    .map(|f| (f.path, f.size_bytes))
+                                                    .collect();
+                                                (
+                                                    posting_size_known.or_else(|| {
+                                                        sizes.get(&posting_src).copied()
+                                                    }),
+                                                    token_size_known
+                                                        .or_else(|| sizes.get(&token_src).copied()),
+                                                    doc_size_known
+                                                        .or_else(|| sizes.get(&doc_src).copied()),
+                                                )
+                                            }
                                         };
                                         [
                                             index_file_copy_memory_bound_bytes(
@@ -1983,47 +1996,25 @@ impl InvertedIndexBuilder {
                                         (None, None, None)
                                     } else {
                                         let missing_copy = need_copy_sizes
-                                            && (known_posting_file_bytes.is_none()
-                                                || known_tokens_file_bytes.is_none());
-                                        let missing_doc =
-                                            need_doc_size && known_doc_file_bytes.is_none();
+                                            && (posting_size_known.is_none()
+                                                || token_size_known.is_none());
+                                        let missing_doc = need_doc_size && doc_size_known.is_none();
                                         if missing_copy || missing_doc {
-                                            match src_store.list_files_with_sizes().await {
-                                                Ok(files) => {
-                                                    let sizes: HashMap<String, u64> = files
-                                                        .into_iter()
-                                                        .map(|f| (f.path, f.size_bytes))
-                                                        .collect();
-                                                    (
-                                                        known_posting_file_bytes
-                                                            .map(|b| b as u64)
-                                                            .or_else(|| {
-                                                                sizes.get(&posting_src).copied()
-                                                            }),
-                                                        known_tokens_file_bytes
-                                                            .map(|b| b as u64)
-                                                            .or_else(|| {
-                                                                sizes.get(&token_src).copied()
-                                                            }),
-                                                        known_doc_file_bytes
-                                                            .map(|b| b as u64)
-                                                            .or_else(|| {
-                                                                sizes.get(&doc_src).copied()
-                                                            }),
-                                                    )
-                                                }
-                                                Err(_) => (
-                                                    known_posting_file_bytes.map(|b| b as u64),
-                                                    known_tokens_file_bytes.map(|b| b as u64),
-                                                    known_doc_file_bytes.map(|b| b as u64),
-                                                ),
-                                            }
-                                        } else {
+                                            let files = src_store.list_files_with_sizes().await?;
+                                            let sizes: HashMap<String, u64> = files
+                                                .into_iter()
+                                                .map(|f| (f.path, f.size_bytes))
+                                                .collect();
                                             (
-                                                known_posting_file_bytes.map(|b| b as u64),
-                                                known_tokens_file_bytes.map(|b| b as u64),
-                                                known_doc_file_bytes.map(|b| b as u64),
+                                                posting_size_known
+                                                    .or_else(|| sizes.get(&posting_src).copied()),
+                                                token_size_known
+                                                    .or_else(|| sizes.get(&token_src).copied()),
+                                                doc_size_known
+                                                    .or_else(|| sizes.get(&doc_src).copied()),
                                             )
+                                        } else {
+                                            (posting_size_known, token_size_known, doc_size_known)
                                         }
                                     };
                                     let copy_bounds = if need_copy_sizes {
