@@ -667,6 +667,14 @@ opted out with <code>"false"</code>; existing unflagged tables must commit
 write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.</p>
+<p>In Rust, a payload produced incrementally or too large to hold in memory can
+be streamed with <code>write_blob_from_async_read</code>. It reads a <code>tokio::io::AsyncRead</code>
+to its end, stages at most 64 KiB of it at a time, and records one descriptor,
+so it mixes freely with <code>write_blob</code> and <code>write_blobs</code> in the same object. An
+empty reader records a zero-length value rather than a null. Because the length
+is not declared, a source that ends early looks like a shorter value; compare
+the returned byte count with the expected size. A failed or cancelled stream
+makes the writer unusable, so no partial value is ever published.</p>
 <h2 id="blob-v2-write-patterns">Blob v2: Write Patterns<a class="headerlink" href="#blob-v2-write-patterns" title="Permanent link">&para;</a></h2>
 <p>Use <code>blob_field</code> and <code>blob_array</code> to build blob v2 columns.</p>
 <h3 id="logical-arrow-schema">Logical Arrow schema<a class="headerlink" href="#logical-arrow-schema" title="Permanent link">&para;</a></h3>
