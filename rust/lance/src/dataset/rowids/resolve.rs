@@ -741,7 +741,7 @@ async fn prepare_fragment(
     }
 }
 
-async fn cache_span(dataset: &Dataset, source: InternalCacheKey, span: &FragmentSpan) {
+pub(super) async fn cache_span(dataset: &Dataset, source: InternalCacheKey, span: &FragmentSpan) {
     dataset
         .table_state
         .metadata_cache

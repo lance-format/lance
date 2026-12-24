@@ -536,7 +536,7 @@ pub(crate) struct MergedRowIdGroupKey {
 }
 
 impl CacheKey for MergedRowIdGroupKey {
-    type ValueType = crate::dataset::rowids::group::MergedSourceGroup;
+    type ValueType = lance_table::rowids::merged_group::MergedSourceGroup;
 
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed("row_id_merged_group")
@@ -556,7 +556,7 @@ impl CacheKey for MergedRowIdGroupKey {
 }
 
 /// Lightweight per-snapshot route pointing weakly to a cached
-/// [`crate::dataset::rowids::group::MergedSourceGroup`] plus snapshot deletion
+/// [`lance_table::rowids::merged_group::MergedSourceGroup`] plus snapshot deletion
 /// metadata and uncovered delta fragments.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SnapshotRowIdRouteKey<'a> {
