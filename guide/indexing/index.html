@@ -397,7 +397,7 @@
 </tr>
 <tr>
 <td><code>results_are_row_addrs</code></td>
-<td><code>True</code> if the segment stores row addresses (<code>(fragment_id &lt;&lt; 32) \| offset</code>) rather than stable row IDs. It is only meaningful on a dataset with stable row IDs. Without stable row IDs a row ID is a row address, yet the value is <code>False</code> for every segment, so do not read <code>False</code> there as "stores stable row IDs".</td>
+<td>On datasets with stable row IDs, <code>True</code> means the segment stores row addresses (<code>(fragment_id &lt;&lt; 32) \| offset</code>). This flag does not indicate FRI support. Without stable row IDs, row IDs and addresses coincide, so ignore this flag.</td>
 </tr>
 <tr>
 <td><code>minor_version</code>, <code>current_minor_version</code>, <code>behind</code></td>
@@ -405,12 +405,13 @@
 </tr>
 </tbody>
 </table>
-<p>On a dataset with stable row IDs, <a href="../compaction/">deferred compaction</a> requires every index to store row addresses. Before running <code>compact_files(defer_index_remap=True)</code>, check that every segment of every index does:</p>
+<p>On a dataset with stable row IDs, <a href="../compaction/">deferred compaction</a> requires every index to store row addresses and apply the fragment reuse index (FRI). This check covers the first requirement:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">for</span> <span class="n">index</span> <span class="ow">in</span> <span class="n">dataset</span><span class="o">.</span><span class="n">describe_indices</span><span class="p">():</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">stats</span> <span class="o">=</span> <span class="n">dataset</span><span class="o">.</span><span class="n">stats</span><span class="o">.</span><span class="n">index_stats</span><span class="p">(</span><span class="n">index</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">all</span><span class="p">(</span><span class="n">s</span><span class="p">[</span><span class="s2">"results_are_row_addrs"</span><span class="p">]</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">stats</span><span class="p">[</span><span class="s2">"segment_formats"</span><span class="p">]):</span>
 </span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">index</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2"> does not store row addresses"</span><span class="p">)</span>
 </span></code></pre></div>
+<p>Even if every segment passes, JSON, FM and MinHash LSH indices still block deferred compaction on these datasets. See <a href="../performance/#tables-with-stable-row-ids">FRI support for tables with stable row IDs</a>.</p>
 <p>To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as <code>ScalarIndexQuery</code> or <code>MaterializeIndex</code>:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nb">print</span><span class="p">(</span><span class="n">dataset</span><span class="o">.</span><span class="n">scanner</span><span class="p">(</span><span class="nb">filter</span><span class="o">=</span><span class="s2">"id &gt;= 100"</span><span class="p">)</span><span class="o">.</span><span class="n">explain_plan</span><span class="p">())</span>
 </span></code></pre></div>

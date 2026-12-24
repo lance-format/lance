@@ -1049,20 +1049,23 @@ valuable for tables that are continuously ingesting data while also maintaining 
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">compact_files</span><span class="p">(</span><span class="n">defer_index_remap</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 </span></code></pre></div>
 <h4 id="tables-with-stable-row-ids">Tables with stable row IDs<a class="headerlink" href="#tables-with-stable-row-ids" title="Permanent link">&para;</a></h4>
-<p>On a table with <a href="../row_ids/">stable row IDs</a>, the FRI translates row addresses, so every index must
-store row addresses rather than stable row IDs. If any index does not, <code>compact_files</code> fails with
-<code>Cannot compact with defer_index_remap</code> and lists each index it cannot confirm, with the reason.
-Indices fail this check when they:</p>
+<p>On a table with <a href="../row_ids/">stable row IDs</a>, every index must store row addresses <strong>and</strong> apply
+the FRI when loaded. The <a href="../indexing/#inspect-indexes-and-index-coverage"><code>results_are_row_addrs</code> flag</a> in each segment's statistics
+checks only the first requirement. If Lance cannot verify both, <code>compact_files</code> fails with
+<code>Cannot compact with defer_index_remap</code> and lists the blocking indices and reasons.</p>
 <ul>
-<li>store stable row IDs, which is the default for a vector index built on a table with stable row IDs;</li>
-<li>were written before index details were recorded, or by a Lance version this build does not know;</li>
-<li>are JSON indices or another type that does not apply the FRI.</li>
+<li>Current BTree, Bitmap, LabelList, ListElement, NGram, RTree, ZoneMap, BloomFilter and
+  inverted (full-text) indices support deferred remapping when they store row addresses.</li>
+<li>JSON (including JSON over BTree), FM and MinHash LSH indices block deferred remapping
+  even when every segment reports <code>results_are_row_addrs=True</code>. Rebuilding the same index type
+  does not change this.</li>
+<li>Older segments may store stable row IDs or lack index details. For a supported scalar type,
+  rebuild the index with its original options and <code>replace=True</code>. Lance also rejects index
+  types and versions it cannot read.</li>
+<li>Vector indices on these tables store stable row IDs by default.</li>
 </ul>
-<p>To see which indices store row addresses, read <code>results_are_row_addrs</code> for each entry in the
-<code>segment_formats</code> list that <code>dataset.stats.index_stats(name)</code> returns. Rebuild a scalar index that
-fails with <code>dataset.create_scalar_index(column, index_type, replace=True)</code>. There is currently no
-supported way to build a vector index that stores row addresses on a table with stable row IDs, so
-compact such a table without <code>defer_index_remap</code>.</p>
+<p>If an index blocks deferred remapping, use <code>dataset.optimize.compact_files(defer_index_remap=False)</code>
+only when the FRI has no pending remaps from an earlier compaction.</p>
 <p>Deferred compaction on a table with stable row IDs also changes which readers can open it. The
 first such compaction sets a <a href="../../format/index/system/frag_reuse/#stable-row-ids">feature flag</a>,
 and Lance releases older than 17 cannot open that version or any later one. Rebuilding the indices
