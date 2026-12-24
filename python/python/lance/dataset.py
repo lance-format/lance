@@ -1133,6 +1133,13 @@ class LanceDataset(pa.dataset.Dataset):
                 Unindexed rows retain that index's analyzer during fallback.
                 Without a name, the first compatible index in snapshot metadata
                 order is selected, including indices with empty coverage.
+            - minimum_should_match: int, optional
+                Require this many immediate SHOULD clauses of a root BooleanQuery
+                before ranking. Supports ordinary row-level lexical scans,
+                including scalar prefilters and unindexed rows. Nested queries
+                count as one clause; MUST and MUST_NOT are unchanged.
+                Does not support combined search queries, cursor pagination or
+                total-hit metadata.
         fast_search:  bool, default False
             If True, then vector search, full text search, and scalar-indexed
             filters will only search indexed fragments, which yields faster
@@ -1837,6 +1844,10 @@ class LanceDataset(pa.dataset.Dataset):
                 Unindexed rows retain that index's analyzer during fallback.
                 Without a name, the first compatible index in snapshot metadata
                 order is selected, including indices with empty coverage.
+            - minimum_should_match: int, optional
+                Require this many immediate SHOULD clauses of a root BooleanQuery
+                before ranking. Supports ordinary row-level lexical scans,
+                including scalar prefilters and unindexed rows. See :meth:`scanner`.
         include_deleted_rows: bool, optional, default False
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set

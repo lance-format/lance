@@ -1890,6 +1890,7 @@ class ScannerBuilder:
         columns: Optional[List[str]] = None,
         *,
         index_name: Optional[str] = None,
+        minimum_should_match: Optional[int] = None,
     ) -> ScannerBuilder:
         """
         Filter rows by full text searching. *Experimental API*,
@@ -1916,6 +1917,12 @@ class ScannerBuilder:
             Omitting the name preserves default selection: the first compatible
             index in snapshot metadata order, including indices with empty
             coverage. Calling this method again replaces the query and name.
+        minimum_should_match : int, optional
+            For a root BooleanQuery, require this many immediate SHOULD clauses
+            to match before ranking. Each nested query counts as one clause.
+            MUST and MUST_NOT keep their existing meaning. This uses complete
+            clause results and is limited to ordinary row-level lexical searches
+            (no combined vector/query filters, cursor pagination or total_hits).
 
         Examples
         --------
@@ -1923,7 +1930,11 @@ class ScannerBuilder:
 
             builder.full_text_search("hello", index_name="text_raw")
         """
-        if isinstance(query, FullTextQuery) and index_name is None:
+        if (
+            isinstance(query, FullTextQuery)
+            and index_name is None
+            and minimum_should_match is None
+        ):
             self._full_text_query = query.inner
         else:
             self._full_text_query = {
@@ -1931,6 +1942,8 @@ class ScannerBuilder:
                 "columns": None if isinstance(query, FullTextQuery) else columns,
                 "index_name": index_name,
             }
+            if minimum_should_match is not None:
+                self._full_text_query["minimum_should_match"] = minimum_should_match
         return self
 
     def minhash_search(self, query: MinHashQuery) -> ScannerBuilder:

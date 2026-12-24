@@ -594,6 +594,61 @@ alternative per round, starting with an exact term when one is present. For
 example, `get user name` needs at least three slots to match all three groups.
 Additional spellings of `get` can use slots left over by the other groups.
 
+
+### Minimum optional-clause matches
+
+For catalog search or long keyword queries, requiring all terms may be too
+restrictive, while a single matching term may be too permissive. Require a
+minimum number of the immediate SHOULD clauses of a root Boolean query to match.
+For example, require "headphones" and at least two of "wireless",
+"noise cancelling" and "over ear".
+
+=== "Python"
+
+    ```python
+    from lance.query import BooleanQuery, MatchQuery, Occur, PhraseQuery
+
+    query = BooleanQuery([
+        (Occur.MUST, MatchQuery("headphones", "body")),
+        (Occur.SHOULD, MatchQuery("wireless", "body")),
+        (Occur.SHOULD, PhraseQuery("noise cancelling", "body")),
+        (Occur.SHOULD, PhraseQuery("over ear", "body")),
+    ])
+    result = dataset.to_table(
+        full_text_query={"query": query, "minimum_should_match": 2},
+        limit=10,
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::FullTextSearchQuery;
+    use lance_index::scalar::inverted::query::{
+        BooleanQuery, MatchQuery, Occur, PhraseQuery,
+    };
+
+    let query = BooleanQuery::new([
+        (Occur::Must, MatchQuery::new("headphones".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, MatchQuery::new("wireless".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, PhraseQuery::new("noise cancelling".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, PhraseQuery::new("over ear".into()).with_column(Some("body".into())).into()),
+    ]);
+    let result = dataset.scan()
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+        .with_minimum_should_match(Some(2))
+        .limit(Some(10), None)?
+        .try_into_batch()
+        .await?;
+    ```
+
+Nested SHOULD children contribute one match each, including those with zero
+score. Scores are still summed in Boolean-clause order, and eligibility is
+evaluated before ranking and limiting. This option works with row-level lexical
+searches and ordinary scalar filters. It uses complete child results rather than
+bounded compound top-k scoring. Combined search queries, cursor pagination,
+total-hit metadata and list-element document granularity are not supported.
+
 ## Search Multiple Columns
 
 Use `MultiMatchQuery` when the best score from any column should win:

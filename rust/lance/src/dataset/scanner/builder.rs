@@ -79,6 +79,7 @@ impl Scanner {
             materialization_style: MaterializationStyle::Heuristic,
             filter: LanceFilter::default(),
             full_text_query: None,
+            minimum_should_match: None,
             fts_index_selection: None,
             minhash_query: None,
             batch_size: None,
@@ -605,6 +606,41 @@ impl Scanner {
     pub fn full_text_search(&mut self, query: FullTextSearchQuery) -> Result<&mut Self> {
         self.full_text_query = Some(query);
         Ok(self)
+    }
+
+    /// Require at least `minimum` immediate SHOULD clauses of the root
+    /// Boolean full-text query to match before ranking and applying the limit.
+    ///
+    /// Each clause contributes its ordinary score once, regardless of how many
+    /// of its terms match. Nested clauses count as a single clause. MUST and
+    /// MUST_NOT retain their existing meaning. `None` restores the default;
+    /// without MUST clauses, at least one SHOULD clause must match even if
+    /// `minimum` is zero. The threshold cannot exceed the number of SHOULD clauses.
+    ///
+    /// This option uses complete clause results rather than bounded compound
+    /// scoring. It supports ordinary row-level lexical searches, including
+    /// scalar prefilters and unindexed rows. It does not support vector/query
+    /// filters, cursor pagination, or total-hit metadata.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// use lance_index::scalar::FullTextSearchQuery;
+    /// use lance_index::scalar::inverted::query::{BooleanQuery, MatchQuery, Occur};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let query = BooleanQuery::new(["wireless", "headphones", "over ear"]
+    ///     .into_iter().map(|term| (Occur::Should, MatchQuery::new(term.into())
+    ///         .with_column(Some("description".into())).into())));
+    /// let _results = dataset.scan()
+    ///     .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+    ///     .with_minimum_should_match(Some(2))
+    ///     .limit(Some(10), None)?
+    ///     .try_into_batch().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_minimum_should_match(&mut self, minimum: Option<usize>) -> &mut Self {
+        self.minimum_should_match = minimum;
+        self
     }
 
     /// Return the rows of `query.column` most similar to `query.text` under
