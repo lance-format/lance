@@ -7,9 +7,8 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use arrow_select::filter::filter_record_batch;
 use futures::{StreamExt, TryStreamExt, join};
 use lance_arrow::RecordBatchExt;
 use lance_arrow::list_merge_check::ListMergeCheck;
@@ -1323,18 +1322,25 @@ impl Updater {
                 check.observe(&stored, &added);
                 continue;
             };
-            let live = BooleanArray::new(deleted.inner().clone(), None);
-            let deleted = BooleanArray::new(!deleted.inner(), None);
-            check.observe(
-                &filter_record_batch(&stored, &live)?,
-                &filter_record_batch(&added, &live)?,
-            );
-            // The reader empties the lists of a deleted row where the files
-            // disagree, so only whether they are null is left to count.
-            check.observe_emptied(
-                &filter_record_batch(&stored, &deleted)?,
-                &filter_record_batch(&added, &deleted)?,
-            );
+            // Take the live and the deleted rows a run at a time. A slice leaves the
+            // arrays as they are, where a filter would build them again, which
+            // arrow cannot do for every array a file can hold.
+            let mut start = 0;
+            while start < rows {
+                let live = deleted.is_valid(start);
+                let run = (start..rows)
+                    .take_while(|row| deleted.is_valid(*row) == live)
+                    .count();
+                let (stored, added) = (stored.slice(start, run), added.slice(start, run));
+                if live {
+                    check.observe(&stored, &added);
+                } else {
+                    // The reader empties the lists of a deleted row where the files
+                    // disagree, so only whether they are null is left to count.
+                    check.observe_emptied(&stored, &added);
+                }
+                start += run;
+            }
         }
         match check.mismatch() {
             None => Ok(()),
