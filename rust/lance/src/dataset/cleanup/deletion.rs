@@ -3,7 +3,7 @@
 
 //! File deletion, shared limits, and removal accounting.
 
-use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
+use super::locations::{relative_local_data_path, remove_prefix};
 use super::telemetry;
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
@@ -21,6 +21,7 @@ use lance_core::{Error, Result};
 use lance_io::storage::{ListOptions, Path, Storage};
 use lance_table::cleanup::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
+use lance_table_runtime::blob::is_local_scheme;
 
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -308,7 +309,7 @@ impl<'a> CleanupTask<'a> {
         local_root: &OnceCell<Option<PathBuf>>,
     ) -> Result<Option<String>> {
         let store = &self.dataset.table_state.storage;
-        let Some(key) = super::managed_blobs::payload_key(store, &file.path).await? else {
+        let Some(key) = lance_table_runtime::blob::payload_key(store, &file.path).await? else {
             return Ok(None);
         };
         if is_local_scheme(store.scheme()) {

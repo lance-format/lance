@@ -12,6 +12,7 @@ mod file;
 pub mod locate;
 pub(crate) mod managed;
 mod materialize;
+mod ownership;
 mod prepared;
 mod read;
 mod ref_summary;
@@ -35,7 +36,7 @@ pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
 pub use managed::{
     ColumnBlobReferences, blob_leaf_paths, column_blob_references, field_contains_blob,
-    managed_clone_references, managed_clone_requirements, managed_column_extents,
+    is_local_scheme, managed_clone_references, managed_clone_requirements, managed_column_extents,
     managed_column_reference_batches, managed_column_references, managed_references,
     stored_blob_rows,
 };
@@ -50,6 +51,8 @@ pub(crate) use materialize::{
     collect_batch_buffers, split_and_dictionary_memory_size, split_batch_by_bytes_with_observer,
     unique_batch_memory_size,
 };
+#[doc(hidden)]
+pub use ownership::{managed_paths, may_be_same_store, payload_key};
 pub use prepared::{prepared_blob_batch_to_descriptors, prepared_blob_ids, prepared_sidecar_bytes};
 pub use rewrite::{BlobV2BatchRewritePlan, field_contains_blob_v2, transform_blob_v2_batch};
 #[doc(hidden)]

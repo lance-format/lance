@@ -55,8 +55,6 @@ mod inspection;
 mod inventory;
 pub use inventory::{InventoryEntry, InventoryStream};
 mod locations;
-pub(super) use locations::is_local_scheme;
-pub(super) use managed_blobs::payload_key;
 mod managed_blobs;
 mod mem_wal;
 mod policy;

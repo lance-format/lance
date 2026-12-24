@@ -36,7 +36,6 @@ pub(super) use lance_table_runtime::blob::{
     validate_updated_external_blob_references,
 };
 pub(super) use locate::data_file_key_from_path;
-pub(super) use managed::{managed_paths, may_be_same_store};
 pub use managed::{prepare_blob_descriptors_for_target, preserve_managed_descriptors};
 pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,

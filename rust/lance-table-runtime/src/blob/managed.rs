@@ -880,7 +880,7 @@ struct BaseLocationKey {
     path: Path,
 }
 
-fn is_local_scheme(scheme: &str) -> bool {
+pub fn is_local_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "file" | "file-object-store" | "file+uring" | "file+direct"
