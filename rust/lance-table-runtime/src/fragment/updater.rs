@@ -4367,7 +4367,7 @@ mod tests {
         }));
         let table = table.with_backend_wrappers([wrapper]);
         let data_files = || async {
-            let files = table.state.storage.list(Some(table.data_dir()));
+            let files = table.state.storage.list(Some(&table.data_dir()));
             files.try_collect::<Vec<_>>().await.unwrap().len()
         };
 
