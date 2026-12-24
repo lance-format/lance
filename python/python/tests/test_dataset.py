@@ -18389,7 +18389,13 @@ def test_clone_converts_deprecated_cache_sizes(
 ):
     src = lance.write_dataset(pa.table({"id": [0]}), tmp_path / "src")
     kwargs = {f"{cache}_{name}": value for name, value in sizes.items()}
-    cloned = getattr(src, method)(tmp_path / "clone", src.version, **kwargs)
+    # Only index_cache_size has a deprecation warning.
+    with (
+        pytest.warns(DeprecationWarning, match="'index_cache_size' parameter")
+        if cache == "index"
+        else contextlib.nullcontext()
+    ):
+        cloned = getattr(src, method)(tmp_path / "clone", src.version, **kwargs)
     diagnostics = cloned.session().cache_diagnostics()
     assert diagnostics[cache]["backend"]["capacity_bytes"] == 3 * bytes_per_entry
 
