@@ -1343,6 +1343,10 @@ class LanceFragment(pa.dataset.Fragment):
         fragment is created.  The new schema of the fragment is returned as well.
         These can be used in a later operation to commit the changes to the dataset.
 
+        A child added to a stored ``list<struct>`` column needs lists of the same
+        length as the stored lists in every row. Otherwise this raises
+        ``ValueError`` and the new data file is removed.
+
         Set ``return_cleanup=True`` to also return a cleanup token that owns only
         the files staged by this operation. Retain the token until the outer merge
         commits. If the commit definitively fails, call ``cleanup.cleanup()``.
