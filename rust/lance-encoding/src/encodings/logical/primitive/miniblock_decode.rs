@@ -992,6 +992,15 @@ impl DecodeMiniBlockTask {
     ) -> Result<(Range<u64>, Range<u64>)> {
         if let Some(rep) = rep {
             let mut rep = rep.as_ref();
+            let num_levels = rep.len();
+            let inconsistent_levels = || {
+                Error::corrupt_file_named(
+                    "miniblock_levels",
+                    format!(
+                        "a chunk with {num_levels} levels cannot hold rows {range:?} ({preamble_action:?} preamble)"
+                    ),
+                )
+            };
             // If there is a preamble and we need to skip it then do that first.  The work is the same
             // whether there is def information or not
             let mut items_in_preamble = 0_u64;
@@ -1015,18 +1024,11 @@ impl DecodeMiniBlockTask {
                         items_in_preamble = first_row_start.unwrap_or(rep.len() as u64);
                         first_row_start
                     };
-                    // It is possible for a chunk to be entirely partial values but if it is then it
+                    // A chunk can be entirely partial values, but then it has no rows to take and
                     // should never show up as a preamble to skip
                     let Some(first_row_start) = first_row_start else {
-                        if preamble_action == PreambleAction::Skip {
-                            return Err(Error::corrupt_file_named(
-                                "miniblock_levels",
-                                format!(
-                                    "chunk of {} levels has no row start but rows {:?} were requested after its preamble",
-                                    rep.len(),
-                                    range
-                                ),
-                            ));
+                        if preamble_action == PreambleAction::Skip || range.start != range.end {
+                            return Err(inconsistent_levels());
                         }
                         return Ok((0..total_items, 0..rep.len() as u64));
                     };
@@ -1034,7 +1036,9 @@ impl DecodeMiniBlockTask {
                     first_row_start
                 }
                 PreambleAction::Absent => {
-                    debug_assert!(rep.first().is_none_or(|r| *r == max_rep));
+                    if rep.first().is_some_and(|r| *r != max_rep) {
+                        return Err(inconsistent_levels());
+                    }
                     0
                 }
             };
@@ -1042,7 +1046,6 @@ impl DecodeMiniBlockTask {
             // Empty row ranges can occur when nested scheduling aligns child decode tasks.  Such a
             // range either requests only the preamble or no values at all.
             if range.start == range.end {
-                debug_assert!(items_in_preamble <= total_items);
                 let (item_start, level_start) = if preamble_action == PreambleAction::Take {
                     (0, 0)
                 } else {
@@ -1050,17 +1053,8 @@ impl DecodeMiniBlockTask {
                 };
                 return Ok((item_start..items_in_preamble, level_start..first_row_start));
             }
-            // Every row has at least one level, so a non-empty row range over a chunk without
-            // levels can only come from a corrupt page.
             if range.start > range.end || rep.is_empty() {
-                return Err(Error::corrupt_file_named(
-                    "miniblock_levels",
-                    format!(
-                        "rows {:?} were requested from a chunk with {} repetition levels",
-                        range,
-                        rep.len()
-                    ),
-                ));
+                return Err(inconsistent_levels());
             }
 
             let mut rows_seen = 0;
@@ -1090,6 +1084,9 @@ impl DecodeMiniBlockTask {
                             lead_invis_seen += 1;
                         }
                     }
+                    if rows_seen < range.start {
+                        return Err(inconsistent_levels());
+                    }
                 }
 
                 rows_seen += 1;
@@ -1117,6 +1114,9 @@ impl DecodeMiniBlockTask {
                 }
 
                 if new_end == u64::MAX {
+                    if rows_seen < range.end {
+                        return Err(inconsistent_levels());
+                    }
                     new_levels_end = rep.len() as u64;
                     let total_invis_seen = lead_invis_seen + tail_invis_seen;
                     new_end = rep.len() as u64 - total_invis_seen;
@@ -1137,7 +1137,6 @@ impl DecodeMiniBlockTask {
                     new_levels_end += first_row_start;
                 }
 
-                debug_assert!(new_end <= total_items);
                 Ok((new_start..new_end, new_levels_start..new_levels_end))
             } else {
                 // Easy case, there are no invisible items, so we don't need to check for them
@@ -1155,19 +1154,23 @@ impl DecodeMiniBlockTask {
                             }
                         }
                     }
+                    if rows_seen < range.start {
+                        return Err(inconsistent_levels());
+                    }
                 }
                 let mut new_end = rep.len() as u64;
-                // range.end == max_items always maps to rep.len(), otherwise we need to walk
-                if range.end < total_items {
-                    for (idx, rep) in rep[(new_start + 1) as usize..].iter().enumerate() {
-                        if *rep == max_rep {
-                            rows_seen += 1;
-                            if rows_seen == range.end {
-                                new_end = idx as u64 + new_start + 1;
-                                break;
-                            }
+                for (idx, rep) in rep[(new_start + 1) as usize..].iter().enumerate() {
+                    if *rep == max_rep {
+                        rows_seen += 1;
+                        if rows_seen == range.end {
+                            new_end = idx as u64 + new_start + 1;
+                            break;
                         }
                     }
+                }
+                // The first row's start is not counted in `rows_seen`
+                if rows_seen + 1 < range.end {
+                    return Err(inconsistent_levels());
                 }
 
                 // Adjust for any skipped preamble
@@ -1179,7 +1182,6 @@ impl DecodeMiniBlockTask {
                     new_end += first_row_start;
                 }
 
-                debug_assert!(new_end <= total_items);
                 Ok((new_start..new_end, new_start..new_end))
             }
         } else {
@@ -1457,10 +1459,13 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 instructions.preamble_action,
             )?;
             if item_range.end > chunk.items_in_chunk || item_range.start > item_range.end {
-                return Err(lance_core::Error::internal(format!(
-                    "Item range {:?} is greater than chunk items in chunk {:?}",
-                    item_range, chunk.items_in_chunk
-                )));
+                return Err(Error::corrupt_file_named(
+                    "miniblock_levels",
+                    format!(
+                        "Item range {:?} is greater than chunk items in chunk {:?}",
+                        item_range, chunk.items_in_chunk
+                    ),
+                ));
             }
             if let Some(rep_buf) = rep
                 && (level_range.end as usize) > rep_buf.len()

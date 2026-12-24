@@ -175,7 +175,6 @@ impl ChunkRepDefCursor {
         // Empty row ranges return the preamble boundary directly without advancing the
         // cursor, matching `DecodeMiniBlockTask::map_range`.
         if range.start == range.end {
-            debug_assert!(ready.items_in_preamble <= self.total_items);
             return Ok((
                 ready.items_in_preamble..ready.items_in_preamble,
                 ready.first_row_start as u64..ready.first_row_start as u64,
@@ -202,19 +201,15 @@ impl ChunkRepDefCursor {
         let start_item = ready.item_idx;
         let start_level = ready.level_idx as u64;
 
-        if def.is_none() && range.end >= self.total_items {
-            // Without definition levels, `rep.len() == total_items >= num_rows_in_chunk`,
-            // so `range.end >= total_items` always reaches the end of the chunk.
-            ready.level_idx = rep.len();
-            ready.item_idx = rep.len() as u64;
-        } else {
-            ready.advance_to(rep, def, self.max_rep, self.max_visible_def, range.end);
+        ready.advance_to(rep, def, self.max_rep, self.max_visible_def, range.end);
+        if ready.current_row < range.end {
+            // The chunk ran out of rows; `map_range` reports the error.
+            return fallback();
         }
 
         let end_item = ready.item_idx;
         let end_level = ready.level_idx as u64;
 
-        debug_assert!(end_item <= self.total_items);
         Ok((start_item..end_item, start_level..end_level))
     }
 
