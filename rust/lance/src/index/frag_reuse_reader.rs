@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod cache;
+mod replay;
 pub(crate) use cache::{CachedMapping, open_mapping};
 
 #[cfg(test)]
@@ -2406,6 +2407,61 @@ pub mod tests {
 
     fn addr(fragment: u32, offset: u32) -> u64 {
         u64::from(RowAddress::new_from_parts(fragment, offset))
+    }
+
+    #[tokio::test]
+    async fn replay_traces_survivors_to_the_nearest_indexed_source() {
+        // F10 holds A0 A1 B0 B1. Deleting A1 before the next rewrite means
+        // F20's second row came from B, not from F10's second physical offset.
+        let mapping = ordered_reader(
+            &[
+                (
+                    &[(0, 2), (1, 2)],
+                    &[(10, 4)],
+                    &[(0, 0), (0, 1), (1, 0), (1, 1)],
+                ),
+                (&[(10, 4)], &[(20, 3)], &[(10, 0), (10, 2), (10, 3)]),
+            ],
+            &[20],
+        )
+        .await;
+        let offsets = RoaringBitmap::from_iter([0, 1, 2]);
+        for (selected, siblings, expected) in [
+            (vec![0], vec![1], vec![0]),
+            (vec![1], vec![0], vec![1, 2]),
+            (vec![10], vec![0, 1], vec![0, 1, 2]),
+            (vec![0, 1], vec![10], vec![]),
+        ] {
+            assert_eq!(
+                mapping
+                    .selected_source_offsets(
+                        20,
+                        &offsets,
+                        &RoaringBitmap::from_iter(selected),
+                        &RoaringBitmap::from_iter(siblings),
+                    )
+                    .await
+                    .unwrap(),
+                RoaringBitmap::from_iter(expected)
+            );
+        }
+        // An overlapping legacy claim on F1 is ambiguous only for rows that
+        // actually came from F1. Do not reject a proven F0 row beside them.
+        let selected = RoaringBitmap::from_iter([0, 1]);
+        let siblings = RoaringBitmap::from_iter([1]);
+        let first = RoaringBitmap::from_iter([0]);
+        assert_eq!(
+            mapping
+                .selected_source_offsets(20, &first, &selected, &siblings)
+                .await
+                .unwrap(),
+            first
+        );
+        let error = mapping
+            .selected_source_offsets(20, &offsets, &selected, &siblings)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("both claim direct coverage"));
     }
 
     /// Translate `inputs` as committed segment `segment` of the group

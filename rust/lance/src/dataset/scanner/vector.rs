@@ -518,6 +518,17 @@ impl Scanner {
             log::trace!("index found for vector search");
             // Build a prefilter block mask for stale rows (empty = no-op fast path).
             let overlay_block = stale_rows.block_mask().await?;
+            let stale_rows = if !self.fast_search
+                && !stale_rows.is_empty()
+                && self.index_segments.is_some()
+                && self.fragments.is_none()
+            {
+                stale_rows
+                    .into_selected_vector_replay(&index_name, &index_segments, &indices)
+                    .await?
+            } else {
+                stale_rows
+            };
             // Refine, or merging unindexed and stale rows into the result,
             // re-scores the index's candidates exactly and applies the range
             // to those distances. Retained quantized scores are not re-scored.

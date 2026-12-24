@@ -30,6 +30,7 @@ use geoarrow_array::{GeoArrowArray, builder::LineStringBuilder};
 #[cfg(feature = "geo")]
 use geoarrow_schema::{Dimension, LineStringType};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_datagen::ArrayGeneratorExt;
 use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
@@ -119,6 +120,21 @@ async fn commit_tagged_rewrite(
         ))
         .await
         .unwrap()
+}
+
+async fn reserve_rewrite_destinations(dataset: &mut Dataset) {
+    dataset
+        .apply_commit(
+            lance_table::transaction::Transaction::new(
+                dataset.manifest.version,
+                lance_table::transaction::Operation::ReserveFragments { num_fragments: 10 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -536,18 +552,7 @@ async fn adaptive_vector_search_in_shared_fragment(
             &vec![f32::INFINITY; rows]
         );
     }
-    dataset
-        .apply_commit(
-            lance_table::transaction::Transaction::new(
-                dataset.manifest.version,
-                lance_table::transaction::Operation::ReserveFragments { num_fragments: 10 },
-                None,
-            ),
-            &Default::default(),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
+    reserve_rewrite_destinations(&mut dataset).await;
     let (transition, fragments) = merge_fragments(&dataset, 10).await;
     let mut dataset = commit_tagged_rewrite(dataset, transition, fragments).await;
     dataset
@@ -625,6 +630,146 @@ async fn adaptive_vector_search_in_shared_fragment(
             result["_distance"].as_primitive::<Float32Type>().values(),
             &vec![10000.0; rows]
         );
+    }
+}
+
+#[rstest::rstest]
+#[case::ordered(false)]
+#[case::partitioned(true)]
+#[tokio::test]
+async fn selected_vector_overlay_replay(
+    #[case] partitioned: bool,
+    #[values(false, true)] batch: bool,
+) {
+    let vectors = lance_datagen::array::cycle_vec(
+        lance_datagen::array::cycle::<Float32Type>(vec![0., 1., 99., 100.]),
+        1.into(),
+    );
+    // A stale row may acquire its first vector. Membership cannot be inferred
+    // from the old IVF postings, which contain no entry for that row.
+    let vectors = if partitioned {
+        vectors.with_validity(&[true, true, false, true])
+    } else {
+        vectors
+    };
+    let mut dataset = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .col(
+            "text",
+            lance_datagen::array::cycle_utf8_literals(&[
+                "other", "other", "chosen", "other", "sibling", "other", "other", "other",
+            ]),
+        )
+        .col("vector", vectors)
+        .into_ram_dataset(2.into(), 4.into())
+        .await
+        .unwrap();
+    let vectors =
+        |values| FixedSizeListArray::try_new_from_values(Float32Array::from(values), 1).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        lance_linalg::distance::DistanceType::L2,
+        lance_index::vector::ivf::IvfBuildParams::try_with_centroids(
+            2,
+            Arc::new(vectors(vec![0., 100.])),
+        )
+        .unwrap(),
+    );
+    let segments = index_vector_fragments(&mut dataset, &params).await;
+    reserve_rewrite_destinations(&mut dataset).await;
+    let (transition, fragments) = if partitioned {
+        prepare(&dataset).await
+    } else {
+        merge_fragments(&dataset, 10).await
+    };
+    let mut dataset = commit_tagged_rewrite(dataset, transition, fragments).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &lance_index::scalar::InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Tagged overlay commits remain gated. Preserve the stored source bitmaps
+    // and reopen a manifest carrying a real overlay at the shared destination.
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap();
+    let fragment = dataset.get_fragment(10).unwrap();
+    let mut writer = fragment
+        .write_overlay(&dataset.schema().project(&["vector"]).unwrap())
+        .await
+        .unwrap();
+    let offsets = if partitioned { [1, 2] } else { [2, 4] };
+    let addresses = offsets.map(|off| u64::from(RowAddress::new_from_parts(10, off)));
+    let updates = RecordBatch::try_from_iter([
+        (
+            "_rowaddr",
+            Arc::new(arrow_array::UInt64Array::from_iter_values(addresses))
+                as arrow_array::ArrayRef,
+        ),
+        ("vector", Arc::new(vectors(vec![3., 2.]))),
+    ])
+    .unwrap();
+    writer.write_batch(&updates).await.unwrap();
+    let mut group = writer.finish().await.unwrap().unwrap();
+    group.overlays[0].committed_version = dataset.manifest.version + 1;
+    Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments)[0].overlays = group.overlays;
+    persist_fixture(&mut dataset, indices.as_ref().clone()).await;
+
+    let single = Float32Array::from(vec![0.]);
+    let keys = vectors(vec![0., 0.]);
+    let key: &dyn Array = if batch { &keys } else { &single };
+    let repeats = if batch { 2 } else { 1 };
+    for (id, word, distance) in [(2, "chosen", 9.), (4, "sibling", 4.)] {
+        for fts in [false, true] {
+            let mut scan = dataset.scan();
+            scan.nearest("vector", key, 1)
+                .unwrap()
+                .nprobes(2)
+                .prefilter(true);
+            if fts {
+                scan.filter_query(QueryFilter::Fts(
+                    FullTextSearchQuery::new(word.into())
+                        .with_column("text".into())
+                        .unwrap(),
+                ))
+                .unwrap();
+            } else {
+                scan.filter(&format!("id = {id}")).unwrap();
+            }
+            let mut selected = scan.clone();
+            selected.with_index_segments(vec![segments[0]]).unwrap();
+            let mut fast = selected.clone();
+            let mut flat = selected.clone();
+            let mut explicit = selected.clone();
+            let mut both = selected.clone();
+            for (variant, visible) in [
+                (&mut scan, true),
+                (&mut selected, id == 2),
+                (fast.fast_search(), false),
+                (flat.use_index(false), true),
+                (
+                    explicit.with_fragments(dataset.fragments().as_ref().clone()),
+                    true,
+                ),
+                (both.with_index_segments(segments.clone()).unwrap(), true),
+            ] {
+                let actual = variant.try_into_batch().await.unwrap();
+                let rows = if visible { repeats } else { 0 };
+                assert_eq!(
+                    actual["id"].as_primitive::<Int32Type>().values(),
+                    &vec![id; rows]
+                );
+                assert_eq!(
+                    actual["_distance"].as_primitive::<Float32Type>().values(),
+                    &vec![distance; rows]
+                );
+            }
+        }
     }
 }
 
