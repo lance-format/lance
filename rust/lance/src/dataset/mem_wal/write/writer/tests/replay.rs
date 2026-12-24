@@ -9,7 +9,12 @@ use crate::Dataset;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::failing_memory_store;
-use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
+use crate::dataset::mem_wal::util::{
+    manifest_filename, shard_manifest_path, shard_wal_path, wal_entry_filename,
+};
+use crate::dataset::mem_wal::wal::{
+    serialize_appender_batches, serialize_pipelined_appender_batches,
+};
 use crate::dataset::mem_wal::write::test_support::*;
 use crate::index::DatasetIndexExt;
 use arrow_array::cast::AsArray;
@@ -613,6 +618,254 @@ async fn test_replay_rotates_when_wal_exceeds_the_row_cap() {
     );
 
     writer_b.close().await.unwrap();
+}
+
+#[rstest]
+#[case::unchanged(None, None, None)]
+#[case::rows(Some(4), None, None)]
+#[case::batches(None, Some(1), None)]
+#[case::bytes(None, None, Some(1))]
+#[tokio::test]
+async fn test_replay_lower_limits_preserve_wal_only_rows_and_later_writes(
+    #[case] max_rows: Option<usize>,
+    #[case] max_batches: Option<usize>,
+    #[case] max_bytes: Option<usize>,
+    #[values(1, 2)] max_in_flight_wal_puts: usize,
+) {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        max_in_flight_wal_puts,
+        ..memtable_config_with_pk(shard_id)
+    };
+    let open = |config| {
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config,
+            schema.clone(),
+            vec![],
+        )
+    };
+
+    let writer = open(ShardWriterConfig {
+        enable_memtable: false,
+        ..config.clone()
+    })
+    .await
+    .unwrap();
+    writer
+        .put(vec![create_test_batch(&schema, 0, 4)])
+        .await
+        .unwrap();
+    writer
+        .put(vec![create_test_batch(&schema, 4, 4)])
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+
+    // The recovered WAL-only rows and this acknowledged write must survive
+    // even if the next open cannot fit the original generation.
+    let writer = open(config.clone()).await.unwrap();
+    writer
+        .put(vec![create_test_batch(&schema, 8, 4)])
+        .await
+        .unwrap();
+    writer.abort().await.unwrap();
+
+    let result = open(ShardWriterConfig {
+        max_memtable_rows: max_rows.unwrap_or(config.max_memtable_rows),
+        max_memtable_batches: max_batches.unwrap_or(config.max_memtable_batches),
+        max_memtable_size: max_bytes.unwrap_or(config.max_memtable_size),
+        ..config.clone()
+    })
+    .await;
+    match result {
+        Ok(writer) => {
+            assert!(max_rows.is_none() && max_batches.is_none());
+            assert_eq!(writer.memtable_stats().await.unwrap().row_count, 12);
+            writer.abort().await.unwrap();
+        }
+        Err(error) => {
+            assert!(max_rows.is_some() || max_batches.is_some());
+            assert!(matches!(error, Error::IO { .. }), "{error}");
+            assert!(
+                error.to_string().contains("continues generation"),
+                "{error}"
+            );
+        }
+    }
+
+    let writer = open(config).await.unwrap();
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..12).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
+}
+
+/// A later stamp does not identify where the unstamped prefix was split.
+/// Publishing an arbitrary prefix can make even the original row cap too small
+/// for the rows left in the next generation.
+#[tokio::test]
+async fn test_replay_lower_limit_preserves_original_generation_capacity() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        max_memtable_rows: 6,
+        ..memtable_config_with_pk(shard_id)
+    };
+    let open = |config| {
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config,
+            schema.clone(),
+            vec![],
+        )
+    };
+    let writer = open(config.clone()).await.unwrap();
+    let epoch = writer.epoch;
+    writer.abort().await.unwrap();
+
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        store.clone(),
+        &base_path,
+        "",
+        shard_id,
+        2,
+    ));
+    let appender = WalAppender::with_claimed_epoch(
+        store.clone(),
+        base_path.clone(),
+        "",
+        shard_id,
+        manifest_store.clone(),
+        epoch,
+        0,
+        WalRetryConfig::default(),
+    );
+    // Six WAL-only rows were replayed into generation 1. A subsequent put
+    // rotated to generation 2, but generation 1's flush did not publish before
+    // the crash. Splitting after just two rows would strand eight in generation 2.
+    for (start, rows, generation) in [(0, 2, None), (2, 4, None), (6, 4, Some(2))] {
+        appender
+            .append_for_generation(vec![create_test_batch(&schema, start, rows)], generation, 0)
+            .await
+            .unwrap();
+    }
+
+    let error = open(ShardWriterConfig {
+        max_memtable_rows: 4,
+        ..config.clone()
+    })
+    .await
+    .err()
+    .expect("a smaller cap must not split the unstamped prefix");
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error.to_string().contains("continues generation 1"),
+        "{error}"
+    );
+    let manifest = manifest_store.latest().await.unwrap().unwrap();
+    assert!(manifest.sstables.is_empty());
+    assert_eq!(manifest.current_generation, 1);
+    assert_eq!(manifest.replay_after_wal_entry_position, 0);
+
+    let writer = open(config).await.unwrap();
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(writer.manifest().await.unwrap().unwrap().sstables.len(), 2);
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..10).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
+}
+
+/// A lower-epoch pipelined stamp is not a boundary for acknowledged serial
+/// entries, even when lookahead encounters it before replay loads the anchor.
+#[tokio::test]
+async fn test_replay_generation_lookahead_skips_boundary_epoch_orphans() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let manifest_store = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let (serial_epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let (orphan_epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let (boundary_epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let wal_dir = shard_wal_path(&base_path, "", &shard_id);
+    for (position, epoch, generation, is_pipelined, start, rows) in [
+        (1, boundary_epoch, Some(1), false, 100, 1),
+        (2, serial_epoch, None, false, 0, 4),
+        (3, serial_epoch, None, false, 4, 4),
+        (4, orphan_epoch, Some(2), true, 100, 4),
+    ] {
+        let batches = [create_test_batch(&schema, start, rows)];
+        let bytes = if is_pipelined {
+            serialize_pipelined_appender_batches(&batches, epoch, generation, None).unwrap()
+        } else {
+            serialize_appender_batches(&batches, epoch, generation, None).unwrap()
+        };
+        store
+            .put(&wal_dir.clone().join(wal_entry_filename(position)), &bytes)
+            .await
+            .unwrap();
+    }
+    manifest_store
+        .commit_update(boundary_epoch, |current| ShardManifest {
+            version: current.next_version(),
+            replay_after_wal_entry_position: 1,
+            wal_entry_position_last_seen: 1,
+            current_generation: 2,
+            ..current.clone()
+        })
+        .await
+        .unwrap();
+
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        ShardWriterConfig {
+            max_memtable_rows: 4,
+            ..memtable_config_with_pk(shard_id)
+        },
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .expect("an orphan stamp must not stop size-based rotation of WAL-only rows");
+    assert_eq!(writer.memtable_stats().await.unwrap().row_count, 4);
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(writer.manifest().await.unwrap().unwrap().sstables.len(), 2);
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..8).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
 }
 
 /// Replay-on-open recovers durable WAL entries that were never flushed

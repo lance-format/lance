@@ -61,7 +61,9 @@ pub(super) struct ReplayResult {
 /// `make_memtable(generation, global_offset)` builds a fresh, cursor-bound
 /// memtable. Generation-bearing entries rotate at their persisted generation
 /// boundary, never by reconstructed size thresholds, so each SSTable holds
-/// exactly the rows its writer assigned to that generation.
+/// exactly the rows its writer assigned to that generation. Unstamped entries
+/// before a recorded generation must stay together too: an earlier replay may
+/// have assigned them to that generation before its writer appended more rows.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(name = "mem_wal_replay", level = "debug", skip_all, fields(%shard_id))]
 pub(super) async fn replay_memtable_from_wal(
@@ -111,6 +113,10 @@ pub(super) async fn replay_memtable_from_wal(
 
     let mut active = make_memtable(base_generation, 0)?;
     let mut last_replayed_generation: Option<u64> = None;
+    // Some(start_position) forces the first lookup; None means no stamp remains.
+    // Cache each lookup so an unstamped run is scanned at most once, retaining
+    // no batches from that scan.
+    let mut next_generation_position = Some(start_position);
 
     loop {
         match reader.read_entry(position).await? {
@@ -151,39 +157,15 @@ pub(super) async fn replay_memtable_from_wal(
                     if !boundary_anchor_loaded {
                         boundary_anchor_loaded = true;
                         let boundary_pos = manifest.replay_after_wal_entry_position;
-                        let anchor_epoch = if let Some(boundary) =
-                            tailer.read_entry(boundary_pos).await?
-                        {
-                            if boundary.writer_epoch > our_epoch {
-                                return Err(Error::fenced_by_peer(format!(
-                                    "WAL replay aborted: boundary entry at position {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
-                                    boundary_pos, boundary.writer_epoch, our_epoch, shard_id
-                                )));
-                            }
-                            boundary.writer_epoch
-                        } else {
-                            match tailer
-                                .find_highest_epoch_at_or_below(boundary_pos, fence_position)
-                                .await?
-                            {
-                                BoundaryEpochAnchor::Found(anchor_epoch) => {
-                                    if anchor_epoch > our_epoch {
-                                        return Err(Error::fenced_by_peer(format!(
-                                            "WAL replay aborted: boundary anchor <= {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
-                                            boundary_pos, anchor_epoch, our_epoch, shard_id
-                                        )));
-                                    }
-                                    anchor_epoch
-                                }
-                                BoundaryEpochAnchor::EmptyPostGc => 0,
-                                BoundaryEpochAnchor::MissingAnchorWithHigherEntries => {
-                                    return Err(Error::io(format!(
-                                        "WAL replay aborted for shard {}: boundary entry {} and all earlier epoch anchors were removed while pipelined WAL entry at position {} remains",
-                                        shard_id, boundary_pos, position
-                                    )));
-                                }
-                            }
-                        };
+                        let anchor_epoch = read_replay_boundary_epoch(
+                            &tailer,
+                            boundary_pos,
+                            fence_position,
+                            position,
+                            our_epoch,
+                            shard_id,
+                        )
+                        .await?;
                         max_seen_epoch = max_seen_epoch.max(anchor_epoch);
                     }
                     if entry.writer_epoch < max_seen_epoch {
@@ -286,11 +268,42 @@ pub(super) async fn replay_memtable_from_wal(
                     }
 
                     let entry_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                    let is_at_flush_threshold = !active.batch_store().is_empty()
+                        && memtable_reached_flush_threshold(
+                            &active,
+                            max_memtable_size,
+                            max_memtable_rows,
+                            max_resident_bytes,
+                            batches.len(),
+                            entry_rows,
+                        );
+                    if entry.generation.is_none()
+                        && is_at_flush_threshold
+                        && next_generation_position.is_some_and(|next| next <= position)
+                    {
+                        next_generation_position = find_next_generation_position(
+                            &tailer,
+                            position,
+                            fence_position,
+                            max_seen_epoch,
+                            (!boundary_anchor_loaded)
+                                .then_some(manifest.replay_after_wal_entry_position),
+                            our_epoch,
+                            shard_id,
+                        )
+                        .await?;
+                    }
+                    // A later stamp can include this entire unstamped prefix.
+                    // Do not invent an earlier boundary, even when the stamp
+                    // names a later generation: that can leave too much of the
+                    // prefix in its successor to reopen with the original caps.
+                    let is_generation_constrained = entry.generation.is_some()
+                        || (is_at_flush_threshold && next_generation_position.is_some());
                     // Replay cannot split a recorded generation: the rest would
                     // reuse its number. Fail if the memtable cannot hold it.
                     // Byte thresholds do not count here, since replay widens old
                     // rows to the current schema.
-                    if let Some(generation) = entry.generation
+                    if is_generation_constrained
                         && !active.batch_store().is_empty()
                         && memtable_cannot_take(
                             &active,
@@ -305,23 +318,13 @@ pub(super) async fn replay_memtable_from_wal(
                              was written under a larger max_memtable_batches or \
                              max_memtable_rows",
                             position,
-                            generation,
+                            active.generation(),
                             active.batch_store().capacity(),
                             max_memtable_rows,
                         )));
                     }
                     // Measured over the whole entry, so no entry spans two memtables.
-                    if entry.generation.is_none()
-                        && !active.batch_store().is_empty()
-                        && memtable_reached_flush_threshold(
-                            &active,
-                            max_memtable_size,
-                            max_memtable_rows,
-                            max_resident_bytes,
-                            batches.len(),
-                            entry_rows,
-                        )
-                    {
+                    if !is_generation_constrained && is_at_flush_threshold {
                         let store = active.batch_store();
                         // The last valid entry this memtable fully absorbed is
                         // `last_valid_wal_position` (never ahead of the entry
@@ -377,6 +380,92 @@ pub(super) async fn replay_memtable_from_wal(
         active,
         next_wal_position: position,
     })
+}
+
+/// Look for a generation stamp before allowing a size-based replay flush. Read
+/// incrementally: a WAL-only run can be much larger than one memtable.
+async fn find_next_generation_position(
+    tailer: &WalTailer,
+    mut position: u64,
+    fence_position: Option<u64>,
+    mut max_seen_epoch: u64,
+    mut boundary_position: Option<u64>,
+    our_epoch: u64,
+    shard_id: Uuid,
+) -> Result<Option<u64>> {
+    loop {
+        position = position.checked_add(1).ok_or_else(|| {
+            Error::io("WAL position overflow while looking ahead for a replay generation")
+        })?;
+        if fence_position.is_some_and(|fence| position >= fence) {
+            return Ok(None);
+        }
+        let Some(entry) = tailer.read_entry(position).await? else {
+            return Ok(None);
+        };
+        if entry.pipelined {
+            if let Some(boundary_position) = boundary_position.take() {
+                let anchor_epoch = read_replay_boundary_epoch(
+                    tailer,
+                    boundary_position,
+                    fence_position,
+                    position,
+                    our_epoch,
+                    shard_id,
+                )
+                .await?;
+                max_seen_epoch = max_seen_epoch.max(anchor_epoch);
+            }
+            if entry.writer_epoch < max_seen_epoch {
+                continue;
+            }
+        }
+        max_seen_epoch = max_seen_epoch.max(entry.writer_epoch);
+        if entry.generation.is_some() && !entry.batches.is_empty() {
+            return Ok(Some(position));
+        }
+    }
+}
+
+/// Replay and its lookahead must agree on which pipelined entries are orphans,
+/// including when the flushed boundary was pruned by WAL garbage collection.
+async fn read_replay_boundary_epoch(
+    tailer: &WalTailer,
+    boundary_pos: u64,
+    fence_position: Option<u64>,
+    position: u64,
+    our_epoch: u64,
+    shard_id: Uuid,
+) -> Result<u64> {
+    if let Some(boundary) = tailer.read_entry(boundary_pos).await? {
+        if boundary.writer_epoch > our_epoch {
+            return Err(Error::fenced_by_peer(format!(
+                "WAL replay aborted: boundary entry at position {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
+                boundary_pos, boundary.writer_epoch, our_epoch, shard_id
+            )));
+        }
+        Ok(boundary.writer_epoch)
+    } else {
+        match tailer
+            .find_highest_epoch_at_or_below(boundary_pos, fence_position)
+            .await?
+        {
+            BoundaryEpochAnchor::Found(anchor_epoch) => {
+                if anchor_epoch > our_epoch {
+                    return Err(Error::fenced_by_peer(format!(
+                        "WAL replay aborted: boundary anchor <= {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
+                        boundary_pos, anchor_epoch, our_epoch, shard_id
+                    )));
+                }
+                Ok(anchor_epoch)
+            }
+            BoundaryEpochAnchor::EmptyPostGc => Ok(0),
+            BoundaryEpochAnchor::MissingAnchorWithHigherEntries => Err(Error::io(format!(
+                "WAL replay aborted for shard {}: boundary entry {} and all earlier epoch anchors were removed while pipelined WAL entry at position {} remains",
+                shard_id, boundary_pos, position
+            ))),
+        }
+    }
 }
 
 /// Index the batches a replayed memtable holds.
