@@ -401,6 +401,13 @@ async fn find_next_generation_position(
             return Ok(None);
         }
         let Some(entry) = tailer.read_entry(position).await? else {
+            // A pre-fence gap can hide a stamp that constrains this prefix.
+            if let Some(fence) = fence_position {
+                return Err(Error::io(format!(
+                    "WAL replay aborted for shard {}: missing entry at position {} at or before fence sentinel {}",
+                    shard_id, position, fence
+                )));
+            }
             return Ok(None);
         };
         if entry.pipelined {

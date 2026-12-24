@@ -8,7 +8,7 @@ use super::support::*;
 use crate::Dataset;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
-use crate::dataset::mem_wal::test_util::failing_memory_store;
+use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
 use crate::dataset::mem_wal::util::{
     manifest_filename, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
@@ -25,6 +25,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
+use lance_io::storage::StorageRegistry;
 use rstest::rstest;
 
 /// Capacity survives WAL replay; rejection is atomic and leaves indices and
@@ -698,6 +699,111 @@ async fn test_replay_lower_limits_preserve_wal_only_rows_and_later_writes(
         }
     }
 
+    let writer = open(config).await.unwrap();
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..12).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
+}
+
+#[rstest]
+#[case::rows(Some(4), None, None)]
+#[case::batches(None, Some(1), None)]
+#[case::bytes(None, None, Some(1))]
+#[tokio::test]
+async fn test_replay_generation_lookahead_missing_pre_fence_entry_does_not_flush(
+    #[case] max_rows: Option<usize>,
+    #[case] max_batches: Option<usize>,
+    #[case] max_bytes: Option<usize>,
+) {
+    let (_, _, base_uri, _temp_dir) = create_local_store().await;
+    let (params, controls) = observable_store_params();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let config = memtable_config_with_pk(shard_id);
+    let open = |config| {
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config,
+            schema.clone(),
+            vec![],
+        )
+    };
+    let manifest_store = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let wal_dir = shard_wal_path(&base_path, "", &shard_id);
+    for (position, start) in [(1, 0), (2, 4)] {
+        let bytes =
+            serialize_appender_batches(&[create_test_batch(&schema, start, 4)], epoch, None, None)
+                .unwrap();
+        store
+            .put(&wal_dir.clone().join(wal_entry_filename(position)), &bytes)
+            .await
+            .unwrap();
+    }
+    let stamped_path = wal_dir.clone().join(wal_entry_filename(3));
+    let stamped_bytes =
+        serialize_appender_batches(&[create_test_batch(&schema, 8, 4)], epoch, Some(1), None)
+            .unwrap();
+    store.put(&stamped_path, &stamped_bytes).await.unwrap();
+
+    // Hide the stamp after discovery places the startup fence, leaving a known
+    // pre-fence gap rather than a legitimate end of the WAL.
+    let (replay_started, resume_replay) =
+        controls.hold_next_full_get(wal_dir.clone().join(wal_entry_filename(1)));
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            open(ShardWriterConfig {
+                max_memtable_rows: max_rows.unwrap_or(config.max_memtable_rows),
+                max_memtable_batches: max_batches.unwrap_or(config.max_memtable_batches),
+                max_memtable_size: max_bytes.unwrap_or(config.max_memtable_size),
+                ..config.clone()
+            }),
+            async {
+                replay_started.await.unwrap();
+                assert!(
+                    store
+                        .exists(&wal_dir.join(wal_entry_filename(4)))
+                        .await
+                        .unwrap()
+                );
+                store.delete(&stamped_path).await.unwrap();
+                resume_replay.send(false).unwrap();
+            }
+        )
+    })
+    .await
+    .expect("replay must fail at the missing pre-fence entry");
+    let error = result.err().expect("a pre-fence gap must fail replay");
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("missing entry at position 3 at or before fence sentinel 4"),
+        "{error}"
+    );
+    let manifest = manifest_store.refresh_latest().await.unwrap().unwrap();
+    assert!(manifest.sstables.is_empty());
+    assert_eq!(manifest.current_generation, 1);
+    assert_eq!(manifest.replay_after_wal_entry_position, 0);
+
+    // Restoring the transiently missing stamp and the original limits must
+    // recover every acknowledged row, including those assigned generation 1.
+    store.put(&stamped_path, &stamped_bytes).await.unwrap();
     let writer = open(config).await.unwrap();
     writer
         .force_freeze_active()
