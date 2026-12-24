@@ -87,7 +87,7 @@ pub async fn execute_delete_plan(
     summary.validate(header)?;
     header.owners[0].validate(dataset)?;
     let (mut spool, counts) = verify_outputs(header, streams).await?;
-    let tags = Arc::new(RetentionTags::resolve(dataset).await?);
+    let tags = Arc::new(RetentionTags::resolve(dataset.table_view()).await?);
     let branches = dataset.branches().list().await?;
     // Retain only the owners' read versions from the same listing we fence.
     let versions: HashMap<_, _> = header
@@ -118,7 +118,8 @@ pub async fn execute_delete_plan(
             .get(&ds.table_state.base)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        crate::dataset::version_retention::verify_cleanup_snapshot(&ds, locations).await?;
+        crate::dataset::version_retention::verify_cleanup_snapshot(ds.table_view(), locations)
+            .await?;
         datasets.push(ds);
     }
     let mut sweeps = BTreeMap::new();
@@ -203,7 +204,7 @@ pub async fn execute_delete_plan(
                 if let Some(manifest) = record.manifest {
                     let ds = sweep.task.dataset;
                     if let Some(identity) = manifest.identity {
-                        ensure_storage_cleanup_supported(ds)?;
+                        ensure_storage_cleanup_supported(ds.table_view())?;
                         sweep
                             .inspection
                             .retired_records
@@ -251,7 +252,7 @@ pub async fn execute_delete_plan(
     }
     let mut result = CleanupRunResult::default();
     for (id, sweep) in sweeps {
-        if ensure_storage_cleanup_supported(sweep.task.dataset).is_err() {
+        if ensure_storage_cleanup_supported(sweep.task.dataset.table_view()).is_err() {
             // An empty sweep is allowed in a catalog-managed namespace.
             result.unresolved_local_reference |= summary.owners[&id].unresolved;
             result.mem_wal_blobs_orphan_gc_skipped |=

@@ -21,16 +21,18 @@ use lance_table::io::manifest::read_manifest;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
-use super::Dataset;
 use super::refs::MAIN_BRANCH;
-use crate::{Error, Result};
+use lance_core::{Error, Result};
+use lance_table_runtime::TableView;
+use lance_table_runtime::refs::BranchContents;
+use tracing::info;
 
-pub(super) fn invalid_cleanup_snapshot(dataset: &Dataset) -> Error {
+pub(super) fn invalid_cleanup_snapshot(dataset: TableView<'_>) -> Error {
     Error::Cleanup {
         message: format!(
             "Cannot verify cleanup snapshot at version {} of {}. Reopen the dataset before retrying",
             dataset.version_id(),
-            dataset.uri(),
+            dataset.state().uri,
         ),
     }
 }
@@ -38,12 +40,12 @@ pub(super) fn invalid_cleanup_snapshot(dataset: &Dataset) -> Error {
 // A branch inherits its parent's UUID. A transferred manifest can also pick
 // up a new branch identifier or record identity at load time. If the held
 // snapshot has no independent identity, pin its original stored object.
-pub(super) fn cleanup_generation(dataset: &Dataset) -> Option<&ManifestLocation> {
-    let held = &dataset.manifest;
+pub(super) fn cleanup_generation(dataset: TableView<'_>) -> Option<&ManifestLocation> {
+    let held = dataset.manifest;
     let location = dataset.manifest_location();
     if held.transaction_file.is_some()
         || (held.branch.is_none() && held.table_uuid.is_some())
-        || (location.identity.is_some() && dataset.table_state.is_stored_manifest(held))
+        || (location.identity.is_some() && dataset.state().is_stored_manifest(held))
     {
         return None;
     }
@@ -54,12 +56,12 @@ pub(super) fn cleanup_generation(dataset: &Dataset) -> Option<&ManifestLocation>
 // version. Only the handler's numbered checkout may establish ownership.
 // A normal checkout can repair a staged commit, even during a dry run.
 pub(super) async fn check_cleanup_snapshot(
-    dataset: &Dataset,
+    dataset: TableView<'_>,
     location: &ManifestLocation,
     decoded: Option<&Manifest>,
 ) -> Result<bool> {
-    let state = &dataset.table_state;
-    let held = &dataset.manifest;
+    let state = dataset.state();
+    let held = dataset.manifest;
     let Some(record) = state
         .commit_handler
         .cleanup_manifest(&state.base, location, &state.storage)
@@ -81,11 +83,7 @@ pub(super) async fn check_cleanup_snapshot(
         if physical.e_tag.is_none() {
             physical.e_tag = state.storage.stat(&location.path).await?.e_tag;
         }
-        if dataset
-            .table_view()
-            .manifest_generation(&physical)
-            .is_none()
-        {
+        if dataset.manifest_generation(&physical).is_none() {
             return Err(Error::Cleanup {
                 message: format!(
                     "Cannot verify cleanup snapshot at version {} against the stored manifest generation. Reopen the dataset or retry from a commit written with transaction files enabled",
@@ -119,7 +117,7 @@ pub(super) async fn check_cleanup_snapshot(
 }
 
 pub(super) async fn verify_cleanup_snapshot(
-    dataset: &Dataset,
+    dataset: TableView<'_>,
     listed: &[ManifestLocation],
 ) -> Result<()> {
     for location in listed
@@ -127,15 +125,15 @@ pub(super) async fn verify_cleanup_snapshot(
         .filter(|loc| loc.version == dataset.version_id())
     {
         if check_cleanup_snapshot(dataset, location, None).await? {
-            return dataset.table_view().ensure_branch_exists().await;
+            return dataset.ensure_branch_exists().await;
         }
     }
     Err(invalid_cleanup_snapshot(dataset))
 }
 
 /// Storage deletion cannot atomically retire independent catalog records.
-pub(super) fn ensure_storage_cleanup_supported(dataset: &Dataset) -> Result<()> {
-    if let Some(catalog) = dataset.table_state.commit_handler.version_tag_resolver()
+pub(super) fn ensure_storage_cleanup_supported(table: TableView<'_>) -> Result<()> {
+    if let Some(catalog) = table.state().commit_handler.version_tag_resolver()
         && !catalog.versions_derived_from_storage()
     {
         let (_, table_id, _) = catalog.table_identity();
@@ -144,6 +142,21 @@ pub(super) fn ensure_storage_cleanup_supported(dataset: &Dataset) -> Result<()> 
         )));
     }
     Ok(())
+}
+
+/// The interval between delete permits for a `delete_rate_limit` of `rate` paths/s.
+///
+/// One permit admits exactly one path, even when the store coalesces paths into a bulk
+/// request, so the interval is the reciprocal of the path rate. Scaling it by a
+/// bulk-delete batch size would let the limiter admit `batch_size` times the configured
+/// path rate.
+pub fn calculate_duration(rate: u64) -> Duration {
+    let effective_rate = rate.max(1);
+    info!(target: "lance::dataset::cleanup",
+        "delete_rate_limit enabled: limit {} delete paths/sec",
+        effective_rate
+    );
+    Duration::from_nanos(1_000_000_000u64.div_ceil(effective_rate).max(1))
 }
 
 #[cfg(unix)]
@@ -175,20 +188,20 @@ pub(super) struct RetentionTags {
 }
 
 impl RetentionTags {
-    pub(super) async fn resolve(dataset: &Dataset) -> Result<Self> {
+    pub(super) async fn resolve(table: TableView<'_>) -> Result<Self> {
         let mut tags = Self::default();
-        for (name, tag) in dataset.tags().fetch_tags().await? {
+        for (name, tag) in table.tags().fetch_tags().await? {
             let branch = tag.branch.unwrap_or_else(|| MAIN_BRANCH.into());
             let versions = tags.by_branch.entry(branch).or_default();
             versions.entry(tag.version).or_default().insert(name);
         }
-        let state = &dataset.table_state;
+        let state = table.state();
         if let Some(catalog) = state.commit_handler.version_tag_resolver() {
             let manifests = catalog
                 .resolve_version_tags(
-                    &dataset.branch_location().find_main()?.uri,
+                    &table.branch_location().find_main()?.uri,
                     &state.storage,
-                    &dataset.session().store_registry(),
+                    &table.session().store_registry(),
                     state.store_params.as_deref(),
                     &mut tags.by_branch,
                 )
@@ -322,42 +335,42 @@ pub struct ProtectedVersions {
 }
 
 impl ProtectedVersions {
-    /// Resolve the protected set for `dataset`.
+    /// Resolve the protected set for `table`.
     ///
     /// Only tags on the current branch are collected, matching cleanup: a tag on another
     /// branch protects manifests in that branch's own path, not in this one.
-    pub async fn resolve(dataset: &Dataset) -> Result<Self> {
-        let tags = RetentionTags::resolve(dataset).await?;
-        Self::from_tags(dataset, &tags).await
+    pub async fn resolve<'a>(table: impl Into<TableView<'a>>) -> Result<Self> {
+        let table = table.into();
+        let tags = RetentionTags::resolve(table).await?;
+        Self::from_tags(table, &tags).await
     }
 
-    pub(super) async fn from_tags(dataset: &Dataset, tags: &RetentionTags) -> Result<Self> {
-        let branches = dataset.branches().list().await?;
-        Self::from_tags_and_branches(dataset, tags, &branches).await
+    pub(super) async fn from_tags(table: TableView<'_>, tags: &RetentionTags) -> Result<Self> {
+        let branches = table.branches().list().await?;
+        Self::from_tags_and_branches(table, tags, &branches).await
     }
 
     pub(super) async fn from_tags_and_branches(
-        dataset: &Dataset,
+        table: TableView<'_>,
         tags: &RetentionTags,
-        branches: &HashMap<String, lance_table_runtime::refs::BranchContents>,
+        branches: &HashMap<String, BranchContents>,
     ) -> Result<Self> {
         let tagged = tags
-            .on_branch(dataset.manifest.branch.as_deref())
+            .on_branch(table.manifest().branch.as_deref())
             .map(|(&version, _)| version)
             .collect();
 
-        let branch_identifier = dataset.branch_identifier().await?;
+        let branch_identifier = table.branch_identifier().await?;
         let branch_referenced = branch_identifier
             .collect_referenced_versions(branches)
             .into_iter()
             .map(|(_name, version)| version)
             .collect();
 
-        let hint_floor =
-            read_version_hint(&dataset.table_state.storage, &dataset.table_state.base).await?;
+        let hint_floor = read_version_hint(&table.state().storage, &table.state().base).await?;
 
         Ok(Self {
-            latest: dataset.manifest.version,
+            latest: table.version_id(),
             tagged,
             branch_referenced,
             hint_floor,
@@ -428,6 +441,23 @@ pub fn thin_to_one_per(candidates: &[(u64, DateTime<Utc>)], width: Duration) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_calculate_duration() {
+        // One permit is one delete request, so the interval is the reciprocal of the
+        // configured rate. Scaling by a bulk-delete batch size here would let the
+        // limiter issue batch_size times the rate the caller asked for: at 100
+        // requests/s an S3 multiplier of 1,000 would give 10us instead of 10ms.
+        assert_eq!(calculate_duration(100), Duration::from_millis(10));
+        assert_eq!(calculate_duration(1_000), Duration::from_millis(1));
+        assert_eq!(calculate_duration(1), Duration::from_secs(1));
+
+        // Edge case: rate too small is clamped to 1.
+        assert_eq!(calculate_duration(0), calculate_duration(1));
+
+        // Edge case: a rate finer than 1ns is clamped to 1ns.
+        assert_eq!(calculate_duration(2_000_000_000), Duration::from_nanos(1));
+    }
 
     #[tokio::test]
     async fn local_manifest_protection_uses_filesystem_identity() {

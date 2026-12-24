@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::version_retention::calculate_duration;
 
 #[derive(Debug, Default)]
 struct SweepListingActivity {
@@ -576,23 +577,6 @@ async fn test_cleanup_with_large_delete_concurrency(#[case] concurrency: usize) 
     assert_eq!(stats.old_versions, 1);
     assert_eq!(stats.failed_deletes, 0);
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
-}
-
-#[test]
-fn test_calculate_duration() {
-    // One permit is one delete request, so the interval is the reciprocal of the
-    // configured rate. Scaling by a bulk-delete batch size here would let the
-    // limiter issue batch_size times the rate the caller asked for: at 100
-    // requests/s an S3 multiplier of 1,000 would give 10us instead of 10ms.
-    assert_eq!(calculate_duration(100), Duration::from_millis(10));
-    assert_eq!(calculate_duration(1_000), Duration::from_millis(1));
-    assert_eq!(calculate_duration(1), Duration::from_secs(1));
-
-    // Edge case: rate too small is clamped to 1.
-    assert_eq!(calculate_duration(0), calculate_duration(1));
-
-    // Edge case: a rate finer than 1ns is clamped to 1ns.
-    assert_eq!(calculate_duration(2_000_000_000), Duration::from_nanos(1));
 }
 
 #[rstest]

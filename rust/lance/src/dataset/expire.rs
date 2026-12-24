@@ -43,10 +43,9 @@ use tokio::time::{MissedTickBehavior, interval};
 use tokio_stream::wrappers::IntervalStream;
 
 use super::Dataset;
-use super::cleanup::calculate_duration;
 use super::version_retention::{
-    ProtectedVersions, RetentionTags, ensure_storage_cleanup_supported, thin_to_one_per,
-    verify_cleanup_snapshot,
+    ProtectedVersions, RetentionTags, calculate_duration, ensure_storage_cleanup_supported,
+    thin_to_one_per, verify_cleanup_snapshot,
 };
 use crate::{Error, Result};
 
@@ -219,7 +218,8 @@ pub async fn plan_expire_versions(
     // A detached handle's high-bit version would dominate the attached latest
     // version and let an otherwise ordinary policy remove the attached history.
     // This is the same boundary cleanup enforces.
-    let read_version = dataset.version().version;
+    let table = dataset.table_view();
+    let read_version = table.version_id();
     if is_detached_version(read_version) {
         return Err(Error::invalid_input(format!(
             "cannot expire versions from detached version {read_version}; \
@@ -227,16 +227,16 @@ pub async fn plan_expire_versions(
         )));
     }
 
-    let tags = RetentionTags::resolve(dataset).await?;
-    let protected = ProtectedVersions::from_tags(dataset, &tags).await?;
+    let tags = RetentionTags::resolve(table).await?;
+    let protected = ProtectedVersions::from_tags(table, &tags).await?;
 
-    let listed = dataset.table_state.commit_handler.list_manifest_locations(
-        &dataset.table_state.base,
-        &dataset.table_state.storage,
+    let listed = table.state().commit_handler.list_manifest_locations(
+        &table.state().base,
+        &table.state().storage,
         false,
     );
     let locations: Vec<ManifestLocation> = tags
-        .include_manifests(dataset.manifest.branch.as_deref(), listed)
+        .include_manifests(table.manifest().branch.as_deref(), listed)
         .try_filter(|location| std::future::ready(!is_detached_version(location.version)))
         .try_collect()
         .await?;
@@ -260,7 +260,7 @@ pub async fn plan_expire_versions(
         ));
     }
 
-    verify_cleanup_snapshot(dataset, &locations).await?;
+    verify_cleanup_snapshot(table, &locations).await?;
 
     // The dataset's own version can lag a concurrent writer, so protect whatever the
     // listing says is newest too. Deleting the newest manifest destroys the dataset.
@@ -276,7 +276,7 @@ pub async fn plan_expire_versions(
         if policy.is_expirable(&location)
             && !protected.contains(location.version)
             && !tags
-                .protects_file(&dataset.table_state.storage, &location.path, location.size)
+                .protects_file(&table.state().storage, &location.path, location.size)
                 .await?
         {
             expirable.push(location);
@@ -383,11 +383,12 @@ pub async fn expire_versions(
     dataset: &Dataset,
     policy: ExpireVersionsPolicy,
 ) -> Result<ExpireVersionsStats> {
+    let table = dataset.table_view();
     let (plan, to_delete) = plan_expire_versions(dataset, &policy).await?;
     if to_delete.is_empty() {
         return Ok(plan.stats);
     }
-    ensure_storage_cleanup_supported(dataset)?;
+    ensure_storage_cleanup_supported(table)?;
 
     let identities: HashMap<u64, String> = to_delete
         .iter()
@@ -415,7 +416,7 @@ pub async fn expire_versions(
         source.boxed()
     };
 
-    let store = &dataset.table_state.storage;
+    let store = &table.state().storage;
     paced
         .map(|location| async move {
             let location = location?;
@@ -428,7 +429,7 @@ pub async fn expire_versions(
             };
             Ok::<_, Error>((location, outcome))
         })
-        .buffer_unordered(dataset.table_state.storage.io_parallelism())
+        .buffer_unordered(store.io_parallelism())
         .try_for_each(|(location, outcome)| {
             let mut stats = stats.lock().unwrap();
             match outcome {
@@ -439,12 +440,14 @@ pub async fn expire_versions(
                 Err(error) => {
                     if stats.failed_deletes == 0 {
                         warn!(
+                            target: "lance::dataset::expire",
                             "failed to delete manifest for version {}: {}. \
                              Continuing; further failures log at debug.",
                             location.version, error
                         );
                     } else {
                         debug!(
+                            target: "lance::dataset::expire",
                             "failed to delete manifest for version {}: {}",
                             location.version, error
                         );
@@ -468,10 +471,10 @@ pub async fn expire_versions(
         if undeleted.contains(version) {
             continue;
         }
-        dataset
-            .table_state
+        table
+            .state()
             .commit_handler
-            .forget_version(&dataset.table_state.base, *version, identity)
+            .forget_version(&table.state().base, *version, identity)
             .await?;
     }
 

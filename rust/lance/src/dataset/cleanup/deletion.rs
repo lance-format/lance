@@ -11,7 +11,7 @@ use super::{
     DeleteExecution, ExpiredManifest,
 };
 use crate::dataset::refs::REFS_DIR;
-use crate::dataset::version_retention::ensure_storage_cleanup_supported;
+use crate::dataset::version_retention::{calculate_duration, ensure_storage_cleanup_supported};
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_core::utils::tracing::{
@@ -70,21 +70,6 @@ pub(super) fn create_delete_limiter(
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tokio::sync::Mutex::new(ticker)
     })
-}
-
-/// The interval between delete permits for a `delete_rate_limit` of `rate` paths/s.
-///
-/// One permit admits exactly one path, even when the store coalesces paths into a bulk
-/// request, so the interval is the reciprocal of the path rate. Scaling it by a
-/// bulk-delete batch size would let the limiter admit `batch_size` times the configured
-/// path rate.
-pub fn calculate_duration(rate: u64) -> Duration {
-    let effective_rate = rate.max(1);
-    info!(target: "lance::dataset::cleanup",
-        "delete_rate_limit enabled: limit {} delete paths/sec",
-        effective_rate
-    );
-    Duration::from_nanos(1_000_000_000u64.div_ceil(effective_rate).max(1))
 }
 
 pub(super) fn validate_delete_concurrency(value: usize) -> Result<()> {
@@ -786,7 +771,9 @@ impl<'a> CleanupTask<'a> {
         });
         // Even an apparent orphan may belong to a version missing from the
         // storage listing. Preserve no-ops and participate in every cascade barrier.
-        if deletes_files && let Err(error) = ensure_storage_cleanup_supported(self.dataset) {
+        if deletes_files
+            && let Err(error) = ensure_storage_cleanup_supported(self.dataset.table_view())
+        {
             let mut files = std::pin::pin!(all_files);
             if self.phase_barrier.is_some()
                 || !inspection.retired_records.is_empty()

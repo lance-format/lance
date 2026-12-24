@@ -1064,6 +1064,14 @@ impl<'a> TableView<'a> {
         self.manifest
     }
 
+    pub fn state(&self) -> &'a TableState {
+        self.state
+    }
+
+    pub fn session(&self) -> &'a Arc<TableSession> {
+        &self.state.session
+    }
+
     pub fn manifest_location(&self) -> &'a ManifestLocation {
         &self.state.manifest_location
     }
