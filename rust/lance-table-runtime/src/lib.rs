@@ -27,8 +27,6 @@ pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFra
 
 #[doc(hidden)]
 pub mod base;
-#[doc(hidden)]
-pub mod paths;
 
 #[cfg(test)]
 mod cold_open_tests;
@@ -44,6 +42,8 @@ pub use fragment::{
     BaseSchedulers, FileFragment, FragReadConfig, FragmentReadContext, FragmentReader,
     FragmentSession, ScanOptions, scan_fragments,
 };
+#[doc(hidden)]
+pub use lance_table::paths;
 #[doc(hidden)]
 pub use manifest::AdmittedIndexSection;
 pub use session::TableSession;

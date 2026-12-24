@@ -261,11 +261,7 @@ pub async fn relocate_tagged_entry_for_clone(
                     ))
                 })?;
                 let path = base_path.extract_path(registry.clone())?;
-                let dir = if base_path.is_dataset_root {
-                    path.join(INDICES_DIR)
-                } else {
-                    path
-                };
+                let dir = base_path.indices_dir(path);
                 // Foreign bases are opened with default store params:
                 // per-base source credentials are not plumbed through the
                 // clone commit path. Documented limitation shared with deep
