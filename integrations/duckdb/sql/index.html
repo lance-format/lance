@@ -629,6 +629,12 @@ the whole query - concurrent request pipelines and downstream SQL operators
 can still hold more materialized bytes in total. The function does not accept
 nested blob columns.</p>
 <h2 id="search">Search<a class="headerlink" href="#search" title="Permanent link">&para;</a></h2>
+<p>For native vector and full-text searches, <code>EXPLAIN</code> shows the plan at bind
+time. In <code>EXPLAIN ANALYZE</code>, <code>Lance Plan</code> shows the operators that produced the
+stream, including their reported row counts and timings. A downstream
+<code>LIMIT</code> can stop consumption early. Operator counts reflect work done up
+to that point and can exceed the number of rows returned. Searches delegated
+to a namespace service have no local plan.</p>
 <h3 id="vector-search-lance_vector_search">Vector search: <code>lance_vector_search</code><a class="headerlink" href="#vector-search-lance_vector_search" title="Permanent link">&para;</a></h3>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="c1">-- Search a vector column, returning distances in `_distance` (smaller is closer)</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="k">SELECT</span><span class="w"> </span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">label</span><span class="p">,</span><span class="w"> </span><span class="n">_distance</span>
