@@ -21,9 +21,9 @@
 
 use std::sync::Arc;
 
-use lance_io::object_store::ObjectStore;
 #[cfg(test)]
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{Manifest, ManifestBuildConfig};
 #[cfg(test)]
 use lance_table::io::commit::ManifestNamingScheme;
@@ -69,7 +69,7 @@ pub mod conflict_resolver;
 
 pub(crate) async fn commit_transaction(
     dataset: &Dataset,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
@@ -84,7 +84,7 @@ pub(crate) async fn commit_transaction(
     );
     Box::pin(runtime::commit_transaction(
         &dataset.table_view().to_table(),
-        object_store,
+        storage,
         commit_handler,
         transaction,
         options,
@@ -132,8 +132,8 @@ pub(crate) async fn check_versions_since_read(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_new_dataset(
-    object_store: &ObjectStore,
-    source_store: Option<&ObjectStore>,
+    storage: &Storage,
+    source_store: Option<&Storage>,
     commit_handler: &Arc<dyn CommitHandler>,
     base_path: &Path,
     uri: &str,
@@ -146,7 +146,7 @@ pub(crate) async fn commit_new_dataset(
 ) -> Result<(Manifest, ManifestLocation)> {
     let hook = LanceCommitHook::new(session.clone());
     runtime::commit_new_dataset(
-        object_store,
+        storage,
         source_store,
         commit_handler,
         base_path,

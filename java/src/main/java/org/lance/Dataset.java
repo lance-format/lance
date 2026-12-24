@@ -1153,7 +1153,12 @@ public class Dataset implements Closeable {
   /**
    * Drop columns from the dataset.
    *
+   * <p>A field under a column with an Arrow extension type (for example a coordinate of a GeoArrow
+   * point) cannot be dropped while the column stays. Drop the whole column instead.
+   *
    * @param columns The columns to drop
+   * @throws IllegalArgumentException if a column is a field under an Arrow extension type column
+   *     that stays in the dataset
    */
   public void dropColumns(List<String> columns) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1168,6 +1173,8 @@ public class Dataset implements Closeable {
    * Alter columns in the dataset.
    *
    * @param columnAlterations The list of columns need to be altered.
+   * @throws IllegalArgumentException if an alteration renames a field under a column with an Arrow
+   *     extension type
    */
   public void alterColumns(List<ColumnAlteration> columnAlterations) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {

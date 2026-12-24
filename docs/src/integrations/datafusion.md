@@ -9,6 +9,33 @@ reducing the amount of scanned data when executing your query.
 Additionally, the integration allows streaming data from Lance datasets,
 which allows users to do aggregation larger-than-memory.
 
+## Vector search on a dataset
+
+Use `vector_search` in a `Dataset.sql` query to find the nearest rows in the
+selected dataset version. For a two-dimensional `embedding` column, this
+query finds up to ten neighbors among rows with a positive `id`.
+
+```sql
+SELECT id, _distance
+FROM vector_search(
+    'dataset',
+    '{"column":"embedding","q":[0.1,0.2]}',
+    '{"limit":10,"filter":"id > 0"}'
+)
+ORDER BY _distance, id
+```
+
+The three arguments are string literals. The first is the table name
+(`dataset` by default). The second names a fixed-size list column and
+supplies a query vector of the same dimension. The third requires a positive
+`limit` and accepts an optional SQL `filter` and `"with_row_id":true` to
+include `_rowid`. Lance uses the same index selection and distance metric as
+its nearest-neighbor scanner. Smaller distances indicate closer matches.
+
+The `filter` restricts candidates before the search. Moving `id > 0` to
+an outer `WHERE` instead would discard nonmatching rows from the ten hits
+without looking for replacements. Use `ORDER BY` to specify the output order.
+
 ## Hybrid search on a dataset
 
 Rust, Python and Java callers can run the following SQL through `Dataset.sql`.

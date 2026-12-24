@@ -868,7 +868,7 @@ pub async fn flat_search_fragments(
     let filter_by_row_addr =
         matches!(mask, Some((_, MaskDomain::RowAddress))) && dataset.manifest.uses_stable_row_ids();
     let schema = dataset.schema().project(&[&query.column])?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let config = SchedulerConfig::max_bandwidth(store);
     let read_config = FragReadConfig::default()
         .with_row_id(true)

@@ -3,7 +3,7 @@
 
 use std::{ops::Range, sync::Arc};
 
-use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation};
+use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation};
 use crate::storage::{Error as StorageError, Path, Result as StorageResult};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};

@@ -603,7 +603,7 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
         name: &str,
         new_name: &str,
         dest_store: &dyn IndexStore,
-        _observer: Option<&dyn lance_io::object_store::CopyObserver>,
+        _observer: Option<&dyn lance_io::storage::CopyObserver>,
     ) -> Result<IndexFile> {
         self.copy_index_file_to(name, new_name, dest_store).await
     }

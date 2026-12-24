@@ -753,6 +753,23 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.index_term_statistics(index_name, terms)
 
+    def index_top_terms(self, index_name: str, limit: int) -> list[IndexTermStatistics]:
+        """Find the most common normalized terms in a native full-text index.
+
+        Terms are sorted by descending stored document frequency, then
+        alphabetically by UTF-8 bytes. Repetition within one document counts
+        once. List-element indices count elements, not rows; stored entries can
+        include documents pending maintenance. This is not a live row count.
+        Reads index dictionaries and posting lengths, not source text. Grouping
+        a large vocabulary may spill to local disk.
+
+        Examples
+        --------
+        >>> stats = dataset.index_top_terms("text_idx", 10)  # doctest: +SKIP
+        >>> [(s.term, s.document_frequency) for s in stats]  # doctest: +SKIP
+        """
+        return self._ds.index_top_terms(index_name, limit)
+
     def index_label_statistics(
         self, index_name: str, labels: Sequence[Any]
     ) -> list[IndexLabelStatistics]:
@@ -2038,6 +2055,13 @@ class LanceDataset(pa.dataset.Dataset):
         ----------
         new_metadata: dict
             The new metadata to set
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         warnings.warn(
             "replace_schema_metadata is deprecated. "
@@ -2061,6 +2085,13 @@ class LanceDataset(pa.dataset.Dataset):
             The name of the field to replace the metadata for
         new_metadata: dict
             The new metadata to set
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         warnings.warn(
             "replace_field_metadata is deprecated. "
@@ -2121,6 +2152,13 @@ class LanceDataset(pa.dataset.Dataset):
             Message to store on the metadata update transaction. It is available
             in the transaction properties returned by :meth:`read_transaction`.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+
         Examples
         --------
         >>> import lance
@@ -2148,6 +2186,13 @@ class LanceDataset(pa.dataset.Dataset):
         written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
         can rebuild segments that are behind. This refuses writers that do not
         record minor versions, and cannot be undone.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._ds.start_tracking_index_minor_versions()
 
@@ -2175,6 +2220,13 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the config update transaction. It is available
             in the transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -2223,6 +2275,13 @@ class LanceDataset(pa.dataset.Dataset):
             Message to store on the schema metadata update transaction. It is
             available in the transaction properties returned by
             :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -2284,6 +2343,13 @@ class LanceDataset(pa.dataset.Dataset):
             Message to store on the field metadata update transaction. It is
             available in the transaction properties returned by
             :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -3256,7 +3322,8 @@ class LanceDataset(pa.dataset.Dataset):
                 For a nested column, this is the dot-separated path, e.g. "a.b.c".
             - "name": str, optional
                 The new name of the column. If not specified, the column name is
-                not changed.
+                not changed. A field under a column with an Arrow extension type
+                (for example a coordinate of a GeoArrow point) cannot be renamed.
             - "nullable": bool, optional
                 Whether the column should be nullable. If not specified, the column
                 nullability is not changed. A non-nullable column can always be made
@@ -3269,6 +3336,13 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the alter transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -3331,6 +3405,13 @@ class LanceDataset(pa.dataset.Dataset):
             a dataset column raises an error. Set this to True to keep the
             dataset's values and add only new columns from ``data_obj``.
             At least one new column is required.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -3509,6 +3590,11 @@ class LanceDataset(pa.dataset.Dataset):
         call ``compact_files`` to rewrite the data without the removed columns and
         then call ``cleanup_old_versions`` to remove the old files.
 
+        A field under a column with an Arrow extension type (for example a
+        coordinate of a GeoArrow point) cannot be dropped while the column
+        stays, and the call raises ``ValueError``. Drop the whole column
+        instead.
+
         Parameters
         ----------
         columns : list of str
@@ -3517,6 +3603,13 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the drop_columns transaction. It is available in
             the transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -3572,6 +3665,13 @@ class LanceDataset(pa.dataset.Dataset):
             A dictionary containing the number of rows deleted, with the key
             ``num_deleted_rows``.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+
         Examples
         --------
         >>> import lance
@@ -3601,6 +3701,13 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the truncate transaction. It is available in
             the transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         if commit_message is not None:
             self._ds.delete("true", None, None, commit_message)
@@ -3632,6 +3739,13 @@ class LanceDataset(pa.dataset.Dataset):
                 latest version (raises if uri does not exist)
         **kwargs : dict, optional
             Additional keyword arguments to pass to :func:`write_dataset`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         new_ds = write_dataset(data, self, mode=mode, **kwargs)
         self._ds = new_ds._ds
@@ -3679,6 +3793,13 @@ class LanceDataset(pa.dataset.Dataset):
             operation will use the dataset's unenforced primary key as defined
             in the schema metadata. If no primary key is configured and
             ``on`` is None, a :class:`ValueError` will be raised.
+
+        Notes
+        -----
+        A conflicting concurrent commit raises :class:`lance.commit.CommitConflictError`
+        when you call ``execute()``. If ``retryable`` is true, call
+        :meth:`LanceDataset.checkout_latest` before rebuilding the merge and
+        trying again.
 
         Examples
         --------
@@ -3791,6 +3912,13 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         updates : dict
             A dictionary containing the number of rows updated.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -4210,6 +4338,14 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the restore transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with the restore. If ``retryable``
+            is true, call :meth:`LanceDataset.checkout_latest` to review the
+            new version, then check out the intended version again before
+            restoring.
         """
         self._ds.restore(commit_message=commit_message)
 
@@ -4332,6 +4468,13 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         LanceDataset
             Returns self to allow method chaining.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         merged_properties = _merge_message_to_properties(
             commit_message, transaction_properties
@@ -7141,6 +7284,13 @@ class LanceDataset(pa.dataset.Dataset):
         dataset enforces writer feature flags. A client that ignores them may
         discard the high-water mark and reuse field IDs.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+
         Examples
         --------
         To migrate an existing dataset::
@@ -7163,6 +7313,13 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the config update transaction. It is available
             in the transaction properties returned by :meth:`read_transaction`.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._ds.delete_config_keys(keys, commit_message=commit_message)
 
@@ -7592,6 +7749,10 @@ class LanceDataset(pa.dataset.Dataset):
         ValueError
             More than one sharding mode was selected, or bucket sharding was
             given only one of ``bucket_column`` / ``num_buckets``.
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._ds.initialize_mem_wal(
             maintained_indexes=maintained_indexes,
@@ -8082,6 +8243,16 @@ def write_dataset(
     table_id : optional, List[str]
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
+
+    Raises
+    ------
+    lance.commit.CommitConflictError
+        A concurrent commit conflicts with this write. If ``retryable`` is true,
+        the write may succeed on the latest version. When ``uri`` is a
+        :class:`LanceDataset`, call :meth:`LanceDataset.checkout_latest` on it
+        before retrying. A write to a path or to a namespace table opens the
+        latest version itself, so it can be retried as is. A one-shot reader
+        has to be created again for the retry.
 
     Examples
     --------

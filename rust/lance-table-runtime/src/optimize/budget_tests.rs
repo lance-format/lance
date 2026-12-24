@@ -24,9 +24,9 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::versions as file_versions;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path as ObjPath, PutMultipartOptions, PutOptions,
@@ -273,7 +273,7 @@ async fn test_v1_writer_holds_buffered_row_group_batches_in_read_budget() {
     let frag2_file = seeded.manifest.fragments[2].files[0].path.clone();
 
     let pause = PauseState::new();
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(PausingWrapper(pause.clone()))],
         ..Default::default()
     };
@@ -364,7 +364,7 @@ async fn test_v1_writer_holds_buffered_row_group_batches_in_read_budget() {
     let session_b = Arc::new(TableSession::default().with_read_budget(budget_b.clone()));
     let table_b = TableBuilder::from_uri(uri_b)
         .with_session(session_b)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![Arc::new(PausingWrapper(pause_b.clone()))],
             ..Default::default()
         })
@@ -495,7 +495,7 @@ async fn test_v1_writer_preserves_overdraft_for_concurrent_query_at_limit_one() 
         .with_session(Arc::new(
             TableSession::default().with_read_budget(budget.clone()),
         ))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![Arc::new(PausingWrapper(pause_a.clone()))],
             ..Default::default()
         })
@@ -797,13 +797,9 @@ async fn test_v1_chunked_buffer_drops_inner_before_releasing_reservations_on_err
 async fn inspect_v1_row_group_sizes(table: &Table, fragment: &Fragment) -> Vec<usize> {
     let data_file = &fragment.files[0];
     let path = table.data_dir().join(data_file.path.as_str());
-    let reader = V1FileReader::try_new(
-        table.state.object_store.as_ref(),
-        &path,
-        table.schema().clone(),
-    )
-    .await
-    .unwrap();
+    let reader = V1FileReader::try_new(table.state.storage.as_ref(), &path, table.schema().clone())
+        .await
+        .unwrap();
     let mut sizes = Vec::with_capacity(reader.num_batches());
     for batch_idx in 0..reader.num_batches() {
         let batch = reader
@@ -1293,7 +1289,7 @@ async fn test_blob_v2_accounting_all_three_paths_pause_handoff_and_cancel(
     let pause = PauseState::new();
     let budget = Arc::new(ReadMemoryBudget::new(4 << 20));
     let session = Arc::new(TableSession::default().with_read_budget(budget.clone()));
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(PausingWrapper(pause.clone()))],
         ..Default::default()
     };
@@ -1367,7 +1363,7 @@ async fn test_blob_v2_accounting_all_three_paths_pause_handoff_and_cancel(
 
     // Also verify mid-flight cancellation while paused releases all reservations to 0.
     let cancel_pause = PauseState::new();
-    let cancel_store_params = ObjectStoreParams {
+    let cancel_store_params = StorageParams {
         backend_wrappers: vec![Arc::new(PausingWrapper(cancel_pause.clone()))],
         ..Default::default()
     };
@@ -1487,7 +1483,7 @@ async fn test_binary_copy_reuses_buffered_inputs(
         make_wide_binary_batch(4, 4096, 32),
         make_wide_binary_batch(4100, 4, 16),
     ];
-    let uri = lance_io::object_store::uri_to_url(dir.as_str())
+    let uri = lance_io::storage::uri_to_url(dir.as_str())
         .unwrap()
         .as_str()
         .replacen("file:", "file-object-store:", 1);
@@ -1500,7 +1496,7 @@ async fn test_binary_copy_reuses_buffered_inputs(
         ..Default::default()
     };
 
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     let _ = store.io_stats_incremental();
     let result = rewrite_files_with_policy(
         &table,

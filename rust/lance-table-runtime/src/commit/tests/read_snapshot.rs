@@ -18,7 +18,7 @@ async fn create_branch(source: &Table, name: &str, appends: usize) -> Table {
     let location = source.branch_location().find_branch(Some(name)).unwrap();
     let destination = CommitBuilder::new(&location.uri)
         .with_session(source.session())
-        .with_object_store(source.state.object_store.clone());
+        .with_storage(source.state.storage.clone());
     let mut branch = source
         .branches()
         .complete_reservation(&reservation, destination, None)
@@ -110,7 +110,7 @@ async fn read_snapshot_refuses_manifest_of_previous_branch() {
     main.branches().delete("x", false).await.unwrap();
     let recreated = create_branch(&main, "x", 1).await;
     let torn = Table::checkout_manifest(
-        old.state.object_store.clone(),
+        old.state.storage.clone(),
         old.state.base.clone(),
         old.state.uri.clone(),
         old.manifest.clone(),
@@ -253,14 +253,14 @@ impl CommitHandler for RecreateTable {
     fn list_manifest_locations_since<'a>(
         &self,
         base_path: &Path,
-        object_store: &'a ObjectStore,
+        storage: &'a Storage,
         since_version: u64,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         let (handler, base_path) = (self.clone(), base_path.clone());
         futures::stream::once(async move {
             handler.reach(During::Listing).await;
             ConditionalPutCommitHandler
-                .list_manifest_locations_since(&base_path, object_store, since_version)
+                .list_manifest_locations_since(&base_path, storage, since_version)
                 .map_ok(|location| ManifestLocation {
                     e_tag: None,
                     ..location
@@ -275,7 +275,7 @@ impl CommitHandler for RecreateTable {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -288,7 +288,7 @@ impl CommitHandler for RecreateTable {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -415,7 +415,7 @@ async fn read_snapshot_refuses_another_store(#[case] on_branch: bool, #[case] ex
 
     let error = CommitBuilder::new(read.uri())
         .with_session(read.session())
-        .with_object_store(written.state.object_store.clone())
+        .with_storage(written.state.storage.clone())
         .with_read_snapshot(snapshot)
         .execute(transaction)
         .await
@@ -476,7 +476,7 @@ async fn read_snapshot_needs_only_the_version_read(
     } else {
         &first
     };
-    let store = &first.state.object_store;
+    let store = &first.state.storage;
     let manifest = &removed.manifest_location().path;
     store.delete(manifest).await.unwrap();
 
@@ -590,7 +590,7 @@ async fn read_snapshot_extra_reads(
             let commit = CommitBuilder::new(Arc::new(table.clone()));
             commit.execute(stage(&table).await).await.unwrap();
         }
-        let store = table.state.object_store.clone();
+        let store = table.state.storage.clone();
         store.io_stats_incremental();
         let snapshot = table.read_snapshot().await.unwrap();
         let stats = store.io_stats_incremental();

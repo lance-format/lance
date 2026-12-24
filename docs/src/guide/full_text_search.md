@@ -702,6 +702,17 @@ Use `CombinedFieldsQuery` (BM25F) when terms may be spread across columns and th
 
 Columns in a combined-fields query must use the same tokenizer and index configuration.
 
+## Inspect Common Indexed Terms
+
+To see which normalized terms occur in the most indexed documents, without having to guess the terms or tokenize the source text again:
+
+```python
+for entry in dataset.index_top_terms("body_idx", 10):
+    print(entry.term, entry.document_frequency)
+```
+
+Each indexed document contributes once per term, no matter how many times it repeats that term. If the index treats each list element as a document, the counts are per element rather than per row. Results combine all index segments before ranking; ties use ascending term order. These are **stored index counts**, so they can include stale entries and exclude rows not yet indexed. For an exact lookup of terms you already know, use `dataset.index_term_statistics("body_idx", terms)` instead.
+
 ## Maintain Full-Text Indexes
 
 Appended rows remain searchable: Lance combines indexed search with unindexed scans. As unindexed data grows, periodically add new fragments to the index:

@@ -309,7 +309,7 @@ pub(super) fn estimate_take_io(
         });
     }
     let allow = mask.allow_list()?;
-    let block_size_bytes = (dataset.table_state.object_store.block_size().max(4096)) as u64;
+    let block_size_bytes = (dataset.table_state.storage.block_size().max(4096)) as u64;
     let row_bytes = (vector_byte_width.max(1)) as u64;
 
     let mut distinct_fragments = 0usize;

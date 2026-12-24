@@ -430,12 +430,9 @@ fn partition_scan_concurrency(dataset: &Dataset, sources: &[ExistingIndex]) -> u
             source
                 .coverage
                 .as_deref()
-                .map(|coverage| coverage.dataset.table_state.object_store.io_parallelism())
+                .map(|coverage| coverage.dataset.table_state.storage.io_parallelism())
         })
-        .fold(
-            dataset.table_state.object_store.io_parallelism(),
-            usize::min,
-        )
+        .fold(dataset.table_state.storage.io_parallelism(), usize::min)
         .max(1)
 }
 

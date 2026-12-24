@@ -463,7 +463,7 @@ pub(crate) mod tests {
     use lance_index::IndexType;
     use lance_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
     use lance_index::scalar::ScalarIndexParams;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_table::format::Manifest;
     use lance_table::format::pb;
     use lance_table::format::pb::transaction::Operation as PbOperation;
@@ -894,7 +894,7 @@ pub(crate) mod tests {
         dataset.checkout_latest().await.unwrap();
 
         let raw_indices = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -1319,7 +1319,7 @@ pub(crate) mod tests {
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &lance_io::storage::Path,
-            object_store: &ObjectStore,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<lance_table::format::Transaction>,
@@ -1340,7 +1340,7 @@ pub(crate) mod tests {
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,
@@ -1904,7 +1904,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let raw_indices = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -1995,7 +1995,7 @@ pub(crate) mod tests {
             .unwrap();
 
             let indices = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -2319,7 +2319,7 @@ pub(crate) mod tests {
         assert_eq!(fri.index_version, 0);
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.table_state.object_store.store_prefix,
+            store_identity: &dataset.table_state.storage.store_prefix,
             e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         let remapped_key = DerivedIndexListingKey {
@@ -3313,7 +3313,7 @@ pub(crate) mod tests {
 
         async fn stored_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
             read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -3625,7 +3625,7 @@ pub(crate) mod tests {
                 ..entry.clone()
             };
             let indices = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )

@@ -7,15 +7,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ReadDirOptions, StorageOptionsAccessor,
-};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
     StorageBackend,
 };
+use lance_io::storage::{ReadDirOptions, Storage, StorageOptionsAccessor, StorageParams};
 use rstest::rstest;
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -346,11 +344,11 @@ async fn test_mounted_pages_return_reopenable_locations(#[case] mounts: &[&str])
     assert!(token.is_none());
 }
 
-async fn opendal_s3(server: &MockServer) -> (Arc<ObjectStore>, Path) {
+async fn opendal_s3(server: &MockServer) -> (Arc<Storage>, Path) {
     opendal_s3_with_mounts(server, &[]).await
 }
 
-async fn opendal_s3_with_mounts(server: &MockServer, mounts: &[&str]) -> (Arc<ObjectStore>, Path) {
+async fn opendal_s3_with_mounts(server: &MockServer, mounts: &[&str]) -> (Arc<Storage>, Path) {
     let options = HashMap::from([
         ("use_opendal".into(), "true".into()),
         ("aws_endpoint".into(), server.uri()),
@@ -359,7 +357,7 @@ async fn opendal_s3_with_mounts(server: &MockServer, mounts: &[&str]) -> (Arc<Ob
         ("aws_secret_access_key".into(), "test".into()),
         ("allow_http".into(), "true".into()),
     ]);
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             options,
         ))),
@@ -369,7 +367,7 @@ async fn opendal_s3_with_mounts(server: &MockServer, mounts: &[&str]) -> (Arc<Ob
             .collect(),
         ..Default::default()
     };
-    ObjectStore::from_uri_and_params(Default::default(), "s3://bucket/run~1", &params)
+    Storage::from_uri_and_params(Default::default(), "s3://bucket/run~1", &params)
         .await
         .unwrap()
 }

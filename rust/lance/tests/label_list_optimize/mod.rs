@@ -219,7 +219,7 @@ async fn test_has_all_missing_key_preserves_cold_null_metadata_error() {
     malformed.uuid = uuid::Uuid::new_v4();
     malformed.files = None;
     let store = LanceIndexStore::new(
-        dataset.object_store(None).await.unwrap(),
+        dataset.storage(None).await.unwrap(),
         dataset.indices_dir().join(malformed.uuid.to_string()),
         Arc::new(LanceCache::no_cache()),
     );
@@ -382,7 +382,7 @@ async fn test_label_list_single_task_merges_old_segments() {
     assert_eq!(plan.merges.len(), 1);
     assert!(plan.merges[0].old_segments.is_empty());
 
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     store.io_stats_incremental();
     let built = plan.tasks[0].execute(&dataset).await.unwrap().unwrap();
     let stats = store.io_stats_incremental();

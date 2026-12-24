@@ -179,8 +179,8 @@ async fn managed_table_no_op_reports_unresolved_local_reference() -> Result<()> 
 }
 
 #[cfg(feature = "aws")]
-fn s3_params(opendal: bool) -> ObjectStoreParams {
-    ObjectStoreParams {
+fn s3_params(opendal: bool) -> StorageParams {
+    StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([
                 ("use_opendal".into(), opendal.to_string()),
@@ -196,8 +196,8 @@ fn s3_params(opendal: bool) -> ObjectStoreParams {
 #[tokio::test]
 async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
     use super::super::{external_merge::PayloadMerge, managed_blobs::payload_key};
-    let (store, base) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (store, base) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "s3://cleanup-test/table%20",
         &s3_params(true),
     )
@@ -205,7 +205,7 @@ async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
     assert!(store.uses_opendal_path_encoding());
     let mut owner =
         deletion::deletion_fixture(Arc::new(BulkDeleteObservations::new()), None).await?;
-    owner.table_state.object_store = store.clone();
+    owner.table_state.storage = store.clone();
     owner.table_state.base = base;
     let keys = crate::dataset::blob::managed_paths(
         &owner,
@@ -254,15 +254,15 @@ async fn payload_join_respects_storage_encoding(
     #[case] reference_base: &str,
 ) -> Result<()> {
     use super::super::{external_merge::PayloadMerge, managed_blobs::payload_key};
-    let (store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (store, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "s3://cleanup-test/table",
         &s3_params(opendal),
     )
     .await?;
     let mut owner =
         deletion::deletion_fixture(Arc::new(BulkDeleteObservations::new()), None).await?;
-    owner.table_state.object_store = store.clone();
+    owner.table_state.storage = store.clone();
     owner.table_state.base = Path::from("table");
     let reference_uri = format!("s3://cleanup-test/{reference_base}");
     let mut snapshot = owner.clone();
@@ -275,7 +275,7 @@ async fn payload_join_respects_storage_encoding(
     )])));
     assert_eq!(
         snapshot
-            .object_store(Some(7))
+            .storage(Some(7))
             .await?
             .uses_opendal_path_encoding(),
         reference_opendal
@@ -402,7 +402,7 @@ async fn fast_summary_cleanup(#[values(false, true)] corrupt: bool) -> Result<()
     fixture.create_with_data(input()).await?;
     let mut dataset = fixture.load().await?;
     dataset.update_config([("key", "value")]).await?;
-    let store = dataset.table_state.object_store.clone();
+    let store = dataset.table_state.storage.clone();
     let expired = dataset
         .data_dir()
         .join(dataset.manifest.fragments[0].files[0].path.as_str());
@@ -440,7 +440,7 @@ async fn fast_summary_cleanup(#[values(false, true)] corrupt: bool) -> Result<()
     }
     fixture.overwrite_data(input()).await?;
     let dataset = fixture.load().await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let operation = dataset
         .cleanup(expire_below(dataset.version_id(), false))
         .fast_path(true);
@@ -549,17 +549,13 @@ async fn fast_path_preserves_shared_pack_and_live_sidecar_producer() -> Result<(
     let base = dataset.table_state.base.clone();
     let path = |uri: &str| Path::parse(format!("{base}/{uri}")).unwrap();
     for uri in [shared, exclusive, &adopted] {
-        dataset
-            .table_state
-            .object_store
-            .put(&path(uri), b"pack")
-            .await?;
+        dataset.table_state.storage.put(&path(uri), b"pack").await?;
     }
     dataset
         .append(batch(1, &[shared, exclusive, &adopted])?, None)
         .await?;
     dataset.delete("id = 1").await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.io_stats_incremental();
     let cleanup = dataset
         .cleanup(expire_below(dataset.version_id(), false))
@@ -595,7 +591,7 @@ async fn fast_path_reads_footer_without_manifest_file_size() -> Result<()> {
     let old = fixture.load().await?;
     fixture.overwrite_data(input()).await?;
     let dataset = fixture.load().await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     // Commit validation fills unknown sizes. Re-encode the old manifest directly
     // to reproduce a writer which omitted the file size.
     let mut manifest = old.manifest.as_ref().clone();
@@ -674,16 +670,16 @@ async fn fast_path_matches_encoded_sidecar_to_live_producer() -> Result<()> {
         .append(RecordBatchIterator::new([Ok(batch)], schema), None)
         .await?;
     dataset.delete("id = 2").await?;
-    let (adapter, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (adapter, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "s3://cleanup-test/table",
         &s3_params(true),
     )
     .await?;
     let mut adapter = adapter.as_ref().clone();
-    let local_backend = lance_io::object_store::ObjectStoreProvider::new_backend(
-        &lance_io::object_store::providers::local::FileStoreProvider,
-        lance_io::object_store::uri_to_url(uri)?,
+    let local_backend = lance_io::storage::StorageProvider::new_backend(
+        &lance_io::storage::providers::local::FileStoreProvider,
+        lance_io::storage::uri_to_url(uri)?,
         &fixture.os_params(),
     )
     .await?
@@ -702,7 +698,7 @@ async fn fast_path_matches_encoded_sidecar_to_live_producer() -> Result<()> {
     // The local backend preserves request spelling. Track both spellings so
     // an attempted delete through the alias also fails the test.
     adapter.put(&raw, b"x").await?;
-    dataset.table_state.object_store = Arc::new(adapter);
+    dataset.table_state.storage = Arc::new(adapter);
     let stats = dataset
         .cleanup(expire_below(dataset.version_id(), false))
         .fast_path(true)
@@ -710,7 +706,7 @@ async fn fast_path_matches_encoded_sidecar_to_live_producer() -> Result<()> {
         .await?;
     assert_eq!(stats.data_files_removed, 1);
     for path in [raw, physical] {
-        assert!(dataset.table_state.object_store.exists(&path).await?);
+        assert!(dataset.table_state.storage.exists(&path).await?);
     }
     Ok(())
 }
@@ -744,7 +740,7 @@ async fn lineage_charges_rejected_multi_column_summary(
     let path = dataset
         .data_dir()
         .join(dataset.fragments()[0].files[0].path.as_str());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let bytes = store.read_one_all(&path).await?;
     let offset = bytes.windows(4).position(|w| w == b"LBRS").unwrap() as u64;
     let pages = page_ranges(store, &path).await;
@@ -841,7 +837,7 @@ async fn nested_columns_share_one_summary_read() -> Result<()> {
     let path = dataset
         .data_dir()
         .join(dataset.fragments()[0].files[0].path.as_str());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let bytes = store.read_one_all(&path).await?;
     let offset = bytes.windows(4).position(|w| w == b"LBRS").unwrap() as u64;
     let pages = page_ranges(store, &path).await;
@@ -980,7 +976,7 @@ async fn mismatched_packed_layout_scans_live_column_instead_of_adjacent_empty_su
         .create_with_data(RecordBatchIterator::new([Ok(batch)], schema))
         .await?;
     let dataset = fixture.load().await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let path = dataset
         .data_dir()
         .join(dataset.fragments()[0].files[0].path.as_str());
@@ -1119,7 +1115,7 @@ fn blob_v2_batch(blob_len: usize) -> Box<dyn RecordBatchReader + Send> {
 }
 
 fn assert_single_summary_read(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     offset: u64,
     pages: &[std::ops::Range<u64>],
@@ -1164,11 +1160,7 @@ async fn fast_cleanup_reads_shared_branch_summary_once_with_full_caches(
         .clone()
         .join("_blobs")
         .join("receipt.blob");
-    parent
-        .table_state
-        .object_store
-        .put(&receipt, b"receipt")
-        .await?;
+    parent.table_state.storage.put(&receipt, b"receipt").await?;
     let descriptor = super::base_paths::managed_descriptor_batch(Some(base_id));
     let mut branch = Dataset::write(
         RecordBatchIterator::new([Ok(descriptor.clone())], descriptor.schema()),
@@ -1195,7 +1187,7 @@ async fn fast_cleanup_reads_shared_branch_summary_once_with_full_caches(
     parent.append(rows(), None).await?;
     parent.delete("true").await?;
     assert_eq!(fixture.count_blob_files().await?, 5);
-    let store = &parent.table_state.object_store;
+    let store = &parent.table_state.storage;
     let bytes = store.read_one_all(&path).await?;
     let offset = bytes.windows(4).position(|w| w == b"LBRS").unwrap() as u64;
     let pages = page_ranges(store, &path).await;
@@ -1409,7 +1401,7 @@ async fn managed_cleanup_distinguishes_column_projections(
             4
         );
     }
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     dataset
         .cleanup(expire_below(dataset.version_id(), false))
         .fast_path(fast)
@@ -1495,7 +1487,7 @@ async fn managed_cleanup_releases_replaced_column_in_shared_file(
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .exists(&dataset.data_dir().join(old.as_str()))
             .await
             .unwrap()
@@ -1571,15 +1563,15 @@ async fn managed_cleanup_ignores_legacy_metadata_from_another_store() {
     )
     .await
     .unwrap();
-    let (store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (store, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "memory://table",
         &Default::default(),
     )
     .await
     .unwrap();
-    assert!(!store.same_backend(&dataset.table_state.object_store));
-    let legacy = dataset.with_object_store(store, None);
+    assert!(!store.same_backend(&dataset.table_state.storage));
+    let legacy = dataset.with_storage(store, None);
     let file = &dataset.fragments()[0].files[0];
     let path = legacy.data_dir().join(file.path.as_str());
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -1596,7 +1588,7 @@ async fn managed_cleanup_ignores_legacy_metadata_from_another_store() {
     )
     .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
-        legacy.table_state.object_store.create(&path).await.unwrap(),
+        legacy.table_state.storage.create(&path).await.unwrap(),
         crate::datatypes::Schema::try_from(schema.as_ref()).unwrap(),
         FileWriterOptions::default(),
     )
@@ -1645,8 +1637,8 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
     .await
     .unwrap();
     // Independent stores with identical names model two endpoints serving the same bucket.
-    let (store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (store, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "memory://table",
         &Default::default(),
     )
@@ -1654,10 +1646,10 @@ async fn managed_cleanup_ambiguous_store_protects_but_does_not_verify() {
     .unwrap();
     assert_eq!(
         store.store_prefix,
-        snapshot.table_state.object_store.store_prefix
+        snapshot.table_state.storage.store_prefix
     );
-    assert!(!store.same_backend(&snapshot.table_state.object_store));
-    let owner = snapshot.with_object_store(store, None);
+    assert!(!store.same_backend(&snapshot.table_state.storage));
+    let owner = snapshot.with_storage(store, None);
     let task = CleanupTask::new(
         &owner.cleanup(CleanupPolicy::default()),
         CleanupAction::Execute,
@@ -1893,7 +1885,7 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
         "memory://",
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(2),
                 ..Default::default()
             }),
@@ -1916,7 +1908,7 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
     assert_eq!(dataset.get_fragments().len(), 3);
     // Pause real descriptor reads so polling exposes exactly which scans own
     // permits, without timing assumptions or a production-only test hook.
-    let delayed = Arc::make_mut(&mut dataset.table_state.object_store);
+    let delayed = Arc::make_mut(&mut dataset.table_state.storage);
     delayed.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
         |inner| {
             Arc::new(DelayedBackend::new(
@@ -1928,7 +1920,7 @@ async fn managed_cleanup_scan_budget_and_cancellation() {
             ))
         },
     ));
-    old.table_state.object_store = dataset.table_state.object_store.clone();
+    old.table_state.storage = dataset.table_state.storage.clone();
     let operation = dataset.cleanup(CleanupPolicy::default());
     let task = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
     let independent = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
@@ -2125,7 +2117,7 @@ async fn cascade_payload_error_preserves_all_descriptors_and_manifests(
     let mut payloads = Vec::new();
     let mut protected = Vec::new();
     for dataset in datasets {
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let descriptor = dataset.data_dir().join("dead.lance");
         let payload = dataset.data_dir().join("dead").join("x.blob");
         store.put(&descriptor, b"descriptor").await?;
@@ -2168,10 +2160,7 @@ async fn cascade_payload_error_preserves_all_descriptors_and_manifests(
     assert_contains!(error.to_string(), "payload request failed");
     assert!(deletes.lock().unwrap().iter().all(|p| payloads.contains(p)));
     for path in protected {
-        assert!(
-            parent.table_state.object_store.exists(&path).await?,
-            "{path}"
-        );
+        assert!(parent.table_state.storage.exists(&path).await?, "{path}");
     }
     Ok(())
 }
@@ -2223,7 +2212,7 @@ async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupActio
     assert!(reads.load(Ordering::SeqCst) > 0);
     assert_eq!(
         permits.available_permits(),
-        parent.table_state.object_store.io_parallelism()
+        parent.table_state.storage.io_parallelism()
     );
     assert_eq!(parent.count_rows(None).await.unwrap(), 6);
     for name in ["first", "second"] {
@@ -2343,19 +2332,14 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
         .join(dataset.manifest.fragments[0].files[0].path.as_str());
     let saved = dataset
         .table_state
-        .object_store
+        .storage
         .read_object(&file)
         .await
         .unwrap()
         .bytes()
         .await
         .unwrap();
-    dataset
-        .table_state
-        .object_store
-        .delete(&file)
-        .await
-        .unwrap();
+    dataset.table_state.storage.delete(&file).await.unwrap();
     let before = fixture.count_files().await.unwrap();
     let result = dataset
         .cleanup(CleanupPolicy {
@@ -2393,7 +2377,7 @@ async fn managed_cleanup_deduplicates_reads_and_retries_failures() {
     assert_eq!(task.managed_scan_permits.available_permits(), 1);
     dataset
         .table_state
-        .object_store
+        .storage
         .put_payload(&file, saved.into())
         .await
         .unwrap();

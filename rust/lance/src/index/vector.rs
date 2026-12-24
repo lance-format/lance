@@ -71,7 +71,7 @@ use lance_index::vector::{
 };
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::object_reader::LazyReader;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::traits::Reader;
 use lance_linalg::distance::*;
 use lance_table::format::{IndexFile, IndexMetadata};
@@ -2913,14 +2913,17 @@ pub(crate) async fn open_vector_index(
 /// for older indices that did not record sizes, this falls back to `open`, which
 /// issues a HEAD to learn the size.
 pub(crate) async fn open_index_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &Path,
     file_name: &str,
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Box<dyn Reader>> {
     match file_sizes.get(file_name) {
-        Some(&size) => object_store.open_with_size_u64(path, size).await,
-        None => object_store.open(path).await,
+        Some(&size) => storage
+            .open_with_size_u64(path, size)
+            .await
+            .map_err(Into::into),
+        None => storage.open(path).await.map_err(Into::into),
     }
 }
 
@@ -2934,21 +2937,21 @@ pub(crate) async fn open_index_file(
 /// Other stores hold no descriptor, and their readers cache small files in
 /// memory, so they keep the regular reader.
 pub(crate) async fn open_cache_reader(
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     path: &Path,
     file_name: &str,
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Arc<dyn Reader>> {
-    if object_store.scheme().starts_with("file") {
+    if storage.scheme().starts_with("file") {
         let known_size = file_sizes.get(file_name).copied();
         Ok(Arc::new(LazyReader::new_with_size_u64(
-            object_store,
+            storage,
             path.clone(),
             known_size,
         )))
     } else {
         Ok(
-            open_index_file(object_store.as_ref(), path, file_name, file_sizes)
+            open_index_file(storage.as_ref(), path, file_name, file_sizes)
                 .await?
                 .into(),
         )
@@ -2980,7 +2983,7 @@ pub(crate) async fn open_vector_index_v2(
     // From the caller's metadata, not the listing: a segment a commit is
     // about to publish is not listed yet.
     let index_dir = dataset.indice_files_dir(index_meta)?;
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let storage = dataset.storage_for_index(index_meta).await?;
     let file_sizes = index_meta.file_size_map();
 
     let index: Arc<dyn VectorIndex> = match index_metadata.index_type.as_str() {
@@ -2992,7 +2995,7 @@ pub(crate) async fn open_vector_index_v2(
             // The cached index keeps this reader alive, so it must not pin an
             // open descriptor (see [`open_cache_reader`]).
             let aux_reader = open_cache_reader(
-                object_store.clone(),
+                storage.clone(),
                 &aux_path,
                 INDEX_AUXILIARY_FILE_NAME,
                 &file_sizes,
@@ -3028,7 +3031,7 @@ pub(crate) async fn open_vector_index_v2(
                 .join(uuid.to_string())
                 .join(INDEX_AUXILIARY_FILE_NAME);
             let aux_reader = open_cache_reader(
-                object_store.clone(),
+                storage.clone(),
                 &aux_path,
                 INDEX_AUXILIARY_FILE_NAME,
                 &file_sizes,
@@ -3645,11 +3648,11 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 16);
 
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let counted = count_trainable_vectors(&dataset, "vec", ROWS, 256)
             .await
             .unwrap();
-        let bounded_reads = dataset.table_state.object_store.io_stats_incremental();
+        let bounded_reads = dataset.table_state.storage.io_stats_incremental();
         assert!((256..ROWS).contains(&counted), "counted {counted}");
 
         assert_eq!(
@@ -3658,7 +3661,7 @@ mod tests {
                 .unwrap(),
             ROWS
         );
-        let full_reads = dataset.table_state.object_store.io_stats_incremental();
+        let full_reads = dataset.table_state.storage.io_stats_incremental();
         assert!(
             bounded_reads.read_bytes < full_reads.read_bytes / 2,
             "threshold check read {} bytes; full count read {} bytes",
@@ -3925,12 +3928,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
 
         let progress = Arc::new(TrainQuantizerReads {
-            tracker: dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_tracker()
-                .clone(),
+            tracker: dataset.table_state.storage.as_ref().io_tracker().clone(),
             ..Default::default()
         });
         build_vector_index(
@@ -3989,12 +3987,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
 
         let progress = Arc::new(TrainQuantizerReads {
-            tracker: dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_tracker()
-                .clone(),
+            tracker: dataset.table_state.storage.as_ref().io_tracker().clone(),
             ..Default::default()
         });
         let _ = progress.tracker.incremental_stats();
@@ -4243,12 +4236,12 @@ mod tests {
     async fn test_open_index_file_skips_head_when_size_known() {
         use lance_index::INDEX_FILE_NAME;
         use lance_io::assert_io_eq;
-        use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+        use lance_io::storage::{StorageParams, StorageRegistry};
 
-        let (store, base) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (store, base) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory:///",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
@@ -5150,7 +5143,7 @@ mod tests {
 
         let writer = dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .create(&training_path)
             .await

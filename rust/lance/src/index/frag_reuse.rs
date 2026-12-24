@@ -1599,7 +1599,7 @@ mod tests {
     use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::sq::builder::SQBuildParams;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
     use lance_table::format::Fragment;
@@ -2180,14 +2180,7 @@ mod tests {
             .clone()
             .join(crate::dataset::TRANSACTIONS_DIR)
             .join(transaction_file);
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .exists(&path)
-                .await
-                .unwrap()
-        );
+        assert!(dataset.table_state.storage.exists(&path).await.unwrap());
     }
 
     /// A 0 -> 1 lift reinterprets the committed v0 bytes without re-encoding
@@ -3650,7 +3643,7 @@ mod tests {
         }
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.table_state.object_store.store_prefix,
+            store_identity: &dataset.table_state.storage.store_prefix,
             e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         dataset
@@ -3761,7 +3754,7 @@ mod tests {
         pub(super) async fn list_fri_map_dirs(dataset: &Dataset) -> Vec<String> {
             let prefix = dataset.table_state.base.clone().join("_fri");
             let mut ids = HashSet::new();
-            let mut stream = dataset.table_state.object_store.read_dir_all(&prefix, None);
+            let mut stream = dataset.table_state.storage.read_dir_all(&prefix, None);
             loop {
                 match stream.try_next().await {
                     Ok(Some(meta)) => {
@@ -3774,7 +3767,7 @@ mod tests {
                         ids.insert(relative.split('/').next().unwrap().to_string());
                     }
                     Ok(None) => break,
-                    Err(Error::NotFound { .. }) => break,
+                    Err(lance_io::storage::Error::NotFound { .. }) => break,
                     Err(e) => panic!("{e}"),
                 }
             }
@@ -3865,14 +3858,12 @@ mod tests {
             async fn resolve_latest_location(
                 &self,
                 base_path: &Path,
-                object_store: &ObjectStore,
+                storage: &Storage,
             ) -> lance_core::Result<ManifestLocation> {
                 if base_path.as_ref().ends_with(self.fail_suffix) {
                     return Err(Error::io("injected resolver outage"));
                 }
-                self.inner
-                    .resolve_latest_location(base_path, object_store)
-                    .await
+                self.inner.resolve_latest_location(base_path, storage).await
             }
 
             async fn commit(
@@ -3880,7 +3871,7 @@ mod tests {
                 manifest: &mut Manifest,
                 indices: Option<Vec<IndexMetadata>>,
                 base_path: &Path,
-                object_store: &ObjectStore,
+                storage: &Storage,
                 manifest_writer: ManifestWriter,
                 naming_scheme: ManifestNamingScheme,
                 transaction: Option<lance_table::format::Transaction>,
@@ -3890,7 +3881,7 @@ mod tests {
                         manifest,
                         indices,
                         base_path,
-                        object_store,
+                        storage,
                         manifest_writer,
                         naming_scheme,
                         transaction,
@@ -4314,7 +4305,7 @@ mod tests {
                 .clone()
                 .join(crate::dataset::INDICES_DIR);
             let mut ids = HashSet::new();
-            let mut stream = dataset.table_state.object_store.read_dir_all(&prefix, None);
+            let mut stream = dataset.table_state.storage.read_dir_all(&prefix, None);
             loop {
                 match stream.try_next().await {
                     Ok(Some(meta)) => {
@@ -4327,7 +4318,7 @@ mod tests {
                         ids.insert(relative.split('/').next().unwrap().to_string());
                     }
                     Ok(None) => break,
-                    Err(Error::NotFound { .. }) => break,
+                    Err(lance_io::storage::Error::NotFound { .. }) => break,
                     Err(e) => panic!("{e}"),
                 }
             }
@@ -4633,7 +4624,7 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 None,
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
@@ -4699,16 +4690,11 @@ mod tests {
             // own presence can catch this.
             dataset
                 .table_state
-                .object_store
+                .storage
                 .put(&map_dir.join("stray.bin"), b"x")
                 .await
                 .unwrap();
-            dataset
-                .table_state
-                .object_store
-                .delete(&mapping)
-                .await
-                .unwrap();
+            dataset.table_state.storage.delete(&mapping).await.unwrap();
 
             let version = dataset.manifest.version;
             let error = dataset
@@ -4733,7 +4719,7 @@ mod tests {
             let (mut dataset, _, mapping) = tagged_source(source_dir.as_str()).await;
             let bytes = dataset
                 .table_state
-                .object_store
+                .storage
                 .open(&mapping)
                 .await
                 .unwrap()
@@ -4742,7 +4728,7 @@ mod tests {
                 .unwrap();
             dataset
                 .table_state
-                .object_store
+                .storage
                 .put(&mapping, &bytes[..bytes.len() - 1])
                 .await
                 .unwrap();
@@ -4914,7 +4900,7 @@ mod tests {
             for ancestor in [dataset, shallow] {
                 ancestor
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(ancestor.table_state.base.clone())
                     .await
                     .unwrap();
@@ -4990,7 +4976,7 @@ mod tests {
             // The persisted form (the manifest round-trip truncates
             // `created_at`), which is what byte-identical carry-over yields.
             let stored = lance_table::io::manifest::read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -5379,7 +5365,7 @@ mod tests {
             harness.destinations[destination].id,
             harness.read_version,
             &deletion_vector,
-            &harness.dataset.table_state.object_store,
+            &harness.dataset.table_state.storage,
             0,
         )
         .await
@@ -5579,7 +5565,7 @@ mod tests {
             0,
             dataset.manifest.version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5630,7 +5616,7 @@ mod tests {
             0,
             dataset.manifest.version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5657,7 +5643,7 @@ mod tests {
             destinations[1].id,
             read_version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5769,7 +5755,7 @@ mod tests {
             fragment.id,
             read_version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5919,7 +5905,7 @@ mod tests {
                 frag.id,
                 base_version,
                 &deletion_vector,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 0,
             )
             .await
@@ -6091,7 +6077,7 @@ mod tests {
             0,
             harness.read_version,
             &forged,
-            &harness.dataset.table_state.object_store,
+            &harness.dataset.table_state.storage,
             0,
         )
         .await

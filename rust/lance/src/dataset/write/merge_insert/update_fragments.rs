@@ -427,7 +427,7 @@ impl MergeInsertJob {
         let diagnostics = analysis::scope(spill_session_context);
         let new_fragments = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = JoinSet::new();
-        let task_limit = dataset.table_state.object_store.as_ref().io_parallelism();
+        let task_limit = dataset.table_state.storage.as_ref().io_parallelism();
         let reservation =
             MemoryConsumer::new("MergeInsert").register(session_ctx.task_ctx().memory_pool());
 
@@ -450,7 +450,7 @@ impl MergeInsertJob {
             }
             let written = std::mem::take(&mut *new_fragments.lock().unwrap());
             cleanup_data_fragments(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.base,
                 target_bases_info.as_deref(),
                 &written,
@@ -771,7 +771,7 @@ impl MergeInsertJob {
                 let (fragments, _) = write_fragments_internal_impl(
                     write_version,
                     Some(dataset.as_ref()),
-                    dataset.table_state.object_store.clone(),
+                    dataset.table_state.storage.clone(),
                     &dataset.table_state.base,
                     write_schema,
                     from_datafusion_stream(stream),

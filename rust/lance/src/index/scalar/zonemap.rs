@@ -25,8 +25,8 @@ use lance_index::scalar::zonemap::{
 use lance_index::scalar::{
     CreatedIndex, IndexStore, SargableQuery, ScalarIndex, TrainingCriteria, TrainingOrdering,
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
@@ -107,7 +107,7 @@ pub(in crate::index) async fn verify_staged_coverage(
         )
         .await?;
         let expected = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("zonemap"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -321,7 +321,7 @@ const ZONEMAP_HARVEST_CONCURRENCY_CAP: usize = 16;
 pub fn harvest_concurrency(dataset: &Dataset) -> usize {
     dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, ZONEMAP_HARVEST_CONCURRENCY_CAP)
 }
@@ -371,7 +371,7 @@ const ZONEMAP_SCAN_BATCH_FRAGMENTS: usize = 16;
 const ZONEMAP_SCAN_CONCURRENCY_CAP: usize = 2;
 
 fn scan_concurrency(dataset: &Dataset) -> usize {
-    (dataset.table_state.object_store.io_parallelism() / 16).clamp(1, ZONEMAP_SCAN_CONCURRENCY_CAP)
+    (dataset.table_state.storage.io_parallelism() / 16).clamp(1, ZONEMAP_SCAN_CONCURRENCY_CAP)
 }
 
 /// How a fragment's rows are read once its seed is decided.

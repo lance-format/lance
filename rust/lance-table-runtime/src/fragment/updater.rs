@@ -126,18 +126,13 @@ fn weighted_flat_def_cache_owners(
     }
 }
 
-fn bounded_writer_data_cache_bytes(
-    version: ConcreteFileVersion,
-    write_schema: &Schema,
-    budget: u64,
-) -> Option<u64> {
+fn writer_weighted_cache_owners(version: ConcreteFileVersion, write_schema: &Schema) -> (u64, u64) {
     let cache_owners = write_schema
         .fields
         .iter()
         .map(|field| writer_cache_owner_count(version, field))
         .sum::<usize>()
         .max(1) as u64;
-    let default_aggregate_cache = (8 * 1024 * 1024u64).saturating_mul(cache_owners);
     let weighted_owners = if version == ConcreteFileVersion::V2_0 {
         cache_owners
     } else {
@@ -148,6 +143,42 @@ fn bounded_writer_data_cache_bytes(
             .sum::<u64>()
             .max(cache_owners)
     };
+    (cache_owners, weighted_owners)
+}
+
+/// Default peak cache bytes reserved across all cache-owning encoders for `write_schema`.
+pub fn writer_default_data_cache_bytes(version: ConcreteFileVersion, write_schema: &Schema) -> u64 {
+    let (_, weighted_owners) = writer_weighted_cache_owners(version, write_schema);
+    (8 * 1024 * 1024u64).saturating_mul(weighted_owners)
+}
+
+/// Build writer options capping encoder buffering and page sizes within `budget` bytes.
+pub fn writer_options_for_memory_budget(
+    version: ConcreteFileVersion,
+    write_schema: &Schema,
+    budget: u64,
+) -> FileWriterOptions {
+    let budget = budget.max(1);
+    let data_cache_bytes = bounded_writer_data_cache_bytes(version, write_schema, budget);
+    let default_max_page = std::env::var("LANCE_FILE_WRITER_MAX_PAGE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(32 * 1024 * 1024);
+    let max_page_bytes = (budget < default_max_page).then_some(budget);
+    FileWriterOptions {
+        data_cache_bytes,
+        max_page_bytes,
+        keep_original_array: None,
+    }
+}
+
+fn bounded_writer_data_cache_bytes(
+    version: ConcreteFileVersion,
+    write_schema: &Schema,
+    budget: u64,
+) -> Option<u64> {
+    let (cache_owners, weighted_owners) = writer_weighted_cache_owners(version, write_schema);
+    let default_aggregate_cache = (8 * 1024 * 1024u64).saturating_mul(cache_owners);
     let effective_cache_budget = ((u128::from(budget) * u128::from(cache_owners))
         / u128::from(weighted_owners))
     .clamp(1, u128::from(u64::MAX)) as u64;
@@ -1179,7 +1210,7 @@ impl Updater {
             base_id,
         ));
         cleanup_data_fragments(
-            &self.table().state.object_store,
+            &self.table().state.storage,
             &self.table().state.base,
             self.target_base.as_ref().map(std::slice::from_ref),
             &[fragment],

@@ -422,9 +422,9 @@ class LanceColumnStatistics:
     num_pages: int
     size_bytes: int
 
-class _ObjectStoreRegistry:
+class _StorageRegistry:
     """Resolves dataset URIs to object stores, exported as
-    ``lance.ObjectStoreRegistry``.
+    ``lance.StorageRegistry``.
 
     A new registry knows the built-in schemes. Pass it as
     ``Session(store_registry=...)`` to open URIs whose scheme is registered
@@ -438,7 +438,7 @@ class _ObjectStoreRegistry:
         Registering a scheme again replaces its provider. Registering a
         built-in scheme such as ``"memory"`` overrides the built-in one.
 
-        ``provider`` is an ``_ObjectStoreProvider`` or any object that
+        ``provider`` is an ``_StorageProvider`` or any object that
         implements the versioned provider protocol: a method
         ``__lance_object_store_provider__()`` that returns a ``PyCapsule``
         named ``lance_object_store_provider_abi_v1``, carrying a provider that
@@ -461,7 +461,7 @@ class _Session:
         metadata_cache_size_bytes: Optional[int] = None,
         index_cache_backend: Optional[str | Dict[str, Any]] = None,
         metadata_cache_backend: Optional[str | Dict[str, Any]] = None,
-        store_registry: Optional[_ObjectStoreRegistry] = None,
+        store_registry: Optional[_StorageRegistry] = None,
         read_memory_limit: Optional[int] = None,
     ) -> None:
         """Create a Lance session.
@@ -473,7 +473,7 @@ class _Session:
         ``index_cache_size_bytes``. ``metadata_cache_backend`` is mutually
         exclusive with ``metadata_cache_size_bytes``.
 
-        ``store_registry`` is a ``lance.ObjectStoreRegistry`` that resolves
+        ``store_registry`` is a ``lance.StorageRegistry`` that resolves
         the URIs of datasets opened with this session. It defaults to a registry
         with only the built-in schemes.
 
@@ -658,6 +658,9 @@ class _Dataset:
     ) -> list[IndexScanStatistics]: ...
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
+    ) -> list[IndexTermStatistics]: ...
+    def index_top_terms(
+        self, index_name: str, limit: int
     ) -> list[IndexTermStatistics]: ...
     def index_label_statistics(
         self, index_name: str, labels: Sequence[Any]

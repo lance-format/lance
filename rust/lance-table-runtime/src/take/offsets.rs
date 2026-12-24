@@ -179,7 +179,7 @@ impl RowOffsetLookup {
                     })?;
                     Ok::<_, Error>((id, vector))
                 })
-                .buffer_unordered(ctx.storage().object_store.io_parallelism());
+                .buffer_unordered(ctx.storage().storage.io_parallelism());
             while let Some((id, vector)) = reads.try_next().await? {
                 let offset = self.offsets.get_mut(&id).ok_or_else(|| {
                     Error::internal(format!("Missing starting offset for fragment {id}"))
@@ -245,7 +245,7 @@ pub async fn row_offsets_to_row_addresses<'a>(
     let Some(first) = fragments.peek() else {
         return Ok(vec![RowAddress::TOMBSTONE_ROW; row_indices.len()]);
     };
-    let io_parallelism = first.table().state.object_store.io_parallelism();
+    let io_parallelism = first.table().state.storage.io_parallelism();
 
     map_row_offsets_to_row_addresses(
         fragments.map(fragment_with_context),
