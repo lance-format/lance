@@ -2661,11 +2661,14 @@ class LanceDataset(pa.dataset.Dataset):
         arguments still ignores those options.
 
         Sampling a saved scan needs NumPy and draws from NumPy's global random
-        state, so seed it with ``np.random.seed``. It reads the scan once and
-        holds up to about three times ``num_rows`` rows in memory. The result
-        has the schema of that scan, so saved options such as ``columns`` or
-        ``with_row_id`` change the columns returned. Sampling the whole
-        dataset uses the ``random`` module and :meth:`take`.
+        state, so seed it with ``np.random.seed``. It normally reads the scan
+        once and holds up to about three times ``num_rows`` rows in memory.
+        Ordered samples (``randomize_order=False``) from a saved scalar filter
+        with ordinary binary payload projections can sample row IDs first,
+        then read only the selected rows. The result has the schema of the
+        saved scan, so options such as ``columns`` or ``with_row_id`` change the
+        columns returned. Sampling the whole dataset uses the ``random`` module
+        and :meth:`take`.
 
         Parameters
         ----------
