@@ -1604,7 +1604,8 @@ fn test_chunk_repdef_cursor_edge_cases() {
         &[(0..0, PreambleAction::Take)],
     );
 
-    // No definition levels (`def == None`), including preamble Skip/Take and `end == total_items`.
+    // No definition levels (`def == None`), including preamble Skip/Take and a range ending at
+    // the last row.
     assert_sequence(
         Some(&[0, 1, 0, 1, 1]),
         None,

@@ -979,6 +979,9 @@ impl DecodeMiniBlockTask {
     /// We have a separate parameter (`preamble_action`) to control whether we want the preamble or not.
     ///
     /// Note that the "trailer" is considered a "row" and if we want it we should include it in the range.
+    ///
+    /// Returns a `CorruptFile` error if the levels cannot hold the requested rows.  The caller must
+    /// check the item range against the number of items in the chunk.
     fn map_range(
         range: Range<u64>,
         rep: Option<&impl AsRef<[u16]>>,

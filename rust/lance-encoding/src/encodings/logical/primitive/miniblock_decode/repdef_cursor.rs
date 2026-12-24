@@ -106,8 +106,9 @@ enum CursorState {
 /// rescanning from level 0 on every selection (O(K * L)).
 ///
 /// Any `PreambleAction::Take`, non-monotonic selection (`range.start < current_row`),
-/// reversed range, out-of-bounds row start, or structurally irregular chunk safely falls
-/// back to [`DecodeMiniBlockTask::map_range`], preserving bit-identical output.
+/// reversed range, range that extends past the chunk's rows, or structurally irregular
+/// chunk falls back to [`DecodeMiniBlockTask::map_range`], so both return the same ranges
+/// or error.
 ///
 /// Callers must pass the same chunk's `(rep, def)` slices across all calls on a cursor.
 #[derive(Debug, Clone, Copy)]
@@ -166,8 +167,8 @@ impl ChunkRepDefCursor {
             return fallback();
         };
 
-        // Guard against `PreambleAction::Absent` on a chunk that actually starts with a
-        // preamble so debug assertions and behavior match `map_range`.
+        // A chunk that starts with a preamble must not be read as `Absent`; `map_range`
+        // reports the error.
         if preamble_action == PreambleAction::Absent && ready.first_row_start != 0 {
             return fallback();
         }
@@ -191,8 +192,7 @@ impl ChunkRepDefCursor {
 
         if range.start > ready.current_row {
             ready.advance_to(rep, def, self.max_rep, self.max_visible_def, range.start);
-            // If `range.start` lies at or beyond the end of the chunk's rows, delegate to
-            // `map_range` to preserve exact behavior on corrupt selections.
+            // `range.start` is past the chunk's last row; `map_range` reports the error.
             if ready.level_idx >= rep.len() {
                 return fallback();
             }

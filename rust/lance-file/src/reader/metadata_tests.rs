@@ -132,8 +132,8 @@ fn test_validate_footer_rejects_offset_past_end() {
     );
 }
 
-/// A file that is only a footer, whose offsets point outside it, must fail to
-/// open instead of underflowing when sizing the tail reads.
+/// Opening a footer-only file whose offsets are out of order or past its end
+/// must return an error instead of underflowing when sizing the tail reads.
 #[rstest]
 #[case::out_of_order(30, 20, 10, "is after the")]
 #[case::past_end(0, 0, 1 << 40, "beyond the file size 40")]
@@ -163,7 +163,7 @@ async fn test_open_rejects_footer_only_file_with_bad_offsets(
         .unwrap();
     let error = FileReader::read_all_metadata(&scheduler)
         .await
-        .expect_err("footer offsets outside the file must be rejected");
+        .expect_err("bad footer offsets must be rejected");
     assert!(
         matches!(error, lance_core::Error::CorruptFile { .. }),
         "expected CorruptFile, got {error:?}"

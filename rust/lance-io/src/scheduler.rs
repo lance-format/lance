@@ -3254,10 +3254,9 @@ impl FileScheduler {
 
     /// Rejects ranges that cannot be read from this file.
     ///
-    /// Every submit method runs this check. Only code that splits ranges before
-    /// submitting them needs to call it, because splitting allocates in
-    /// proportion to the size of the range. A file opened without a known size
-    /// skips the end-of-file check.
+    /// Every submit method runs this check. Call it directly only before splitting
+    /// ranges, which allocates in proportion to their size. The end-of-file check
+    /// is skipped if the file size was not known at open.
     #[doc(hidden)]
     pub fn validate_ranges(&self, ranges: &[Range<u64>]) -> Result<()> {
         if let Some(file_size) = self.file_size
