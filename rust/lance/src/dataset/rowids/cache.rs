@@ -11,6 +11,7 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
+use lance_table::rowids::merged_group::MergedSourceGroup;
 use lance_table::rowids::prepared::PreparedFragment;
 use rayon::prelude::*;
 
@@ -32,7 +33,7 @@ pub struct RowIdFragmentRegistry {
 type FragmentBuildKey = (CacheNamespace, InternalCacheKey, Option<InternalCacheKey>);
 type FragmentBuild = tokio::sync::Mutex<Option<Arc<PreparedFragment>>>;
 type GroupBuildKey = (CacheNamespace, InternalCacheKey);
-type GroupBuild = tokio::sync::Mutex<Option<Weak<super::group::MergedSourceGroup>>>;
+type GroupBuild = tokio::sync::Mutex<Option<Weak<MergedSourceGroup>>>;
 #[derive(Default)]
 struct FragmentBuilds {
     entries: HashMap<FragmentBuildKey, FragmentBuildEntry>,
@@ -48,7 +49,7 @@ struct GroupBuilds {
 #[derive(Default)]
 struct GroupBuildEntry {
     build: Weak<GroupBuild>,
-    active: Weak<super::group::MergedSourceGroup>,
+    active: Weak<MergedSourceGroup>,
 }
 
 #[derive(Default)]
@@ -142,7 +143,7 @@ impl RowIdFragmentRegistry {
         &self,
         namespace: CacheNamespace,
         key: InternalCacheKey,
-        active: &Arc<super::group::MergedSourceGroup>,
+        active: &Arc<MergedSourceGroup>,
     ) -> Result<()> {
         let mut groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
@@ -155,7 +156,7 @@ impl RowIdFragmentRegistry {
     pub(super) fn live_groups(
         &self,
         namespace: CacheNamespace,
-    ) -> Result<Vec<(InternalCacheKey, Arc<super::group::MergedSourceGroup>)>> {
+    ) -> Result<Vec<(InternalCacheKey, Arc<MergedSourceGroup>)>> {
         let groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
         })?;
