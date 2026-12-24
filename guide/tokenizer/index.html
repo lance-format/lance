@@ -357,7 +357,9 @@ searched. Enable it with <code>analyzer="code"</code>; <code>base_tokenizer="cod
 equivalent and infers the same profile:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">ds</span><span class="o">.</span><span class="n">create_scalar_index</span><span class="p">(</span><span class="s2">"source"</span><span class="p">,</span> <span class="s2">"INVERTED"</span><span class="p">,</span> <span class="n">analyzer</span><span class="o">=</span><span class="s2">"code"</span><span class="p">)</span>
 </span></code></pre></div>
-<p>Indexes built with the code analyzer require FTS format v3.</p>
+<p>Indexes built with the code analyzer require FTS format v3. Older writers can
+remove them, so <a href="../migration/#upgrade-writers-before-using-newer-indices">upgrade every writer</a>
+first.</p>
 <p>Identifiers start with a Unicode letter, number or <code>_</code> and may also contain
 combining marks. Other characters delimit identifiers. Punctuation such as
 <code>@</code>, <code>#</code>, <code>$</code>, and the single period in <code>object.field</code> is dropped.</p>

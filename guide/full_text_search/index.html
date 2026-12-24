@@ -407,7 +407,7 @@
 <li><code>lower_case</code>, <code>stem</code>, <code>remove_stop_words</code>, <code>ascii_folding</code>: control case normalization, stemming, stop-word removal, and accent folding.</li>
 <li><code>language</code>: selects the language for stemming and default stop words.</li>
 <li><code>max_token_length</code>: an exclusive UTF-8 byte limit; tokens whose encoded length is at least the limit are removed.</li>
-<li><code>analyzer="code"</code>: enables the code-analysis profile and its identifier/operator options.</li>
+<li><code>analyzer="code"</code>: enables the code-analysis profile and its identifier/operator options. Older writers can remove a code index, so <a href="../migration/#upgrade-writers-before-using-newer-indices">upgrade every writer</a> first.</li>
 </ul>
 <p>See <a href="../tokenizer/">Tokenizers</a> for language models, code analysis, and token inspection with <code>lance.tokenize</code>.</p>
 <h3 id="return-identifiers-from-the-index">Return identifiers from the index<a class="headerlink" href="#return-identifiers-from-the-index" title="Permanent link">&para;</a></h3>
