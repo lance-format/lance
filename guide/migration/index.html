@@ -401,6 +401,189 @@ increments the shared major version number.</p>
   <a href="../full_text_search/#boolean-and-fuzzy-queries">Boolean and fuzzy queries</a>.</p>
 </li>
 </ul>
+<h2 id="unreleased-rust-storage-api">Unreleased: Rust Storage API<a class="headerlink" href="#unreleased-rust-storage-api" title="Permanent link">&para;</a></h2>
+<p>This is a source-level breaking change with no deprecated aliases. Update
+imports and call sites together. Dataset files, URI schemes, storage option
+keys, and <code>LANCE_OBJECT_STORE_*</code> environment variables are unchanged.</p>
+<table>
+<thead>
+<tr>
+<th>Previous name</th>
+<th>New name</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>lance_io::object_store</code></td>
+<td><a href="https://docs.rs/lance-io/latest/lance_io/storage/"><code>lance_io::storage</code></a></td>
+</tr>
+<tr>
+<td><code>ObjectStore</code></td>
+<td><code>Storage</code></td>
+</tr>
+<tr>
+<td><code>ObjectStoreExt</code></td>
+<td><code>StorageExt</code></td>
+</tr>
+<tr>
+<td><code>ObjectStoreParams</code></td>
+<td><code>StorageParams</code></td>
+</tr>
+<tr>
+<td><code>ObjectStoreProvider</code></td>
+<td><code>StorageProvider</code></td>
+</tr>
+<tr>
+<td><code>ObjectStoreRegistry</code></td>
+<td><code>StorageRegistry</code></td>
+</tr>
+<tr>
+<td><code>ObjectStoreRegistryStats</code></td>
+<td><code>StorageRegistryStats</code></td>
+</tr>
+<tr>
+<td><code>WrappingObjectStore</code></td>
+<td><code>BackendWrapper</code></td>
+</tr>
+<tr>
+<td><code>calculate_object_store_prefix</code></td>
+<td><code>calculate_storage_prefix</code></td>
+</tr>
+<tr>
+<td><code>calculate_object_store_prefix_for_match</code></td>
+<td><code>calculate_storage_prefix_for_match</code></td>
+</tr>
+<tr>
+<td><code>ReadParams::store_options</code></td>
+<td><code>ReadParams::store_params</code> (matches <code>WriteParams::store_params</code>)</td>
+</tr>
+<tr>
+<td><code>object_store</code> field on <code>CloudObjectReader</code>, <code>TableStorage</code>, <code>TableState</code>, <code>TargetBaseInfo</code>, <code>GenerationWrite</code> and <code>FsFixture</code></td>
+<td><code>storage</code></td>
+</tr>
+<tr>
+<td><code>Dataset::object_store</code>, <code>Dataset::with_object_store</code></td>
+<td><code>Dataset::storage</code>, <code>Dataset::with_storage</code></td>
+</tr>
+<tr>
+<td><code>object_store</code> method on <code>Table</code>, <code>TableStorage</code> and <code>BlobFile</code></td>
+<td><code>storage</code></td>
+</tr>
+<tr>
+<td><code>CommitBuilder::with_object_store</code> (dataset and table)</td>
+<td><code>CommitBuilder::with_storage</code></td>
+</tr>
+<tr>
+<td><code>DatasetBuilder::build_object_store</code>, <code>TableBuilder::build_object_store</code></td>
+<td><code>DatasetBuilder::build_storage</code>, <code>TableBuilder::build_storage</code></td>
+</tr>
+<tr>
+<td><code>TableView::storage()</code></td>
+<td><code>TableView::table_storage()</code> (returns <code>TableStorage</code>)</td>
+</tr>
+<tr>
+<td><code>TableView::object_store(base_id)</code></td>
+<td><code>TableView::storage(base_id)</code> (returns an <code>Arc&lt;Storage&gt;</code> on success)</td>
+</tr>
+<tr>
+<td><code>resolved_object_store</code> on <code>TableStorage</code> and <code>TableView</code></td>
+<td><code>resolved_storage</code></td>
+</tr>
+<tr>
+<td><code>TableState::set_object_store</code></td>
+<td><code>TableState::set_storage</code></td>
+</tr>
+<tr>
+<td><code>TableState::clear_base_object_stores</code></td>
+<td><code>TableState::clear_base_stores</code></td>
+</tr>
+<tr>
+<td><code>with_object_store_wrappers</code> on <code>Dataset</code>, <code>Table</code> and <code>TableView</code></td>
+<td><code>with_backend_wrappers</code></td>
+</tr>
+<tr>
+<td><code>StorageOptions::object_store_cache_prune_threshold</code></td>
+<td><code>StorageOptions::storage_cache_prune_threshold</code></td>
+</tr>
+<tr>
+<td><code>lance_io::utils::testing::TestObjectStoreProvider</code></td>
+<td><code>lance_io::utils::testing::TestStorageProvider</code></td>
+</tr>
+<tr>
+<td><code>OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION</code></td>
+<td><code>STORAGE_CACHE_PRUNE_THRESHOLD_OPTION</code></td>
+</tr>
+</tbody>
+</table>
+<p>All fallible <code>Storage</code> methods now return <code>lance_io::storage::Result&lt;T&gt;</code>.
+Listing and removal streams yield that result for each item. Match
+<code>storage::Error</code> before converting it to <code>lance_core::Error</code> if you need
+to distinguish invalid paths, permission failures, or write conflicts.
+Conversion preserves <code>NotFound</code>, <code>InvalidInput</code> and <code>NotSupported</code>. For example,
+<code>Dataset::deep_clone</code> now reports a missing managed blob payload as
+<code>lance_core::Error::NotFound</code> (previously <code>IO</code>). Malformed paths in caller
+URIs produce <code>InvalidInput</code>. Other storage errors become <code>IO</code>, including
+<code>InvalidPath</code> for an invalid key returned by a backend and <code>External</code> errors
+from readers and callbacks.</p>
+<p>Python and Java callers can keep their existing exception handlers for
+invalid configuration. For example, a <code>block_size</code> of <code>"64KiB"</code> still raises
+<code>ValueError</code> in Python's <code>LanceFileReader</code> and <code>IllegalArgumentException</code> in
+Java's <code>Dataset.open</code>. Specify the number of bytes as <code>"65536"</code>. Unsupported
+options raise <code>NotImplementedError</code> in Python and <code>UnsupportedOperationException</code>
+in Java.</p>
+<p>Custom providers implement <code>StorageProvider::new_backend</code> and return a
+<code>BackendConfig</code> containing a <code>StorageBackend</code>. Wrap this backend with
+<code>BackendWrapper</code> or adapt an existing Arrow store as described in the
+<a href="../object_store/#rust-storage-api">Rust storage API</a>.</p>
+<h3 id="refreshing-aws-credentials">Refreshing AWS credentials<a class="headerlink" href="#refreshing-aws-credentials" title="Permanent link">&para;</a></h3>
+<p>Replace <code>DatasetBuilder::with_aws_credentials_provider</code> with
+<code>DatasetBuilder::with_storage_options_provider</code>. If you previously set
+<code>ObjectStoreParams::aws_credentials</code> or called <code>ObjectStoreParams::with_aws_credentials</code>,
+set <code>StorageParams::storage_options_accessor</code> to
+<code>Some(Arc::new(StorageOptionsAccessor::with_provider(provider)))</code>.</p>
+<p>Have the provider fetch a fresh session on each call. Return the expiration
+as a decimal Unix timestamp in milliseconds so Lance can refresh the session
+before it expires. In this example, <code>fetch_session</code> is your credential service
+and <code>role</code> identifies the credential scope for caching.</p>
+<div class="language-rust highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">use</span><span class="w"> </span><span class="n">std</span><span class="p">::{</span><span class="n">collections</span><span class="p">::</span><span class="n">HashMap</span><span class="p">,</span><span class="w"> </span><span class="n">sync</span><span class="p">::</span><span class="n">Arc</span><span class="p">};</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="k">use</span><span class="w"> </span><span class="n">lance</span><span class="p">::</span><span class="n">dataset</span><span class="p">::</span><span class="n">builder</span><span class="p">::</span><span class="n">DatasetBuilder</span><span class="p">;</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="k">use</span><span class="w"> </span><span class="n">lance_io</span><span class="p">::</span><span class="n">storage</span><span class="p">::</span><span class="n">StorageOptionsProvider</span><span class="p">;</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="cp">#[derive(Debug)]</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="k">struct</span><span class="w"> </span><span class="nc">Credentials</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">role</span><span class="p">:</span><span class="w"> </span><span class="nb">String</span><span class="w"> </span><span class="p">}</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="cp">#[async_trait::async_trait]</span>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="k">impl</span><span class="w"> </span><span class="n">StorageOptionsProvider</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="n">Credentials</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="w">    </span><span class="k">fn</span><span class="w"> </span><span class="nf">provider_id</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">String</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="w">        </span><span class="bp">self</span><span class="p">.</span><span class="n">role</span><span class="p">.</span><span class="n">clone</span><span class="p">()</span>
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="w">    </span><span class="p">}</span>
+</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>
+</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="w">    </span><span class="k">async</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">fetch_storage_options</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">lance_core</span><span class="p">::</span><span class="nb">Result</span><span class="o">&lt;</span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">HashMap</span><span class="o">&lt;</span><span class="nb">String</span><span class="p">,</span><span class="w"> </span><span class="nb">String</span><span class="o">&gt;&gt;&gt;</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a><span class="w">        </span><span class="kd">let</span><span class="w"> </span><span class="n">session</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">fetch_session</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">.</span><span class="n">role</span><span class="p">).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a><span class="w">        </span><span class="nb">Ok</span><span class="p">(</span><span class="nb">Some</span><span class="p">(</span><span class="n">HashMap</span><span class="p">::</span><span class="n">from</span><span class="p">([</span>
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="w">            </span><span class="p">(</span><span class="s">"aws_access_key_id"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span><span class="w"> </span><span class="n">session</span><span class="p">.</span><span class="n">access_key_id</span><span class="p">),</span>
+</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="w">            </span><span class="p">(</span><span class="s">"aws_secret_access_key"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span><span class="w"> </span><span class="n">session</span><span class="p">.</span><span class="n">secret_access_key</span><span class="p">),</span>
+</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="w">            </span><span class="p">(</span><span class="s">"aws_session_token"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span><span class="w"> </span><span class="n">session</span><span class="p">.</span><span class="n">session_token</span><span class="p">),</span>
+</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="w">            </span><span class="p">(</span><span class="s">"expires_at_millis"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span><span class="w"> </span><span class="n">session</span><span class="p">.</span><span class="n">expires_at_millis</span><span class="p">.</span><span class="n">to_string</span><span class="p">()),</span>
+</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a><span class="w">        </span><span class="p">])))</span>
+</span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="w">    </span><span class="p">}</span>
+</span><span id="__span-3-23"><a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a><span class="p">}</span>
+</span><span id="__span-3-24"><a id="__codelineno-3-24" name="__codelineno-3-24" href="#__codelineno-3-24"></a>
+</span><span id="__span-3-25"><a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a><span class="kd">let</span><span class="w"> </span><span class="n">provider</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Arc</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="n">Credentials</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">role</span><span class="p">:</span><span class="w"> </span><span class="s">"reader"</span><span class="p">.</span><span class="n">into</span><span class="p">()</span><span class="w"> </span><span class="p">});</span>
+</span><span id="__span-3-26"><a id="__codelineno-3-26" name="__codelineno-3-26" href="#__codelineno-3-26"></a><span class="kd">let</span><span class="w"> </span><span class="n">dataset</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">DatasetBuilder</span><span class="p">::</span><span class="n">from_uri</span><span class="p">(</span><span class="s">"s3://bucket/table.lance"</span><span class="p">)</span>
+</span><span id="__span-3-27"><a id="__codelineno-3-27" name="__codelineno-3-27" href="#__codelineno-3-27"></a><span class="w">    </span><span class="p">.</span><span class="n">with_storage_options_provider</span><span class="p">(</span><span class="n">provider</span><span class="p">)</span>
+</span><span id="__span-3-28"><a id="__codelineno-3-28" name="__codelineno-3-28" href="#__codelineno-3-28"></a><span class="w">    </span><span class="p">.</span><span class="n">load</span><span class="p">().</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</span></code></pre></div>
+<h3 id="python-provider-wheels">Python provider wheels<a class="headerlink" href="#python-provider-wheels" title="Permanent link">&para;</a></h3>
+<p>Use <code>lance.StorageRegistry</code> in place of <code>lance.ObjectStoreRegistry</code>. The
+extension classes are now <code>_StorageRegistry</code> and <code>_StorageProvider</code>.
+External wheels using <code>_StorageProvider.from_capsule</code> must name their Rust
+trait-object capsule <code>lance_storage_provider.v&lt;version&gt;</code>, where <code>&lt;version&gt;</code>
+is the exact Lance Cargo package version exposed as <code>lance.__version__</code>.
+A mismatched name raises <code>ValueError</code>. Both wheels must still use identical
+Rust toolchains, source, features, and dependency versions. The experimental
+C ABI v1 protocol retains <code>__lance_object_store_provider__()</code> and
+<code>lance_object_store_provider_abi_v1</code>.</p>
 <h2 id="1500">15.0.0<a class="headerlink" href="#1500" title="Permanent link">&para;</a></h2>
 <ul>
 <li>
@@ -411,9 +594,9 @@ increments the shared major version number.</p>
   Read fields through attributes (<code>response.version.version</code>,
   <code>response.version.manifest_path</code>, and <code>response.deleted_count</code> for
   <code>batch_delete_table_versions</code>), or call <code>model_dump()</code> when a dict is needed.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">described</span> <span class="o">=</span> <span class="n">namespace</span><span class="o">.</span><span class="n">describe_table_version</span><span class="p">({</span><span class="s2">"id"</span><span class="p">:</span> <span class="n">table_id</span><span class="p">,</span> <span class="s2">"version"</span><span class="p">:</span> <span class="mi">1</span><span class="p">})</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">manifest_path</span> <span class="o">=</span> <span class="n">described</span><span class="o">.</span><span class="n">version</span><span class="o">.</span><span class="n">manifest_path</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="k">assert</span> <span class="n">described</span><span class="o">.</span><span class="n">version</span><span class="o">.</span><span class="n">version</span> <span class="o">==</span> <span class="mi">1</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">described</span> <span class="o">=</span> <span class="n">namespace</span><span class="o">.</span><span class="n">describe_table_version</span><span class="p">({</span><span class="s2">"id"</span><span class="p">:</span> <span class="n">table_id</span><span class="p">,</span> <span class="s2">"version"</span><span class="p">:</span> <span class="mi">1</span><span class="p">})</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">manifest_path</span> <span class="o">=</span> <span class="n">described</span><span class="o">.</span><span class="n">version</span><span class="o">.</span><span class="n">manifest_path</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="k">assert</span> <span class="n">described</span><span class="o">.</span><span class="n">version</span><span class="o">.</span><span class="n">version</span> <span class="o">==</span> <span class="mi">1</span>
 </span></code></pre></div>
 </li>
 </ul>
@@ -478,7 +661,7 @@ increments the shared major version number.</p>
   information is now folded into repetition/definition levels. Only leaf fields and packed structs
   are assigned column indices.</p>
 <p>For example, given the schema:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>x: i32, y: [f32], z: { a: i32 }
+<div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>x: i32, y: [f32], z: { a: i32 }
 </span></code></pre></div>
 <p>The fields (in depth-first order) are:</p>
 <table>
@@ -576,6 +759,9 @@ The <code>DirectoryNamespace</code> also now uses Lance ObjectStore for IO inste
       <div class="ld-toc__label">On this page</div>
       <a class="ld-toc__h2" href="#release-and-format-versioning">Release and Format Versioning</a>
       <a class="ld-toc__h2" href="#unreleased">Unreleased</a>
+      <a class="ld-toc__h2" href="#unreleased-rust-storage-api">Unreleased: Rust Storage API</a>
+      <a class="ld-toc__h3" href="#refreshing-aws-credentials">Refreshing AWS credentials</a>
+      <a class="ld-toc__h3" href="#python-provider-wheels">Python provider wheels</a>
       <a class="ld-toc__h2" href="#1500">15.0.0</a>
       <a class="ld-toc__h2" href="#1100">11.0.0</a>
       <a class="ld-toc__h2" href="#900">9.0.0</a>

@@ -572,7 +572,7 @@ details see <a href="../../format/table/transaction/#conflict-resolution">confli
 <p>Tune storage request concurrency separately from the compute thread pool. An object store's default
 I/O parallelism is 8 for local storage and 64 for cloud storage. To change it, set
 <code>LANCE_IO_THREADS</code> to a positive integer before opening the dataset. Each store reads the
-environment at construction; an explicit Rust <code>ObjectStoreParams::io_parallelism</code> takes precedence.
+environment at construction; an explicit Rust <code>StorageParams::io_parallelism</code> takes precedence.
 This setting controls how many I/O requests operations can issue in parallel, not how many OS
 threads Lance creates. When increasing concurrency, you may also need to increase <code>io_buffer_size</code>.</p>
 <p>The compute thread pool is used for performing computations on data. The number of threads in the
