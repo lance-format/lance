@@ -3286,10 +3286,11 @@ class LanceDataset(pa.dataset.Dataset):
     ):
         """Alter column name, data type, and nullability.
 
-        Columns that are renamed can keep any indices that are on them. If a
-        column has an IVF_PQ index, it can be kept if the column is casted to
-        another type. However, other index types don't support casting at this
-        time.
+        Columns that are renamed can keep any indices that are on them. A column
+        cannot be cast to another type while an index depends on it, on a field
+        nested inside it, or on a column that contains it: the call fails and
+        names the indices. Drop them with :meth:`drop_index`, cast the column,
+        then create them again.
 
         Column types can be upcasted (such as int32 to int64) or downcasted
         (such as int64 to int32). However, downcasting will fail if there are
@@ -3307,9 +3308,6 @@ class LanceDataset(pa.dataset.Dataset):
         floats to floats, and strings to strings. However, strings, binary, and
         list columns can be casted between their size variants. For example,
         string to large string, binary to large binary, and list to large list.
-
-        Columns that are renamed can keep any indices that are on them. However, if
-        the column is casted to a different type, its indices will be dropped.
 
         Parameters
         ----------

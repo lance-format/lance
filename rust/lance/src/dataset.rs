@@ -4219,8 +4219,10 @@ impl Dataset {
     ///
     /// If only changing the name or nullability of a column, this is a zero-copy
     /// operation and any indices will be preserved. If changing the type of a
-    /// column, the data for that column will be rewritten and any indices will
-    /// be dropped. The old column data will not be immediately deleted. To remove
+    /// column, the data for that column will be rewritten. A cast is refused
+    /// while an index depends on the column, on a field nested inside it, or on
+    /// a column that contains it: drop the index first and build it again after
+    /// the cast. The old column data will not be immediately deleted. To remove
     /// it, call [optimize::compact_files()] and then
     /// [cleanup::cleanup_old_versions()] on the dataset.
     ///
