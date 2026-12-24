@@ -7162,6 +7162,26 @@ class LanceDataset(pa.dataset.Dataset):
         read_params: Optional[Dict[str, Any]],
         kwargs: Dict[str, Any],
     ) -> "LanceDataset":
+        cache_size_options = {
+            "index_cache_size",
+            "index_cache_size_bytes",
+            "metadata_cache_size",
+            "metadata_cache_size_bytes",
+        }
+        # As in the constructor, None means that the option was not passed.
+        for name in (
+            *cache_size_options,
+            "session",
+            "namespace_client_managed_versioning",
+        ):
+            if kwargs.get(name) is None:
+                kwargs.pop(name, None)
+        for name in ("index_cache_size", "metadata_cache_size"):
+            entries = kwargs.get(name)
+            if _check_for_numpy(entries) and isinstance(entries, np.integer):
+                # The size in bytes may not fit a small NumPy type.
+                kwargs[name] = int(entries)
+
         if not kwargs:
             if read_params is not None:
                 new_ds = new_ds._with_read_params(read_params)
@@ -7189,13 +7209,6 @@ class LanceDataset(pa.dataset.Dataset):
                 base_store_params = dict(explicit_base_store_params)
             else:
                 base_store_params.update(explicit_base_store_params)
-
-        cache_size_options = {
-            "index_cache_size",
-            "index_cache_size_bytes",
-            "metadata_cache_size",
-            "metadata_cache_size_bytes",
-        }
 
         if serialized_manifest is not None:
             # An explicit manifest replaces the target's, so reopen through the
