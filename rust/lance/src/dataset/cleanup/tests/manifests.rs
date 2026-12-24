@@ -198,6 +198,45 @@ async fn cleanup_ignores_old_manifest_removed_after_listing() {
         .unwrap();
 }
 
+/// A tagged manifest that cannot be found stops cleanup: its files are still
+/// referenced, but nothing can say which ones they are.
+#[tokio::test]
+async fn cleanup_fails_when_a_tagged_manifest_vanishes() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+    let old_manifest = dataset
+        .table_state
+        .commit_handler
+        .resolve_version_location(&dataset.table_state.base, 1, &dataset.table_state.storage)
+        .await
+        .unwrap();
+    dataset
+        .table_state
+        .storage
+        .delete(&old_manifest.path)
+        .await
+        .unwrap();
+
+    let cleanup = CleanupTask::new(
+        &dataset.cleanup(expire_below(2, false)),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let error = cleanup
+        .process_manifest_file(
+            old_manifest,
+            &Mutex::new(CleanupInspection::default()),
+            &legacy_expiry(&cleanup).with_tagged(HashSet::from([1])),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.is_not_found(), "{error}");
+}
+
 /// Large manifests decode and collect their references on the CPU pool. Every
 /// file they reference must still reach the inspection.
 #[tokio::test]
@@ -861,8 +900,12 @@ async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
 /// A manifest whose delete fails keeps its store record. A record outliving its
 /// manifest is retired by the next cleanup; a manifest outliving its record is a
 /// version nothing can find again.
+#[rstest]
 #[tokio::test]
-async fn test_a_manifest_that_fails_to_delete_keeps_its_record() {
+async fn test_a_manifest_that_fails_to_delete_keeps_its_record(
+    #[values(false, true)] expire_only: bool,
+) {
+    use crate::dataset::expire::{ExpireVersionsPolicyBuilder, expire_versions};
     use crate::dataset::{InsertBuilder, WriteDestination};
     use lance_table::io::commit::CommitHandler;
     use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
@@ -909,23 +952,32 @@ async fn test_a_manifest_that_fails_to_delete_keeps_its_record() {
         }),
     );
 
-    let stats = cleanup_old_versions(
-        &dataset,
-        CleanupPolicyBuilder::default()
-            .before_timestamp(chrono::Utc::now())
-            .build(),
-    )
-    .await
-    .expect("a blocked manifest delete must not fail the sweep");
+    if expire_only {
+        let policy = ExpireVersionsPolicyBuilder::default()
+            .before_version(u64::MAX)
+            .build();
+        let stats = expire_versions(&dataset, policy).await.unwrap();
+        assert_eq!(stats.failed_deletes, 2);
+        assert_eq!(stats.versions_removed, 0);
+    } else {
+        let stats = cleanup_old_versions(
+            &dataset,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(chrono::Utc::now())
+                .build(),
+        )
+        .await
+        .expect("a blocked manifest delete must not fail the sweep");
 
-    assert!(
-        stats.failed_deletes > 0,
-        "the blocked manifests are counted"
-    );
-    assert_eq!(
-        stats.old_versions, 0,
-        "a manifest still on disk is not a removed version"
-    );
+        assert!(
+            stats.failed_deletes > 0,
+            "the blocked manifests are counted"
+        );
+        assert_eq!(
+            stats.old_versions, 0,
+            "a manifest still on disk is not a removed version"
+        );
+    }
     // Every record survives, because every manifest survives.
     let mut remaining: Vec<u64> = store.rows.lock().unwrap().keys().copied().collect();
     remaining.sort();

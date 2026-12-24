@@ -461,3 +461,42 @@ async fn dont_cleanup_recent_unverified_files() {
         );
     }
 }
+
+/// A cascaded branch measures unverified files by the parent run's minimum age,
+/// not by the default.
+#[rstest]
+#[tokio::test]
+async fn cascade_applies_the_parent_unverified_min_age(#[values(7, 30)] min_age_days: u64) {
+    let fixture = MockDatasetFixture::try_new_in_memory().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut dataset = fixture.load().await.unwrap();
+    let mut branch = fixture
+        .create_branch_and_load(&mut dataset, "child", (None, None))
+        .await
+        .unwrap();
+    branch
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await
+        .unwrap();
+    let orphan = branch.data_dir().join("orphan.lance");
+    let storage = branch.table_state.storage.clone();
+    storage.put(&orphan, b"orphan").await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    let dataset = fixture.load().await.unwrap();
+
+    MockClock::advance_system_time(Duration::from_secs(10 * 86_400));
+    dataset
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..expire_below(dataset.version().version, false)
+        })
+        .with_unverified_min_age(Duration::from_secs(min_age_days * 86_400))
+        .execute()
+        .await
+        .unwrap();
+
+    assert_eq!(storage.exists(&orphan).await.unwrap(), min_age_days == 30);
+}
