@@ -137,25 +137,66 @@ pub(super) struct MaxScoreClause {
 /// Per-window score/frequency accumulator for the bulk MAXSCORE path. Slot i
 /// covers doc id `window_min + i`; `freqs` is laid out doc-major as `u16`
 /// (with `u16::MAX` spilling to `overflow_freqs`) to halve cache footprint on
-/// high-clause OR queries.
+/// high-clause OR queries. A per-slot `touched` bitmask records which clauses
+/// wrote to each slot in the current inner window so `clear_slot` never zeroes
+/// `freqs` and survivors iterate only touched clauses.
 struct WindowAccumulator {
     scores: Vec<f32>,
     freqs: Vec<u16>,
+    touched: Vec<u64>,
+    mask_words: usize,
     overflow_freqs: SmallVec<[(usize, u32); 4]>,
     words: Vec<u64>,
     num_clauses: usize,
     memory: Option<MemoryReservation>,
 }
 
+struct TouchedFreqIter<'a> {
+    acc: &'a WindowAccumulator,
+    start: usize,
+    mstart: usize,
+    word_idx: usize,
+    current_word: u64,
+}
+
+impl Iterator for TouchedFreqIter<'_> {
+    type Item = (usize, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.current_word != 0 {
+                let bit = self.current_word.trailing_zeros() as usize;
+                self.current_word &= self.current_word - 1;
+                let clause_idx = (self.word_idx << 6) | bit;
+                let freq = self.acc.read_freq(self.start + clause_idx);
+                if freq > 0 {
+                    return Some((clause_idx, freq));
+                }
+                continue;
+            }
+            self.word_idx += 1;
+            if self.word_idx >= self.acc.mask_words {
+                return None;
+            }
+            self.current_word = self.acc.touched[self.mstart + self.word_idx];
+        }
+    }
+}
+
 impl WindowAccumulator {
     fn new(num_clauses: usize, memory: Option<&FtsSearchMemory>) -> Result<Self> {
         let memory = memory.map(FtsSearchMemory::reservation);
-        let bytes = MAXSCORE_INNER_WINDOW * (size_of::<f32>() + num_clauses * size_of::<u16>())
+        let mask_words = num_clauses.div_ceil(64).max(1);
+        let bytes = MAXSCORE_INNER_WINDOW
+            * (size_of::<f32>() + num_clauses * size_of::<u16>() + mask_words * size_of::<u64>())
             + MAXSCORE_INNER_WINDOW / 64 * size_of::<u64>();
         reserve_bytes(memory.as_ref(), bytes)?;
         Ok(Self {
             scores: vec![0.0; MAXSCORE_INNER_WINDOW],
             freqs: vec![0; num_clauses * MAXSCORE_INNER_WINDOW],
+            touched: vec![0; MAXSCORE_INNER_WINDOW * mask_words],
+            mask_words,
             overflow_freqs: SmallVec::new(),
             words: vec![0; MAXSCORE_INNER_WINDOW / 64],
             num_clauses,
@@ -175,13 +216,17 @@ impl WindowAccumulator {
             reserve_smallvec(&mut self.overflow_freqs, 1, self.memory.as_ref())?;
             self.overflow_freqs.push((idx, freq));
         }
+        if self.mask_words == 1 {
+            self.touched[slot] |= 1u64 << clause_idx;
+        } else {
+            self.touched[slot * self.mask_words + (clause_idx >> 6)] |= 1u64 << (clause_idx & 63);
+        }
         self.words[slot >> 6] |= 1u64 << (slot & 63);
         Ok(())
     }
 
     #[inline]
-    fn clause_freq(&self, clause_idx: usize, slot: usize) -> u32 {
-        let idx = slot * self.num_clauses + clause_idx;
+    fn read_freq(&self, idx: usize) -> u32 {
         let freq = self.freqs[idx];
         if freq < u16::MAX {
             u32::from(freq)
@@ -195,12 +240,29 @@ impl WindowAccumulator {
     }
 
     #[inline]
+    fn iter_touched(&self, slot: usize) -> TouchedFreqIter<'_> {
+        let mstart = slot * self.mask_words;
+        TouchedFreqIter {
+            acc: self,
+            start: slot * self.num_clauses,
+            mstart,
+            word_idx: 0,
+            current_word: self.touched[mstart],
+        }
+    }
+
+    #[inline]
     fn clear_slot(&mut self, slot: usize) {
         self.scores[slot] = 0.0;
-        let start = slot * self.num_clauses;
-        let end = start + self.num_clauses;
-        self.freqs[start..end].fill(0);
+        if self.mask_words == 1 {
+            self.touched[slot] = 0;
+        } else {
+            let mstart = slot * self.mask_words;
+            self.touched[mstart..mstart + self.mask_words].fill(0);
+        }
         if !self.overflow_freqs.is_empty() {
+            let start = slot * self.num_clauses;
+            let end = start + self.num_clauses;
             self.overflow_freqs
                 .retain(|entry| entry.0 < start || entry.0 >= end);
         }
@@ -876,12 +938,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 // f32 fold. Avoid rescoring exhaustive hits.
                                 score
                             } else {
-                                for (i, clause) in clauses.iter().enumerate().skip(first_essential)
-                                {
-                                    let freq = acc.clause_freq(i, slot);
-                                    if freq == 0 {
-                                        continue;
-                                    }
+                                for (i, freq) in acc.iter_touched(slot) {
+                                    let clause = &clauses[i];
                                     let contribution = match norm_addend {
                                         Some(addend) => {
                                             clause.posting.query_weight
@@ -903,22 +961,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 acc.clear_slot(slot);
                                 continue;
                             }
+                            let non_essential_freqs =
+                                clauses[..first_essential].iter().filter_map(|clause| {
+                                    clause.posting.doc().and_then(|d| {
+                                        (d.doc_id() == doc)
+                                            .then(|| (clause.posting.term_index(), d.frequency()))
+                                    })
+                                });
+                            let essential_freqs = acc
+                                .iter_touched(slot)
+                                .map(|(i, freq)| (clauses[i].posting.term_index(), freq));
                             if candidates.insert(
                                 ScoredDoc::new(document_key, score),
                                 doc_length,
                                 doc,
-                                clauses.iter().enumerate().filter_map(|(i, clause)| {
-                                    if i >= first_essential {
-                                        let freq = acc.clause_freq(i, slot);
-                                        (freq > 0).then(|| (clause.posting.term_index(), freq))
-                                    } else {
-                                        clause.posting.doc().and_then(|d| {
-                                            (d.doc_id() == doc).then(|| {
-                                                (clause.posting.term_index(), d.frequency())
-                                            })
-                                        })
-                                    }
-                                }),
+                                non_essential_freqs.chain(essential_freqs),
                             )? && let Some(kth) = candidates.kth_score_if_full()
                             {
                                 self.update_threshold(kth, params.wand_factor);
@@ -1700,5 +1757,153 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expected_base_bytes(num_clauses: usize) -> usize {
+        let mask_words = num_clauses.div_ceil(64).max(1);
+        MAXSCORE_INNER_WINDOW
+            * (size_of::<f32>() + num_clauses * size_of::<u16>() + mask_words * size_of::<u64>())
+            + MAXSCORE_INNER_WINDOW / 64 * size_of::<u64>()
+    }
+
+    #[test]
+    fn test_window_accumulator_roundtrip_and_multi_window_reuse() {
+        for num_clauses in [1usize, 2, 4, 16, 64, 65, 130] {
+            let mut acc = WindowAccumulator::new(num_clauses, None).unwrap();
+
+            // Window 1: populate several slots including boundary clauses.
+            let slot_a = 0usize;
+            let slot_b = 63usize;
+            let slot_c = MAXSCORE_INNER_WINDOW - 1;
+            let mut expected_a = std::collections::BTreeMap::new();
+            acc.add(0, slot_a, 1.5, 1).unwrap();
+            expected_a.insert(0usize, 1u32);
+            if num_clauses > 1 {
+                let last = num_clauses - 1;
+                acc.add(last, slot_a, 2.25, 7).unwrap();
+                expected_a.insert(last, 7);
+            }
+            if num_clauses > 64 {
+                acc.add(63, slot_a, 0.5, 3).unwrap();
+                expected_a.insert(63, 3);
+                acc.add(64, slot_a, 0.75, 9).unwrap();
+                expected_a.insert(64, 9);
+            }
+            acc.add(0, slot_b, 4.0, 12).unwrap();
+            acc.add(num_clauses - 1, slot_c, 3.0, 5).unwrap();
+
+            assert_eq!(
+                acc.iter_touched(slot_a).collect::<Vec<_>>(),
+                expected_a.into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(acc.iter_touched(slot_b).collect::<Vec<_>>(), vec![(0, 12)]);
+            assert_eq!(
+                acc.iter_touched(slot_c).collect::<Vec<_>>(),
+                vec![(num_clauses - 1, 5)]
+            );
+
+            // Clear all touched slots without touching `freqs`.
+            acc.clear_slot(slot_a);
+            acc.clear_slot(slot_b);
+            acc.clear_slot(slot_c);
+            assert_eq!(acc.scores[slot_a], 0.0);
+            assert_eq!(acc.scores[slot_b], 0.0);
+            assert_eq!(acc.scores[slot_c], 0.0);
+            assert!(acc.iter_touched(slot_a).next().is_none());
+            assert!(acc.iter_touched(slot_b).next().is_none());
+            assert!(acc.iter_touched(slot_c).next().is_none());
+
+            // Window 2: reuse the same slots with a different clause subset.
+            // Stale `freqs` from Window 1 must never leak.
+            let reuse_clause = if num_clauses > 2 { 1 } else { 0 };
+            acc.add(reuse_clause, slot_a, 0.25, 42).unwrap();
+            assert_eq!(acc.scores[slot_a], 0.25);
+            assert_eq!(
+                acc.iter_touched(slot_a).collect::<Vec<_>>(),
+                vec![(reuse_clause, 42)]
+            );
+            acc.clear_slot(slot_a);
+            assert!(acc.iter_touched(slot_a).next().is_none());
+        }
+    }
+
+    #[test]
+    fn test_window_accumulator_overflow_freqs_and_isolation() {
+        let num_clauses = 70;
+        let mut acc = WindowAccumulator::new(num_clauses, None).unwrap();
+        let slot1 = 10;
+        let slot2 = 11;
+
+        let big1 = u32::from(u16::MAX);
+        let big2 = u32::from(u16::MAX) + 1234;
+        let big3 = 500_000;
+
+        acc.add(0, slot1, 1.0, big1).unwrap();
+        acc.add(69, slot1, 2.0, big2).unwrap();
+        acc.add(64, slot2, 3.0, big3).unwrap();
+        // Second overflow write for the same (clause, slot) returns the latest.
+        acc.add(69, slot1, 0.5, big2 + 5).unwrap();
+
+        assert_eq!(
+            acc.iter_touched(slot1).collect::<Vec<_>>(),
+            vec![(0, big1), (69, big2 + 5)]
+        );
+        assert_eq!(
+            acc.iter_touched(slot2).collect::<Vec<_>>(),
+            vec![(64, big3)]
+        );
+
+        // Clearing slot1 must drop slot1 overflows without touching slot2.
+        acc.clear_slot(slot1);
+        assert!(acc.iter_touched(slot1).next().is_none());
+        assert_eq!(
+            acc.iter_touched(slot2).collect::<Vec<_>>(),
+            vec![(64, big3)]
+        );
+
+        // Reusing slot1 with a normal freq must not see old overflow entries.
+        acc.add(0, slot1, 1.0, 2).unwrap();
+        assert_eq!(acc.iter_touched(slot1).collect::<Vec<_>>(), vec![(0, 2)]);
+
+        acc.clear_slot(slot2);
+        assert!(acc.overflow_freqs.is_empty());
+    }
+
+    #[test]
+    fn test_window_accumulator_zero_freq_is_skipped() {
+        let mut acc = WindowAccumulator::new(66, None).unwrap();
+        acc.add(1, 5, 1.0, 0).unwrap();
+        acc.add(65, 5, 2.0, 4).unwrap();
+        assert_eq!(acc.iter_touched(5).collect::<Vec<_>>(), vec![(65, 4)]);
+        acc.clear_slot(5);
+        assert!(acc.iter_touched(5).next().is_none());
+    }
+
+    #[test]
+    fn test_window_accumulator_memory_accounting() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        for num_clauses in [4usize, 64, 65] {
+            let expected = expected_base_bytes(num_clauses);
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(expected * 2));
+            let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+            {
+                let mut acc = WindowAccumulator::new(num_clauses, Some(&mem)).unwrap();
+                assert_eq!(pool.reserved(), expected);
+                // Force overflow_freqs to spill past inline capacity (4).
+                for c in 0..6.min(num_clauses) {
+                    acc.add(c, 0, 1.0, u32::from(u16::MAX) + c as u32).unwrap();
+                }
+                assert!(pool.reserved() >= expected);
+                acc.clear_slot(0);
+            }
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 }
