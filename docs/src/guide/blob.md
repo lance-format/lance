@@ -228,6 +228,14 @@ keeps the source table base through its data-file metadata; compaction preserves
 that base when it moves descriptors into new files. A deep clone copies local
 objects at the same relative paths without rewriting their descriptors.
 
+With Managed storage enabled, a `merge_insert` that rewrites whole matched rows
+keeps the values of the Blob columns its source omits as references: Managed
+objects, adopted sidecars and External references are written into the new files
+without reading their payloads, and only Inline values are copied from the old
+data file. When the merge routes new files to registered bases (`target_bases` and
+its variants), it copies the values instead, because a reference that names no base
+would resolve against the wrong one.
+
 Before activating Managed Blobs on an existing table, upgrade all clients that
 run table maintenance to a version that supports Managed Blobs, or stop their
 maintenance tasks. After activation, all maintenance must use a supporting
