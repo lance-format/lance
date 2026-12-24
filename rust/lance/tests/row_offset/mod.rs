@@ -43,7 +43,7 @@ async fn row_offset_reads_only_scanned_deletions(
 
     // Reopen so the delete operation cannot warm the scan's cache.
     let dataset = Dataset::open(&dir).await?;
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     store.io_stats_incremental();
     let mut scan = dataset.scan();
     scan.project(&[ROW_OFFSET])?;

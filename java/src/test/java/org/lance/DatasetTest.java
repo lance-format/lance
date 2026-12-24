@@ -13,6 +13,7 @@
  */
 package org.lance;
 
+import org.lance.cleanup.CleanupPolicy;
 import org.lance.compaction.CompactionOptions;
 import org.lance.file.FileWriteOptions;
 import org.lance.file.LanceFileReader;
@@ -617,6 +618,37 @@ public class DatasetTest {
             IllegalArgumentException.class, () -> dataset.listVersionsBefore(-1, Optional.empty()));
         assertThrows(
             IllegalArgumentException.class, () -> dataset.listVersionsBefore(4, Optional.of(-1L)));
+      }
+    }
+  }
+
+  @Test
+  void testTransactionHistory(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset data =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("history").toString());
+      data.createEmptyDataset().close();
+      data.write(1, 2).close();
+      try (Dataset dataset = data.write(2, 2)) {
+        dataset.cleanupWithPolicy(CleanupPolicy.builder().withVersions(List.of(2L)).build());
+        TransactionHistoryPage page =
+            dataset.transactionHistory(1, Optional.empty(), List.of("job"));
+        assertTrue(page.getGaps().isEmpty());
+        assertEquals(1, page.getEntries().size());
+        TransactionHistoryPage.Entry entry = page.getEntries().get(0);
+        assertEquals(3L, entry.getVersion());
+        assertEquals(dataset.getVersion().getDataTime().toInstant(), entry.getTimestamp());
+        assertEquals(Optional.of("Append"), entry.getOperation());
+        assertTrue(entry.getTransactionProperties().isEmpty());
+        TransactionHistoryPage rest =
+            dataset.transactionHistory(2, Optional.of(entry.getVersion()), List.of());
+        assertEquals(1L, rest.getEntries().get(0).getVersion());
+        assertEquals(1, rest.getGaps().size());
+        assertEquals(2L, rest.getGaps().get(0).getStart());
+        assertEquals(2L, rest.getGaps().get(0).getEnd());
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> dataset.transactionHistory(-1, Optional.empty(), List.of()));
       }
     }
   }

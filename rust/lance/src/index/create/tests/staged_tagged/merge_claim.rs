@@ -1672,13 +1672,13 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         "open_fts_segment_for_reference on multi-partition D must cause zero session.index_cache growth"
     );
 
-    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let _ = dataset.table_state.storage.io_stats_incremental();
     dataset
         .optimize_indices(&OptimizeOptions::merge(2))
         .await
         .unwrap();
 
-    let io_stats = dataset.table_state.object_store.io_stats_incremental();
+    let io_stats = dataset.table_state.storage.io_stats_incremental();
     for seg_uuid in [state.s.uuid, state.t.uuid, direct.uuid] {
         assert!(
             crate::index::scalar::cached_scalar_index_container(&dataset, &seg_uuid)

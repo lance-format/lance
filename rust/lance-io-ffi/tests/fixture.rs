@@ -20,10 +20,8 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance::session::Session;
 use lance_datagen::{BatchCount, ByteCount, RowCount, array, gen_batch};
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
-};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use lance_io_ffi::abi::{FfiProvider, FfiStr};
 use lance_io_ffi::host::ForeignProvider;
 use libloading::Library;
@@ -109,8 +107,8 @@ fn wait_until(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
-fn registry(provider: ForeignProvider) -> Arc<ObjectStoreRegistry> {
-    let registry = Arc::new(ObjectStoreRegistry::default());
+fn registry(provider: ForeignProvider) -> Arc<StorageRegistry> {
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("fixture", Arc::new(provider));
     registry
 }
@@ -130,10 +128,10 @@ async fn test_reads_cross_the_library_boundary() {
     let large: Vec<u8> = (0..17 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     std::fs::write(data.join("large.bin"), &large).unwrap();
 
-    let (store, base) = ObjectStore::from_uri_and_params(
+    let (store, base) = Storage::from_uri_and_params(
         registry(provider),
         "fixture://bucket/data",
-        &ObjectStoreParams::default(),
+        &StorageParams::default(),
     )
     .await
     .unwrap();
@@ -210,13 +208,12 @@ async fn test_stores_carry_the_provider_prefix() {
     let registry = registry(loaded.provider);
     // An authority no other test uses, so their warnings cannot match.
     let uri = "fixture://prefix-bucket/data";
-    let (store, _) =
-        ObjectStore::from_uri_and_params(registry.clone(), uri, &ObjectStoreParams::default())
-            .await
-            .unwrap();
+    let (store, _) = Storage::from_uri_and_params(registry.clone(), uri, &StorageParams::default())
+        .await
+        .unwrap();
     assert_eq!(store.store_prefix, "fixture$prefix-bucket");
     assert_eq!(
-        registry.calculate_object_store_prefix(uri, None).unwrap(),
+        registry.calculate_storage_prefix(uri, None).unwrap(),
         store.store_prefix
     );
     let warnings: Vec<String> = WARNINGS
@@ -235,11 +232,11 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     let loaded = load_provider();
     std::fs::write(loaded.dir.path().join("item"), b"hello").unwrap();
     let registry = registry(loaded.provider);
-    let params = ObjectStoreParams::default();
+    let params = StorageParams::default();
     let (store, _) = if uncached {
-        ObjectStore::from_uri_and_params_uncached(registry, "fixture://bucket", &params).await
+        Storage::from_uri_and_params_uncached(registry, "fixture://bucket", &params).await
     } else {
-        ObjectStore::from_uri_and_params(registry, "fixture://bucket", &params).await
+        Storage::from_uri_and_params(registry, "fixture://bucket", &params).await
     }
     .unwrap();
     let path = Path::from("item");
@@ -303,10 +300,10 @@ async fn test_one_provider_imported_twice(#[values(false, true)] drop_first_impo
     drop(dropped);
     // Keep the registry, and with it the remaining import, alive until the check below.
     let registry = registry(kept);
-    let (store, _) = ObjectStore::from_uri_and_params(
+    let (store, _) = Storage::from_uri_and_params(
         registry.clone(),
         "fixture://bucket",
-        &ObjectStoreParams::default(),
+        &StorageParams::default(),
     )
     .await
     .unwrap();
@@ -331,10 +328,10 @@ async fn test_one_provider_imported_twice(#[values(false, true)] drop_first_impo
 async fn test_a_panic_stays_inside_its_operation() {
     let loaded = load_provider();
     std::fs::write(loaded.dir.path().join("after.txt"), b"still serving").unwrap();
-    let (store, _) = ObjectStore::from_uri_and_params(
+    let (store, _) = Storage::from_uri_and_params(
         registry(loaded.provider),
         "fixture://bucket",
-        &ObjectStoreParams::default(),
+        &StorageParams::default(),
     )
     .await
     .unwrap();
@@ -353,10 +350,10 @@ async fn test_a_panic_stays_inside_its_operation() {
 async fn test_dropping_a_read_cancels_it_in_the_provider() {
     let loaded = load_provider();
     let counters = loaded.counters;
-    let (store, _) = ObjectStore::from_uri_and_params(
+    let (store, _) = Storage::from_uri_and_params(
         registry(loaded.provider),
         "fixture://bucket",
-        &ObjectStoreParams::default(),
+        &StorageParams::default(),
     )
     .await
     .unwrap();
@@ -383,14 +380,14 @@ async fn test_dropping_a_read_cancels_it_in_the_provider() {
 #[tokio::test]
 async fn test_open_errors_cross_the_library_boundary() {
     let loaded = load_provider();
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([("fixture.deny".to_string(), "for this test".to_string())]),
         ))),
         ..Default::default()
     };
     let error =
-        ObjectStore::from_uri_and_params(registry(loaded.provider), "fixture://bucket", &params)
+        Storage::from_uri_and_params(registry(loaded.provider), "fixture://bucket", &params)
             .await
             .unwrap_err()
             .to_string();

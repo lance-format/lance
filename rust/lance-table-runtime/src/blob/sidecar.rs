@@ -11,8 +11,8 @@ use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::Field;
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
@@ -22,7 +22,7 @@ use crate::optimize::budget::ActiveBatchReservation;
 
 #[derive(Clone)]
 pub(super) struct Source {
-    pub(super) store: Arc<ObjectStore>,
+    pub(super) store: Arc<Storage>,
     pub(super) path: Path,
 }
 
@@ -107,7 +107,7 @@ impl SidecarRewrite {
                     let id = self.register(
                         base_id,
                         Source {
-                            store: file.object_store().clone(),
+                            store: file.storage().clone(),
                             path: file.data_path().clone(),
                         },
                     )?;
@@ -153,7 +153,7 @@ impl SidecarRewrite {
                     let id = self.register(
                         base,
                         Source {
-                            store: file.object_store().clone(),
+                            store: file.storage().clone(),
                             path: file.data_path().clone(),
                         },
                     )?;

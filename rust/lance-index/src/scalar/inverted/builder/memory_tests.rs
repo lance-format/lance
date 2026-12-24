@@ -15,7 +15,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempDir;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
 
 use super::*;
@@ -189,7 +189,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
     // while a valid doc accepted after a small doc succeeds cleanly.
     let dir = TempDir::default();
     let store = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -212,7 +212,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
         .join(" ");
     let dir_err = TempDir::default();
     let store_err = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir_err.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -244,7 +244,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
 async fn test_v2_posting_write_flushes_by_payload_bytes() -> Result<()> {
     let dir = TempDir::default();
     let raw_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -322,7 +322,7 @@ async fn test_v2_posting_write_flushes_by_payload_bytes() -> Result<()> {
 async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Result<()> {
     let src_dir = TempDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -376,7 +376,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
     //    chunk splits on skewed hot terms) and tiny posting batch bytes.
     let stream_dir = TempDir::default();
     let stream_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         stream_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -420,7 +420,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
     // 2. Reference in-memory rewrite.
     let ref_dir = TempDir::default();
     let ref_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         ref_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -481,7 +481,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
     // 3. Full-filter-to-empty must return Ok(None).
     let empty_dir = TempDir::default();
     let empty_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         empty_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -583,7 +583,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     // Build source 0 large enough that estimated_decoded_bytes >= 1 MiB.
     let src0_dir = TempDir::default();
     let src0_raw = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src0_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -620,7 +620,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     // merge_existing_segments rather than single-source passthrough.
     let src1_dir = TempDir::default();
     let src1_raw = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src1_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -645,7 +645,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 
     let dest_dir = TempDir::default();
     let dest_raw = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -779,9 +779,9 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 #[tokio::test]
 async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> Result<()> {
     let dir = TempDir::default();
-    let object_store = Arc::new(ObjectStore::local());
+    let storage = Arc::new(Storage::local());
     let store = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
+        storage.clone(),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1036,7 +1036,7 @@ async fn test_merge_source_stream_drops_first_before_following_sources() -> Resu
     for frag in 0..3u32 {
         let dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1083,7 +1083,7 @@ async fn test_merge_source_stream_drops_first_before_following_sources() -> Resu
 
     let dest_dir = TempDir::default();
     let dest_store = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -1123,7 +1123,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
     for seg in 0..2u32 {
         let dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1151,7 +1151,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
 
     let dest_dir = TempDir::default();
     let dest_raw = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1205,7 +1205,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
 async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Result<()> {
     let dir = TempDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1421,7 +1421,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     for seg in 0..2u32 {
         let dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1473,7 +1473,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     //    the bounded streaming rewrite cleanly.
     let dest_dir = TempDir::default();
     let dest_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1525,7 +1525,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     // 2. Real I/O failure on renamed copy must still propagate rather than fall back.
     let err_dir = TempDir::default();
     let err_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         err_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1816,12 +1816,12 @@ async fn test_remap_high_cardinality_low_df_multi_partition_strict_budget() -> R
     let src_dir = TempDir::default();
     let dest_dir = TempDir::default();
     let raw_src_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1953,19 +1953,19 @@ async fn test_remap_v2_2_constant_encoded_positions_reservation_bounds_emitted_a
     let stream_dest_dir = TempDir::default();
     let remap_dest_dir = TempDir::default();
     let src_store = Arc::new(LanceIndexStore::with_format_version(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
     ));
     let stream_dest_store = Arc::new(LanceIndexStore::with_format_version(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         stream_dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
     ));
     let remap_dest_store = Arc::new(LanceIndexStore::with_format_version(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         remap_dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
@@ -2185,7 +2185,7 @@ async fn test_remap_v2_2_constant_encoded_oversized_positions_monotonic_across_6
 -> Result<()> {
     let src_dir = TempDir::default();
     let src_store = Arc::new(LanceIndexStore::with_format_version(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
@@ -2236,7 +2236,7 @@ async fn test_remap_v2_2_constant_encoded_oversized_positions_monotonic_across_6
     for budget_mb in [6u64, 7u64] {
         let dest_dir = TempDir::default();
         let dest_store = Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dest_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
             lance_file::version::ConcreteFileVersion::V2_2,
@@ -2290,7 +2290,7 @@ async fn test_remap_v2_2_constant_encoded_oversized_positions_monotonic_across_6
 async fn test_remap_single_partition_high_cardinality_copy_only_strict_budget() -> Result<()> {
     let src_dir = TempDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2335,7 +2335,7 @@ async fn test_remap_single_partition_high_cardinality_copy_only_strict_budget() 
     // (3-file copy) under strict 4 MiB budget without false Backpressure.
     let dest_copy_dir = TempDir::default();
     let dest_copy_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_copy_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2368,7 +2368,7 @@ async fn test_remap_single_partition_high_cardinality_copy_only_strict_budget() 
     // under the same strict 4 MiB budget without false Backpressure.
     let dest_empty_dir = TempDir::default();
     let dest_empty_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_empty_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2398,12 +2398,12 @@ async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()
     let local_src_dir = TempDir::default();
     let local_dest_dir = TempDir::default();
     let local_src = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         local_src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
     let local_dest = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         local_dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -2431,17 +2431,17 @@ async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()
     // - An 8 MiB copy charges 8 MiB + 2.25 MiB = 10.25 MiB (> 9 MiB budget).
     // - A 60 MiB copy charges 32 MiB + 2.25 MiB = 34.25 MiB (< 64 MiB budget).
     let fsync_dest_dir = TempDir::default();
-    let fsync_params = lance_io::object_store::ObjectStoreParams {
+    let fsync_params = lance_io::storage::StorageParams {
         storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
+            lance_io::storage::StorageOptionsAccessor::with_static_options(HashMap::from([(
                 "local_fsync".to_owned(),
                 "true".to_owned(),
             )])),
         )),
         ..Default::default()
     };
-    let (fsync_obj, fsync_path) = ObjectStore::from_uri_and_params(
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+    let (fsync_obj, fsync_path) = Storage::from_uri_and_params(
+        Arc::new(lance_io::storage::StorageRegistry::default()),
         &fsync_dest_dir.path_str(),
         &fsync_params,
     )
@@ -2452,7 +2452,7 @@ async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()
         &fsync_dest
     ));
     assert!(index_file_write_uses_local_writer(&fsync_dest));
-    let local_max_iop = ObjectStore::local().max_iop_size();
+    let local_max_iop = Storage::local().max_iop_size();
     let local_writer_max = (256u64 << 10) + (2u64 << 20);
     let expected_fsync_8m =
         ((8u64 << 20).min(local_max_iop.saturating_mul(2)) + local_writer_max) as usize;
@@ -2478,7 +2478,7 @@ async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()
         local_writer_max as usize
     );
 
-    let mem_obj = Arc::new(ObjectStore::memory());
+    let mem_obj = Arc::new(Storage::memory());
     let mem_src = LanceIndexStore::new(
         mem_obj.clone(),
         lance_io::storage::Path::from("copy_bound_src"),
@@ -2489,10 +2489,10 @@ async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()
         lance_io::storage::Path::from("copy_bound_dest"),
         Arc::new(LanceCache::no_cache()),
     );
-    let (shared_mem_obj, shared_mem_path) = ObjectStore::from_uri_and_params(
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+    let (shared_mem_obj, shared_mem_path) = Storage::from_uri_and_params(
+        Arc::new(lance_io::storage::StorageRegistry::default()),
         "shared-memory://copy-bound-test/dest",
-        &lance_io::object_store::ObjectStoreParams::default(),
+        &lance_io::storage::StorageParams::default(),
     )
     .await?;
     let shared_mem_dest = LanceIndexStore::new(
@@ -2573,9 +2573,9 @@ async fn test_index_file_copy_memory_bound_native_local_vs_remote() -> Result<()
 /// Regression test for doc-rewrite upload-buffer accounting in Fast Path 1:
 /// a zero-delete row-ID change with tiny postings/tokens and a large (> 5 MiB)
 /// covering payload in `docs.lance` must:
-/// - succeed under a strict 4 MiB budget on `ObjectStore::local()` (`LocalWriter`
+/// - succeed under a strict 4 MiB budget on `Storage::local()` (`LocalWriter`
 ///   256 KiB buffer), and
-/// - return `Error::Backpressure` before rewriting on `ObjectStore::memory()`
+/// - return `Error::Backpressure` before rewriting on `Storage::memory()`
 ///   where `ObjectWriter` multipart upload buffers exceed 4 MiB.
 #[tokio::test]
 async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<()> {
@@ -2622,7 +2622,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
     let local_src_dir = TempDir::default();
     let local_src_store = Arc::new(
         LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             local_src_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         )
@@ -2671,7 +2671,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
     // (`LANCE_CPU_THREADS=1`, where `covering_read_bytes` is 1.5 MiB).
     let local_dest_dir = TempDir::default();
     let local_dest_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         local_dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2703,8 +2703,8 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 2)
     );
 
-    // Stage the same files into `ObjectStore::memory()` (`ObjectWriter`).
-    let mem_obj = Arc::new(ObjectStore::memory());
+    // Stage the same files into `Storage::memory()` (`ObjectWriter`).
+    let mem_obj = Arc::new(Storage::memory());
     let mem_src_store = Arc::new(LanceIndexStore::new(
         mem_obj.clone(),
         lance_io::storage::Path::from("covering_upload_mem_src"),
@@ -2752,7 +2752,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
     // destination store that attaches `WideIncompressibleCovering` (~6 MiB
     // appended) must also reject with `Error::Backpressure` under strict 4 MiB
     // budget before writing `docs.lance`.
-    let plain_mem_obj = Arc::new(ObjectStore::memory());
+    let plain_mem_obj = Arc::new(Storage::memory());
     let plain_src_store = Arc::new(LanceIndexStore::new(
         plain_mem_obj.clone(),
         lance_io::storage::Path::from("plain_src_for_dest_covering"),
@@ -2821,10 +2821,10 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
 
 /// Regression test for backend-aware Fast Path 1 copy accounting:
 /// - A large (> 5 MiB) posting file copied on native local storage
-///   (`ObjectStore::local()`, `std::fs::copy`) must succeed under a strict
+///   (`Storage::local()`, `std::fs::copy`) must succeed under a strict
 ///   4 MiB budget instead of being falsely rejected.
 /// - The exact same > 5 MiB posting file copied on a remote/streaming store
-///   (`ObjectStore::memory()`, `ObjectWriter` multipart upload) must return
+///   (`Storage::memory()`, `ObjectWriter` multipart upload) must return
 ///   `Error::Backpressure` before copying when the streaming copy bound
 ///   exceeds the strict memory budget.
 #[tokio::test]
@@ -2832,7 +2832,7 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
 -> Result<()> {
     let local_src_dir = TempDir::default();
     let local_src_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         local_src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2908,7 +2908,7 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
     // strict 4 MiB budget even though `part_0_invert.lance` is > 5 MiB.
     let local_dest_dir = TempDir::default();
     let local_dest_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         local_dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2936,9 +2936,9 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
     assert_eq!(hits.len(), num_docs as usize);
 
     // Stage the exact same index files into an in-memory (remote/streaming)
-    // `ObjectStore::memory()` store so copy uses `copy_via_stream_inner` +
+    // `Storage::memory()` store so copy uses `copy_via_stream_inner` +
     // `ObjectWriter`.
-    let mem_obj = Arc::new(ObjectStore::memory());
+    let mem_obj = Arc::new(Storage::memory());
     let mem_src_store = Arc::new(LanceIndexStore::new(
         mem_obj.clone(),
         lance_io::storage::Path::from("large_copy_mem_src"),

@@ -503,7 +503,7 @@ async fn stable_row_stream_reads_only_matching_deletions() -> Result<()> {
 
     // Reopen with a cold cache. Only the first stage knows the physical address.
     let dataset = Dataset::open(&dir).await?;
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     store.io_stats_incremental();
     let batch = dataset
         .scan()

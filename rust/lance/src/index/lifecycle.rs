@@ -10,6 +10,7 @@
 
 use super::field_dependencies::{described_field_ids, input_field_ids, input_field_ids_for};
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
+use lance_core::cache::LanceCache;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_derive::async_trait;
@@ -253,7 +255,7 @@ pub(super) async fn build_index_metadata_from_segments(
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
         let index_dir = dataset.indices_dir().join(uuid.to_string());
         let mut files =
-            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
+            list_index_files_with_sizes(&dataset.table_state.storage, &index_dir).await?;
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if file.file_metadata_size_bytes.is_none()
@@ -287,7 +289,7 @@ pub(super) async fn build_index_metadata_from_segments(
             minor_version,
         })
     }))
-    .buffered(dataset.table_state.object_store.io_parallelism())
+    .buffered(dataset.table_state.storage.io_parallelism())
     .try_collect::<Vec<_>>()
     .await?;
 
@@ -295,6 +297,25 @@ pub(super) async fn build_index_metadata_from_segments(
 }
 
 impl Dataset {
+    pub(super) fn query_listing_cache(
+        &self,
+    ) -> Option<(Cow<'_, LanceCache>, QueryIndexListingKey<'_>)> {
+        // Without a generation token a version can belong to a previous
+        // incarnation of the dataset at this URI.
+        let e_tag = self.table_state.manifest_location.e_tag.as_deref()?;
+        let cache = self
+            .table_state
+            .index_listing_cache(&self.manifest, &self.index_cache)?;
+        Some((
+            cache,
+            QueryIndexListingKey(DerivedIndexListingKey {
+                version: self.manifest.version,
+                store_identity: &self.table_state.storage.store_prefix,
+                e_tag: Some(e_tag),
+            }),
+        ))
+    }
+
     pub(super) async fn merge_existing_index_segments_with_fts_progress(
         &self,
         source_segments: Vec<IndexMetadata>,
@@ -1810,11 +1831,7 @@ async fn decide_segment_commit_with_contracts(
         // compatibility mismatch.
         let operation = format!("CreateIndex: index '{index_name}'");
         let fri_session = frag_reuse::CompatibilityFriSession::default();
-        let concurrency = dataset
-            .table_state
-            .object_store
-            .io_parallelism()
-            .clamp(1, 8);
+        let concurrency = dataset.table_state.storage.io_parallelism().clamp(1, 8);
         let segments: Vec<(&IndexMetadata, bool)> = coexisting_indices
             .map(|segment| {
                 let is_staged = new_indices.iter().any(|staged| staged.uuid == segment.uuid);
@@ -2228,25 +2245,9 @@ impl DatasetIndexExt for Dataset {
                 retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
             })
         };
-        // The key's e-tag is its generation token. Without one, a dataset
-        // dropped and recreated at this URI restarts its version history, so a
-        // version-only key could serve the previous incarnation's listing from
-        // this cache, which is shared by every dataset opened at the URI.
-        // `None` is not proof that two observations share an incarnation (see
-        // `ManifestLocation::e_tag`), so derive privately and never publish.
-        let e_tag = self.table_state.manifest_location.e_tag.as_deref();
-        let Some(cache) = self
-            .table_state
-            .index_listing_cache(&self.manifest, &self.index_cache)
-            .filter(|_| e_tag.is_some())
-        else {
+        let Some((cache, derived_key)) = self.query_listing_cache() else {
             return Ok(derive().await?.indices);
         };
-        let derived_key = QueryIndexListingKey(DerivedIndexListingKey {
-            version: self.manifest.version,
-            store_identity: &self.table_state.object_store.store_prefix,
-            e_tag,
-        });
         let (listing, was_cached) = cache
             .get_or_insert_with_key_hit(derived_key, derive)
             .await?;

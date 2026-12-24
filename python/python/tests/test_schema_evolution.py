@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import lance
@@ -16,6 +17,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from lance import LanceDataset
+from lance.commit import CommitConflictError
 from lance.file import LanceFileReader, LanceFileWriter
 from lance.fragment import write_fragments
 
@@ -132,6 +134,23 @@ def test_add_columns_udf(tmp_path, use_fragments):
 
     expected = expected.append_column("triple_a", pa.array([3 * x for x in range(100)]))
     check_add_columns(dataset, expected, use_fragments, triple_a, read_columns=["a"])
+
+
+@pytest.mark.parametrize("use_fragments", [False, True])
+def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments):
+    @lance.batch_udf()
+    def double_a(batch):
+        return pa.record_batch([pc.multiply(batch["a"], 2)], ["double_a"])
+
+    ints = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path / "ints")
+    floats = lance.write_dataset(pa.table({"a": [1.5, 2.5]}), tmp_path / "floats")
+
+    expected = pa.table({"a": [1, 2], "double_a": [2, 4]})
+    check_add_columns(ints, expected, use_fragments, double_a)
+    # The schema inferred from `ints` must not be kept for `floats`.
+    expected = pa.table({"a": [1.5, 2.5], "double_a": [3.0, 5.0]})
+    check_add_columns(floats, expected, use_fragments, double_a)
+    assert double_a.output_schema is None
 
 
 def test_add_columns_from_rbr(tmp_path):
@@ -713,6 +732,47 @@ def test_add_columns_arrow_udf_without_pandas_dependency(
 
     expected = table.append_column("wm", pa.array([True, False]))
     assert dataset.to_table() == expected
+
+
+@pytest.mark.parametrize("operation", ["alter_columns", "merge", "drop_columns"])
+def test_schema_commit_conflict_is_typed(tmp_path: Path, operation):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "v": range(8)}), tmp_path, max_rows_per_file=4
+    )
+    stale = lance.dataset(tmp_path)
+    if operation == "drop_columns":
+        ds.add_columns({"extra": "id + 1"})
+        run = partial(stale.drop_columns, ["v"])
+    else:
+        ds.delete("id = 1")
+        if operation == "alter_columns":
+            run = partial(stale.alter_columns, {"path": "v", "data_type": pa.int32()})
+        else:
+            run = partial(stale.merge, pa.table({"id": range(8), "m": range(8)}), "id")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        run()
+    assert isinstance(exc_info.value, OSError)
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    run()
+    assert stale.version == ds.version + 1
+
+
+def test_drop_missing_column_raises_value_error(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(2)}), tmp_path, max_rows_per_file=1)
+    message = "^Column missing does not exist in the dataset$"
+    with pytest.raises(ValueError, match=message):
+        ds.drop_columns(["missing"])
+
+
+def test_alter_missing_column_raises_os_error(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(2)}), tmp_path, max_rows_per_file=1)
+    message = 'Invalid user input: Column "missing" does not exist in the dataset'
+    with pytest.raises(OSError, match=message) as exc_info:
+        ds.alter_columns({"path": "missing", "name": "new"})
+    assert type(exc_info.value) is OSError
 
 
 def test_query_after_merge(tmp_path):

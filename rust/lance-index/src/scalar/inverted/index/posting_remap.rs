@@ -2716,12 +2716,12 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_mem_store() -> Arc<LanceIndexStore> {
         Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             lance_io::storage::Path::from("index"),
             Arc::new(LanceCache::no_cache()),
             lance_file::version::ConcreteFileVersion::V2_2,

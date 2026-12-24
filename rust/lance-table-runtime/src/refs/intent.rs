@@ -3,7 +3,7 @@
 
 use lance_table::transaction::{Operation as TransactionOperation, Transaction};
 
-use super::{BranchReservation, Branches, Error, ObjectStore, Path, REFS_DIR, Refs, Result, Uuid};
+use super::{BranchReservation, Branches, Error, Path, REFS_DIR, Refs, Result, Storage, Uuid};
 use crate::Table;
 use crate::commit::{CommitBuilder, CommitLifecycleHook, ManifestPublication};
 
@@ -18,7 +18,7 @@ pub(super) enum Operation {
 /// the earlier one or the earlier operation has already finished. Both
 /// writers may back off, but neither ever removes the other's object.
 pub(super) struct BranchIntent<'a> {
-    store: &'a ObjectStore,
+    store: &'a Storage,
     directory: Path,
     paths: Vec<Path>,
     uncertain: bool,
@@ -31,7 +31,7 @@ impl<'a> BranchIntent<'a> {
         operation: Operation,
     ) -> Result<Self> {
         let mut intent = Self {
-            store: &refs.object_store,
+            store: &refs.storage,
             directory: refs.root()?.path.join(REFS_DIR).join("intents"),
             paths: Vec::new(),
             uncertain: false,

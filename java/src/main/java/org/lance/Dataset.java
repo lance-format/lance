@@ -1153,7 +1153,12 @@ public class Dataset implements Closeable {
   /**
    * Drop columns from the dataset.
    *
+   * <p>A field under a column with an Arrow extension type (for example a coordinate of a GeoArrow
+   * point) cannot be dropped while the column stays. Drop the whole column instead.
+   *
    * @param columns The columns to drop
+   * @throws IllegalArgumentException if a column is a field under an Arrow extension type column
+   *     that stays in the dataset
    */
   public void dropColumns(List<String> columns) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1168,6 +1173,8 @@ public class Dataset implements Closeable {
    * Alter columns in the dataset.
    *
    * @param columnAlterations The list of columns need to be altered.
+   * @throws IllegalArgumentException if an alteration renames a field under a column with an Arrow
+   *     extension type
    */
   public void alterColumns(List<ColumnAlteration> columnAlterations) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1592,6 +1599,31 @@ public class Dataset implements Closeable {
   private native UUID nativeGetUUID();
 
   /**
+   * Identifies the opened version, to pass to {@link CommitBuilder#readSnapshot(ReadSnapshot)}.
+   *
+   * <p>The commit then fails if the table or branch was deleted and recreated under the same name
+   * since it was read. A {@link ReadSnapshot} can be serialized, so one process can read and
+   * another can commit.
+   *
+   * <p>On a branch other than main, this reads the manifest and the branch metadata again, in case
+   * the branch was recreated while it was opened.
+   *
+   * @return the snapshot of the opened version
+   * @throws IllegalArgumentException if the version is detached, or if this is the main branch of a
+   *     table that has neither a table UUID (see {@link #uuid()}) nor a transaction file
+   * @throws RuntimeException if the opened branch was deleted or recreated, or its opened version
+   *     was removed
+   */
+  public ReadSnapshot readSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadSnapshot();
+    }
+  }
+
+  private native ReadSnapshot nativeReadSnapshot();
+
+  /**
    * Get the version history of the dataset.
    *
    * @return the version history of the dataset
@@ -1671,6 +1703,40 @@ public class Dataset implements Closeable {
   }
 
   private native List<Version> nativeListVersionsBefore(long beforeVersion, long limit);
+
+  /**
+   * Audit retained transactions on this branch, newest first.
+   *
+   * <p>Start at the checked-out attached version. To continue, pass the last version as the
+   * exclusive bound on the same handle. Gaps cover unlisted numbers below the bound through the
+   * last entry, and down to 1 on a short page. Cleanup can change later pages. Unreadable
+   * references fail the call. Use this for audit only.
+   *
+   * <pre>{@code
+   * TransactionHistoryPage page = dataset.transactionHistory(10, Optional.empty(), List.of());
+   * }</pre>
+   *
+   * @param limit maximum entries, zero for no I/O
+   * @param beforeVersion exclusive bound, at most the checked-out version plus one
+   * @param propertyKeys transaction properties to include, empty for none
+   * @return retained entries and inclusive gaps
+   */
+  public TransactionHistoryPage transactionHistory(
+      long limit, Optional<Long> beforeVersion, List<String> propertyKeys) {
+    Preconditions.checkArgument(limit >= 0, "limit must be non-negative, got %s", limit);
+    Preconditions.checkNotNull(beforeVersion, "beforeVersion must not be null");
+    beforeVersion.ifPresent(
+        value ->
+            Preconditions.checkArgument(
+                value >= 0, "beforeVersion must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeTransactionHistory(limit, beforeVersion.orElse(-1L), List.copyOf(propertyKeys));
+    }
+  }
+
+  private native TransactionHistoryPage nativeTransactionHistory(
+      long limit, long beforeVersion, List<String> propertyKeys);
 
   /**
    * Get the number of versions in the current version history.

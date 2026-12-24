@@ -1349,6 +1349,50 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_list_of_struct_with_nested_list_beside_null_list() {
+        // [{[[10, 11]]}], NULL, [NULL-STRUCT]
+        //
+        // Regression: the inner list has no nulls, so its layer has no level, and the null
+        // outer list was counted as a struct.  The read failed on the struct length.
+        let items = Int32Array::from(vec![10, 11]);
+        let inner_lists = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(ScalarBuffer::<i32>::from(vec![0, 2])),
+            Arc::new(items),
+            None,
+        );
+        let nested_lists = ListArray::new(
+            Arc::new(Field::new("item", inner_lists.data_type().clone(), true)),
+            OffsetBuffer::new(ScalarBuffer::<i32>::from(vec![0, 1, 1])),
+            Arc::new(inner_lists),
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let struct_fields = Fields::from(vec![Field::new(
+            "nested",
+            nested_lists.data_type().clone(),
+            true,
+        )]);
+        let struct_array = StructArray::new(
+            struct_fields.clone(),
+            vec![Arc::new(nested_lists)],
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let list_array = ListArray::new(
+            Arc::new(Field::new("item", DataType::Struct(struct_fields), true)),
+            OffsetBuffer::new(ScalarBuffer::<i32>::from(vec![0, 1, 1, 2])),
+            Arc::new(struct_array),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+
+        check_round_trip_encoding_of_data(
+            vec![Arc::new(list_array)],
+            &TestCases::default().with_structural_encodings(),
+            HashMap::new(),
+        )
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_list_of_struct_with_all_null_child() {
         use arrow_array::StringArray;
 

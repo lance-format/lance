@@ -8,9 +8,11 @@ use std::mem::{size_of, size_of_val};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, Buffer};
 use arrow_data::ArrayData;
+use arrow_schema::DataType;
 
 pub struct Context {
     seen: HashSet<usize>,
@@ -244,21 +246,94 @@ impl<K: DeepSizeOf> DeepSizeOf for BTreeSet<K> {
 
 // Arrow types
 
+fn record_buffer(context: &mut Context, buffer: &Buffer) -> usize {
+    if buffer.capacity() == 0 {
+        return 0;
+    }
+    // Slicing a Buffer advances `as_ptr()` while preserving `data_ptr()` and `capacity()`.
+    if context.mark_seen(buffer.data_ptr().as_ptr() as usize) {
+        buffer.capacity()
+    } else {
+        0
+    }
+}
+
 fn record_array_data(context: &mut Context, data: &ArrayData) -> usize {
     let mut total = 0;
     for buffer in data.buffers() {
-        if context.mark_seen(buffer.as_ptr() as usize) {
-            total += buffer.capacity();
-        }
+        total += record_buffer(context, buffer);
     }
     if let Some(nulls) = data.nulls() {
-        let null_buf = nulls.inner().inner();
-        if context.mark_seen(null_buf.as_ptr() as usize) {
-            total += null_buf.capacity();
-        }
+        total += record_buffer(context, nulls.buffer());
     }
     for child in data.child_data() {
         total += record_array_data(context, child);
+    }
+    total
+}
+
+/// Visits live array nodes to count validity bitmaps that `to_data()` can discard
+/// on zero-null slices of nullable arrays (including nested children).
+fn record_retained_nulls(context: &mut Context, array: &dyn Array) -> usize {
+    let mut total = array
+        .nulls()
+        .map_or(0, |nulls| record_buffer(context, nulls.buffer()));
+    match array.data_type() {
+        DataType::Struct(_) => {
+            if let Some(struct_array) = array.as_struct_opt() {
+                for column in struct_array.columns() {
+                    total += record_retained_nulls(context, column);
+                }
+            }
+        }
+        DataType::List(_) => {
+            if let Some(list_array) = array.as_list_opt::<i32>() {
+                total += record_retained_nulls(context, list_array.values());
+            }
+        }
+        DataType::LargeList(_) => {
+            if let Some(list_array) = array.as_list_opt::<i64>() {
+                total += record_retained_nulls(context, list_array.values());
+            }
+        }
+        DataType::ListView(_) => {
+            if let Some(list_array) = array.as_list_view_opt::<i32>() {
+                total += record_retained_nulls(context, list_array.values());
+            }
+        }
+        DataType::LargeListView(_) => {
+            if let Some(list_array) = array.as_list_view_opt::<i64>() {
+                total += record_retained_nulls(context, list_array.values());
+            }
+        }
+        DataType::FixedSizeList(_, _) => {
+            if let Some(list_array) = array.as_fixed_size_list_opt() {
+                total += record_retained_nulls(context, list_array.values());
+            }
+        }
+        DataType::Map(_, _) => {
+            if let Some(map_array) = array.as_map_opt() {
+                total += record_retained_nulls(context, map_array.entries());
+            }
+        }
+        DataType::Dictionary(_, _) => {
+            if let Some(dict_array) = array.as_any_dictionary_opt() {
+                total += record_retained_nulls(context, dict_array.values());
+            }
+        }
+        DataType::RunEndEncoded(_, _) => {
+            if let Some(ree_array) = array.as_any_ree_opt() {
+                total += record_retained_nulls(context, ree_array.values());
+            }
+        }
+        DataType::Union(fields, _) => {
+            if let Some(union_array) = array.as_union_opt() {
+                for (type_id, _) in fields.iter() {
+                    total += record_retained_nulls(context, union_array.child(type_id));
+                }
+            }
+        }
+        _ => {}
     }
     total
 }
@@ -267,9 +342,9 @@ impl DeepSizeOf for dyn Array {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         // `to_data()` only clones Arc refs (no data copy) and allocates a small
         // ArrayData metadata struct. This lets us walk buffer pointers for dedup.
-        // Cost is O(number_of_buffers), not O(data_size).
+        // Cost is O(number_of_array_nodes + number_of_buffers), not O(data_size).
         let data = self.to_data();
-        record_array_data(context, &data)
+        record_array_data(context, &data) + record_retained_nulls(context, self)
     }
 }
 
@@ -287,22 +362,18 @@ where
     T: ArrowNativeType,
 {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
-        // Track the underlying buffer pointer to avoid double-counting shared allocations.
+        // Track the backing allocation pointer to avoid double-counting shared allocations.
         // Use capacity() rather than len() * size_of::<T>() because sliced buffers retain
         // their full original allocation.
-        let buf = self.inner();
-        if context.mark_seen(buf.as_ptr() as usize) {
-            buf.capacity()
-        } else {
-            0
-        }
+        record_buffer(context, self.inner())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int32Array, StringArray, StructArray};
+    use arrow_array::{ArrayRef, Int32Array, ListArray, StringArray, StructArray};
+    use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Fields, Schema};
 
     #[test]
@@ -503,5 +574,99 @@ mod tests {
             __lance_field_0: String::from("abc"),
         };
         assert!(prefixed.deep_size_of_children(&mut context) >= 3);
+    }
+
+    #[test]
+    fn test_sliced_int32_array_dedup() {
+        let array = Int32Array::from_iter_values(0..500);
+        let expected = array.to_data().buffers()[0].capacity();
+
+        let slice_a = array.slice(0, 100);
+        let slice_b = array.slice(200, 100);
+
+        let mut ctx = Context::new();
+        assert_eq!(
+            (&slice_a as &dyn Array).deep_size_of_children(&mut ctx),
+            expected
+        );
+        assert_eq!((&slice_b as &dyn Array).deep_size_of_children(&mut ctx), 0);
+    }
+
+    #[test]
+    fn test_sliced_scalar_buffer_dedup() {
+        let buf = ScalarBuffer::from(vec![0i32; 500]);
+        let expected = buf.inner().capacity();
+
+        let slice_a = buf.slice(0, 100);
+        let slice_b = buf.slice(200, 100);
+
+        let mut ctx = Context::new();
+        assert_eq!(slice_a.deep_size_of_children(&mut ctx), expected);
+        assert_eq!(slice_b.deep_size_of_children(&mut ctx), 0);
+    }
+
+    #[test]
+    fn test_zero_null_slice_retains_null_buffer() {
+        let unsliced = Int32Array::from(vec![None, Some(1), Some(2), Some(3)]);
+        let values_cap = unsliced.values().inner().capacity();
+        let nulls_cap = unsliced.nulls().unwrap().buffer().capacity();
+
+        let slice = unsliced.slice(1, 3);
+        assert_eq!(slice.null_count(), 0);
+        assert!(slice.nulls().is_some());
+        assert!(slice.to_data().nulls().is_none());
+
+        let mut ctx = Context::new();
+        assert_eq!(
+            (&slice as &dyn Array).deep_size_of_children(&mut ctx),
+            values_cap + nulls_cap
+        );
+    }
+
+    #[test]
+    fn test_nested_array_zero_null_slice_and_dedup() {
+        let unsliced = Int32Array::from(vec![None, Some(1), Some(2), Some(3), Some(4)]);
+        let values_cap = unsliced.values().inner().capacity();
+        let nulls_cap = unsliced.nulls().unwrap().buffer().capacity();
+        let child: ArrayRef = Arc::new(unsliced.slice(1, 4));
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+
+        let struct_array = StructArray::from(vec![(item.clone(), child.clone())]);
+        assert!(struct_array.to_data().child_data()[0].nulls().is_none());
+        let mut ctx = Context::new();
+        assert_eq!(
+            (&struct_array as &dyn Array).deep_size_of_children(&mut ctx),
+            values_cap + nulls_cap
+        );
+        // Slicing the parent should reuse the same child data and null buffers.
+        assert_eq!(
+            (&struct_array.slice(0, 2) as &dyn Array).deep_size_of_children(&mut ctx),
+            0
+        );
+        assert_eq!(
+            (&struct_array.slice(2, 2) as &dyn Array).deep_size_of_children(&mut ctx),
+            0
+        );
+
+        let offsets = OffsetBuffer::from_lengths([2, 2]);
+        let offsets_cap = offsets.inner().inner().capacity();
+        let list_array = ListArray::new(item, offsets, child, None);
+        assert!(list_array.to_data().child_data()[0].nulls().is_none());
+        let mut list_ctx = Context::new();
+        assert_eq!(
+            (&list_array.slice(0, 1) as &dyn Array).deep_size_of_children(&mut list_ctx),
+            offsets_cap + values_cap + nulls_cap
+        );
+        assert_eq!(
+            (&list_array.slice(1, 1) as &dyn Array).deep_size_of_children(&mut list_ctx),
+            0
+        );
+    }
+
+    #[test]
+    fn test_empty_array() {
+        let empty = Int32Array::from(Vec::<i32>::new());
+        let mut ctx = Context::new();
+        assert_eq!((&empty as &dyn Array).deep_size_of_children(&mut ctx), 0);
     }
 }

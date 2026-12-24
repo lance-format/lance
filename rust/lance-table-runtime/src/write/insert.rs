@@ -12,8 +12,8 @@ use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::ensure_supported_writer_flags;
 use lance_table::format::Fragment;
@@ -477,17 +477,14 @@ impl<'a> InsertBuilder<'a> {
             .with_exact_storage_format(context.storage_version)
             .enable_v2_manifest_paths(context.params.enable_v2_manifest_paths)
             .with_commit_handler(context.commit_handler.clone())
-            .with_object_store(context.object_store.clone())
+            .with_storage(context.storage.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .with_pending_data_uploads(pending)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
         if context.dest.table().is_none()
-            && context
-                .object_store
-                .native_initial_manifest_fsync()
-                .is_some()
+            && context.storage.native_initial_manifest_fsync().is_some()
         {
             let original_mode = self.params.map_or(WriteMode::Create, |params| params.mode);
             commit_builder = commit_builder.with_initial_insert_mode(original_mode);
@@ -640,7 +637,7 @@ impl<'a> InsertBuilder<'a> {
         let target_base_info = validate_and_resolve_target_bases_with_primary(
             &mut context.params,
             existing_base_paths,
-            &context.object_store,
+            &context.storage,
             &context.base_path,
             &context.dest.uri(),
         )
@@ -665,7 +662,7 @@ impl<'a> InsertBuilder<'a> {
             Box::pin(write_fragments(
                 context.storage_version,
                 context.dest.table(),
-                context.object_store.clone(),
+                context.storage.clone(),
                 &context.base_path,
                 schema.clone(),
                 stream,
@@ -709,7 +706,7 @@ impl<'a> InsertBuilder<'a> {
                             .with_data_fragments(fragments)
                             .with_target_bases(target_base_info)
                             .with_blob_payloads(created_blob_payloads)
-                            .reclaim(&context.object_store, &context.base_path)
+                            .reclaim(&context.storage, &context.base_path)
                             .await;
                         return Err(error);
                     }
@@ -874,9 +871,9 @@ impl<'a> InsertBuilder<'a> {
         if let Some(cb) = self.write_progress.clone() {
             params.write_progress = Some(cb);
         }
-        let (object_store, base_path, commit_handler) = match &self.dest {
+        let (storage, base_path, commit_handler) = match &self.dest {
             CommitDestination::Table(dataset) => (
-                dataset.state.object_store.clone(),
+                dataset.state.storage.clone(),
                 dataset.state.base.clone(),
                 dataset
                     .state
@@ -888,7 +885,7 @@ impl<'a> InsertBuilder<'a> {
                     .as_ref()
                     .map(|s| s.store_registry())
                     .unwrap_or_else(|| Arc::new(Default::default()));
-                let (object_store, base_path) = ObjectStore::from_uri_and_params(
+                let (storage, base_path) = Storage::from_uri_and_params(
                     registry,
                     uri,
                     &params.store_params.clone().unwrap_or_default(),
@@ -901,11 +898,11 @@ impl<'a> InsertBuilder<'a> {
                 )? {
                     Some(handler) => handler,
                     None => {
-                        commit_handler_from_url_and_store(uri, &params.store_params, &object_store)
+                        commit_handler_from_url_and_store(uri, &params.store_params, &storage)
                             .await?
                     }
                 };
-                (object_store, base_path, commit_handler)
+                (storage, base_path, commit_handler)
             }
         };
         let dest = match &self.dest {
@@ -947,7 +944,7 @@ impl<'a> InsertBuilder<'a> {
         Ok(WriteContext {
             params,
             dest,
-            object_store,
+            storage,
             base_path,
             commit_handler,
             storage_version,
@@ -960,7 +957,7 @@ impl<'a> InsertBuilder<'a> {
 struct WriteContext<'a> {
     params: WriteParams,
     dest: CommitDestination<'a>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     commit_handler: Arc<dyn CommitHandler>,
     storage_version: ConcreteFileVersion,

@@ -21,7 +21,7 @@ pub(crate) mod segment_merge;
 pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
-use super::frag_reuse::ResolvedRemapping;
+use super::frag_reuse::{ResolvedRemapping, SegmentRemappingPlan};
 #[doc(hidden)]
 pub use cursor_text::AdmittedFtsText;
 pub use inverted::{
@@ -1276,6 +1276,7 @@ pub(crate) async fn open_scalar_index_for_pruning(
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let (opened, _) = open_scalar_index_for_pruning_admitted(
@@ -1283,6 +1284,7 @@ pub(crate) async fn open_scalar_index_for_pruning(
         column,
         index,
         stored,
+        plan,
         shared,
         || async {},
         |_, _| {},
@@ -1296,11 +1298,13 @@ pub(crate) async fn open_scalar_index_for_pruning(
 /// returning the guard alongside the opened handle so callers can hold the
 /// admission until the handle is dropped. Warm `LanceCache` hits bypass
 /// `admit_cold_load` and return `None` for the guard.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_scalar_index_for_pruning_admitted<G, F, Fut, R>(
     dataset: &Dataset,
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
     admit_cold_load: F,
     on_cold_loaded: R,
@@ -1316,7 +1320,7 @@ where
         dataset,
         index,
         stored,
-        None,
+        plan,
         super::frag_reuse::OpenPurpose::Query,
         metrics,
     )
@@ -1732,9 +1736,9 @@ impl<'a> AdmittedFtsSnapshot<'a> {
         let position = snapshot
             .index_section
             .ok_or_else(|| Error::index("dataset snapshot has no index metadata"))?;
-        let object_store = dataset.object_store(None).await?;
+        let storage = dataset.storage(None).await?;
         let section = lance_table_runtime::AdmittedIndexSection::open(
-            &object_store,
+            &storage,
             location,
             position,
             memory.as_ref(),
@@ -2213,17 +2217,20 @@ pub(crate) async fn infer_scalar_index_details(
             ))
         })?;
 
-    let object_store = dataset.object_store_for_index(index).await?;
+    let storage = dataset.storage_for_index(index).await?;
     let has_index_file = |file_name: &'static str| {
         let index_dir = index_dir.clone();
-        let object_store = &object_store;
+        let storage = &storage;
         async move {
             if let Some(files) = index.files.as_ref()
                 && !files.is_empty()
             {
                 return Ok::<bool, Error>(files.iter().any(|f| f.path == file_name));
             }
-            object_store.exists(&index_dir.join(file_name)).await
+            storage
+                .exists(&index_dir.join(file_name))
+                .await
+                .map_err(Into::into)
         }
     };
 

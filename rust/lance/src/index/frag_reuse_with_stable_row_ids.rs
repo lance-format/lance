@@ -618,7 +618,7 @@ mod tests {
                 &mut manifest,
                 Some(indices),
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 write_manifest_file_to_path,
                 dataset.table_state.manifest_location.naming_scheme,
                 None,

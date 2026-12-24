@@ -589,8 +589,8 @@ mod tests {
     use futures::stream;
     use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
 
     use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
@@ -600,7 +600,7 @@ mod tests {
     #[tokio::test]
     async fn test_null_heavy_range_reads_projected_pages() {
         let store = Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

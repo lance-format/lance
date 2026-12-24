@@ -480,7 +480,7 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
 }
 
 /// List generation directory names (`*_gen_*`) present directly under `shard_dir`.
-async fn generation_dirs(store: &ObjectStore, shard_dir: &Path) -> Vec<String> {
+async fn generation_dirs(store: &Storage, shard_dir: &Path) -> Vec<String> {
     let mut dirs: Vec<String> = store
         .list_with_delimiter(Some(shard_dir))
         .await
@@ -505,17 +505,14 @@ async fn test_blob_v2_managed_payloads_survive_per_attempt_flushes_and_replay(
 ) {
     use crate::dataset::mem_wal::test_util::observable_store_params;
     use futures::TryStreamExt;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     let (_, _, base_uri, temp_dir) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let external_dir = tempfile::tempdir().unwrap();
     let external_path = external_dir.path().join("external.bin");
     std::fs::write(&external_path, b"external").unwrap();
@@ -859,25 +856,19 @@ async fn test_concurrent_blob_generation_takeover_writes_independent_dirs(
     use arrow_array::RecordBatchIterator;
     use datafusion::common::ScalarValue;
     use lance_core::utils::bloomfilter::sbbf::Sbbf;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     let (_, _, uri, temp) = create_local_store().await;
     let (first_params, first_controls) = observable_store_params();
     let (next_params, _) = observable_store_params();
-    let (first_store, base) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &uri,
-        &first_params,
-    )
-    .await
-    .unwrap();
-    let (next_store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &uri,
-        &next_params,
-    )
-    .await
-    .unwrap();
+    let (first_store, base) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &first_params)
+            .await
+            .unwrap();
+    let (next_store, _) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &next_params)
+            .await
+            .unwrap();
     let shard_id = Uuid::new_v4();
     let original = create_blob_v2_batch(
         0,
@@ -2256,7 +2247,7 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::LanceFileVersion;
     use lance_index::mem_wal::{CompactedSsTable, ShardStatus};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use lance_table::system_index::mem_wal::new_mem_wal_index_meta;
@@ -2295,7 +2286,7 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
         );
     }
 
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(TestBackendWrapper::new({
             let policy = policy.clone();
             move |inner| Arc::new(ProxyBackend::new(inner, policy.clone()))
@@ -2336,7 +2327,7 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
         .dir_id;
 
     // Plant an ancient orphan well before the first MemWAL write.
-    let store = base_table.table_state.object_store.clone();
+    let store = base_table.table_state.storage.clone();
     let base_path = base_table.table_state.base.clone();
     let ancient_orphan_path = base_path.clone().join("_blobs").join("ancient-orphan.blob");
     store.put(&ancient_orphan_path, b"stale").await.unwrap();
@@ -2651,7 +2642,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     use arrow_array::RecordBatchIterator;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use mock_instant::thread_local::MockClock;
@@ -2709,7 +2700,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
         RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema),
         &format!("file-object-store://{}", tmp.as_str()),
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |inner| {
                     Arc::new(ProxyBackend::new(inner, policy.clone()))
                 }))],
@@ -2732,7 +2723,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     delay_wal.store(true, Ordering::SeqCst);
     writer.put(vec![batch]).await.unwrap();
     assert!(!delay_wal.load(Ordering::SeqCst), "the WAL PUT must stall");
-    let store = base.table_state.object_store.clone();
+    let store = base.table_state.storage.clone();
     let payloads = blob_sidecars(&store, &base.table_state.base).await;
     let [payload] = payloads.as_slice() else {
         panic!("expected one payload, got {payloads:?}");

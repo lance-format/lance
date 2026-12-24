@@ -664,8 +664,8 @@ fn serving_file(fragment: &Fragment, field_id: i32) -> &DataFile {
 
 async fn open_data_file(dataset: &Dataset, path: &str) -> FileReader {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let path = dataset.table_state.base.clone().join(DATA_DIR).join(path);
     let file_scheduler = scheduler
@@ -2891,7 +2891,7 @@ async fn test_binary_copy_translates_remapped_seed_fields() {
             assert!(seed_in_file(&source, &file.path, "val").await.is_some());
             destination
                 .table_state
-                .object_store
+                .storage
                 .copy(
                     &source
                         .table_state

@@ -241,7 +241,7 @@ async fn assert_index_matches_scan_with(
 }
 
 fn io(dataset: &Dataset) -> IoStats {
-    dataset.table_state.object_store.io_stats_incremental()
+    dataset.table_state.storage.io_stats_incremental()
 }
 
 async fn open_data_file(dataset: &Dataset, file: &DataFile) -> FileReader {
@@ -250,8 +250,8 @@ async fn open_data_file(dataset: &Dataset, file: &DataFile) -> FileReader {
         .unwrap()
         .join(file.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let file_scheduler = scheduler
         .open_file(&path, &CachedFileSize::unknown())
@@ -1797,7 +1797,7 @@ impl lance_io::storage::BackendWrapper for SlowReadsWrapper {
 #[allow(clippy::print_stderr)]
 async fn test_harvest_reads_are_bounded_and_concurrent() {
     let watch = Arc::new(ReadWatch::default());
-    let store_params = lance_io::object_store::ObjectStoreParams {
+    let store_params = lance_io::storage::StorageParams {
         backend_wrappers: vec![Arc::new(SlowReadsWrapper(watch.clone()))],
         ..Default::default()
     };
@@ -1807,7 +1807,7 @@ async fn test_harvest_reads_are_bounded_and_concurrent() {
     let session = Arc::new(crate::session::Session::new(
         0,
         0,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let params = WriteParams {
         max_rows_per_file: ROWS_PER_FILE,

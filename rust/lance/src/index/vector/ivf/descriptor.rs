@@ -49,8 +49,8 @@ use lance_index::{
 };
 use lance_io::storage::Path;
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
+    storage::Storage,
     utils::CachedFileSize,
 };
 use lance_linalg::distance::DistanceType;
@@ -792,7 +792,7 @@ pub async fn probe_vector_segment_descriptor(
         .await?;
     let frag_reuse_uuid = frag_reuse::fri_cache_id(&resolved).copied();
 
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let storage = dataset.storage_for_index(index_meta).await?;
     let index_dir = dataset.indice_files_dir(index_meta)?;
     let uuid = &index_meta.uuid;
     let index_path = index_dir
@@ -811,7 +811,7 @@ pub async fn probe_vector_segment_descriptor(
 
     let state_cache_locator = StateCacheLocator {
         uuid: *uuid,
-        store_prefix: object_store.store_prefix.clone(),
+        store_prefix: storage.store_prefix.clone(),
         index_file: index_path.as_ref().to_string(),
         index_name: index_meta.name.clone(),
     };
@@ -850,10 +850,8 @@ pub async fn probe_vector_segment_descriptor(
         // scheduler even on a `FileMetadataCacheKey` hit (reaching `File::open`
         // for local files > 4 KiB while staying zero-I/O for known-size object
         // store handles), without admitting or promoting into RAM caches.
-        let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(&object_store),
-        );
+        let scheduler =
+            ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
         let index_file =
             open_bounded_scheduler_file(&scheduler, &index_path, state_index_size).await?;
         if peek_file_metadata_without_promotion(dataset, &index_path)
@@ -938,7 +936,7 @@ pub async fn probe_vector_segment_descriptor(
         && !index_too_short_for_v2
         && let Some(descriptor) = try_probe_tier1_v2(
             dataset,
-            &object_store,
+            &storage,
             column,
             index_meta,
             &index_path,
@@ -971,7 +969,7 @@ pub async fn probe_vector_segment_descriptor(
 #[allow(clippy::too_many_arguments)]
 async fn try_probe_tier1_v2(
     dataset: &Dataset,
-    object_store: &Arc<ObjectStore>,
+    storage: &Arc<Storage>,
     column: &str,
     index_meta: &TableIndexMetadata,
     index_path: &Path,
@@ -981,10 +979,7 @@ async fn try_probe_tier1_v2(
     state_cache_locator: StateCacheLocator,
     file_context: SegmentFileContext,
 ) -> Result<Option<PhysicalVectorSegmentDescriptor>> {
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(object_store),
-    );
+    let scheduler = ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(storage));
     let index_file_scheduler =
         open_bounded_scheduler_file(&scheduler, index_path, index_known_size).await?;
 
@@ -1221,13 +1216,10 @@ async fn resolve_centroids_locator_on_demand(
     if let Some(loc) = &desc.centroids_locator {
         return Ok(Some(loc.clone()));
     }
-    let object_store = dataset
-        .object_store_for_index(&desc.file_context.metadata)
+    let storage = dataset
+        .storage_for_index(&desc.file_context.metadata)
         .await?;
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(&object_store),
-    );
+    let scheduler = ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
     let file_scheduler = open_bounded_scheduler_file(
         &scheduler,
         &desc.file_context.index_path,
@@ -1282,8 +1274,8 @@ async fn compare_file_ranges_chunked(
         return Ok(true);
     }
 
-    let left_store = dataset.object_store_for_index(left_meta).await?;
-    let right_store = dataset.object_store_for_index(right_meta).await?;
+    let left_store = dataset.storage_for_index(left_meta).await?;
+    let right_store = dataset.storage_for_index(right_meta).await?;
     let left_sched = ScanScheduler::new(
         left_store.clone(),
         SchedulerConfig::max_bandwidth(&left_store),
@@ -1340,7 +1332,7 @@ async fn load_tensor_from_source(
     match source {
         QuantizerBufferSource::GlobalBuffer(loc) => {
             let store = dataset
-                .object_store_for_index(&desc.file_context.metadata)
+                .storage_for_index(&desc.file_context.metadata)
                 .await?;
             let scheduler =
                 ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
@@ -1376,7 +1368,7 @@ async fn load_tensor_from_source(
             }
             // Otherwise read `auxiliary.idx` schema + quantizer global buffer directly.
             let store = dataset
-                .object_store_for_index(&desc.file_context.metadata)
+                .storage_for_index(&desc.file_context.metadata)
                 .await?;
             let scheduler =
                 ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
@@ -1932,7 +1924,7 @@ async fn load_raw_rabit_metadata(
 
     if !desc.force_tier2_compare {
         let store = dataset
-            .object_store_for_index(&desc.file_context.metadata)
+            .storage_for_index(&desc.file_context.metadata)
             .await?;
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let aux_file = open_bounded_scheduler_file(
@@ -2068,7 +2060,7 @@ pub async fn descriptor_centroids_prefilter_hash(
         return Ok(None);
     };
     let store = dataset
-        .object_store_for_index(&desc.file_context.metadata)
+        .storage_for_index(&desc.file_context.metadata)
         .await?;
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let file = scheduler
@@ -2807,7 +2799,7 @@ mod tests {
         .unwrap();
         let segs = ds.load_indices().await.unwrap();
         let seg_meta = &segs[0];
-        let store = ds.object_store_for_index(seg_meta).await.unwrap();
+        let store = ds.storage_for_index(seg_meta).await.unwrap();
         let chunk_test_len = (MAX_CENTROID_CHUNK_BYTES as usize) + 4096;
         let payload_a = vec![0x5Au8; chunk_test_len];
         let mut payload_b = payload_a.clone();
@@ -3042,7 +3034,7 @@ mod tests {
             .unwrap();
         drop(logical);
 
-        let store = warm_ds.object_store_for_index(&seg0).await.unwrap();
+        let store = warm_ds.storage_for_index(&seg0).await.unwrap();
         let index_path = warm_ds
             .indice_files_dir(&seg0)
             .unwrap()
@@ -3143,7 +3135,7 @@ mod tests {
         .unwrap();
 
         let seg = ds.load_indices().await.unwrap()[0].clone();
-        let store = ds.object_store_for_index(&seg).await.unwrap();
+        let store = ds.storage_for_index(&seg).await.unwrap();
         let aux_path = ds
             .indice_files_dir(&seg)
             .unwrap()
@@ -3233,7 +3225,7 @@ mod tests {
         .await
         .unwrap();
         let seg2 = ds2.load_indices().await.unwrap()[0].clone();
-        let store2 = ds2.object_store_for_index(&seg2).await.unwrap();
+        let store2 = ds2.storage_for_index(&seg2).await.unwrap();
         let idx_path2 = ds2
             .indice_files_dir(&seg2)
             .unwrap()
@@ -3457,7 +3449,7 @@ mod tests {
             .centroids_locator
             .as_ref()
             .expect("v2 segment should have centroids_locator");
-        let store = cold_ds.object_store_for_index(seg0).await.unwrap();
+        let store = cold_ds.storage_for_index(seg0).await.unwrap();
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let idx_file = scheduler
             .open_file(
@@ -3558,7 +3550,7 @@ mod tests {
             .await
             .unwrap();
         let inline_seg = ds_inline.load_indices().await.unwrap()[0].clone();
-        let inline_store = ds_inline.object_store_for_index(&inline_seg).await.unwrap();
+        let inline_store = ds_inline.storage_for_index(&inline_seg).await.unwrap();
         let inline_aux_path = ds_inline
             .indice_files_dir(&inline_seg)
             .unwrap()
@@ -3848,7 +3840,7 @@ mod tests {
     async fn test_warm_tier0_missing_manifest_file_sizes_zero_heads() {
         // Released v3.0.0 vector indices can omit `IndexMetadata.files`.
         // Verify that on a non-local object store (`memory://`, which routes
-        // unknown file sizes through `scheduler.rs` -> `object_store.size()` /
+        // unknown file sizes through `scheduler.rs` -> `storage.size()` /
         // HEAD), warm Tier-0 probing and planning reuse `state.index_file_size()`
         // and `state.aux_file_size()` and issue ZERO HEAD/GET I/O requests.
         let uri = format!("memory://h2_warm_zero_heads_{}", Uuid::new_v4());

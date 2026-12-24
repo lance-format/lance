@@ -12,8 +12,8 @@ fn owner_id(dataset: &Dataset) -> Result<Uuid> {
     let state = &dataset.table_state;
     let digest = Sha256::digest(serde_json::to_vec(&(
         &state.uri,
-        state.object_store.scheme(),
-        &state.object_store.store_prefix,
+        state.storage.scheme(),
+        &state.storage.store_prefix,
         state.base.as_ref(),
         &dataset.manifest.branch,
         dataset.version_id(),
@@ -115,7 +115,7 @@ pub(super) async fn protection(
         drop(locations);
         let mut physical = dataset
             .table_state
-            .object_store
+            .storage
             .read_dir_all(&base.clone().join("_versions"), None);
         while let Some(result) = physical.next().await {
             let meta = result?;
@@ -132,7 +132,7 @@ pub(super) async fn protection(
                         &base,
                         version,
                         &meta.location,
-                        state.object_store.as_ref(),
+                        state.storage.as_ref(),
                     )
                     .await?
                 {
@@ -143,7 +143,7 @@ pub(super) async fn protection(
                     loc.e_tag = meta.e_tag.clone();
                     loc.identity = state
                         .commit_handler
-                        .resolve_identity(&base, &state.object_store, version)
+                        .resolve_identity(&base, &state.storage, version)
                         .await?
                         .map(|id| id.identity);
                     digests.push(Sha256::digest(serde_json::to_vec(&(
@@ -202,7 +202,7 @@ impl CleanupOperation<'_> {
         root.tags = Arc::new(RetentionTags::resolve(self.dataset).await?);
         let concurrency = self
             .delete_concurrency
-            .unwrap_or_else(|| self.dataset.table_state.object_store.io_parallelism());
+            .unwrap_or_else(|| self.dataset.table_state.storage.io_parallelism());
         validate_delete_concurrency(concurrency)?;
         // Inspect MemWAL before capturing the manifest snapshot so any
         // subsequent compaction is reflected in `manifests` or rejected by the
@@ -371,7 +371,7 @@ impl DistributedCleanupPlan {
         let lineage = CleanupInspection::default();
         lineage.payloads.lock().await.config = task.payload_merge;
         let lineage = std::sync::Mutex::new(lineage);
-        let branch_io = dataset.table_state.object_store.io_parallelism().max(1);
+        let branch_io = dataset.table_state.storage.io_parallelism().max(1);
         let is_branch_referenced = |version: u64| -> Result<bool> {
             Ok(lineage
                 .lock()
@@ -381,7 +381,7 @@ impl DistributedCleanupPlan {
         };
         for (name, version) in branches {
             let root = dataset.branch_location().find_branch(Some(&name))?.path;
-            let mut to_inspect: Vec<&ManifestLocation> = Vec::new();
+            let mut to_inspect: Vec<ManifestLocation> = Vec::new();
             for location in locations(&root)? {
                 if task.ignored_manifests.contains(&location.path) {
                     continue;
@@ -389,7 +389,7 @@ impl DistributedCleanupPlan {
                 let inspect = sources.contains(&version)
                     || task.tags.is_tagged(Some(&name), location.version);
                 if inspect {
-                    to_inspect.push(location);
+                    to_inspect.push(location.clone());
                 }
                 self.work.push((
                     id,
@@ -405,7 +405,7 @@ impl DistributedCleanupPlan {
             // Each lineage worker contributes the actual file references.
             // Check the first manifest before fanning out: newly forked
             // branches usually still reference the parent version there.
-            if let Some((&first, rest)) = to_inspect.split_first() {
+            if let Some((first, rest)) = to_inspect.split_first() {
                 let mut branch_referenced = is_branch_referenced(version)?;
                 if !branch_referenced {
                     branch_referenced = task
@@ -422,16 +422,14 @@ impl DistributedCleanupPlan {
                     if branch_referenced {
                         break;
                     }
-                    let mut pending = stream::iter(wave.iter().copied().map(|location| {
+                    // Own each location: rustc cannot prove fan-out futures over
+                    // borrowed locations `Send`, which boxed callers require.
+                    let mut pending = stream::iter(wave.iter().cloned().map(|location| {
                         let root = &root;
                         let lineage = &lineage;
                         async move {
                             task.process_branch_referenced_manifests(
-                                root,
-                                location.clone(),
-                                version,
-                                true,
-                                lineage,
+                                root, location, version, true, lineage,
                             )
                             .await
                         }
@@ -462,41 +460,36 @@ impl DistributedCleanupPlan {
         let mut expired = HashSet::new();
         // Only thinning and child cascades require cross-manifest decisions.
         // In the common case the coordinator never opens a listed manifest.
-        let non_ignored: Vec<&ManifestLocation> = locations(&dataset.table_state.base)?
+        let non_ignored: Vec<ManifestLocation> = locations(&dataset.table_state.base)?
             .iter()
             .filter(|location| !task.ignored_manifests.contains(&location.path))
+            .cloned()
             .collect();
         let needs_classify = expiry.needs_thinning()
             || (task.track_removed_manifests && !task.include_referenced_branches);
         if needs_classify {
-            let cap = dataset.table_state.object_store.io_parallelism().max(1);
-            let store = &dataset.table_state.object_store;
+            let cap = dataset.table_state.storage.io_parallelism().max(1);
+            let store = &dataset.table_state.storage;
             let base = &dataset.table_state.base;
             let budget = task.manifest_budget.as_ref();
-            let mut classified = stream::iter(
-                non_ignored
-                    .iter()
-                    .copied()
-                    .filter(|location| location.version < task.read_version)
-                    .map(|location| async move {
-                        let (_, result) = read_listed_manifest(
-                            store,
-                            location.clone(),
-                            base,
-                            false,
-                            Some(budget),
-                        )
-                        .await;
-                        let (manifest, _, permit) = result?;
-                        let version = manifest.version;
-                        let timestamp = manifest.timestamp();
-                        // Drop `manifest` and `permit` immediately so `ManifestBudget`
-                        // is released before yielding into `.buffered(cap)`.
-                        drop(manifest);
-                        drop(permit);
-                        Ok::<_, Error>((location, version, timestamp))
-                    }),
-            )
+            // Own the locations, as in the branch fan-out above.
+            let candidates: Vec<ManifestLocation> = non_ignored
+                .iter()
+                .filter(|location| location.version < task.read_version)
+                .cloned()
+                .collect();
+            let mut classified = stream::iter(candidates.into_iter().map(|location| async move {
+                let (_, result) =
+                    read_listed_manifest(store, location.clone(), base, false, Some(budget)).await;
+                let (manifest, _, permit) = result?;
+                let version = manifest.version;
+                let timestamp = manifest.timestamp();
+                // Drop `manifest` and `permit` immediately so `ManifestBudget`
+                // is released before yielding into `.buffered(cap)`.
+                drop(manifest);
+                drop(permit);
+                Ok::<_, Error>((location, version, timestamp))
+            }))
             .buffered(cap);
             while let Some((location, version, timestamp)) = classified.try_next().await? {
                 let verdict = expiry.classify(version, timestamp);
@@ -513,7 +506,7 @@ impl DistributedCleanupPlan {
                 id,
                 Scan::Manifest {
                     expiry: expiry.clone(),
-                    location: location.clone(),
+                    location,
                     survivor: false,
                 },
             ));
@@ -558,5 +551,24 @@ impl DistributedCleanupPlan {
             self.work.push((id, Scan::Staging));
         }
         Ok(expired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use futures::future::BoxFuture;
+
+    use super::*;
+
+    // Schedulers drive planning from `Send` futures, such as `#[async_trait]`
+    // methods; this fails to compile if planning holds a non-`Send` borrow.
+    #[allow(dead_code)]
+    fn plan_distributed_is_send<'a>(
+        operation: &'a CleanupOperation<'_>,
+        partitions: NonZeroU32,
+    ) -> BoxFuture<'a, Result<DistributedCleanupPlan>> {
+        Box::pin(operation.plan_distributed(partitions, None))
     }
 }

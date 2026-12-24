@@ -22,8 +22,8 @@ use lance_file::versions::{
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::btree::{BTREE_INDEX_VERSION, BTREE_LOOKUP_NAME, BTreeIndex};
 use lance_index::scalar::{IndexFile, IndexReader, IndexStore, IndexWriter, ScalarIndex};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 
 use super::metadata::{CountFileMetadata, read_current};
 use super::page::{CountPageCache, read_projected_batch};
@@ -73,7 +73,7 @@ pub(super) struct CountIndex {
 
 impl CountIndex {
     pub(super) async fn open(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         base: &Path,
         budget: &Arc<CountBudget>,
     ) -> Result<Arc<Self>> {
@@ -176,7 +176,7 @@ struct IndexMemory {
 
 #[derive(Clone, Debug)]
 struct CountIndexStore {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     dir: Path,
     state: Arc<IndexMemory>,
 }
@@ -274,7 +274,7 @@ impl IndexStore for CountIndexStore {
 }
 
 struct CountIndexReader {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     path: Path,
     metadata: Arc<CountFileMetadata>,
     state: Arc<IndexMemory>,
@@ -380,7 +380,7 @@ mod tests {
     /// exhaust a directory-only budget.
     #[tokio::test]
     async fn test_count_index_open_tight_budget_does_not_prefetch_page_data() {
-        let (os, root) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (os, root) = Storage::from_uri("memory://").await.unwrap();
         assert!(
             os.io_parallelism() >= 2,
             "test requires io_parallelism >= 2 so speculation would be eligible on LanceIndexStore, got {}",

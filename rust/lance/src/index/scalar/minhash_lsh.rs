@@ -687,7 +687,7 @@ mod tests {
         let options = OptimizeOptions::merge(2)
             .max_rows_per_task(Some(task_limit))
             .max_rows_per_segment(segment_limit);
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), task_count);
         assert_eq!(plan.merges.len(), segment_count);
@@ -720,7 +720,7 @@ mod tests {
             .unwrap();
         let rescan = dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .into_iter()
@@ -971,7 +971,7 @@ mod tests {
             .collect();
         // For a shallow clone the data files are read through the base store.
         let data_store = dataset
-            .object_store(dataset.fragments()[0].files[0].base_id)
+            .storage(dataset.fragments()[0].files[0].base_id)
             .await
             .unwrap();
         data_store.io_stats_incremental();

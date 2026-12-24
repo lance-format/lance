@@ -26,7 +26,7 @@ pub(super) async fn total(dataset: &Dataset) -> Result<i64> {
     }
     if !size_lookups.is_empty() {
         total_bytes = futures::stream::iter(size_lookups)
-            .buffer_unordered(dataset.object_store(None).await?.io_parallelism())
+            .buffer_unordered(dataset.storage(None).await?.io_parallelism())
             .try_fold(total_bytes, |total, size| async move {
                 Ok(total + u128::from(size))
             })
