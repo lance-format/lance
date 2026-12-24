@@ -7977,12 +7977,24 @@ def test_merge_data(tmp_path: Path):
     assert dataset.to_table() == expected
 
 
+@pytest.mark.parametrize(
+    "default_scan_options",
+    [
+        None,
+        {"columns": ["source_id"]},
+        # `tag` is a new column for the merge, not a stored one.
+        {"columns": {"tag": "status"}},
+    ],
+)
 @pytest.mark.parametrize("right_on", [None, "source_id"])
-def test_merge_ignore_overlapping_columns(tmp_path: Path, right_on):
+def test_merge_ignore_overlapping_columns(
+    tmp_path: Path, right_on, default_scan_options
+):
     left = pa.table(
         {"id": [1, 2, 3, 4], "status": ["a", "b", None, "d"], "source_id": range(4)}
     )
-    ds = lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    ds = lance.dataset(tmp_path, default_scan_options=default_scan_options)
     score = pa.field("score", pa.int64(), metadata={b"unit": b"points"})
     right = pa.table(
         {"status": [10, 20], right_on or "id": [3, 1], "tag": ["c", "a"]}
@@ -8026,6 +8038,28 @@ def test_merge_ignore_overlapping_columns_preserves_validation(columns, message)
         ds.merge(right, "id", ignore_overlapping_columns=True)
     assert ds.version == 1
     assert ds.to_table() == left
+
+
+@pytest.mark.parametrize("in_default_scan", [False, True])
+def test_merge_ignore_overlapping_columns_skips_row_metadata(
+    tmp_path: Path, in_default_scan
+):
+    left = pa.table({"id": [1, 2], "status": ["a", "b"]})
+    lance.write_dataset(left, tmp_path, enable_stable_row_ids=True)
+    columns = [
+        "id",
+        "_rowid",
+        "_rowaddr",
+        "_rowoffset",
+        "_row_created_at_version",
+        "_row_last_updated_at_version",
+    ]
+    options = {"columns": columns} if in_default_scan else None
+    ds = lance.dataset(tmp_path, default_scan_options=options)
+    score = pa.array([10, 20])
+    right = ds.to_table(columns=columns).append_column("score", score)
+    ds.merge(right, "id", ignore_overlapping_columns=True)
+    assert lance.dataset(tmp_path).to_table() == left.append_column("score", score)
 
 
 def test_merge_ignore_overlapping_columns_requires_bool():
