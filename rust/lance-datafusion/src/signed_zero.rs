@@ -237,7 +237,7 @@ fn compare_floats_expr(left: Expr, op: Operator, right: Expr) -> Expr {
 /// | `x = 0` / `x = NaN`        | `IN` both sign encodings                        |
 /// | `x IN (0, NaN, ..)`        | missing sign encodings are added                |
 /// | `array_has(xs, 0 / NaN)`      | `array_has_any` over both sign encodings        |
-/// | `array_has_any(xs, [0, ..])`  | missing sign encodings are added                |
+/// | `array_has_any(xs, [0, ..])`  | missing sign encodings are added to literal lists |
 /// | `array_has_all(xs, [0, ..])`  | `array_has_all` of rest `AND` `array_has_any`   |
 /// | `x IS NOT DISTINCT FROM 0` | that `IN`, wrapped in `IS TRUE`                 |
 /// | `x IS DISTINCT FROM 0`     | that `IN`, wrapped in `IS NOT TRUE`             |
@@ -327,6 +327,12 @@ pub fn normalize_float_comparisons(
                         .collect::<DFResult<Vec<_>>>()?,
                     negated: in_list.negated,
                 }),
+                Expr::ScalarFunction(ScalarFunction { func, args })
+                    if matches!(func.name(), "array_has" | "array_has_any" | "array_has_all") =>
+                {
+                    let args = args.into_iter().map(fold).collect::<DFResult<Vec<_>>>()?;
+                    Expr::ScalarFunction(ScalarFunction { func, args })
+                }
                 other => return Ok(Transformed::no(other)),
             };
             Ok(match rewrite_node(&folded, schema) {
@@ -825,17 +831,17 @@ fn rewrite_node(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
             ))
         }
         Expr::ScalarFunction(ScalarFunction { func, args }) if func.name() == "array_has_any" => {
-            let [haystack, Expr::Literal(value, metadata)] = args.as_slice() else {
+            let [haystack, needles] = args.as_slice() else {
                 return None;
             };
-            let (item_type, items, is_large) = extract_literal_list_values(value)?;
-            let widened = widen_equivalent_scalars(&items)?;
+            let new_haystack = widen_literal_list_arg(haystack);
+            let new_needles = widen_literal_list_arg(needles);
+            if new_haystack.is_none() && new_needles.is_none() {
+                return None;
+            }
             Some(array_has_any(
-                haystack.clone(),
-                Expr::Literal(
-                    build_literal_list(&widened, &item_type, is_large),
-                    metadata.clone(),
-                ),
+                new_haystack.unwrap_or_else(|| haystack.clone()),
+                new_needles.unwrap_or_else(|| needles.clone()),
             ))
         }
         Expr::ScalarFunction(ScalarFunction { func, args }) if func.name() == "array_has_all" => {
@@ -885,6 +891,18 @@ fn rewrite_node(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+fn widen_literal_list_arg(arg: &Expr) -> Option<Expr> {
+    let Expr::Literal(value, metadata) = arg else {
+        return None;
+    };
+    let (item_type, items, is_large) = extract_literal_list_values(value)?;
+    let widened = widen_equivalent_scalars(&items)?;
+    Some(Expr::Literal(
+        build_literal_list(&widened, &item_type, is_large),
+        metadata.clone(),
+    ))
 }
 
 fn extract_literal_list_values(value: &ScalarValue) -> Option<(DataType, Vec<ScalarValue>, bool)> {
@@ -1203,6 +1221,53 @@ mod tests {
         let rewritten = rewrite(array_has_all(col("l"), lit(input)));
         assert_eq!(rewritten, expected);
         assert_eq!(rewrite(rewritten.clone()), rewritten);
+    }
+
+    #[test]
+    fn array_has_any_normalizes_both_argument_orders() {
+        let labels = arrow_array::ListArray::from_iter_primitive::<Float64Type, _, _>([
+            Some(vec![Some(-0.0)]),
+            Some(vec![Some(0.0)]),
+            Some(vec![Some(1.0)]),
+            None,
+        ]);
+        let batch =
+            arrow_array::RecordBatch::try_from_iter([("l", Arc::new(labels) as ArrayRef)]).unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        for sql in ["array_has_any(l, [0.0])", "array_has_any([0.0], l)"] {
+            let expr = planner
+                .optimize_expr(planner.parse_filter(sql).unwrap())
+                .unwrap();
+            let actual = planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                actual.as_boolean(),
+                &BooleanArray::from(vec![Some(true), Some(true), Some(false), None]),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn constant_array_membership_ignores_sign() {
+        let planner = crate::planner::Planner::new(Arc::new(Schema::empty()));
+        for sql in [
+            "array_has([-0.0], 0.0)",
+            "array_has_any([-0.0], [0.0])",
+            "array_has_all([-0.0], [0.0])",
+            "array_has_any([-1.0 * 0.0], [0.0])",
+            "array_has_all([-1.0 * 0.0], [0.0])",
+        ] {
+            let result = planner
+                .optimize_expr(planner.parse_filter(sql).unwrap())
+                .unwrap();
+            assert_eq!(result, lit(true), "{sql}");
+        }
     }
 
     #[test]
