@@ -49,7 +49,12 @@ from .lance import (
 )
 from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
-from .types import _coerce_merge_reader, _coerce_reader
+from .types import (
+    _coerce_merge_reader,
+    _coerce_reader,
+    _nested_struct_indices,
+    _rebase_nested_structs,
+)
 from .udf import BatchUDF, normalize_transform
 from .util import _check_take_indices
 
@@ -1626,9 +1631,14 @@ class OverlayWriter:
             is written one record batch at a time.
         """
         if isinstance(batch, pa.Table):
+            indices = _nested_struct_indices(batch.schema)
             for record_batch in batch.to_batches():
+                if indices:
+                    record_batch = _rebase_nested_structs(record_batch, indices)
                 self._writer.write_batch(record_batch)
         else:
+            if isinstance(batch, pa.RecordBatch):
+                batch = _rebase_nested_structs(batch)
             self._writer.write_batch(batch)
 
     def finish(self) -> Optional[LanceOperation.DataOverlayGroup]:

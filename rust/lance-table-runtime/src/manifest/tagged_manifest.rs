@@ -109,11 +109,11 @@ pub(super) async fn read_version_record(
     Ok(record)
 }
 
-async fn read_record_tail(
+pub(super) async fn read_record_tail(
     store: &Storage,
     location: &ManifestLocation,
     offset: Option<u64>,
-) -> Result<(Range<u64>, Bytes)> {
+) -> Result<(Range<u64>, Bytes, Option<String>)> {
     let read_error = |err| match err {
         StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
         other => Error::from(other),
@@ -126,7 +126,7 @@ async fn read_record_tail(
         (None, Some(size)) => tail_start(size),
         (None, None) => match read_manifest_suffix(store, &location.path).await? {
             ManifestSuffixRead::Ok { meta, bytes } => {
-                return Ok((meta.size - bytes.len() as u64..meta.size, bytes));
+                return Ok((meta.size - bytes.len() as u64..meta.size, bytes, meta.e_tag));
             }
             ManifestSuffixRead::NotFound { path, source } => {
                 return Err(Error::dataset_not_found(path, source));
@@ -140,12 +140,12 @@ async fn read_record_tail(
         range: Some(start..u64::MAX),
         ..Default::default()
     };
-    let (_, observed, body) = store
+    let (meta, observed, body) = store
         .read_object_stream(&location.path, options)
         .await
         .map_err(read_error)?;
     let tail = collect_stream_bytes(body, Some(observed.end - observed.start)).await?;
-    Ok((observed, tail))
+    Ok((observed, tail, meta.e_tag))
 }
 
 /// Read an inline transaction and its manifest from the same object response.
@@ -161,7 +161,7 @@ pub async fn read_record_at(
     // inline transaction. Reparse the footer on each read: offsets alone do
     // not identify an object after its version has been republished.
     for _ in 0..3 {
-        let (observed, tail) = read_record_tail(store, location, start).await?;
+        let (observed, tail, _) = read_record_tail(store, location, start).await?;
         if tail.len() < 16 || !tail.ends_with(MAGIC) {
             return Err(Error::corrupt_file(
                 location.path.clone(),

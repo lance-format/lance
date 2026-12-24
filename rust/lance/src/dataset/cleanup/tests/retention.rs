@@ -2,6 +2,323 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::expire::{
+    ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
+};
+
+#[rstest]
+#[case::uuid(true, false, true)]
+#[case::transaction_file(false, false, true)]
+#[case::inline_only(false, true, true)]
+#[case::inline_only_v1(false, true, false)]
+#[tokio::test]
+async fn retention_rejects_replaced_table(
+    #[case] enable_table_uuid: bool,
+    #[case] disable_transaction_file: bool,
+    #[case] enable_v2_manifest_paths: bool,
+    #[values(false, true)] same_version: bool,
+) -> Result<()> {
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let uri = TempStrDir::default();
+    let data = || {
+        lance_datagen::gen_batch()
+            .col(
+                "id",
+                lance_datagen::array::step::<arrow_array::types::Int32Type>(),
+            )
+            .into_reader_rows(2.into(), 1.into())
+    };
+    let params = || WriteParams {
+        enable_table_uuid,
+        disable_transaction_file,
+        enable_v2_manifest_paths,
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let write = || Dataset::write(data(), uri.as_str(), Some(params()));
+    let mut stale = write().await?;
+    stale.append(data(), Some(params())).await?;
+    if !same_version {
+        stale.append(data(), Some(params())).await?;
+    }
+    let stale = if enable_v2_manifest_paths {
+        Dataset::open(uri.as_str()).await?
+    } else {
+        stale.checkout_version(stale.version_id()).await?
+    };
+    let op = stale.cleanup(expire_below(stale.version_id(), false));
+    let ready = super::distributed::prepare(&op, None).await?;
+    stale
+        .table_state
+        .storage
+        .remove_dir_all(stale.table_state.base.clone())
+        .await?;
+    let mut current = write().await?;
+    current.append(data(), Some(params())).await?;
+    let rows = current.scan().try_into_batch().await?;
+
+    assert!(matches!(op.explain().await, Err(Error::Cleanup { .. })));
+    let err = op.execute().await.unwrap_err();
+    assert!(matches!(err, Error::Cleanup { .. }), "{err}");
+    assert_contains!(err.to_string(), "cleanup snapshot");
+    assert!(matches!(
+        op.plan_distributed(std::num::NonZeroU32::MIN, None).await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    assert!(matches!(
+        ready
+            .execute(&stale, Arc::new(super::distributed::Fence))
+            .await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(3)
+        .build();
+    assert!(matches!(
+        explain_expire_versions(&stale, &policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    let err = expire_versions(&stale, policy).await.unwrap_err();
+    assert!(matches!(err, Error::Cleanup { .. }), "{err}");
+    assert_contains!(err.to_string(), "cleanup snapshot");
+    let reopened = Dataset::open(uri.as_str()).await?;
+    assert_eq!(reopened.count_versions().await?, 2);
+    assert_eq!(reopened.scan().try_into_batch().await?, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_cannot_authorize_retention_on_a_replacement_table() -> Result<()> {
+    let f = MockDatasetFixture::try_new()?;
+    f.create_some_data().await?;
+    f.append_some_data().await?;
+    f.append_some_data().await?;
+    let stale = f.load().await?;
+    let store = &stale.table_state.storage;
+    let backup = store.read_one_all(&stale.manifest_location().path).await?;
+    store.remove_dir_all(stale.table_state.base.clone()).await?;
+    f.create_some_data().await?;
+    f.append_some_data().await?;
+    let current = f.load().await?;
+    let rows = current.scan().try_into_batch().await?;
+    store
+        .put(
+            &stale.versions_dir().join("nested").join("3.manifest"),
+            &backup,
+        )
+        .await?;
+    assert_eq!(current.count_versions().await?, 3);
+    let deletes = super::base_paths::count_deletes(&f);
+    let op = stale.cleanup(expire_below(3, true));
+    assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    assert!(matches!(
+        op.plan_distributed(std::num::NonZeroU32::MIN, None).await,
+        Err(Error::Cleanup { .. })
+    ));
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(3)
+        .build();
+    assert!(matches!(
+        expire_versions(&stale, policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(f.load().await?.scan().try_into_batch().await?, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_accepts_a_lagging_handle_until_its_commit_is_removed() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    fixture.create_some_data().await?;
+    fixture.append_some_data().await?;
+    let held = fixture.load().await?;
+    fixture.append_some_data().await?;
+    let op = held.cleanup(expire_below(2, false));
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        explain_expire_versions(&held, &policy).await?.versions,
+        vec![1]
+    );
+    assert_eq!(op.execute().await?.old_versions, 1);
+
+    let latest = fixture.load().await?;
+    latest.cleanup(expire_below(3, false)).execute().await?;
+    let deletes = super::base_paths::count_deletes(&fixture);
+    assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    assert!(matches!(
+        expire_versions(&held, policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(latest.count_versions().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_rejects_recreated_branch() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let mut main = f.load().await?;
+    let stale = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    main.delete_branch("fork").await?;
+    let current = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    assert_eq!(stale.version_id(), current.version_id());
+    let deletes = super::base_paths::count_deletes(&f);
+    let op = stale.cleanup(expire_below(2, true));
+    assert!(matches!(op.execute().await, Err(Error::RefNotFound { .. })));
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert!(matches!(
+        expire_versions(&stale, policy).await,
+        Err(Error::RefNotFound { .. })
+    ));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transferred_manifest_cannot_inherit_a_recreated_branch() -> Result<()> {
+    use prost::Message;
+
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let uri = TempStrDir::default();
+    let mut main = Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_table_uuid: true,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let inline = || {
+        Some(WriteParams {
+            disable_transaction_file: true,
+            ..Default::default()
+        })
+    };
+    let mut old = main.create_branch("dev", 1, None).await?;
+    old.append(some_batch(), inline()).await?;
+    let saved = lance_table::format::pb::Manifest::from(old.manifest.as_ref()).encode_to_vec();
+    main.delete_branch("dev").await?;
+    let mut current = main.create_branch("dev", 1, None).await?;
+    current.append(some_batch(), inline()).await?;
+    assert!(current.manifest.transaction_file.is_none());
+    assert_eq!(old.manifest.table_uuid, current.manifest.table_uuid);
+    assert_eq!(
+        old.manifest.timestamp_nanos,
+        current.manifest.timestamp_nanos
+    );
+    let stale = DatasetBuilder::from_uri(current.uri())
+        .with_serialized_manifest(&saved)?
+        .load()
+        .await?;
+    assert_eq!(
+        stale.table_state.branch_identifier,
+        current.table_state.branch_identifier
+    );
+
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert!(matches!(
+        explain_expire_versions(&stale, &policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert!(matches!(
+        stale.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(current.count_versions().await?, 2);
+    let reopened = Dataset::open(current.uri()).await?;
+    assert_eq!(
+        reopened
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn inline_only_cleanup_requires_a_stored_generation(
+    #[values(false, true)] enable_v2_manifest_paths: bool,
+) -> Result<()> {
+    use prost::Message;
+
+    let uri = TempStrDir::default();
+    let params = || WriteParams {
+        enable_v2_manifest_paths,
+        disable_transaction_file: true,
+        enable_table_uuid: false,
+        ..Default::default()
+    };
+    let mut ds = Dataset::write(some_batch(), uri.as_str(), Some(params())).await?;
+    ds.append(some_batch(), Some(params())).await?;
+    ds.append(some_batch(), Some(params())).await?;
+    let mut reopened = ds.checkout_version(2).await?;
+    assert!(reopened.manifest_location().e_tag.is_some());
+    assert!(reopened.manifest.transaction_file.is_none());
+    assert!(reopened.manifest.table_uuid.is_none());
+    assert!(reopened.manifest_location().identity.is_none());
+
+    // A small tail forces the builder to recover the rest of the manifest.
+    let built = DatasetBuilder::from_uri(uri.as_str())
+        .with_version(2)
+        .with_block_size(64)
+        .load()
+        .await?;
+    assert_eq!(
+        built.manifest_location().e_tag,
+        reopened.manifest_location().e_tag
+    );
+    super::distributed::prepare(&built.cleanup(expire_below(2, false)), None).await?;
+
+    let saved = lance_table::format::pb::Manifest::from(reopened.manifest.as_ref()).encode_to_vec();
+    let supplied = DatasetBuilder::from_uri(uri.as_str())
+        .with_serialized_manifest(&saved)?
+        .load()
+        .await?;
+    if enable_v2_manifest_paths {
+        assert!(supplied.manifest_location().e_tag.is_some());
+    }
+    assert!(matches!(
+        supplied.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    let token = reopened.manifest_location().e_tag.clone();
+    for etag in [None, Some("W/\"weak\"".to_owned())] {
+        reopened.table_state.manifest_location.e_tag = etag;
+        let err = reopened
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "stored manifest generation");
+    }
+    reopened.table_state.manifest_location.e_tag = token;
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        explain_expire_versions(&reopened, &policy).await?.versions,
+        vec![1]
+    );
+    let removed = reopened.cleanup(expire_below(2, false)).execute().await?;
+    assert_eq!(removed.old_versions, 1);
+    assert_eq!(reopened.count_versions().await?, 2);
+    Ok(())
+}
 
 #[tokio::test]
 #[allow(deprecated)]

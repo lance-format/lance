@@ -170,6 +170,26 @@ impl ManifestNamingScheme {
         }
     }
 
+    /// Parse the original version of a staging object named by the commit protocol.
+    #[doc(hidden)]
+    pub fn parse_staging_version(filename: &str) -> Option<u64> {
+        let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
+        if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
+            return None;
+        }
+        let (Some(manifest_filename), Some(uuid_suffix)) =
+            (filename.get(..uuid_start - 1), filename.get(uuid_start..))
+        else {
+            return None;
+        };
+
+        if uuid::Uuid::parse_str(uuid_suffix).is_err() {
+            return None;
+        }
+        Self::parse_detached_version(manifest_filename)
+            .or_else(|| Self::detect_scheme(manifest_filename)?.parse_version(manifest_filename))
+    }
+
     pub fn detect_scheme_staging(filename: &str) -> Self {
         // We shouldn't have to worry about detached versions here since there is no
         // such thing as "detached" and "staged" at the same time.
@@ -1055,6 +1075,22 @@ pub trait VersionTagResolver: Send + Sync {
 // Their maintenance inventories must still include noncanonical objects.
 macro_rules! storage_history {
     () => {
+        fn cleanup_manifest<'a>(
+            &'a self,
+            base: &'a Path,
+            listed: &'a ManifestLocation,
+            storage: &'a Storage,
+        ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+            Box::pin(async move {
+                // Numbered checkout prefers V2. Avoid an extra HEAD in the common case.
+                if listed.path == ManifestNamingScheme::V2.manifest_path(base, listed.version) {
+                    return Ok(Some(listed.clone()));
+                }
+                let resolved = default_resolve_version(base, listed.version, storage).await?;
+                Ok((resolved.path == listed.path).then_some(resolved))
+            })
+        }
+
         fn list_history_locations<'a>(
             &'a self,
             base: &'a Path,
@@ -1215,9 +1251,8 @@ pub trait CommitHandler: Debug + Send + Sync {
     /// Whether `path` is the handler's authoritative location for `version`.
     ///
     /// Cleanup uses this to revalidate staging-shaped manifest candidates that
-    /// may not appear in [`Self::list_manifest_locations`]. The default uses
-    /// the handler's version resolver; handlers whose resolver performs repair
-    /// should override this with a read-only authority lookup.
+    /// may not appear in [`Self::list_manifest_locations`]. The default checks
+    /// the path selected by [`Self::resolve_cleanup_location`].
     async fn is_manifest_path_authoritative(
         &self,
         base_path: &Path,
@@ -1226,7 +1261,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &Storage,
     ) -> Result<bool> {
         match self
-            .resolve_version_location(base_path, version, storage)
+            .resolve_cleanup_location(base_path, Some(version), storage)
             .await
         {
             Ok(location) => Ok(location.path == *path),
@@ -1244,6 +1279,51 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &'a Storage,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         list_detached_manifests(base_path, storage).boxed()
+    }
+
+    /// List attached snapshots for local retention, including registered staging
+    /// objects that ordinary version discovery can omit.
+    #[doc(hidden)]
+    fn list_cleanup_manifests<'a>(
+        &'a self,
+        base: &'a Path,
+        storage: &'a Storage,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        self.list_manifest_locations(base, storage, false)
+    }
+
+    /// Locate an anchor, branch source or branch tip without publishing or
+    /// repairing a commit. Handlers with repairing checkout paths must override
+    /// this method. `None` selects the branch tip.
+    #[doc(hidden)]
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        match version {
+            Some(version) => self.resolve_version_location(base, version, storage).await,
+            None => self.resolve_latest_location(base, storage).await,
+        }
+    }
+
+    /// Return the record backing a listed cleanup snapshot, without repairing
+    /// or publishing a commit. A different path requires verifying both copies.
+    /// Non-authoritative inventory entries cannot establish ownership.
+    #[doc(hidden)]
+    fn cleanup_manifest<'a>(
+        &'a self,
+        base: &'a Path,
+        listed: &'a ManifestLocation,
+        storage: &'a Storage,
+    ) -> BoxFuture<'a, Result<Option<ManifestLocation>>> {
+        Box::pin(async move {
+            let authoritative = self
+                .is_manifest_path_authoritative(base, listed.version, &listed.path, storage)
+                .await?;
+            Ok(authoritative.then(|| listed.clone()))
+        })
     }
 
     /// Descending history for readers. Preserve custom handlers' authoritative
