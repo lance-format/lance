@@ -4,6 +4,7 @@
 //! Age-watermark protection for uncompacted MemWAL blobs under `_blobs/`.
 
 use super::*;
+use crate::dataset::mem_wal::DEFAULT_BLOB_UPLOAD_DEADLINE;
 use crate::dataset::mem_wal::util::{
     manifest_filename, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
@@ -831,5 +832,153 @@ async fn guard_reads_only_the_wal_entry_header(
         "read {read} of a {}-byte entry",
         bytes.len()
     );
+    Ok(())
+}
+
+/// MemWAL index details that do not decode fail closed, even for a payload an
+/// expired manifest verifies: without a `dir_id` nothing shows whether a MemWAL
+/// still names it.
+#[tokio::test]
+async fn undecodable_mem_wal_index_keeps_every_blob() -> Result<()> {
+    let (fixture, mut ds) = new_mem_wal_dataset("d_corrupt", vec![]).await?;
+    let orphan_data = put_object(&ds, "data/orphan.lance").await?;
+    let orphan_blob = put_object(&ds, "_blobs/orphan.blob").await?;
+    ds.delete("id >= 0").await?;
+
+    // Commits decode the details, so corrupt the latest manifest in place.
+    let mut indices = crate::index::loading::load_all_indices(&ds).await?.to_vec();
+    let index = indices
+        .iter_mut()
+        .find(|index| index.name == MEM_WAL_INDEX_NAME)
+        .unwrap();
+    let mut details = index.index_details.as_deref().unwrap().clone();
+    details.value = b"not-valid-protobuf".to_vec();
+    index.index_details = Some(Arc::new(details));
+    lance_table::io::commit::write_manifest_file_to_path(
+        &ds.table_state.storage,
+        &mut ds.manifest.as_ref().clone(),
+        Some(indices),
+        &ds.manifest_location().path,
+        None,
+    )
+    .await?;
+    let ds = fixture.load().await?;
+    let blobs: Vec<Path> = ds
+        .table_state
+        .storage
+        .list(Some(&ds.table_state.base.clone().join("_blobs")))
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await?;
+    assert!(blobs.len() > 1, "expected verified payloads: {blobs:?}");
+
+    set_time(12 * DAY);
+    ds.cleanup(expire_below(ds.version().version, true))
+        .execute()
+        .await?;
+
+    for blob in &blobs {
+        assert!(exists(&ds, blob).await?, "{blob}");
+    }
+    assert!(exists(&ds, &orphan_blob).await?);
+    assert!(!exists(&ds, &orphan_data).await?);
+    Ok(())
+}
+
+/// The watermark is inclusive: an upload from the exact instant a deadline
+/// before the oldest live write may belong to that write.
+#[tokio::test]
+async fn blob_at_the_watermark_is_kept() -> Result<()> {
+    let dir_id = "d_boundary";
+    let (_fixture, ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    set_time(DAY - Duration::from_secs(1));
+    let before = put_object(&ds, "_blobs/before.blob").await?;
+    set_time(DAY);
+    let at = put_object(&ds, "_blobs/at.blob").await?;
+    let written = set_time(DAY + DEFAULT_BLOB_UPLOAD_DEADLINE);
+    write_shard_manifest(
+        &ds,
+        dir_id,
+        Uuid::new_v4(),
+        1,
+        vec![sstable(1, Some(written.timestamp_millis()))],
+    )
+    .await?;
+
+    set_time(12 * DAY);
+    ds.cleanup(expire_below(1, true)).execute().await?;
+
+    assert!(!exists(&ds, &before).await?);
+    assert!(exists(&ds, &at).await?);
+    Ok(())
+}
+
+/// A write stamped by a clock ahead of this one cannot raise the watermark past
+/// the run start, where uploads may still be in flight.
+#[tokio::test]
+async fn future_write_stamp_keeps_recent_uploads() -> Result<()> {
+    let dir_id = "d_skew";
+    let (_fixture, ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    let ahead = set_time(20 * DAY);
+    write_shard_manifest(
+        &ds,
+        dir_id,
+        Uuid::new_v4(),
+        1,
+        vec![sstable(1, Some(ahead.timestamp_millis()))],
+    )
+    .await?;
+    set_time(12 * DAY);
+    let recent = put_object(&ds, "_blobs/recent.blob").await?;
+    set_time(12 * DAY + DEFAULT_BLOB_UPLOAD_DEADLINE / 2);
+
+    ds.cleanup(expire_below(1, true)).execute().await?;
+
+    assert!(exists(&ds, &recent).await?);
+    Ok(())
+}
+
+/// Protection is measured from the run start. A run that is slow to reach the
+/// blob checks must not let uploads that were recent when it began age out.
+#[tokio::test]
+async fn slow_discovery_keeps_uploads_recent_at_run_start() -> Result<()> {
+    set_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    fixture
+        .create_with_data(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        ))
+        .await?;
+    let ds = fixture.load().await?;
+    // Reading the tag is what makes discovery slow below.
+    ds.tags().create("slow", 1).await?;
+    set_time(DAY);
+    let old = put_object(&ds, "_blobs/old.blob").await?;
+    set_time(2 * DAY);
+    let recent = put_object(&ds, "_blobs/recent.blob").await?;
+
+    freeze_recorded_times(&fixture);
+    let slowed = Arc::new(AtomicBool::new(false));
+    fixture.mock_store.policy.lock().unwrap().set_before_policy(
+        "slow_tag_read",
+        Arc::new({
+            let slowed = slowed.clone();
+            move |operation, path| {
+                if operation == "get_opts" && path.as_ref().contains("_refs/tags") {
+                    set_time(3 * DAY);
+                    slowed.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }),
+    );
+    set_time(2 * DAY + DEFAULT_BLOB_UPLOAD_DEADLINE / 2);
+    ds.cleanup(expire_below(1, true)).execute().await?;
+
+    assert!(slowed.load(Ordering::SeqCst));
+    assert!(!exists(&ds, &old).await?);
+    assert!(exists(&ds, &recent).await?);
     Ok(())
 }

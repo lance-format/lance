@@ -141,6 +141,53 @@ async fn referenced_map_is_kept() {
     assert_eq!(fixture.list_fri_map_dirs().await, vec![map_id]);
 }
 
+/// Once the latest version drops an entry, an older version can be the only
+/// retained one naming its map. Expired versions on both sides name it too, so
+/// the map must survive whichever manifest is read last.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn map_shared_by_expired_and_retained_manifests_is_kept() {
+    let mut fixture = MockDatasetFixture::try_new().unwrap();
+    // In-memory listings are sorted, so an expired manifest is always read last.
+    fixture.dataset_path = format!("shared-memory://{}", Uuid::new_v4());
+    let (mut dataset, map_id) = make_tagged(&fixture).await;
+    dataset.update_config([("test", "1")]).await.unwrap();
+    let retained = dataset.version().version;
+    dataset.update_config([("test", "2")]).await.unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::Scalar,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    assert!(
+        dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let latest = dataset.version().version;
+    fixture
+        .run_cleanup_with_policy(CleanupPolicy {
+            versions: Some((1..latest).filter(|version| *version != retained).collect()),
+            ..expire_below(latest, false)
+        })
+        .await
+        .unwrap();
+
+    assert!(dataset.checkout_version(retained - 1).await.is_err());
+    assert!(dataset.checkout_version(retained + 1).await.is_err());
+    dataset.checkout_version(retained).await.unwrap();
+    assert_eq!(fixture.list_fri_map_dirs().await, vec![map_id]);
+}
+
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
 async fn version_cleanup_keeps_maps_of_rescued_branch_roots() {
