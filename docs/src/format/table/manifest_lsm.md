@@ -144,18 +144,22 @@ unknown-field rejection and follow standard `Manifest` feature-flag rules
 
 ### Feature flags
 
-Because Manifest LSM avoids scanning all fragments and index segments on
-incremental commits, dynamic manifest flags defined in
-[versioning](versioning.md) -- specifically `FLAG_OBJECT_METADATA` (`2^17`),
-`FLAG_INLINE_DELETIONS` (`2^19`), `FLAG_LOCAL_FRAGMENT_ALIASES` (`2^20`),
-`FLAG_DELETION_FILE_PATHS` reader bit (`2^21`), and `FLAG_INDEX_FEATURE_FLAGS`
-(`2^24`) -- do not require an O(N) scan on removal commits. A writer must set
-the required flag whenever a commit introduces a record that uses the feature,
-and may leave the flag conservatively set across incremental L0 removals until
-a full scan or L2 compaction confirms no live record requires it (or leave it
-set). Paired reader and writer bits must still always be set or cleared
-together, and `FLAG_DELETION_FILE_PATHS` retains its sticky writer bit once
-set.
+Dynamic index-domain feature flags defined in [Index Format](../index/index.md)
+-- `FLAG_LOCAL_FRAGMENT_ALIASES` (`2^20`) and `FLAG_INDEX_FEATURE_FLAGS`
+(`2^24`) -- keep their exact semantics from [versioning](versioning.md): writers
+must set both reader and writer bits while any retained index segment uses the
+feature, clear both bits as soon as no retained segment uses it, and recompute
+them on clone, overwrite, and restore.
+
+Fragment-domain dynamic flags -- `FLAG_INLINE_DELETIONS` (`2^19`), the
+`FLAG_DELETION_FILE_PATHS` reader bit (`2^21`), and `FLAG_OBJECT_METADATA`
+(`2^17`) when set by fragment metadata -- do not require an O(N) scan across
+all fragments on incremental L0 removals. A writer must set the required flag
+whenever a commit introduces a record that uses the feature, and may keep the
+flag set across incremental fragment removals until a full fragment scan or
+full L2 compaction confirms no live record requires it (at which point paired
+bits may be cleared together, while `FLAG_DELETION_FILE_PATHS` retains its
+sticky writer bit).
 
 As noted in [versioning](versioning.md), Lance writers before 12.0.0 did not
 check writer feature flags on every commit path (including restore and
@@ -210,14 +214,29 @@ nested reference with absent `base_id` that previously inherited the source
 dataset must be rewritten with an explicit `base_id` naming that source
 dataset.
 
-An `ExternalFile` embedded in `FragmentReuseIndexDetails` inside
-`IndexMetadata.index_details` has no `base_id` field; its path resolves
-relative to the resolved dataset of the containing `IndexMetadata` (its
-`base_id` if set, otherwise the resolved dataset of the containing `.sst` pack
-or version manifest). When copying or rewriting that index metadata into a
-different dataset where the inherited dataset would change, the writer must
-copy the referenced `ExternalFile` into the target dataset and rewrite its path
-before publication, or fail if it cannot be preserved.
+Two paths inside `FragmentReuseIndexDetails` (embedded in
+`IndexMetadata.index_details`) need special handling on shallow clones:
+
+- **Stable partitions:** Per
+  [Fragment Reuse Index](../index/system/frag_reuse.md#stable-partition), a
+  `StablePartition` with an unset `base_id` resolves
+  `_fri/<map_id>/stable_partition.lance` under the dataset root rather than the
+  containing `.sst` pack's inherited `effective_base`. A shallow clone must not
+  share a source index pack unchanged when its `FragmentReuseIndexDetails`
+  contains any `StablePartition` with an unset `base_id`. Instead, the clone
+  must rewrite each affected FRI `IndexMetadata` entry (for example via an
+  index L0 upsert or a new index pack in the clone) with every unset
+  `StablePartition.base_id` explicitly set to the source dataset's
+  `BasePath.id`, while preserving already-set `StablePartition.base_id` values
+  under the same `Manifest.base_paths` IDs.
+- **External files:** An `ExternalFile` inside `FragmentReuseIndexDetails` has
+  no `base_id` field; its path resolves relative to the resolved dataset of the
+  containing `IndexMetadata` (its `base_id` if set, otherwise the resolved
+  dataset of the containing `.sst` pack or version manifest). When cloning or
+  copying that index metadata into a different dataset where the inherited
+  dataset would change, the writer must copy the referenced `ExternalFile` into
+  the target dataset and rewrite its path before publication, or fail if it
+  cannot be preserved.
 
 ## Reconstructing a snapshot
 
@@ -668,12 +687,19 @@ sticky or one-way feature flags (`FLAG_MANAGED_BLOBS`, `FLAG_ZONE_WRITE_SEEDS`,
 `FLAG_TABLE_UUID`, `FLAG_NON_REUSABLE_FIELD_IDS`, and the Manifest LSM flag
 itself).
 
-- Restoring to an earlier Manifest LSM version `V_old` at new version `V_new`
-  may reuse `V_old`'s superblock (inline or external) and L0 tails directly,
-  preserving their original `materialized_seq` and `seq <= V_old < V_new`.
-- Restoring to a pre-upgrade flat snapshot converts that snapshot into a fresh
-  Manifest LSM base at `materialized_seq = V_new` with empty `l1_runs` and
-  empty L0 tails.
+- Restoring to an earlier Manifest LSM version `V_old` on the same monotonic
+  timeline where `V_old < V_new` may reuse `V_old`'s superblock (inline or
+  external) and L0 tails directly, preserving their original `materialized_seq`
+  and `seq <= V_old < V_new`.
+- Restoring from a Manifest LSM snapshot whose version does not satisfy
+  `V_old < V_new` -- for example, restoring a detached snapshot (whose version
+  has the high bit set, so `V_old > V_new`) into main -- must not reuse
+  `materialized_seq` or L0 entries stamped with `seq > V_new`; the writer must
+  materialize the restored state into a fresh Manifest LSM base at
+  `materialized_seq = V_new` with empty `l1_runs` and empty L0 tails.
+- Restoring to a pre-upgrade flat snapshot likewise converts that snapshot into
+  a fresh Manifest LSM base at `materialized_seq = V_new` with empty `l1_runs`
+  and empty L0 tails.
 - `Overwrite` and `ResetTable` similarly write a fresh base at
   `materialized_seq = V_new` with empty `l1_runs` and empty L0 tails.
 
