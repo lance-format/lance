@@ -32,6 +32,7 @@ impl<T: ObjectStore + PaginatedListStore> Paged for T {}
 
 enum Client {
     Plain(Arc<dyn ObjectStore>),
+    Local(Arc<sdk::local::LocalFileSystem>),
     Paged(Arc<dyn Paged>),
     #[cfg(any(
         feature = "aws",
@@ -72,7 +73,6 @@ pub(crate) struct ObjectStoreBackend {
     caps: Capabilities,
     marker_client: Option<Arc<dyn ObjectStore>>,
     conditional_client: Option<Arc<dyn ObjectStore>>,
-    atomic_rename: bool,
     constant_parts: bool,
 }
 
@@ -83,7 +83,6 @@ impl ObjectStoreBackend {
             caps: Capabilities::default(),
             marker_client: None,
             conditional_client: None,
-            atomic_rename: false,
             constant_parts: false,
         }
     }
@@ -97,7 +96,6 @@ impl ObjectStoreBackend {
             },
             marker_client: None,
             conditional_client: None,
-            atomic_rename: false,
             constant_parts: false,
         }
     }
@@ -121,7 +119,6 @@ impl ObjectStoreBackend {
             },
             marker_client: None,
             conditional_client: None,
-            atomic_rename: false,
             constant_parts: false,
         }
     }
@@ -132,10 +129,13 @@ impl ObjectStoreBackend {
         self
     }
 
-    pub(crate) fn local(store: Arc<dyn ObjectStore>) -> Arc<dyn StorageBackend> {
+    pub(crate) fn local(store: Arc<sdk::local::LocalFileSystem>) -> Arc<dyn StorageBackend> {
         Arc::new(Self {
-            atomic_rename: true,
-            ..Self::new(store)
+            client: Client::Local(store),
+            caps: Capabilities::default(),
+            marker_client: None,
+            conditional_client: None,
+            constant_parts: false,
         })
     }
 
@@ -189,6 +189,7 @@ impl ObjectStoreBackend {
     fn store(&self) -> &dyn ObjectStore {
         match &self.client {
             Client::Plain(s) => s.as_ref(),
+            Client::Local(s) => s.as_ref(),
             Client::Paged(s) => s.as_ref(),
             #[cfg(any(
                 feature = "aws",
@@ -469,7 +470,7 @@ impl StorageBackend for ObjectStoreBackend {
     async fn rename(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()> {
         // LocalFileSystem implements Create by linking and then unlinking.
         // Only the overwrite path is a single atomic rename.
-        if !self.atomic_rename || condition != WriteCondition::Overwrite {
+        if !matches!(self.client, Client::Local(_)) || condition != WriteCondition::Overwrite {
             return Err(unsupported("atomic rename with the requested condition"));
         }
         self.store()

@@ -106,6 +106,7 @@ impl ObjectStoreBackend {
         if req.mode == ListMode::Children {
             let client: Arc<dyn ObjectStore> = match &self.client {
                 Client::Plain(s) => s.clone(),
+                Client::Local(s) => s.clone(),
                 Client::Paged(s) => s.clone(),
                 #[cfg(any(
                     feature = "aws",

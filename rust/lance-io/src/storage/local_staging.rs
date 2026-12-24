@@ -326,8 +326,8 @@ mod tests {
         }
         assert!(!store.exists(&regular).await.unwrap());
 
-        // Interleave regular and hidden keys. Missing hidden keys must retain
-        // their own positions in the report, even when repeated.
+        // Missing regular and hidden keys must retain their input positions,
+        // even when a key is repeated after a successful deletion.
         store.put(&regular, b"regular").await.unwrap();
         std::fs::write(local_root.join("data/part-001#1"), b"staging").unwrap();
         let report = store
@@ -335,6 +335,7 @@ mod tests {
                 missing.clone(),
                 regular.clone(),
                 paths[1].clone(),
+                regular.clone(),
                 missing.clone(),
             ])
             .await
@@ -346,8 +347,9 @@ mod tests {
                 Err(Error::NotFound { .. }),
                 Ok(()),
                 Ok(()),
+                Err(Error::NotFound { path, .. }),
                 Err(Error::NotFound { .. })
-            ]
+            ] if path == regular.as_ref()
         ));
         assert!(!store.exists(&regular).await.unwrap());
         // The listing must not find them either, so the deletion is not merely

@@ -71,6 +71,19 @@ impl ObjectStoreBackend {
                 let (key, outcome) = match result {
                     Ok(key) => (key.to_string(), Ok(())),
                     Err(e) => {
+                        // LocalFileSystem returns one result per input, in order.
+                        // Its errors contain absolute OS paths, not object keys.
+                        if matches!(self.client, Client::Local(_))
+                            && let Some(key) = expected
+                            && let Some(index) = pending.remove(key)
+                        {
+                            let mut error = at_path(e, key);
+                            if let Error::NotFound { path, .. } = &mut error {
+                                *path = key.to_owned();
+                            }
+                            outcomes[index] = Err(error);
+                            continue;
+                        }
                         // The SDK keeps batch order, but its private per-key
                         // error types only expose the key and code via Display.
                         if let Some(key) = expected
