@@ -999,8 +999,9 @@ public class Dataset implements Closeable {
   /**
    * Move the dataset to another edition, or enable and disable features.
    *
-   * <p>This makes at most one commit, and none if the dataset already has the features. It updates
-   * this dataset handle. Existing data files and the default data file version do not change.
+   * <p>This makes at most one commit, and none if there is nothing to change. It updates this
+   * dataset handle. Existing data files do not change. Moving to an edition also changes the version
+   * of new data files, unless the dataset already writes a newer one.
    *
    * <p>Enabling a feature can stop older versions of Lance from reading or writing the dataset.
    * Upgrade every client before calling this.

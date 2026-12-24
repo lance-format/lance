@@ -3119,6 +3119,7 @@ mod tests {
     use lance_testing::datagen::{generate_random_array, generate_random_array_with_seed};
     use rstest::rstest;
 
+    use crate::dataset::FeatureChange;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::transaction::{Operation, Transaction};
@@ -3126,6 +3127,7 @@ mod tests {
     use crate::index::CreateIndexBuilder;
     use crate::index::vector::VectorIndexParams;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
+    use lance_table::feature_flags::Feature;
 
     #[test]
     fn test_fragment_reuse_at_source_version_affects_segment() {
@@ -5941,6 +5943,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dataset.get_fragments().len(), 3);
+
+        // The table is older than the feature, so optimize leaves its indexes alone.
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        let skipped = dataset.load_indices_by_name("value_idx").await.unwrap();
+        assert_eq!(skipped, legacy);
+        assert_eq!(
+            dataset.count_rows(Some("value = 20".into())).await.unwrap(),
+            1
+        );
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+            .await
+            .unwrap();
 
         // One of the two legacy segments is outside this trailing window.
         // Both must join the rebuild before its address-domain result commits.

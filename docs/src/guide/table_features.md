@@ -22,9 +22,9 @@ assert ds.features == "15 +stable_row_ids"
 assert ds.min_lance_version == "15.0"
 ```
 
-If you leave out `edition`, the table gets the features of edition `12`, which every table has.
-It uses the library's `stable` data file version, though, and a table with Blob v2 columns also
-gets `managed_blobs`.
+If you leave out `edition`, the table gets edition `12`, and a table with Blob v2 columns also
+gets `managed_blobs`. Name an older edition if older clients have to use the table: edition `1`
+works with every client from Lance 1.0 on.
 
 ## Changing the features of a table
 
@@ -37,21 +37,29 @@ ds = lance.write_dataset(data, "./upgrade.lance", edition="12")
 ds.update_features(edition="15")
 
 # Add one feature.
-ds.update_features(enable=["mixed_data_file_versions"])
-assert ds.features == "15 +mixed_data_file_versions"
+ds.update_features(enable=["pinned_features"])
+assert ds.features == "15 +pinned_features"
 
 # Remove it again. This fails while the table uses the feature.
-ds.update_features(disable=["mixed_data_file_versions"])
+ds.update_features(disable=["pinned_features"])
 ```
 
-Moving to another edition does not rewrite files, and it does not change the data file version
-that the table writes by default. To drop a feature that belongs to an edition, move the table
-to an older edition. `zone_write_seeds` can never be disabled, so leaving edition `15` means
-keeping it: `ds.update_features(edition="12", enable=["zone_write_seeds"])`.
+Moving to another edition never rewrites data files. New files get the default data file
+version of the edition, unless the table already writes a newer one. A table with older files
+then holds several versions, which needs `mixed_data_file_versions`. Edition `12` and later
+have it; moving a table with 2.0 files to edition `6` fails.
+
+To drop a feature that belongs to an edition, move the table to an older edition.
+`zone_write_seeds` can never be disabled, so leaving edition `15` means keeping it:
+`ds.update_features(edition="12", enable=["zone_write_seeds"])`.
 
 Enabling `stable_row_ids` or `non_reusable_field_ids` is permanent. Both are one commit, but
 it conflicts with every write that runs at the same time. If it fails with a conflict, call
 `update_features` again. To get rid of either feature, write the data to a new table.
+
+Tables that got stable row IDs before editions may lack `row_addr_indices`. They can be read and
+written, but new scalar and full-text indexes are refused, and index maintenance leaves the
+existing ones as they are, until you enable it. Every writer then needs Lance 15.
 
 Versions of Lance from before editions can drop a feature that is enabled but not used yet.
 Enable `pinned_features` to make them refuse the table instead.

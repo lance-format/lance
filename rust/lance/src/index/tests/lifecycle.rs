@@ -838,6 +838,10 @@ async fn test_staged_btree_row_domains_reject_partial_migration(
 ) {
     let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+        .await
+        .unwrap();
     assert!(dataset.manifest.uses_stable_row_ids());
     let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
     assert_eq!(legacy.len(), 2);
@@ -928,6 +932,10 @@ async fn test_staged_btree_row_domains_reject_mixed_incoming(
 ) {
     let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+        .await
+        .unwrap();
     let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
     let first = legacy
         .iter()
@@ -3171,14 +3179,12 @@ async fn test_committing_a_compaction_an_unsupported_index_covers_is_rejected() 
     assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
 }
 
-/// A commit derives the covering bits from the declarations it commits. A
-/// suffix-layout index needs only the covering bit, so its table stays open
+/// A suffix-layout index needs only the covering bit, so its table stays open
 /// to builds without the independent layout. An index keyed on `a` that
-/// carries `a` and `b` needs both bits. Either reads back as declared, an
-/// unrelated commit keeps the bits, and dropping the index clears them.
-/// On a stable-row-id table the B-tree also stores row addresses, so it
-/// sets the writer-only row-address bit too, which the unrelated commit
-/// keeps and the drop clears.
+/// carries `a` and `b` needs both bits. Either reads back as declared, and
+/// neither an unrelated commit nor dropping the index changes the bits.
+/// On a stable-row-id table the B-tree also stores row addresses, so the
+/// table has the writer-only row-address bit too.
 #[rstest]
 #[case::suffix(false, false, Feature::CoveredIndexMetadata.test_mask())]
 #[case::independent(true, false, Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask())]
@@ -3248,8 +3254,8 @@ async fn test_covering_bits_follow_the_committed_declarations(
     assert_eq!(stored[0].keyed_field(), Some(a));
 
     dataset.drop_index(&plain.name).await.unwrap();
-    assert_eq!(covering_bits(&dataset), (0, 0));
-    assert!(!row_addr_fence(&dataset));
+    assert_eq!(covering_bits(&dataset), (expected, expected));
+    assert_eq!(row_addr_fence(&dataset), stable_row_ids);
 }
 
 /// A segment keyed on `a` and `b` that carries `a` is composite, so it
@@ -3594,7 +3600,8 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
     let disable =
         FeatureChange::parse(None, &[] as &[&str], &["independent_covering_fields"]).unwrap();
     dataset.update_features(&disable).await.unwrap();
-    assert_eq!(covering_bits(&dataset), (0, 0));
+    let covered = Feature::CoveredIndexMetadata.test_mask();
+    assert_eq!(covering_bits(&dataset), (covered, covered));
 }
 
 /// `Manifest::shallow_clone` builds the clone's flags directly, and the

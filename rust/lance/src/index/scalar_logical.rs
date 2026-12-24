@@ -620,6 +620,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::Dataset;
+    use crate::dataset::FeatureChange;
     use crate::dataset::UpdateBuilder;
     use crate::dataset::WriteParams;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -627,6 +628,7 @@ mod tests {
     use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
     use crate::index::{DatasetIndexExt, create::CreateIndexBuilder};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
+    use lance_table::feature_flags::Feature;
 
     use super::*;
 
@@ -637,6 +639,10 @@ mod tests {
     async fn test_staged_btree_row_domains_reject_mixed_logical_view(#[case] reverse: bool) {
         let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
         let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+            .await
+            .unwrap();
         let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
         let legacy = legacy
             .iter()

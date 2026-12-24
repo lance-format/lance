@@ -179,7 +179,7 @@ pub use write::merge_insert::{
     WhenNotMatched, WhenNotMatchedBySource,
 };
 
-pub use lance_table::feature_flags::{Edition, Feature, FeatureChange, FeatureSet};
+pub use lance_table::feature_flags::{Edition, Feature, FeatureChange, FeatureSet, TableFeatures};
 pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResult};
 #[allow(deprecated)]
 pub use write::{

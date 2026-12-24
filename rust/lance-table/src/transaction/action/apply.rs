@@ -26,9 +26,9 @@
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
     Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
-    apply_index_minor_versions, ensure_features_enabled, managed_blobs_enabled,
-    settings_with_prefix, validate_auto_cleanup_config, validate_feature_state,
-    validate_non_reusable_field_id_flags, validate_table_uuid_flag,
+    apply_index_minor_versions, enable_features_already_in_use, ensure_features_enabled,
+    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
+    validate_feature_state, validate_non_reusable_field_id_flags, validate_table_uuid_flag,
     validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{
@@ -365,6 +365,8 @@ pub struct WorkingManifest {
     /// actions edit this list; the assembly then prunes whatever the data
     /// actions invalidated.
     indices: Arc<Vec<IndexMetadata>>,
+    /// The index segments of the version being committed on top of.
+    current_indices: Arc<Vec<IndexMetadata>>,
     /// Definitions minted by this operation, appended to the inherited list
     /// when assembling the manifest. ResetTable preserves them.
     new_clustering: Arc<Vec<ClusteringDefinition>>,
@@ -549,6 +551,7 @@ impl WorkingManifest {
         read_manifest: &Manifest,
         has_committed_clustering_keys: bool,
     ) -> ApplyResult<Self> {
+        let indices = Arc::new(indices);
         let fragments = WorkingFragments::from_manifest(&manifest)?;
         let fragment_high_water = match (manifest.max_fragment_id(), fragments.max_base_id()) {
             (Some(mark), Some(base_max)) => Some(mark.max(base_max)),
@@ -573,7 +576,8 @@ impl WorkingManifest {
             row_ids_need_dry_run: false,
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
-            indices: Arc::new(indices),
+            current_indices: Arc::clone(&indices),
+            indices,
             new_clustering: Default::default(),
             existing_clustering_ids: Arc::new(
                 manifest
@@ -837,6 +841,7 @@ impl WorkingManifest {
         let Self {
             mut schema,
             indices,
+            current_indices,
             touched_index_names,
             new_bases,
             new_clustering,
@@ -1066,6 +1071,13 @@ impl WorkingManifest {
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
         }
+        enable_features_already_in_use(
+            &mut manifest,
+            &indices,
+            &current_manifest,
+            &current_indices,
+        )
+        .map_err(ApplyError::Internal)?;
         ensure_features_enabled(&manifest, &indices).map_err(ApplyError::rejection)?;
 
         Ok((manifest, indices))

@@ -307,6 +307,7 @@ impl<'a> InsertBuilder<'a> {
 #[cfg(test)]
 mod test {
     use crate::dataset::FeatureChange;
+    use crate::utils::test::to_edition;
     use std::collections::HashMap;
 
     use arrow_array::{
@@ -391,6 +392,7 @@ mod test {
         let batch = record_batch!(("id", Int32, [0])).unwrap();
         let create_params = WriteParams {
             data_storage_version: Some(default_version),
+            features: to_edition("1"),
             ..Default::default()
         };
         let dataset = InsertBuilder::new("memory://")

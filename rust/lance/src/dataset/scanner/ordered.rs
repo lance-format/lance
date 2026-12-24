@@ -1072,6 +1072,7 @@ mod tests {
 
     use super::super::{ColumnOrdering, RowAddrMask, RowAddrTreeMap, Scanner};
     use super::{OrderedIndexDecline, OrderedIndexMode};
+    use crate::dataset::FeatureChange;
     use crate::dataset::transaction::{Operation, Transaction};
     use crate::dataset::{
         ReadParams, UpdateBuilder, WriteDestination, WriteParams, builder::DatasetBuilder,
@@ -1079,6 +1080,7 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use crate::utils::test::covering::declare_covering;
     use crate::{Dataset, Error};
+    use lance_table::feature_flags::Feature;
 
     const ROWS: i32 = 300;
     const FRAGMENT_ROWS: usize = 100;
@@ -2423,6 +2425,7 @@ mod tests {
             IndexShape::LegacyStorage => {
                 dataset(WriteParams {
                     data_storage_version: Some(LanceFileVersion::Legacy),
+                    features: FeatureChange::enabling([Feature::CoveredIndexMetadata]),
                     ..Default::default()
                 })
                 .await

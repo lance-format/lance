@@ -3,13 +3,15 @@
 
 //! Which features a table uses, and whether it may start or stop having one.
 
+use lance_arrow::BLOB_META_KEY;
 use lance_core::datatypes::first_decimal32_or_decimal64_field;
 use lance_core::{Error, Result};
+use lance_file::version::ConcreteFileVersion;
 
 use super::{
     DisableRule, Edition, EnableRule, FEATURES_URL, Feature, FeatureChange, managed_blobs_enabled,
 };
-use crate::format::{IndexMetadata, Manifest};
+use crate::format::{DataStorageFormat, IndexMetadata, Manifest};
 use crate::system_index::frag_reuse::metadata::has_frag_reuse_with_stable_row_ids;
 
 /// The features beyond the baseline that `manifest` and `indices` use, each with the
@@ -65,6 +67,18 @@ fn features_in_use(
         "Creating a full-text index with covering columns",
     );
     note(
+        indices
+            .iter()
+            .any(|index| !index.covering_fields.is_empty()),
+        Feature::CoveredIndexMetadata,
+        "Creating an index with covering columns",
+    );
+    note(
+        manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs),
+        Feature::RowAddrIndices,
+        "Creating this index on a table with stable row IDs",
+    );
+    note(
         managed_blobs_enabled(&manifest.schema)?,
         Feature::ManagedBlobs,
         "Storing managed blobs",
@@ -114,6 +128,28 @@ pub fn ensure_features_enabled(manifest: &Manifest, indices: &[IndexMetadata]) -
     manifest.feature_set.ensure_enabled(&features, operation)
 }
 
+/// Enable what `manifest` uses and `current`, the version before it, already used. Older
+/// releases could write such content without setting the flag.
+pub fn enable_features_already_in_use(
+    manifest: &mut Manifest,
+    indices: &[IndexMetadata],
+    current: &Manifest,
+    current_indices: &[IndexMetadata],
+) -> Result<()> {
+    let is_missing = |feature: &Feature| !manifest.feature_set.is_enabled(*feature);
+    let mut missing: Vec<_> = features_in_use(manifest, indices)?
+        .into_iter()
+        .map(|(feature, _)| feature)
+        .filter(is_missing)
+        .collect();
+    if !missing.is_empty() {
+        let before = features_in_use(current, current_indices)?;
+        missing.retain(|feature| before.iter().any(|(used, _)| used == feature));
+        manifest.feature_set = manifest.feature_set.with(&missing)?;
+    }
+    Ok(())
+}
+
 /// Whether `manifest` or its `indices` use `feature`, as far as they record it. For a
 /// feature that cannot be disabled, tells whether the table has it enabled.
 ///
@@ -155,6 +191,8 @@ pub fn is_feature_in_use(
         | Feature::DeletionFilePaths
         | Feature::Decimal32AndDecimal64
         | Feature::SpilledRowLineage
+        | Feature::CoveredIndexMetadata
+        | Feature::RowAddrIndices
         | Feature::ObjectMetadata
         | Feature::IndependentCoveringFields
         | Feature::LocalFragmentAliases
@@ -173,11 +211,9 @@ pub fn is_feature_in_use(
         | Feature::BasePaths
         | Feature::DisableTransactionFile
         | Feature::UnstableDataOverlayFiles
-        | Feature::CoveredIndexMetadata
         | Feature::FragmentTree
         | Feature::NonReusableFieldIds
         | Feature::ZoneWriteSeeds
-        | Feature::RowAddrIndices
         | Feature::BtreeKeyLayout
         | Feature::IndexFeatureFlags
         | Feature::IndexMinorVersions
@@ -270,6 +306,105 @@ pub fn apply_feature_change(
     }
     manifest.feature_set = after;
     Ok(())
+}
+
+/// Give `manifest` the default data file version of `edition`, when it moves there from
+/// edition `current`. Existing data files stay as they are.
+///
+/// Editions are a floor, so a move to a newer one keeps a newer file version. A table
+/// with legacy blob columns stays below version 2.2, which cannot store them.
+pub fn change_default_file_version(
+    manifest: &mut Manifest,
+    current: &Edition,
+    edition: &Edition,
+) -> Result<()> {
+    let before = manifest.data_storage_format.lance_file_format();
+    let after = edition.file_version();
+    let is_older = |a: ConcreteFileVersion, b: ConcreteFileVersion| {
+        a.to_data_file_numbers() < b.to_data_file_numbers()
+    };
+    let position = |edition: &Edition| Edition::ALL.iter().position(|e| e.name() == edition.name());
+    let moves_back = position(edition) < position(current);
+    if after == before || (is_older(after, before) && !moves_back) {
+        return Ok(());
+    }
+
+    // Version 2.2 cannot store legacy blob columns, so writes that name no version would
+    // start to fail.
+    if before != ConcreteFileVersion::V1
+        && !is_older(after, ConcreteFileVersion::V2_2)
+        && manifest
+            .schema
+            .fields_pre_order()
+            .any(|field| field.metadata.contains_key(BLOB_META_KEY))
+    {
+        return Ok(());
+    }
+
+    let refuse = |reason: String| {
+        Err(Error::invalid_input(format!(
+            "Cannot move this table to edition {}, which writes file version {after}: {reason}",
+            edition.name()
+        )))
+    };
+    if is_older(after, before) {
+        if is_older(after, ConcreteFileVersion::V2_2)
+            && manifest.schema.fields_pre_order().any(|f| f.is_blob_v2())
+        {
+            return refuse("its blob columns need file version 2.2".to_string());
+        }
+        if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
+            return refuse("its decimal32 or decimal64 columns need file version 2.3".to_string());
+        }
+    }
+    let allows_mixed = manifest
+        .feature_set
+        .is_enabled(Feature::MixedDataFileVersions);
+    for file in manifest
+        .fragments
+        .iter()
+        .flat_map(|frag| frag.referenced_lance_files())
+    {
+        let existing = file.file_version()?;
+        if existing == ConcreteFileVersion::V1 {
+            return refuse(
+                "its data files have the legacy version 0.1, which cannot be mixed with others. \
+                 Rewrite the table first"
+                    .to_string(),
+            );
+        }
+        if existing != after && !allows_mixed {
+            return refuse(format!(
+                "it has data files of version {existing}, and mixing versions needs feature \
+                 mixed_data_file_versions. Move to edition 12 or later, or rewrite the table"
+            ));
+        }
+    }
+    manifest.data_storage_format = DataStorageFormat::new(after);
+    Ok(())
+}
+
+/// Whether `change` would change the table whose latest version is `current`. Fails if
+/// the table cannot move to the edition that it names.
+///
+/// ```
+/// # use lance_table::feature_flags::{FeatureChange, changes_table};
+/// # fn check(current: &lance_table::format::Manifest) -> lance_core::Result<()> {
+/// let none: &[&str] = &[];
+/// let change = FeatureChange::parse(Some("15"), none, none)?;
+/// if changes_table(current, &change)? {
+///     println!("{} is not at edition 15 yet", current.table_features());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn changes_table(current: &Manifest, change: &FeatureChange) -> Result<bool> {
+    let mut next = current.clone();
+    next.feature_set = change.apply(current.feature_set)?;
+    if let Some(edition) = change.edition() {
+        change_default_file_version(&mut next, current.table_features().edition(), edition)?;
+    }
+    Ok(next.table_features() != current.table_features())
 }
 
 /// Check that a write which replaces `current` could make `change`, without making it.
@@ -408,5 +543,71 @@ mod tests {
         assert!(error.to_string().contains("managed_blobs"), "{error}");
         current.schema.metadata.clear();
         disable(&current).unwrap();
+    }
+
+    fn manifest_with_files(
+        default: ConcreteFileVersion,
+        files: &[ConcreteFileVersion],
+    ) -> Manifest {
+        let mut manifest = empty_manifest();
+        manifest.data_storage_format = DataStorageFormat::new(default);
+        manifest.fragments = std::sync::Arc::new(
+            files
+                .iter()
+                .enumerate()
+                .map(|(id, version)| {
+                    let mut fragment = Fragment::new(id as u64);
+                    let name = format!("{id}.lance");
+                    fragment.files.push(DataFile::new(
+                        name,
+                        vec![0],
+                        vec![0],
+                        *version,
+                        None,
+                        None,
+                    ));
+                    fragment
+                })
+                .collect(),
+        );
+        manifest
+    }
+
+    use ConcreteFileVersion::{V1, V2_0, V2_1, V2_2, V2_3};
+
+    #[rstest::rstest]
+    #[case::no_files(V2_0, &[], "6", Ok(V2_1))]
+    #[case::same_version(V2_0, &[V2_0], "1", Ok(V2_0))]
+    #[case::cannot_mix(V2_0, &[V2_0], "6", Err("Move to edition 12 or later, or rewrite"))]
+    #[case::mixes(V2_0, &[V2_0], "12", Ok(V2_2))]
+    #[case::newer_version_is_kept(V2_3, &[V2_3], "15", Ok(V2_3))]
+    #[case::back_with_newer_files(V2_2, &[V2_2], "1", Err("has data files of version 2.2"))]
+    #[case::back_without_files(V2_1, &[], "1", Ok(V2_0))]
+    #[case::legacy_files(V1, &[V1], "12", Err("legacy version 0.1"))]
+    fn test_moving_editions_changes_the_default_file_version(
+        #[case] before: ConcreteFileVersion,
+        #[case] files: &[ConcreteFileVersion],
+        #[case] edition: &str,
+        #[case] expected: std::result::Result<ConcreteFileVersion, &str>,
+    ) {
+        let mut manifest = manifest_with_files(before, files);
+        let from = manifest.table_features().edition();
+        let none: &[&str] = &[];
+        let change = FeatureChange::parse(Some(edition), none, none).unwrap();
+        manifest.feature_set = change.apply(manifest.feature_set).unwrap();
+        let result =
+            change_default_file_version(&mut manifest, from, Edition::from_name(edition).unwrap());
+        match expected {
+            Ok(version) => {
+                result.unwrap();
+                assert_eq!(manifest.data_storage_format.lance_file_format(), version);
+            }
+            Err(message) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }));
+                assert!(error.to_string().contains(message), "{error}");
+                assert_eq!(manifest.data_storage_format.lance_file_format(), before);
+            }
+        }
     }
 }

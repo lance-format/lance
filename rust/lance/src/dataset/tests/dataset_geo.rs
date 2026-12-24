@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::vec;
 
 use crate::Dataset;
+use crate::dataset::FeatureChange;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::tests::dataset_transactions::execute_sql;
@@ -13,6 +14,7 @@ use crate::dataset::{
     MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
     WriteParams,
 };
+use lance_table::feature_flags::Feature;
 
 use crate::index::DatasetIndexExt;
 use crate::utils::test::{copy_test_data_to_tmp, geo};
@@ -1440,6 +1442,10 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
     // Default `num_indices_to_merge` selects the trailing segment only; the
     // single-process plan absorbs the whole legacy cohort into one rebuild.
     let options = OptimizeOptions::default().max_rows_per_task(Some(4));
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+        .await
+        .unwrap();
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
