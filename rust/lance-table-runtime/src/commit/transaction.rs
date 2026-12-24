@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
@@ -26,6 +26,7 @@ use lance_table::transaction::{
     seal_manifest_after_migration, validate_operation,
 };
 use prost::Message;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::Table;
@@ -833,8 +834,9 @@ async fn check_commit_window<'a>(
     let since_version = checked_since
         .version
         .saturating_sub(u64::from(include_base));
+    let previous = dataset;
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source, registered, since_version)
+        load_and_sort_new_transactions_with_location(previous, source, registered, since_version)
             .await?;
 
     match &latest_location {
@@ -861,6 +863,7 @@ async fn check_commit_window<'a>(
 
     let mut rebase = TransactionRebase::for_commit_attempt(
         original_dataset,
+        previous,
         transaction,
         affected_rows,
         (!other_transactions.is_empty()).then_some(read_version_dataset),
@@ -1755,7 +1758,10 @@ async fn commit_transaction_inner(
                     let backoff_result = if retry_start.elapsed() > retry_timeout {
                         Err(timeout_error(retry_timeout, attempts))
                     } else {
-                        let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                        let sleep_fut = tokio::time::sleep(backoff.next_backoff_within(
+                            retry_timeout.saturating_sub(retry_start.elapsed()),
+                            num_attempts - attempts,
+                        ));
                         maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut)
                             .await
                     };
