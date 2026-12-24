@@ -4462,19 +4462,37 @@ mod tests {
     // The two sides are read back by two readers, which need not cut the rows into
     // the same batches. A reader hands out a dictionary with more values than its
     // keys can count a row at a time, and a byte target cuts wide values short.
+    // The deleted rows then fall anywhere in the batches of either side.
     #[rstest]
     #[case::same_lengths(1, true)]
     #[case::other_lengths(2, false)]
     #[tokio::test]
     async fn test_finish_checks_sides_read_back_in_other_batches(
-        #[case] last_length: usize,
+        #[case] odd_length: usize,
         #[case] lines_up: bool,
         #[values(false, true)] byte_target: bool,
+        #[values("two_rows", "every_other_row", "batch_edges")] deleted: &str,
     ) {
-        const ROWS: usize = 150;
-        // Every stored list has one item, and two rows are deleted.
-        let stored = list_of_struct_batch("p", &[Some(1); ROWS]);
-        let mut table = table_with_deletions(stored, &[3, 140], LanceFileVersion::V2_2, 1024).await;
+        const ROWS: u32 = 150;
+        const BATCH: u32 = 64;
+        // The stored side is read back this many rows at a time. The dictionary
+        // gets the fragment as one batch: `Updater::update` cannot yet keep a row
+        // of such a list to fill deleted rows of a later batch.
+        let batch_size = if byte_target { BATCH } else { 1024 };
+        // The deleted rows, and a live row beside them for the list of another length.
+        let (deleted, odd_row): (Vec<u32>, u32) = match deleted {
+            "two_rows" => (vec![3, 140], 141),
+            "every_other_row" => ((1..ROWS).step_by(2).collect(), 74),
+            // The first and the last row of a batch, a whole batch, and the last row.
+            _ => {
+                let whole_batch = BATCH..2 * BATCH;
+                let edges = [0, BATCH - 1].into_iter().chain(whole_batch);
+                (edges.chain([ROWS - 1]).collect(), 2 * BATCH)
+            }
+        };
+        // Every stored list has one item.
+        let stored = list_of_struct_batch("p", &[Some(1); ROWS as usize]);
+        let mut table = table_with_deletions(stored, &deleted, LanceFileVersion::V2_2, 1024).await;
         if byte_target {
             let options = lance_file::reader::FileReaderOptions {
                 batch_size_bytes: Some(4096),
@@ -4483,8 +4501,10 @@ mod tests {
             table.state.file_reader_options = Some(Arc::new(options));
         }
 
-        let mut lengths = vec![1; ROWS - 2];
-        *lengths.last_mut().unwrap() = last_length;
+        let lengths = (0..ROWS)
+            .filter(|row| !deleted.contains(row))
+            .map(|row| if row == odd_row { odd_length } else { 1 })
+            .collect::<Vec<_>>();
         let items = lengths.iter().sum::<usize>();
         let values: ArrayRef = if byte_target {
             // About 1 KiB an item, beside 4 bytes an item on the stored side.
@@ -4503,7 +4523,7 @@ mod tests {
         let items = StructArray::new(fields, vec![values], None);
         let new_values = list_batch(Arc::new(items), &lengths, &vec![true; lengths.len()]);
 
-        let (_, result) = finish_update_in_batches(&table, new_values, 1024).await;
+        let (_, result) = finish_update_in_batches(&table, new_values, batch_size).await;
         if lines_up {
             assert_eq!(result.unwrap().files.len(), 2);
         } else {
