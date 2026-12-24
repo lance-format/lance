@@ -3748,6 +3748,64 @@ def test_code_analyzer_full_text_search_with_identifier_splitting(tmp_path):
 
 
 @pytest.mark.parametrize("fully_indexed", [True, False], ids=["full", "partial"])
+def test_minimum_should_match(tmp_path, fully_indexed):
+    table = pa.table(
+        {
+            "id": range(8),
+            "body": [
+                "headphones wireless bluetooth",
+                "headphones wireless noise cancelling",
+                "headphones bluetooth travel",
+                "headphones noise cancelling travel",
+                "headphones wireless noise cancelling used",
+                "speaker wireless travel",
+                "headphones bluetooth noise cancelling travel",
+                "headphones",
+            ],
+            "category": [1, 1, 1, 1, 1, 1, 2, 1],
+        }
+    )
+    ds = lance.write_dataset(table.slice(0, 5), tmp_path)
+    if fully_indexed:
+        ds.insert(table.slice(5))
+    ds.create_scalar_index(
+        "body", "INVERTED", with_position=True, stem=False, remove_stop_words=False
+    )
+    if not fully_indexed:
+        ds.insert(table.slice(5))
+
+    query = BooleanQuery(
+        [
+            (Occur.MUST, MatchQuery("headphones", "body")),
+            (
+                Occur.SHOULD,
+                MatchQuery("wireless", "body") | MatchQuery("bluetooth", "body"),
+            ),
+            (Occur.SHOULD, PhraseQuery("noise cancelling", "body")),
+            (Occur.SHOULD, MatchQuery("travel", "body", boost=0.0)),
+            (Occur.MUST_NOT, MatchQuery("used", "body")),
+        ]
+    )
+    options = {"columns": ["id", "_score"], "filter": "category = 1", "prefilter": True}
+    baseline = ds.to_table(full_text_query=query, **options)
+    expected = [row for row in baseline.to_pylist() if row["id"] in {1, 2, 3}]
+
+    search = {"query": query, "minimum_should_match": 2}
+    actual = ds.to_table(full_text_query=search, **options)
+    assert set(actual["id"].to_pylist()) == {1, 2, 3}
+    assert actual["id"].to_pylist() == [row["id"] for row in expected]
+    np.testing.assert_allclose(
+        actual["_score"].to_pylist(), [row["_score"] for row in expected], rtol=1e-6
+    )
+    assert ds.to_table(full_text_query=search, limit=2, **options).equals(
+        actual.slice(0, 2)
+    )
+    assert ds.to_table(
+        full_text_query={"query": query, "minimum_should_match": 0}, **options
+    ).equals(baseline)
+
+
+@pytest.mark.parametrize("fully_indexed", [True, False], ids=["full", "partial"])
 def test_code_analyzer_explicit_fuzziness(tmp_path, fully_indexed):
     table = pa.table(
         {
