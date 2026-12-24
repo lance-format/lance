@@ -415,6 +415,8 @@ mod tests {
                 buffers.push(Buffer::from_vec(copied));
             }
         }
+        // SAFETY: All views are created by `make_view` from valid `GenericByteArray<T>` elements,
+        // referencing valid bounds inside `buffers` (or inlined), and the null buffer matches `descriptors`.
         Ok(Arc::new(unsafe {
             GenericByteViewArray::<V>::new_unchecked(descriptors.into(), buffers, nulls.finish())
         }))
@@ -429,6 +431,7 @@ mod tests {
         // refcount semantics (`retain=false`), ensuring identical descriptors.
         let actual = views::<T, V>(pages.clone(), rows, validity.clone()).unwrap();
         let expected = views_reference::<T, V>(pages.clone(), rows, validity).unwrap();
+        drop(pages);
         assert_eq!(actual.as_ref(), expected.as_ref());
         assert_eq!(actual.nulls().is_none(), expected.nulls().is_none());
         assert_eq!(actual.nulls(), expected.nulls());
@@ -600,7 +603,7 @@ mod tests {
             Some(all_valid_slice),
         );
         assert_matches_reference::<Utf8Type, StringViewType>(
-            vec![sliced_page.clone()],
+            vec![sliced_page],
             3,
             Some(nullable_slice),
         );
