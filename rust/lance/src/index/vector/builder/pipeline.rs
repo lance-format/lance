@@ -194,26 +194,27 @@ pub(in crate::index::vector) fn uses_fixed_partitions(options: &OptimizeOptions)
     options.num_indices_to_merge.is_some() && !options.enable_partition_rebalancing
 }
 
-/// Resolve final centroids before quantization, then build every partition from
-/// unchanged old records and one final shuffle.
-pub(in crate::index::vector) async fn build_ivf_index<
+/// Resolve the final IVF model before choosing merge sources or reading overlays.
+pub(in crate::index::vector) async fn prepare_ivf_model<
     S: IvfSubIndex + 'static,
     Q: Quantization + 'static,
 >(
     options: &BuildOptions<'_, S, Q>,
     input: &mut BuildInput<Q>,
-    existing_sources: Vec<ExistingIndex>,
-) -> Result<VectorIndexBuildSummary> {
-    // Keep completed stages in the caller-owned input, including on cancellation.
-    let BuildInput {
-        ivf,
-        quantizer,
-        vectors,
-        update,
-    } = input;
+    existing_sources: &[ExistingIndex],
+) -> Result<()> {
     if let Some(params) = &options.ivf_params {
         params.validate()?;
     }
+    if input.ivf.is_some() && input.update.is_some() {
+        return Ok(());
+    }
+    let BuildInput {
+        ivf,
+        vectors,
+        update,
+        ..
+    } = input;
     let progress = &options.progress;
     progress
         .stage_start(
@@ -247,7 +248,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 &options.column,
                 options.distance_type,
                 model,
-                &existing_sources,
+                existing_sources,
                 &raw,
                 target,
                 options.f32_l2(),
@@ -263,6 +264,28 @@ pub(in crate::index::vector) async fn build_ivf_index<
             *update = Some(IvfUpdate::Unchanged);
         }
     }
+    progress.stage_complete("train_ivf").await?;
+    Ok(())
+}
+
+/// Resolve final centroids before quantization, then build every partition from
+/// unchanged old records and one final shuffle.
+pub(in crate::index::vector) async fn build_ivf_index<
+    S: IvfSubIndex + 'static,
+    Q: Quantization + 'static,
+>(
+    options: &BuildOptions<'_, S, Q>,
+    input: &mut BuildInput<Q>,
+    existing_sources: Vec<ExistingIndex>,
+) -> Result<VectorIndexBuildSummary> {
+    prepare_ivf_model(options, input, &existing_sources).await?;
+    let BuildInput {
+        ivf,
+        quantizer,
+        vectors,
+        update,
+    } = input;
+    let progress = &options.progress;
     let update = update
         .as_ref()
         .ok_or_else(|| Error::internal("IVF update result missing"))?;
@@ -271,19 +294,9 @@ pub(in crate::index::vector) async fn build_ivf_index<
         .ok_or_else(|| Error::internal("IVF model missing after update"))?;
     let reassign_ids = update.reassign_ids();
     let count =
-        if update.merges_all() || options.optimize_options.as_ref().is_some_and(|o| o.retrain) {
-            existing_sources.len()
-        } else {
-            options
-                .optimize_options
-                .as_ref()
-                .map_or(existing_sources.len(), |options| {
-                    options.num_indices_to_merge.unwrap_or(0)
-                })
-        };
+        update.num_indices_to_merge(options.optimize_options.as_ref(), existing_sources.len());
     let existing_sources =
         existing_sources[existing_sources.len().saturating_sub(count)..].to_vec();
-    progress.stage_complete("train_ivf").await?;
     progress.stage_start("train_quantizer", None, "").await?;
     let quantizer = match quantizer {
         Some(quantizer) => quantizer,
@@ -390,6 +403,32 @@ pub(in crate::index::vector) async fn build_ivf_index<
         files,
         num_vectors_shuffled,
     })
+}
+
+/// Add current merged coverage to the authoritative append input after IVF planning.
+pub(in crate::index::vector) async fn refresh_merge_input<
+    S: IvfSubIndex + 'static,
+    Q: Quantization + 'static,
+>(
+    options: &BuildOptions<'_, S, Q>,
+    input: &mut BuildInput<Q>,
+    coverage: &RoaringBitmap,
+) -> Result<()> {
+    let dataset = options
+        .dataset
+        .as_ref()
+        .ok_or_else(|| Error::internal("dataset missing before overlay refresh"))?;
+    let appended = prepare_replayable(options, &mut input.vectors).await?;
+    let fragments = coverage.iter().collect::<Vec<_>>();
+    let current = scan_dataset_vectors(
+        dataset,
+        &options.column,
+        Some(&fragments),
+        options.address_domain,
+    )
+    .await?;
+    input.vectors = VectorInput::Stream(appended.open().await?.chain(current).boxed());
+    Ok(())
 }
 
 pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization + 'static>(

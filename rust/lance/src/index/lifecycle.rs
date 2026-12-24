@@ -34,6 +34,7 @@ use lance_index::{
     metrics::NoOpMetricsCollector,
     optimize::OptimizeOptions,
 };
+use lance_table::format::overlay::staleness::overlay_affects_index;
 use lance_table::format::{
     IndexDetailsType, IndexMetadata, is_detached_version, list_index_files_with_sizes,
 };
@@ -501,6 +502,45 @@ impl Dataset {
             false
         };
         if all_vector {
+            let fields = source_segments[0].dependency_fields();
+            if self.manifest.fragments.iter().any(|fragment| {
+                fragment.overlays.iter().any(|overlay| {
+                    overlay_affects_index(overlay, &fields, source_dataset_version, self.schema())
+                })
+            }) {
+                let staged = frag_reuse::plan_staged_segments(self, &source_segments).await?;
+                let mut live_sources = source_segments.clone();
+                let remap = remap_merged_segment_coverage(
+                    self,
+                    &source_segments[0].name,
+                    &mut live_sources,
+                    staged.as_ref(),
+                    local_built_indices,
+                )
+                .await?;
+                let mut coverage = remap.map(|r| r.rescan_fragments).unwrap_or_default();
+                for source in &live_sources {
+                    if let Some(bitmap) = &source.fragment_bitmap {
+                        coverage |= bitmap;
+                    }
+                }
+                coverage &= self.table_state.fragment_bitmap.as_ref();
+                if let Some(merged) = vector::merge::refresh_merge(
+                    self,
+                    &source_segments,
+                    &coverage,
+                    &OptimizeOptions::merge(source_segments.len()).progress(progress),
+                )
+                .await?
+                {
+                    if in_local_optimize_scope() {
+                        record_written_coverage(self, &merged).await?;
+                    } else {
+                        record_built_coverage(self, &merged).await?;
+                    }
+                    return Ok(merged);
+                }
+            }
             let minor_version = merged_minor_version(&source_segments);
             let mut merged = crate::index::vector::ivf::merge_segments(
                 self,
