@@ -420,6 +420,42 @@ def test_add_columns_udf_caching(tmp_path):
     assert "cache.sqlite" not in os.listdir(tmp_path)
 
 
+def test_add_columns_udf_with_checkpoint_is_reusable(tmp_path):
+    schema = pa.schema([("a_times_2", pa.int64())])
+    checkpoint = tmp_path / "cache.sqlite"
+
+    @lance.batch_udf(output_schema=schema, checkpoint_file=checkpoint)
+    def double_a(batch):
+        if double_a.fail and batch["a"][0].as_py() >= 2:
+            raise RuntimeError("I failed")
+        return pa.record_batch([pc.multiply(batch["a"], pa.scalar(2))], schema=schema)
+
+    double_a.fail = False
+    source = pa.table({"a": range(4)})
+    expected = pa.table({"a": range(4), "a_times_2": range(0, 8, 2)})
+    # A successful call removes the checkpoint file, so each call starts anew.
+    for name in ["first", "second"]:
+        dataset = lance.write_dataset(source, tmp_path / name, max_rows_per_file=2)
+        dataset.add_columns(double_a)
+        assert dataset.to_table() == expected
+        assert not checkpoint.exists()
+
+    # The new checkpoint still saves the fragments of a call that fails.
+    dataset = lance.write_dataset(source, tmp_path / "third", max_rows_per_file=2)
+    double_a.fail = True
+    with pytest.raises(Exception, match="I failed"):
+        dataset.add_columns(double_a)
+    assert double_a.cache.get_fragment(0) is not None
+    double_a.fail = False
+    dataset.add_columns(double_a)
+    assert dataset.to_table() == expected
+
+    # A table without fragments never opens the checkpoint.
+    dataset = lance.write_dataset(source.slice(0, 0), tmp_path / "empty")
+    dataset.add_columns(double_a)
+    assert dataset.schema == expected.schema
+
+
 @pytest.mark.parametrize("use_fragments", [False, True])
 def test_add_columns_exprs(tmp_path, use_fragments):
     tab = pa.table({"a": range(100)})
