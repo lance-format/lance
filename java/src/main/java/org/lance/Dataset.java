@@ -71,16 +71,21 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.Text;
 
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
@@ -110,9 +115,10 @@ import java.util.stream.Collectors;
  * writes also accept these values when the target schema is supplied through {@link
  * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
  * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
- * Schema, Optional)}. A value outside the target precision throws {@link IllegalArgumentException}.
- * Input data that declares a Decimal32 or Decimal64 field throws {@link
- * UnsupportedOperationException}.
+ * Schema, Optional)}. So do {@link ShardWriter#put(ArrowReader, long)} and data overlays ({@link
+ * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}). A value
+ * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
+ * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
@@ -1153,7 +1159,12 @@ public class Dataset implements Closeable {
   /**
    * Drop columns from the dataset.
    *
+   * <p>A field under a column with an Arrow extension type (for example a coordinate of a GeoArrow
+   * point) cannot be dropped while the column stays. Drop the whole column instead.
+   *
    * @param columns The columns to drop
+   * @throws IllegalArgumentException if a column is a field under an Arrow extension type column
+   *     that stays in the dataset
    */
   public void dropColumns(List<String> columns) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1167,7 +1178,13 @@ public class Dataset implements Closeable {
   /**
    * Alter columns in the dataset.
    *
+   * <p>A column cannot be cast to another type while an index depends on it, on a field nested
+   * inside it, or on a column that contains it: the call throws {@code IllegalArgumentException}.
+   * Drop the index, cast the column, then create the index again.
+   *
    * @param columnAlterations The list of columns need to be altered.
+   * @throws IllegalArgumentException if an alteration renames a field under a column with an Arrow
+   *     extension type
    */
   public void alterColumns(List<ColumnAlteration> columnAlterations) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1592,6 +1609,31 @@ public class Dataset implements Closeable {
   private native UUID nativeGetUUID();
 
   /**
+   * Identifies the opened version, to pass to {@link CommitBuilder#readSnapshot(ReadSnapshot)}.
+   *
+   * <p>The commit then fails if the table or branch was deleted and recreated under the same name
+   * since it was read. A {@link ReadSnapshot} can be serialized, so one process can read and
+   * another can commit.
+   *
+   * <p>On a branch other than main, this reads the manifest and the branch metadata again, in case
+   * the branch was recreated while it was opened.
+   *
+   * @return the snapshot of the opened version
+   * @throws IllegalArgumentException if the version is detached, or if this is the main branch of a
+   *     table that has neither a table UUID (see {@link #uuid()}) nor a transaction file
+   * @throws RuntimeException if the opened branch was deleted or recreated, or its opened version
+   *     was removed
+   */
+  public ReadSnapshot readSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadSnapshot();
+    }
+  }
+
+  private native ReadSnapshot nativeReadSnapshot();
+
+  /**
    * Get the version history of the dataset.
    *
    * @return the version history of the dataset
@@ -1671,6 +1713,40 @@ public class Dataset implements Closeable {
   }
 
   private native List<Version> nativeListVersionsBefore(long beforeVersion, long limit);
+
+  /**
+   * Audit retained transactions on this branch, newest first.
+   *
+   * <p>Start at the checked-out attached version. To continue, pass the last version as the
+   * exclusive bound on the same handle. Gaps cover unlisted numbers below the bound through the
+   * last entry, and down to 1 on a short page. Cleanup can change later pages. Unreadable
+   * references fail the call. Use this for audit only.
+   *
+   * <pre>{@code
+   * TransactionHistoryPage page = dataset.transactionHistory(10, Optional.empty(), List.of());
+   * }</pre>
+   *
+   * @param limit maximum entries, zero for no I/O
+   * @param beforeVersion exclusive bound, at most the checked-out version plus one
+   * @param propertyKeys transaction properties to include, empty for none
+   * @return retained entries and inclusive gaps
+   */
+  public TransactionHistoryPage transactionHistory(
+      long limit, Optional<Long> beforeVersion, List<String> propertyKeys) {
+    Preconditions.checkArgument(limit >= 0, "limit must be non-negative, got %s", limit);
+    Preconditions.checkNotNull(beforeVersion, "beforeVersion must not be null");
+    beforeVersion.ifPresent(
+        value ->
+            Preconditions.checkArgument(
+                value >= 0, "beforeVersion must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeTransactionHistory(limit, beforeVersion.orElse(-1L), List.copyOf(propertyKeys));
+    }
+  }
+
+  private native TransactionHistoryPage nativeTransactionHistory(
+      long limit, long beforeVersion, List<String> propertyKeys);
 
   /**
    * Get the number of versions in the current version history.
@@ -2755,11 +2831,58 @@ public class Dataset implements Closeable {
         columnName != null && !columnName.isEmpty(), "columnName cannot be null or empty");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return nativeGetZonemapStats(columnName);
+      try (BufferAllocator zoneAllocator = new RootAllocator();
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(zoneAllocator)) {
+        nativeGetZonemapStats(columnName, stream.memoryAddress());
+        return readZoneStats(zoneAllocator, stream);
+      }
     }
   }
 
-  private native List<ZoneStats> nativeGetZonemapStats(String columnName);
+  private native void nativeGetZonemapStats(String columnName, long streamAddress);
+
+  /**
+   * Builds the zones from the Arrow columns they cross JNI in. Creating them on the native side
+   * takes several JNI calls per zone, which dominates the read of a large index.
+   *
+   * <p>The allocator must have no limit: an import that fails on one leaks the native zones.
+   */
+  private static List<ZoneStats> readZoneStats(
+      BufferAllocator zoneAllocator, ArrowArrayStream stream) {
+    List<ZoneStats> stats = new ArrayList<>();
+    try (ArrowReader reader = Data.importArrayStream(zoneAllocator, stream)) {
+      VectorSchemaRoot zones = reader.getVectorSchemaRoot();
+      while (reader.loadNextBatch()) {
+        BigIntVector fragmentIds = (BigIntVector) zones.getVector("fragment_id");
+        BigIntVector zoneStarts = (BigIntVector) zones.getVector("zone_start");
+        BigIntVector zoneLengths = (BigIntVector) zones.getVector("zone_length");
+        FieldVector mins = zones.getVector("min");
+        FieldVector maxs = zones.getVector("max");
+        BigIntVector nullCounts = (BigIntVector) zones.getVector("null_count");
+        BigIntVector nanCounts = (BigIntVector) zones.getVector("nan_count");
+        for (int i = 0; i < zones.getRowCount(); i++) {
+          stats.add(
+              new ZoneStats(
+                  (int) fragmentIds.get(i),
+                  zoneStarts.get(i),
+                  zoneLengths.get(i),
+                  zoneBound(mins, i),
+                  zoneBound(maxs, i),
+                  nullCounts.get(i),
+                  nanCounts.get(i)));
+        }
+      }
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to read zonemap statistics", e);
+    }
+    return stats;
+  }
+
+  private static Comparable<?> zoneBound(FieldVector bounds, int zone) {
+    // getObject returns an empty string for a null when Arrow's null check is turned off.
+    Object bound = bounds.isNull(zone) ? null : bounds.getObject(zone);
+    return bound instanceof Text ? bound.toString() : (Comparable<?>) bound;
+  }
 
   /**
    * Get the table config of the dataset.

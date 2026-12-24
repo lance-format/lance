@@ -18,8 +18,8 @@ use lance_core::{
     datatypes::{BlobHandling, Field as LanceField, Projection},
 };
 use lance_datafusion::exec::{LanceExecutionOptions, SessionContextExt, new_session_context};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table_runtime::blob::{
     blob_leaf_paths,
     locate::{BlobLocator, StoredBlob, join_base_and_relative_path},
@@ -136,7 +136,7 @@ impl Dataset {
                     let (representative, root) = match bases.entry(base) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let store = self.object_store(base).await?;
+                            let store = self.storage(base).await?;
                             let representative =
                                 *clients.entry(Arc::as_ptr(&store) as usize).or_insert(base);
                             entry.insert((representative, self.table_view().blob_base_path(base)?))
@@ -161,7 +161,7 @@ impl Dataset {
 }
 
 async fn measure_objects(dataset: &Dataset, mut groups: SendableRecordBatchStream) -> Result<u64> {
-    let parallelism = dataset.table_state.object_store.io_parallelism();
+    let parallelism = dataset.table_state.storage.io_parallelism();
     let mut clients = HashMap::new();
     let mut pending = FuturesUnordered::new();
     let mut total = 0;
@@ -179,7 +179,7 @@ async fn measure_objects(dataset: &Dataset, mut groups: SendableRecordBatchStrea
             let (store, permits) = match clients.entry(base) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store(base).await?;
+                    let store = dataset.storage(base).await?;
                     let permits = Arc::new(Semaphore::new(store.io_parallelism()));
                     entry.insert((store, permits))
                 }
@@ -199,7 +199,7 @@ async fn measure_objects(dataset: &Dataset, mut groups: SendableRecordBatchStrea
 }
 
 async fn measure_object(
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     permits: Arc<Semaphore>,
     path: Path,
     required_end: Option<u64>,
@@ -210,8 +210,8 @@ async fn measure_object(
         .map_err(|_| Error::internal("Blob size request limiter closed"))?;
     let size = match store.size(&path).await {
         Ok(size) => size,
-        Err(err) if required_end.is_none() && err.is_not_found() => return Ok(0),
-        Err(err) => return Err(err),
+        Err(lance_io::storage::Error::NotFound { .. }) if required_end.is_none() => return Ok(0),
+        Err(err) => return Err(err.into()),
     };
     if let Some(end) = required_end
         && end > size

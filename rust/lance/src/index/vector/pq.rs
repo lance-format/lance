@@ -626,6 +626,7 @@ pub async fn build_pq_model(
     params: &PQBuildParams,
     ivf: Option<&IvfModel>,
 ) -> Result<ProductQuantizer> {
+    lance_index::resources::admission::check_unscoped_index_build("PQ training")?;
     build_pq_model_in_fragments(dataset, column, dim, metric_type, params, ivf, None).await
 }
 
@@ -638,6 +639,7 @@ pub async fn build_pq_model_in_fragments(
     ivf: Option<&IvfModel>,
     fragment_ids: Option<&[u32]>,
 ) -> Result<ProductQuantizer> {
+    lance_index::resources::admission::check_unscoped_index_build("fragment PQ training")?;
     reject_hamming_metric("PQ", metric_type)?;
 
     if let Some(codebook) = &params.codebook {
@@ -759,8 +761,8 @@ mod tests {
     use futures::TryStreamExt;
     use lance_core::ROW_ID;
     use lance_core::utils::tempfile::{TempDir, TempObjFile, TempStrDir};
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_io::traits::Writer;
     use lance_io::utils::{read_last_block, read_metadata_offset, read_version};
     use lance_linalg::kernels::normalize_fsl;
@@ -787,12 +789,9 @@ mod tests {
     const DIM: usize = 128;
 
     #[tokio::test]
-    async fn empty_legacy_ivf_pq_partition_does_not_read_object_store() {
-        let object_store = ObjectStore::memory();
-        let reader = object_store
-            .open(&Path::from("missing-index"))
-            .await
-            .unwrap();
+    async fn empty_legacy_ivf_pq_partition_does_not_read_storage() {
+        let storage = Storage::memory();
+        let reader = storage.open(&Path::from("missing-index")).await.unwrap();
         let codebook_values = Float32Array::from_iter_values((0..256).map(|value| value as f32));
         let codebook = FixedSizeListArray::try_new_from_values(codebook_values, 1).unwrap();
         let index = PQIndex::new(
@@ -809,14 +808,14 @@ mod tests {
     #[tokio::test]
     async fn legacy_index_values_are_read_from_the_requested_offset() {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let mut writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let mut writer = storage.create(&path).await.unwrap();
         writer.write_all(&[0xFF]).await.unwrap();
         writer.write_all(&11_u64.to_le_bytes()).await.unwrap();
         writer.write_all(&12_u64.to_le_bytes()).await.unwrap();
         Writer::shutdown(writer.as_mut()).await.unwrap();
 
-        let reader = object_store.open(&path).await.unwrap();
+        let reader = storage.open(&path).await.unwrap();
         let values = read_legacy_index_values(reader.as_ref(), &DataType::UInt64, 1, 2)
             .await
             .unwrap();
@@ -1132,7 +1131,7 @@ mod tests {
             .indices_dir()
             .join(segment.uuid.to_string())
             .join(INDEX_FILE_NAME);
-        let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+        let reader = dataset.table_state.storage.open(&path).await.unwrap();
         read_last_block(reader.as_ref()).await.unwrap()
     }
 
@@ -1541,8 +1540,8 @@ mod tests {
     #[tokio::test]
     async fn test_legacy_4bit_odd_sub_vector_page_keeps_one_byte_per_code() {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let mut writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let mut writer = storage.create(&path).await.unwrap();
         writer.write_all(&[1, 2, 3, 4, 5, 6]).await.unwrap();
         writer.write_all(&11_u64.to_le_bytes()).await.unwrap();
         writer.write_all(&12_u64.to_le_bytes()).await.unwrap();
@@ -1558,7 +1557,7 @@ mod tests {
             MetricType::L2,
             None,
         );
-        let reader = object_store.open(&path).await.unwrap();
+        let reader = storage.open(&path).await.unwrap();
         let page = index.load(reader.into(), 0, 2).await.unwrap();
 
         assert_eq!(page.row_ids().copied().collect::<Vec<_>>(), vec![11, 12]);

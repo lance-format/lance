@@ -15,9 +15,11 @@ use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_r
 use crate::utils::{get_scalar_index_params, get_vector_index_params};
 use crate::{block_on, traits::IntoJava};
 use arrow::array::Float32Array;
-use arrow::datatypes::DataType;
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Schema};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
+use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use jni::JNIEnv;
 use jni::objects::{JFloatArray, JIntArray, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
@@ -446,7 +448,7 @@ async fn stored_index_bitmaps(dataset: &Dataset) -> Result<HashMap<Uuid, IndexMe
     {
         return Ok(HashMap::new());
     }
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let stored =
         read_manifest_indexes(&store, dataset.manifest_location(), dataset.manifest()).await?;
     Ok(stored
@@ -1511,24 +1513,24 @@ fn count_indexed_rows(
 /////////////////////////////////
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_nativeGetZonemapStats<'local>(
-    mut env: JNIEnv<'local>,
+pub extern "system" fn Java_org_lance_Dataset_nativeGetZonemapStats(
+    mut env: JNIEnv,
     java_dataset: JObject,
     jcolumn_name: JString,
-) -> JObject<'local> {
-    ok_or_throw!(
+    stream_addr: jlong,
+) {
+    ok_or_throw_without_return!(
         env,
-        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name)
+        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, stream_addr)
     )
 }
 
-fn inner_get_zonemap_stats<'local>(
-    env: &mut JNIEnv<'local>,
+fn inner_get_zonemap_stats(
+    env: &mut JNIEnv,
     java_dataset: JObject,
     jcolumn_name: JString,
-) -> Result<JObject<'local>> {
-    use arrow_array::Array;
-    use datafusion_common::ScalarValue;
+    stream_addr: jlong,
+) -> Result<()> {
     use lance::dataset::index::LanceIndexStoreExt;
     use lance::index::DatasetIndexExt;
     use lance_index::scalar::lance_format::LanceIndexStore;
@@ -1557,8 +1559,8 @@ fn inner_get_zonemap_stats<'local>(
         // A bound that cannot be converted would surface as null, and null
         // already means "every value in the zone is null". Decide once per
         // column and report no stats at all rather than ambiguous ones.
-        if !zone_bounds_convertible(&field.data_type()) {
-            return Ok(env.new_object("java/util/ArrayList", "()V", &[])?);
+        if java_zone_type(&field.data_type()).is_none() {
+            return export_zone_stats(Vec::new(), stream_addr);
         }
 
         // Do all async work in a single block_on call to avoid nested runtime issues
@@ -1630,144 +1632,86 @@ fn inner_get_zonemap_stats<'local>(
         })?
     };
 
-    // 3. Convert the RecordBatch rows to a Java ArrayList<ZoneStats>
-    let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    if zonemap_batches.is_empty() {
-        return Ok(array_list);
-    }
-
-    for record_batch in zonemap_batches {
-        let min_col = record_batch.column_by_name("min").ok_or_else(|| {
-            Error::input_error("ZoneMap index file missing 'min' column".to_string())
-        })?;
-        let max_col = record_batch.column_by_name("max").ok_or_else(|| {
-            Error::input_error("ZoneMap index file missing 'max' column".to_string())
-        })?;
-        let null_count_col = record_batch
-            .column_by_name("null_count")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'null_count' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt32Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'null_count' column is not UInt32".to_string())
-            })?;
-        let nan_count_col = record_batch
-            .column_by_name("nan_count")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'nan_count' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt32Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'nan_count' column is not UInt32".to_string())
-            })?;
-        let fragment_id_col = record_batch
-            .column_by_name("fragment_id")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'fragment_id' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'fragment_id' column is not UInt64".to_string())
-            })?;
-        let zone_start_col = record_batch
-            .column_by_name("zone_start")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'zone_start' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'zone_start' column is not UInt64".to_string())
-            })?;
-        let zone_length_col = record_batch
-            .column_by_name("zone_length")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'zone_length' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'zone_length' column is not UInt64".to_string())
-            })?;
-
-        for i in 0..record_batch.num_rows() {
-            let fragment_id = fragment_id_col.value(i) as i32;
-            let zone_start = zone_start_col.value(i) as i64;
-            let zone_length = zone_length_col.value(i) as i64;
-            let null_count = null_count_col.value(i) as i64;
-            let nan_count = nan_count_col.value(i) as i64;
-
-            let min_scalar = ScalarValue::try_from_array(min_col, i).map_err(|e| {
-                Error::input_error(format!("Failed to read min value at row {}: {}", i, e))
-            })?;
-            let max_scalar = ScalarValue::try_from_array(max_col, i).map_err(|e| {
-                Error::input_error(format!("Failed to read max value at row {}: {}", i, e))
-            })?;
-
-            let j_min = crate::utils::scalar_value_to_java(env, &min_scalar)?;
-            let j_max = crate::utils::scalar_value_to_java(env, &max_scalar)?;
-
-            let zone_stats = env.new_object(
-                "org/lance/index/scalar/ZoneStats",
-                "(IJJLjava/lang/Comparable;Ljava/lang/Comparable;JJ)V",
-                &[
-                    JValue::Int(fragment_id),
-                    JValue::Long(zone_start),
-                    JValue::Long(zone_length),
-                    JValue::Object(&j_min),
-                    JValue::Object(&j_max),
-                    JValue::Long(null_count),
-                    JValue::Long(nan_count),
-                ],
-            )?;
-
-            env.call_method(
-                &array_list,
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[JValue::Object(&zone_stats)],
-            )?;
-        }
-    }
-
-    Ok(array_list)
+    let batches = zonemap_batches
+        .iter()
+        .map(zones_for_java)
+        .collect::<Result<Vec<_>>>()?;
+    export_zone_stats(batches, stream_addr)
 }
 
-/// The column types whose zone bounds `scalar_value_to_java` converts to a
-/// Java `Comparable` without losing information: no decimal, binary or
-/// nested type. UInt64 is convertible only while its values fit a Java long;
-/// see `uint64_max_exceeds_java_long`.
-fn zone_bounds_convertible(data_type: &arrow_schema::DataType) -> bool {
-    use arrow_schema::DataType;
-    matches!(
-        data_type,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-    )
+/// The Arrow type a zone statistics column crosses to Java in, which reads
+/// integers, dates and timestamps as `Long` and floats as `Double`. None for a
+/// bound without a faithful Java `Comparable`: decimal, binary or nested.
+/// UInt64 fits only while its values fit a Java long; see
+/// `uint64_max_exceeds_java_long`.
+fn java_zone_type(data_type: &DataType) -> Option<DataType> {
+    match data_type {
+        DataType::Boolean | DataType::Utf8 | DataType::LargeUtf8 => Some(data_type.clone()),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => Some(DataType::Float64),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => Some(DataType::Int64),
+        _ => None,
+    }
+}
+
+/// The columns of a segment's zones that `ZoneStats` holds, in their Java types.
+fn zones_for_java(zones: &RecordBatch) -> Result<RecordBatch> {
+    let columns = [
+        "fragment_id",
+        "zone_start",
+        "zone_length",
+        "min",
+        "max",
+        "null_count",
+        "nan_count",
+    ]
+    .into_iter()
+    .map(|name| {
+        let column = zones.column_by_name(name).ok_or_else(|| {
+            Error::input_error(format!("ZoneMap index file missing '{name}' column"))
+        })?;
+        let java_type = java_zone_type(column.data_type()).ok_or_else(|| {
+            Error::runtime_error(format!(
+                "ZoneMap '{name}' column has unsupported type {}",
+                column.data_type()
+            ))
+        })?;
+        Ok((name, cast(column, &java_type)?, true))
+    })
+    .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_from_iter_with_nullable(columns)?)
+}
+
+/// Exports the batches to the stream Java allocated. Java reads all of them by
+/// the first one's schema, so a segment with other bound types is an error.
+fn export_zone_stats(batches: Vec<RecordBatch>, stream_addr: jlong) -> Result<()> {
+    let schema = batches
+        .first()
+        .map_or_else(|| Arc::new(Schema::empty()), |batch| batch.schema());
+    if let Some(other) = batches.iter().find(|batch| batch.schema() != schema) {
+        return Err(Error::runtime_error(format!(
+            "ZoneMap segments on one column have different schemas: {schema} and {}",
+            other.schema()
+        )));
+    }
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+    unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, stream) }
+    Ok(())
 }
 
 /// Whether any zone's UInt64 `max` is above `i64::MAX`. Since `min <= max`,
 /// a column whose every `max` fits a Java long has every bound fit.
-fn uint64_max_exceeds_java_long(zones: &arrow_array::RecordBatch) -> bool {
+fn uint64_max_exceeds_java_long(zones: &RecordBatch) -> bool {
     use arrow_array::Array;
     zones
         .column_by_name("max")

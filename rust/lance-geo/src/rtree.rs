@@ -47,10 +47,11 @@ use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_record_batch_async, remap_row_addrs_tree_map_async,
 };
 use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sort::hilbert_sort::HilbertSorter;
 use std::any::Any;
 use std::collections::HashMap;
@@ -203,6 +204,34 @@ fn page_layout(metadata: &HashMap<String, String>, rows: usize) -> Result<PageLa
     })
 }
 
+/// Read the bounds of a stored total bbox, in `minx, miny, maxx, maxy` order.
+/// A bound that was written as JSON null (a non-finite value) is `None`.
+///
+/// The number text is parsed with `str::parse`, which is exact. serde_json
+/// rounds while it parses unless its `float_roundtrip` feature is on, and can
+/// return the float next to the one that was written. A bbox read back one
+/// step too small hides the rows on its edge.
+fn stored_bbox_bounds(encoded: &str) -> std::result::Result<[Option<f64>; 4], String> {
+    let fields: HashMap<String, Box<RawValue>> =
+        serde_json::from_str(encoded).map_err(|error| format!("invalid bbox: {error}"))?;
+    let mut bounds = [None; 4];
+    for (key, bound) in ["minx", "miny", "maxx", "maxy"]
+        .into_iter()
+        .zip(&mut bounds)
+    {
+        *bound = match fields.get(key).map(|raw| raw.get()) {
+            // JSON serializes non-finite floating point coordinates as null.
+            Some("null") => None,
+            // Every other JSON value starts with a letter, a quote or a bracket.
+            Some(number) if number.starts_with(|c: char| c == '-' || c.is_ascii_digit()) => {
+                number.parse().ok()
+            }
+            _ => return Err(format!("invalid bbox coordinate {key} in {encoded}")),
+        };
+    }
+    Ok(bounds)
+}
+
 /// Inspect stored RTree structure without reading nodes or leaf items.
 pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScanSummary> {
     let reader = store.open_index_file(RTREE_PAGES_NAME).await?;
@@ -219,25 +248,9 @@ pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScan
         .get("bbox")
         .filter(|_| rows != 0)
         .map(|encoded| {
-            let bbox: serde_json::Value = serde_json::from_str(encoded)
-                .map_err(|error| corrupt(format!("invalid bbox: {error}")))?;
-            let mut coords = [None; 4];
-            for (key, coord) in ["minx", "miny", "maxx", "maxy"]
-                .into_iter()
-                .zip(&mut coords)
-            {
-                match bbox.get(key) {
-                    // JSON serializes non-finite floating point coordinates as null.
-                    Some(serde_json::Value::Null) => {}
-                    Some(value) if value.is_number() => *coord = value.as_f64(),
-                    _ => {
-                        return Err(corrupt(format!(
-                            "invalid bbox coordinate {key} in {encoded}"
-                        )));
-                    }
-                }
-            }
-            let [Some(minx), Some(miny), Some(maxx), Some(maxy)] = coords else {
+            let [Some(minx), Some(miny), Some(maxx), Some(maxy)] =
+                stored_bbox_bounds(encoded).map_err(corrupt)?
+            else {
                 return Ok(None);
             };
             let lower = [minx, miny];
@@ -436,7 +449,16 @@ impl RTreeMetadata {
         // cannot be read must cover every query instead of none.
         metadata
             .get("bbox")
-            .and_then(|bs| serde_json::from_str(bs).ok())
+            .and_then(|bs| match stored_bbox_bounds(bs) {
+                Ok([Some(minx), Some(miny), Some(maxx), Some(maxy)])
+                    if [minx, miny, maxx, maxy]
+                        .iter()
+                        .all(|bound| bound.is_finite()) =>
+                {
+                    Some(BoundingBox::from_bounds(minx, miny, maxx, maxy))
+                }
+                _ => None,
+            })
             .unwrap_or_else(|| {
                 BoundingBox::new_with_coords(&[
                     Coord {
@@ -789,6 +811,7 @@ impl RTreeIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree segment merge")?;
         if source_indices.is_empty() {
             return Err(Error::invalid_input(
                 "RTree merge requires at least one source index",
@@ -832,7 +855,10 @@ impl RTreeIndex {
         let mut null_map = RowAddrTreeMap::new();
 
         for (source, filter) in source_indices.iter().zip(old_data_filters) {
-            if filter_keeps_nothing(filter) {
+            if filter
+                .as_ref()
+                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
+            {
                 continue;
             }
             let (data, source_nulls) = source.retained_data(filter.as_ref()).await?;
@@ -850,7 +876,7 @@ impl RTreeIndex {
         ));
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -943,6 +969,7 @@ impl RTreeIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree remap")?;
         // A legacy segment may store a page size of 1, which is only valid
         // while it holds at most one item. Such a tree is a single page at any
         // page size, so repack it with the smallest one the writer accepts
@@ -959,7 +986,7 @@ impl RTreeIndex {
         // read back as the owned stream the tree builder consumes.
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1068,17 +1095,6 @@ async fn remap_null_map(
     }
 }
 
-fn filter_keeps_nothing(filter: &Option<OldIndexDataFilter>) -> bool {
-    match filter {
-        Some(
-            OldIndexDataFilter::Fragments { to_keep, .. }
-            | OldIndexDataFilter::RowAddresses { to_keep, .. },
-        ) => to_keep.is_empty(),
-        Some(OldIndexDataFilter::RowIds(valid)) => valid.is_empty(),
-        None => false,
-    }
-}
-
 fn filter_rtree_data(
     data: SendableRecordBatchStream,
     filter: OldIndexDataFilter,
@@ -1131,6 +1147,7 @@ pub async fn merge_rtree_indices(
     dest_store: &dyn IndexStore,
     old_data_filters: &[Option<OldIndexDataFilter>],
 ) -> Result<CreatedIndex> {
+    lance_index::resources::admission::check_unscoped_index_build("R-tree segment merge")?;
     RTreeIndex::merge_segments(
         source_indices,
         None,
@@ -1285,6 +1302,7 @@ impl ScalarIndex for RTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree update")?;
         Self::merge_segments(
             &[Arc::new(self.clone())],
             Some(new_data),
@@ -1652,6 +1670,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("rtree trainer")?;
         Self::validate_schema(&data.schema())?;
 
         let request = request
@@ -1667,7 +1686,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         let bbox_data = Self::convert_bbox_stream(data)?;
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1987,7 +2006,7 @@ mod tests {
     ) {
         let tmpdir = TempObjDir::default();
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2047,7 +2066,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2267,7 +2286,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2349,6 +2368,45 @@ mod tests {
         );
     }
 
+    /// serde_json can parse a stored bound to the float next to the one that was
+    /// written. A total bbox read back one step too small made a search skip
+    /// the rows on its edge after a reload.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_search_edge_rows_after_reload() {
+        // serde_json parses each of these to its neighbour nearer zero unless
+        // its `float_roundtrip` feature is on.
+        let (min, max) = (-122.41941550000001, 94.60000000000001);
+        let mut builder = PointBuilder::new(PointType::new(Dimension::XY, Default::default()));
+        for edge in [min, 1.0, max] {
+            builder.push_point(Some(&geo_types::point!(x: edge, y: edge)));
+        }
+        let points = builder.finish();
+
+        let (index, store, _tmpdir) = train_index(&points, Some(4)).await;
+
+        for (row, edge) in [(0, min), (2, max)] {
+            let query = BoundingBox::new_with_coords(&[coord! { x: edge, y: edge }]);
+            let mut expected = RowAddrTreeMap::new();
+            expected.insert(row);
+            assert_eq!(
+                index
+                    .search_bbox(query, &NoOpMetricsCollector)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let bbox = index.metadata.bbox;
+        assert_eq!(
+            [bbox.minx(), bbox.miny(), bbox.maxx(), bbox.maxy()].map(f64::to_bits),
+            [min, min, max, max].map(f64::to_bits)
+        );
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.bounds, Some(([min, min], [max, max])));
+    }
+
     #[rstest::rstest]
     #[case::unmapped_rows("none", "rows")]
     #[case::sync_rows("sync", "rows")]
@@ -2377,7 +2435,7 @@ mod tests {
             .collect();
         let first_tmpdir = TempObjDir::default();
         let first_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             first_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2450,7 +2508,7 @@ mod tests {
             train_index(&second_builder.finish(), Some(8)).await;
         let merged_tmpdir = TempObjDir::default();
         let merged_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             merged_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2511,7 +2569,7 @@ mod tests {
 
         let old_tmpdir = TempObjDir::default();
         let old_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             old_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2546,7 +2604,7 @@ mod tests {
 
         let new_tmpdir = TempObjDir::default();
         let new_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2621,7 +2679,7 @@ mod tests {
         };
         let remapped_tmpdir = TempObjDir::default();
         let remapped_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remapped_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2785,7 +2843,7 @@ mod tests {
         let moved_null = u64::from(RowAddress::new_from_parts(3, 1));
         let remapped_tmpdir = TempObjDir::default();
         let remapped_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remapped_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2915,7 +2973,7 @@ mod tests {
         );
         let dest_tmpdir = TempObjDir::default();
         let dest_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dest_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3025,7 +3083,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let new_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3332,7 +3390,7 @@ mod tests {
         let merge = |sources: Vec<Arc<RTreeIndex>>| async move {
             let tmpdir = TempObjDir::default();
             let dest_store = Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 tmpdir.clone(),
                 Arc::new(LanceCache::no_cache()),
             ));

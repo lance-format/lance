@@ -38,6 +38,7 @@ mod dataset_scanner_rows;
 mod dataset_scanner_scalar_index;
 mod dataset_scanner_segments;
 mod dataset_schema_evolution;
+mod dataset_schema_evolution_indexed_cast;
 #[cfg(feature = "substrait")]
 mod dataset_substrait_map;
 mod dataset_take_deletions;

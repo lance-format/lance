@@ -1585,10 +1585,32 @@ async fn the_format_report_leaves_segment_statistics_alone() {
 }
 
 /// A new index type fails here until `scalar_case` says how it is upgraded.
-#[test]
-fn every_registered_index_type_has_an_upgrade_case() {
+#[tokio::test]
+async fn every_registered_index_type_has_an_upgrade_case() {
+    use crate::index::scalar::segment_merge::RowMergeKind;
+
+    let mut dataset = scalar_fixture("memory://", false).await;
     for plugin in crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.plugin_names() {
-        scalar_case(plugin);
+        let Some((column, index_type, params)) = scalar_case(plugin) else {
+            continue;
+        };
+        let segment = CreateIndexBuilder::new(&mut dataset, &[column], index_type, params.as_ref())
+            .name(plugin.to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        // Upgrade may split work only if the resulting segments can be merged.
+        let can_execute = RowMergeKind::for_segment(&segment).is_some()
+            || matches!(
+                index_type,
+                IndexType::Inverted | IndexType::ZoneMap | IndexType::BloomFilter
+            );
+        assert_eq!(
+            segment_has_merge_primitive(&segment),
+            can_execute,
+            "{plugin}"
+        );
     }
 }
 
@@ -2092,13 +2114,10 @@ async fn behind_scalar_segments_are_rebuilt(
 }
 
 #[rstest]
-#[case::btree("btree", true)]
-#[case::list_element("listelement", false)]
+#[case::btree("btree")]
+#[case::list_element("listelement")]
 #[tokio::test]
-async fn a_scalar_upgrade_splits_only_where_the_type_merges(
-    #[case] plugin: &str,
-    #[case] merges: bool,
-) {
+async fn a_scalar_upgrade_splits_mergeable_segments(#[case] plugin: &str) {
     let dir = TempStrDir::default();
     let mut dataset = scalar_fixture(&dir, false).await;
     let (column, index_type, params) = scalar_case(plugin).unwrap();
@@ -2121,11 +2140,7 @@ async fn a_scalar_upgrade_splits_only_where_the_type_merges(
             .iter()
             .map(|task| task.fragments.clone())
             .collect::<Vec<_>>(),
-        if merges {
-            vec![vec![0], vec![1]]
-        } else {
-            vec![vec![0, 1]]
-        }
+        vec![vec![0], vec![1]]
     );
     dataset.optimize_indices(&options).await.unwrap();
     let statistics = scalar_statistics(&dataset).await;

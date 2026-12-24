@@ -243,7 +243,7 @@ async fn query(dataset: &Dataset, keys: &Keys, path: &str) -> (u128, Option<Weak
     }
 }
 
-async fn io_stores(dataset: &Dataset) -> Vec<Arc<lance_io::object_store::ObjectStore>> {
+async fn io_stores(dataset: &Dataset) -> Vec<Arc<lance_io::storage::Storage>> {
     let mut base_ids = vec![None];
     for fragment in dataset.fragments().iter() {
         for file in &fragment.files {
@@ -257,10 +257,10 @@ async fn io_stores(dataset: &Dataset) -> Vec<Arc<lance_io::object_store::ObjectS
             }
         }
     }
-    let mut stores: Vec<Arc<lance_io::object_store::ObjectStore>> = Vec::new();
+    let mut stores: Vec<Arc<lance_io::storage::Storage>> = Vec::new();
     for base_id in base_ids {
-        let store = dataset.object_store(base_id).await.unwrap();
-        // ObjectStore clones share both their tracked inner store and IOTracker.
+        let store = dataset.storage(base_id).await.unwrap();
+        // Storage clones share both their tracked inner store and IOTracker.
         // An imported base can resolve to the primary binding; count it once.
         if !stores
             .iter()
@@ -273,7 +273,7 @@ async fn io_stores(dataset: &Dataset) -> Vec<Arc<lance_io::object_store::ObjectS
 }
 
 fn io_totals(
-    stores: &[Arc<lance_io::object_store::ObjectStore>],
+    stores: &[Arc<lance_io::storage::Storage>],
 ) -> lance_io::utils::tracking_store::IoStats {
     let mut total = lance_io::utils::tracking_store::IoStats::default();
     for store in stores {
@@ -351,7 +351,7 @@ async fn profile(config: Config) {
         .unwrap();
     let open_ns = start.elapsed().as_nanos();
     assert_eq!(dataset.version().version, oracle.version);
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let open_io = store.io_stats_snapshot();
     println!(
         "{}",

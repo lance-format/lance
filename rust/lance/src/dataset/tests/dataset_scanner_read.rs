@@ -44,8 +44,8 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::StorageParams;
 use lance_io::utils::CachedFileSize;
 use lance_io::utils::testing::DelayConfig;
 use lance_io::utils::tracking_store::IOTracker;
@@ -68,6 +68,236 @@ use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::FilteredReadThreadingMode;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper};
 use crate::{Error, Result};
+
+#[rstest]
+#[case::list_22(false, LanceFileVersion::V2_2)]
+#[case::large_list_22(true, LanceFileVersion::V2_2)]
+#[case::list_23(false, LanceFileVersion::V2_3)]
+#[case::large_list_23(true, LanceFileVersion::V2_3)]
+#[tokio::test]
+async fn test_element_predicate_child_projection(
+    #[case] large_list: bool,
+    #[case] version: LanceFileVersion,
+) {
+    // An image annotation list has small fields used in the predicate and a
+    // substantially wider sibling payload needed for other queries.
+    let mut offsets = vec![0_i64];
+    let mut labels = Vec::new();
+    let mut scores = Vec::new();
+    let mut payloads = Vec::new();
+    let mut counts = Vec::new();
+    let mut validity = Vec::new();
+    let mut matching_ids = Vec::new();
+    let mut state = 1234_u64;
+    for image in 0..32 {
+        let len = if image < 2 { 0 } else { 8 };
+        let mut matches = 0_i64;
+        for item in 0..len {
+            let label = (image + item) % 3;
+            let score = if image % 3 == 0 {
+                0.5_f32
+            } else {
+                item as f32 / 8.0
+            };
+            labels.push(label);
+            scores.push(score);
+            if label == 1 && score > 0.5 {
+                matches += 1;
+            }
+            let values = (0..768)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state as u32) as f32 / u32::MAX as f32
+                })
+                .collect::<Vec<_>>();
+            payloads.extend(values);
+        }
+        offsets.push(labels.len() as i64);
+        validity.push(image != 0);
+        counts.push((image != 0).then_some(matches));
+        if matches > 0 {
+            matching_ids.push(image);
+        }
+    }
+    let payloads = FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Float32, false)),
+        768,
+        Arc::new(Float32Array::from(payloads)),
+        None,
+    );
+    let elements = StructArray::from(vec![
+        (
+            Arc::new(ArrowField::new("label", DataType::Int32, false)),
+            Arc::new(Int32Array::from(labels)) as ArrayRef,
+        ),
+        (
+            Arc::new(ArrowField::new("score", DataType::Float32, false)),
+            Arc::new(Float32Array::from(scores)) as ArrayRef,
+        ),
+        (
+            Arc::new(ArrowField::new(
+                "embedding",
+                payloads.data_type().clone(),
+                false,
+            )),
+            Arc::new(payloads) as ArrayRef,
+        ),
+    ]);
+    let item = Arc::new(ArrowField::new("item", elements.data_type().clone(), true));
+    let elements = Arc::new(elements);
+    let lists: ArrayRef = if large_list {
+        Arc::new(LargeListArray::new(
+            item,
+            OffsetBuffer::new(offsets.into()),
+            elements,
+            Some(NullBuffer::from(validity)),
+        ))
+    } else {
+        Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::new(
+                offsets
+                    .into_iter()
+                    .map(|offset| offset as i32)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            elements,
+            Some(NullBuffer::from(validity)),
+        ))
+    };
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..32)) as ArrayRef,
+        ),
+        ("detections", lists),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 8,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let count = "count_elements(detections, 'label = 1 AND score > 0.5')";
+    let any = "any_element(detections, 'label = 1 AND score > 0.5')";
+    let expected_counts = Arc::new(Int64Array::from(counts.clone())) as ArrayRef;
+    let expected_any = Arc::new(BooleanArray::from(
+        counts
+            .into_iter()
+            .map(|c| c.map(|c| c > 0))
+            .collect::<Vec<_>>(),
+    )) as ArrayRef;
+    let stored = dataset.scan().try_into_batch().await.unwrap();
+    // A full-list consumer must retain all child fields alongside the scalar
+    // expression. This also establishes the I/O baseline on the same dataset.
+    dataset.table_state.storage.io_stats_incremental();
+    let full = dataset
+        .scan()
+        .project_with_transform(&[
+            ("detections", "detections"),
+            ("n", count),
+            ("has_match", any),
+        ])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let full_read = dataset
+        .table_state
+        .storage
+        .io_stats_incremental()
+        .read_bytes;
+    assert!(
+        full["detections"].to_data() == stored["detections"].to_data(),
+        "full-list projection changed the stored annotations"
+    );
+    assert_eq!(full["n"].to_data(), expected_counts.to_data());
+    assert_eq!(full["has_match"].to_data(), expected_any.to_data());
+
+    let narrow = dataset
+        .scan()
+        .project_with_transform(&[("n", count), ("has_match", any)])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let narrow_read = dataset
+        .table_state
+        .storage
+        .io_stats_incremental()
+        .read_bytes;
+    assert_eq!(narrow["n"].to_data(), expected_counts.to_data());
+    assert_eq!(narrow["has_match"].to_data(), expected_any.to_data());
+    assert!(
+        narrow_read * 4 < full_read,
+        "scalar read {narrow_read}, full read {full_read}"
+    );
+
+    // The existing explicit schema projection on the same stored files is a
+    // reference for the fields needed by these expressions.
+    let requested = dataset
+        .schema()
+        .project(&["detections.item.label", "detections.item.score"])
+        .unwrap();
+    let manual = dataset
+        .scan()
+        .project_with_schema(&requested)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let manual_read = dataset
+        .table_state
+        .storage
+        .io_stats_incremental()
+        .read_bytes;
+    let manual_plan = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(requested),
+        &[("n", count), ("has_match", any)],
+    )
+    .unwrap();
+    let manual = manual_plan.project_batch(manual).await.unwrap();
+    assert_eq!(manual["n"].to_data(), expected_counts.to_data());
+    assert_eq!(manual["has_match"].to_data(), expected_any.to_data());
+    assert!(
+        manual_read * 4 < full_read,
+        "explicit child read {manual_read}, full read {full_read}"
+    );
+
+    let filtered = dataset
+        .scan()
+        .filter(any)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let filtered_read = dataset
+        .table_state
+        .storage
+        .io_stats_incremental()
+        .read_bytes;
+    assert_eq!(
+        filtered["id"].as_primitive::<Int32Type>().values(),
+        matching_ids.as_slice()
+    );
+    assert!(
+        filtered_read * 4 < full_read,
+        "filtered read {filtered_read}, full read {full_read}"
+    );
+}
 
 #[tokio::test]
 async fn test_transform_elements_scan_and_update() {
@@ -858,8 +1088,8 @@ async fn test_list_structure_omits_image_payload(
     let mut found = 0;
     let mut actual_layouts = BTreeSet::new();
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     for fragment in dataset.get_fragments() {
         for file in &fragment.metadata().files {
@@ -869,7 +1099,7 @@ async fn test_list_structure_omits_image_payload(
                 .join(file.path.as_str());
             let bytes = dataset
                 .table_state
-                .object_store
+                .storage
                 .read_one_all(&path)
                 .await
                 .unwrap();
@@ -954,7 +1184,7 @@ async fn test_list_structure_omits_image_payload(
     ] {
         let tracker = Arc::new(IOTracker::default());
         let mut dataset = DatasetBuilder::from_uri(dir.as_str())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 block_size: Some(block_size),
                 backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
@@ -1053,7 +1283,7 @@ async fn test_list_structure_omits_image_payload(
         )
         .await
         .unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let count = dataset
         .count_rows(Some(format!(
             "id >= 2 AND {column} IS NOT NULL AND array_length({column}) > 0"
@@ -1061,12 +1291,7 @@ async fn test_list_structure_omits_image_payload(
         .await
         .unwrap();
     assert_eq!(count, 4);
-    for request in &dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests
-    {
+    for request in &dataset.table_state.storage.io_stats_incremental().requests {
         if let (Some((_, payloads)), Some(range)) = (files.get(&request.path), &request.range) {
             assert!(
                 !payloads
@@ -2084,7 +2309,7 @@ async fn test_column_not_exist() {
 
 #[cfg(not(windows))]
 #[tokio::test]
-async fn test_local_object_store() {
+async fn test_local_storage() {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("i", DataType::Int32, true),
         ArrowField::new("s", DataType::Utf8, true),
@@ -2657,7 +2882,7 @@ async fn test_limit_cancel() {
         },
     });
     let write_params = WriteParams {
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             backend_wrappers: vec![throttled.clone()],
             ..Default::default()
         }),

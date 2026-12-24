@@ -48,7 +48,7 @@ use lance::index::prefilter::DatasetPreFilter;
 use lance::session::Session;
 use lance_core::ROW_ID;
 use lance_core::utils::tempfile::TempStrDir;
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 use lance_table::format::ManifestBuildConfig;
 use roaring::RoaringBitmap;
 use tokio::runtime::Runtime;
@@ -85,7 +85,7 @@ fn batches(fragments: usize, rows_per_fragment: usize) -> Vec<RecordBatch> {
 /// A fresh session with no caches: every measurement pays the real decode
 /// rather than reading back what the previous one memoized.
 fn cold_session() -> Arc<Session> {
-    Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())))
+    Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())))
 }
 
 async fn open_cold(uri: &str) -> Dataset {

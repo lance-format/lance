@@ -963,11 +963,18 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// Preserves [`Error::NotFound`], [`Error::InvalidInput`] and [`Error::NotSupported`].
+/// All other storage errors, including invalid keys returned by the backend,
+/// become [`Error::IO`] with the storage error as their source.
 impl From<crate::storage::Error> for Error {
     #[track_caller]
     fn from(error: crate::storage::Error) -> Self {
         match error {
             crate::storage::Error::NotFound { path, .. } => Self::not_found(path),
+            crate::storage::Error::InvalidInput { source } => Self::invalid_input_source(source),
+            crate::storage::Error::NotSupported { source } => Self::not_supported_source(source),
+            // External can carry a shared reader failure. Keep it as I/O so a missing
+            // backing file is not mistaken for a missing dataset.
             other => Self::io_source(Box::new(other)),
         }
     }
@@ -1424,6 +1431,14 @@ mod test {
             #[allow(unreachable_patterns)]
             other => panic!("expected NotFound, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_invalid_backend_path_is_io() {
+        let source = crate::storage::Path::parse("prefix//key").unwrap_err();
+        let error = crate::storage::Error::from(source);
+        assert!(matches!(error, crate::storage::Error::InvalidPath { .. }));
+        assert!(matches!(Error::from(error), Error::IO { .. }));
     }
 
     #[test]

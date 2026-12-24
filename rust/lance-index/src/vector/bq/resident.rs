@@ -1019,7 +1019,6 @@ impl ResidentColumn {
     /// keep, and be charged, the whole column.
     pub(crate) fn copy_rows(&self, rows: &UInt64Array) -> Result<ArrayRef> {
         let offsets = rows.values();
-        // The page split below relies on the order.
         if !offsets.is_sorted() {
             return Err(Error::invalid_input(
                 "rows read from resident columns must ascend",
@@ -1033,23 +1032,16 @@ impl ResidentColumn {
                 self.values.len()
             )));
         }
-        let mut pieces = Vec::new();
-        let mut start = 0;
-        let mut page = 0;
-        while start < offsets.len() {
-            let first = offsets[start];
-            page += self.page_ends[page..].partition_point(|&end| end <= first);
-            let page_end = self.page_ends.get(page).copied().unwrap_or(u64::MAX);
-            let len = offsets[start..].partition_point(|&row| row < page_end);
-            let piece = take(self.values.as_ref(), &rows.slice(start, len), None)?;
-            pieces.push(piece);
-            start += len;
+        if offsets.is_empty() {
+            return Ok(new_empty_array(self.values.data_type()));
         }
-        match pieces.len() {
-            0 => Ok(new_empty_array(self.values.data_type())),
-            1 => Ok(pieces.swap_remove(0)),
-            _ => exact_array(&pieces.iter().collect::<Vec<_>>(), false),
-        }
+        // `arrow_select::take::take` gathers directly into exact-sized buffers
+        // for non-null fixed-width and fixed-size-list columns, avoiding the
+        // intermediate per-page arrays and second copy of a page-by-page concat.
+        // `exact_array` keeps that buffer without copying and only reallocates
+        // if an Arrow layout ever over-allocates.
+        let taken = take(self.values.as_ref(), rows, None)?;
+        exact_array(&[&taken], false)
     }
 }
 
@@ -1063,8 +1055,8 @@ mod tests {
     use lance_file::reader::FileReaderOptions;
     use lance_file::version::LanceFileVersion;
     use lance_file::writer::FileWriterOptions;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
 
     use crate::vector::bq::transform::{
@@ -1797,13 +1789,118 @@ mod tests {
         }
     }
 
+    /// Reference page-by-page copy implementation matching the original
+    /// `copy_rows` algorithm, used as an equivalence oracle in unit tests.
+    fn copy_rows_oracle(column: &ResidentColumn, rows: &UInt64Array) -> ArrayRef {
+        let offsets = rows.values();
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        let mut page = 0;
+        while start < offsets.len() {
+            let first = offsets[start];
+            page += column.page_ends[page..].partition_point(|&end| end <= first);
+            let page_end = column.page_ends.get(page).copied().unwrap_or(u64::MAX);
+            let len = offsets[start..].partition_point(|&row| row < page_end);
+            let piece = take(column.values.as_ref(), &rows.slice(start, len), None).unwrap();
+            pieces.push(piece);
+            start += len;
+        }
+        match pieces.len() {
+            0 => new_empty_array(column.values.data_type()),
+            1 => pieces.swap_remove(0),
+            _ => exact_array(&pieces.iter().collect::<Vec<_>>(), false).unwrap(),
+        }
+    }
+
+    #[test]
+    fn copy_rows_matches_paged_oracle_across_types_and_boundaries() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use arrow_schema::Field;
+
+        let page_ends = vec![40, 40, 100];
+        let f32_col = ResidentColumn {
+            values: Arc::new(Float32Array::from_iter_values((0..100).map(|r| r as f32))),
+            page_ends: page_ends.clone(),
+        };
+        let f32_null_col = ResidentColumn {
+            values: Arc::new(Float32Array::from(
+                (0..100)
+                    .map(|r| (r % 5 != 0).then_some(r as f32))
+                    .collect::<Vec<_>>(),
+            )),
+            page_ends: page_ends.clone(),
+        };
+        let width = 16i32;
+        let fsl_bytes: Vec<u8> = (0..100 * width as usize).map(|i| (i % 251) as u8).collect();
+        let fsl_col = ResidentColumn {
+            values: Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::UInt8, false)),
+                width,
+                Arc::new(UInt8Array::from(fsl_bytes)),
+                None,
+            )),
+            page_ends,
+        };
+
+        let cases: &[Vec<u64>] = &[
+            vec![],
+            vec![0],
+            vec![3, 7, 8, 39],
+            vec![5, 5, 39, 40, 40, 99],
+            (30..60).collect(),
+            (0..100).collect(),
+        ];
+
+        for (label, col, exact_bytes_per_row) in [
+            ("f32", &f32_col, Some(4usize)),
+            ("f32_nullable", &f32_null_col, None),
+            ("fsl16", &fsl_col, Some(width as usize)),
+        ] {
+            for case in cases {
+                let rows = UInt64Array::from(case.clone());
+                let actual = col.copy_rows(&rows).unwrap();
+                let expected = copy_rows_oracle(col, &rows);
+                assert_eq!(actual.as_ref(), expected.as_ref(), "{label} {case:?}");
+                if let Some(bpr) = exact_bytes_per_row {
+                    assert_eq!(
+                        actual.get_buffer_memory_size(),
+                        expected.get_buffer_memory_size(),
+                        "{label} mem mismatch for {case:?}"
+                    );
+                    assert_eq!(
+                        actual.get_buffer_memory_size(),
+                        case.len() * bpr,
+                        "{label} exact size mismatch for {case:?}"
+                    );
+                } else {
+                    // For nullable columns, `arrow_select::concat` in the paged
+                    // oracle can round up buffers, so a single `take` allocates
+                    // no more memory than the paged path.
+                    assert!(
+                        actual.get_buffer_memory_size() <= expected.get_buffer_memory_size(),
+                        "{label} mem regressed for {case:?}: {} > {}",
+                        actual.get_buffer_memory_size(),
+                        expected.get_buffer_memory_size()
+                    );
+                }
+            }
+            for bad in [vec![5, 100], vec![7, 5]] {
+                let err = col.copy_rows(&UInt64Array::from(bad.clone())).unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidInput { .. }),
+                    "{label} {bad:?}: {err}"
+                );
+            }
+        }
+    }
+
     /// A reader of a file of `rows` rows of one four-byte column the store
     /// keeps, in memory.
     async fn factor_file(rows: usize) -> FileReader {
         let values: Vec<f32> = (0..rows).map(|row| row as f32).collect();
         let factors: ArrayRef = Arc::new(Float32Array::from(values));
         let batch = RecordBatch::try_from_iter([("factor", factors)]).unwrap();
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = lance_io::storage::Path::from("resident/factors.lance");
         let mut writer = lance_file::versions::create_writer(
             LanceFileVersion::default().resolve(),

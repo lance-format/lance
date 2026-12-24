@@ -21,7 +21,7 @@ use crate::paths::FRAG_REUSE_DIR;
 use lance_core::utils::address::RowAddress;
 
 fn deletion_io_concurrency(dataset: &Table) -> usize {
-    dataset.state.object_store.io_parallelism()
+    dataset.state.storage.io_parallelism()
 }
 
 /// The source fragment's deleted row count as the manifest sees it right
@@ -258,7 +258,7 @@ async fn validate_folded_deletions_with_concurrency(
                     .extract_path(dataset.state.session.store_registry())?,
             };
             let directory = base.join(FRAG_REUSE_DIR).join(reference.map_id.as_str());
-            let store = dataset.object_store(reference.base_id).await?;
+            let store = dataset.storage(reference.base_id).await?;
             let metadata_cache = dataset.state.metadata_cache.file_metadata_cache(&directory);
             Arc::new(StablePartitionMapping::try_from_file(
                 store,
@@ -493,7 +493,7 @@ mod tests {
     use lance_core::datatypes::Schema;
     use lance_core::utils::deletion::DeletionVector;
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_io::storage::{
         BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
         ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
@@ -720,7 +720,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let values: Vec<i32> = (0..rows_per_frag as i32).collect();
@@ -762,7 +762,7 @@ mod tests {
             .load()
             .await
             .unwrap()
-            .with_object_store_wrappers([Arc::new(DelayedWrapper {
+            .with_backend_wrappers([Arc::new(DelayedWrapper {
                 tracker: tracker.clone(),
                 delay: Duration::from_millis(25),
             }) as Arc<dyn BackendWrapper>]);

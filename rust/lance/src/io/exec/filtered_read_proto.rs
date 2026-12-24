@@ -912,7 +912,7 @@ mod tests {
                     .join(file.path.as_str());
                 let bytes = written
                     .table_state
-                    .object_store
+                    .storage
                     .read_one_all(&path)
                     .await
                     .unwrap();
@@ -933,7 +933,7 @@ mod tests {
         }
         assert_eq!(found, payloads.len());
         let dataset = Arc::new(Dataset::open(&dir).await.unwrap());
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let mut scanner = dataset.scan();
         if nonempty {
             scanner
@@ -997,7 +997,7 @@ mod tests {
                 vec![None, Some(0), Some(2), Some(2)]
             );
         }
-        let stats = dataset.table_state.object_store.io_stats_incremental();
+        let stats = dataset.table_state.storage.io_stats_incremental();
         assert!(stats.read_iops > 0);
         for request in &stats.requests {
             if let Some(payloads) = forbidden.get(&request.path) {

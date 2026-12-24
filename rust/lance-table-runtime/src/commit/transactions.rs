@@ -12,12 +12,12 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_file::datatypes::Fields;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::strong_etag;
+use lance_io::storage::{Storage, strong_etag};
 use lance_io::traits::Reader;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
-use lance_table::io::commit::ManifestLocation;
+use lance_table::format::{Fragment, IndexMetadata, Manifest, ManifestBuildConfig, pb};
+use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
@@ -47,7 +47,7 @@ struct CatchUpTransactionKey<'a> {
     location: &'a ManifestLocation,
     etag: &'a str,
     size: u64,
-    store: lance_io::object_store::BackendIdentity,
+    store: lance_io::storage::BackendIdentity,
 }
 
 impl<'a> CatchUpTransactionKey<'a> {
@@ -60,7 +60,7 @@ impl<'a> CatchUpTransactionKey<'a> {
             location,
             etag,
             size: location.size?,
-            store: dataset.state.object_store.backend_identity(),
+            store: dataset.state.storage.backend_identity(),
         })
     }
 
@@ -102,7 +102,7 @@ impl CacheKey for CatchUpTransactionKey<'_> {
 
 struct CatchUpTransaction {
     // Keep the allocation identity alive without retaining the object store.
-    store: lance_io::object_store::BackendIdentity,
+    store: lance_io::storage::BackendIdentity,
     transaction: Arc<Transaction>,
     // The latest snapshot can be held by another catch-up reader or the
     // ordinary caches populated by a confirmed write.
@@ -164,7 +164,7 @@ async fn read_catch_up_manifest(
 ) -> Result<ManifestSections> {
     let state = &dataset.state;
     let sections = Table::load_manifest_from_reader(
-        &state.object_store,
+        &state.storage,
         location,
         &state.uri,
         &state.session,
@@ -202,7 +202,7 @@ pub(super) async fn read_rebase_parent_manifest(
     let state = &dataset.state;
     let location = state
         .commit_handler
-        .resolve_version_location(&state.base, version, &state.object_store)
+        .resolve_version_location(&state.base, version, &state.storage)
         .await?;
     if location.version != version {
         return Err(Error::corrupt_file(
@@ -220,7 +220,7 @@ pub(super) async fn read_rebase_parent_manifest(
     }
 
     let (location, reader) =
-        Table::open_catch_up_snapshot(&state.object_store, &location, &state.session).await?;
+        Table::open_catch_up_snapshot(&state.storage, &location, &state.session).await?;
     let sections = read_catch_up_manifest(dataset, &location, reader.as_ref(), false).await?;
     Ok((sections.manifest, location))
 }
@@ -268,7 +268,7 @@ async fn load_transaction_input(
     {
         let read = async {
             let reader = state
-                .object_store
+                .storage
                 .open_with_expected_generation(&location.path, size, etag)
                 .await?;
             let sections =
@@ -335,6 +335,92 @@ async fn read_bound_indices(
     )?)))
 }
 
+// The predecessor can move on retry. The version the caller chose to
+// restore must still denote the same commit on every attempt.
+pub(super) async fn restore_manifest(
+    held: &Table,
+    current: &Table,
+    storage: &Storage,
+    handler: &dyn CommitHandler,
+    version: u64,
+    config: &ManifestBuildConfig,
+    tx_path: &str,
+) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    let base = &current.state.base;
+    if held.version_id() != version {
+        // A standalone Restore can name a version the caller never opened.
+        return Transaction::restore_old_manifest(
+            storage,
+            handler,
+            base,
+            version,
+            config,
+            tx_path,
+            &current.manifest,
+        )
+        .await;
+    }
+
+    let location = handler
+        .resolve_version_location(base, version, storage)
+        .await?;
+    if location.version != version {
+        return Err(Error::corrupt_file(
+            location.path,
+            format!(
+                "expected restore version {version}, found {}",
+                location.version
+            ),
+        ));
+    }
+    // Use the publication store even when a writer overrides the read store.
+    // A cache hit by version could return the very snapshot we are checking.
+    let mut source = held.clone();
+    source.state.storage = Arc::new(storage.clone());
+    let input =
+        load_transaction_input(&source, &location, TransactionReadSource::Storage, true).await?;
+    let (location, mut sections, reader) = match input {
+        TransactionInput::Verified { sections, reader } => (location, *sections, reader),
+        TransactionInput::GenerationFallback => {
+            let (location, reader) =
+                Table::open_catch_up_snapshot(storage, &location, &source.state.session).await?;
+            let sections =
+                read_catch_up_manifest(&source, &location, reader.as_ref(), true).await?;
+            (location, sections, reader)
+        }
+        TransactionInput::Cached { .. } => unreachable!("restore reads directly from storage"),
+    };
+
+    // A supplied manifest can retain the transaction filename and timestamp
+    // while describing different fragments.
+    let original = held.manifest_location();
+    if (original.identity.is_some() && original.identity != location.identity)
+        || !same_read_snapshot(held.manifest(), &sections.manifest)
+    {
+        return Err(Error::RefConflict {
+            message: format!(
+                "Cannot restore version {version} of {}: the checked-out snapshot has changed",
+                held.uri()
+            ),
+        });
+    }
+    held.view().ensure_branch_exists().await?;
+    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
+        .await?
+        .map(Arc::unwrap_or_clone)
+        .unwrap_or_default();
+    Transaction::restore_loaded_manifest(
+        storage,
+        handler,
+        base,
+        (sections.manifest, indices),
+        config,
+        tx_path,
+        &current.manifest,
+    )
+    .await
+}
+
 async fn finish_transaction(
     dataset: &Table,
     location: &ManifestLocation,
@@ -387,8 +473,7 @@ async fn finish_transaction(
             // A later conditional range can fail even if the manifest tail
             // matched. Restart both reads from one coherent storage response.
             let (location, reader) =
-                Table::open_catch_up_snapshot(&state.object_store, location, &state.session)
-                    .await?;
+                Table::open_catch_up_snapshot(&state.storage, location, &state.session).await?;
             let mut sections =
                 read_catch_up_manifest(dataset, &location, reader.as_ref(), is_latest).await?;
             let transaction =
@@ -501,7 +586,7 @@ pub(super) async fn prepare_managed_history(
     let version = dataset.manifest.version;
     let locations = state
         .commit_handler
-        .list_manifest_locations_since(&state.base, &state.object_store, version.saturating_sub(1))
+        .list_manifest_locations_since(&state.base, &state.storage, version.saturating_sub(1))
         .try_collect::<Vec<_>>()
         .await?;
     let base = locations
@@ -542,7 +627,7 @@ fn load_new_transactions(
     registered: Option<Vec<ManifestLocation>>,
     since_version: u64,
 ) -> NewTransactionResult<'_> {
-    let io_parallelism = dataset.state.object_store.as_ref().io_parallelism();
+    let io_parallelism = dataset.state.storage.as_ref().io_parallelism();
     // Both stages must poll their input even when the store permits only one I/O.
     let stage_parallelism = (io_parallelism / 2).max(1);
     let (location_tx, location_rx) = tokio::sync::oneshot::channel();
@@ -551,7 +636,7 @@ fn load_new_transactions(
         Some(locations) => futures::stream::iter(locations.into_iter().map(Ok)).boxed(),
         None => dataset.state.commit_handler.list_manifest_locations_since(
             &dataset.state.base,
-            dataset.state.object_store.as_ref(),
+            dataset.state.storage.as_ref(),
             since_version,
         ),
     }

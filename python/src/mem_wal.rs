@@ -823,6 +823,25 @@ impl PyLsmScanner {
         Ok(slf)
     }
 
+    /// Find the nearest neighbors across the scanner's LSM sources.
+    #[pyo3(signature = (column, q, k=10, *, metric=None))]
+    pub fn nearest<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        column: &str,
+        q: PyArrowType<ArrayData>,
+        k: usize,
+        metric: Option<&str>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let metric = metric.map(parse_distance_type).transpose()?;
+        let key = make_array(q.0);
+        slf.inner
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?
+            .set_nearest(column, key.as_ref(), k, metric)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(slf)
+    }
+
     /// Find rows matching a full-text query across all LSM levels.
     pub fn full_text_search(
         mut slf: PyRefMut<'_, Self>,

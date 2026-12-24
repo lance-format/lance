@@ -487,14 +487,37 @@ def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
     return t
 
 
-def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
+def _widen_for_substrait(
+    t: pa.DataType, decode_dictionaries: bool = False
+) -> pa.DataType:
     """Return the type to bind a column of type *t* as when PyArrow would
     otherwise cast the column to compare it with a literal.
 
     The result holds every value of *t*, except for ``uint64`` values above the
     ``int64`` range. That only limits which literals PyArrow accepts, because
     Lance evaluates the filter with the stored column types.
+
+    With *decode_dictionaries*, a dictionary of strings, binary values or
+    integers is bound as a plain column of those values, so that comparing it
+    with a literal needs no cast. A float column is bound as an empty struct,
+    which only a null check accepts.
     """
+    if decode_dictionaries and pa.types.is_dictionary(t):
+        values = t.value_type
+        # Lance cannot plan a comparison on a dictionary of booleans, and floats
+        # would need their own checks for NaN and signed zero.
+        if (
+            pa.types.is_integer(values)
+            or pa.types.is_string(values)
+            or pa.types.is_large_string(values)
+            or pa.types.is_binary(values)
+            or pa.types.is_large_binary(values)
+        ):
+            return _widen_for_substrait(values)
+    if decode_dictionaries and pa.types.is_floating(t):
+        # Lance orders NaN above every number, so `col > 1.0` selects it, while
+        # PyArrow leaves it out.
+        return pa.struct([])
     if pa.types.is_integer(t):
         return pa.int64()
     if pa.types.is_float32(t):
@@ -503,7 +526,12 @@ def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
         return pa.binary()
     if pa.types.is_struct(t):
         fields = [t.field(i) for i in range(t.num_fields)]
-        return pa.struct([f.with_type(_widen_for_substrait(f.type)) for f in fields])
+        return pa.struct(
+            [
+                f.with_type(_widen_for_substrait(f.type, decode_dictionaries))
+                for f in fields
+            ]
+        )
     return t
 
 
@@ -535,20 +563,58 @@ def _substrait_functions(message: bytes) -> set[str]:
     """
     # ExtendedExpression.extensions -> SimpleExtensionDeclaration
     # .extension_function -> ExtensionFunction.name
+    names = _protobuf_children(message, 2, 3, 3)
+    # A name may carry a signature, as in "add:fp32_fp32".
+    return {name.decode().split(":")[0] for name in names}
+
+
+def _substrait_only_calls_functions(message: bytes) -> bool:
+    """Return True if a Substrait ``ExtendedExpression`` is made only of columns,
+    literals other than floats, and function calls.
+
+    PyArrow writes ``isin`` and ``if_else`` as other kinds of expression, which
+    ``_substrait_functions`` does not report.
+    """
+    # ExtendedExpression.referred_expr -> ExpressionReference.expression
+    expressions = _protobuf_children(message, 3, 1)
+    if not expressions:
+        return False
+    while expressions:
+        expression = expressions.pop()
+        kinds = [number for number, _ in _protobuf_bytes_fields(expression)]
+        # Expression.literal, .selection and .scalar_function
+        if not kinds or any(kind not in (1, 2, 3) for kind in kinds):
+            return False
+        # FieldReference.expression: a field of a computed struct, which Lance
+        # cannot decode
+        if _protobuf_children(expression, 2, 3):
+            return False
+        # Literal.fp32 and .fp64: Lance also compares a NaN literal differently
+        if any(_protobuf_children(expression, 1, number) for number in (10, 11)):
+            return False
+        # ScalarFunction.arguments -> FunctionArgument.value
+        expressions += _protobuf_children(expression, 3, 4, 3)
+        # ScalarFunction.args, which FunctionArgument replaced
+        expressions += _protobuf_children(expression, 3, 2)
+    return True
+
+
+def _protobuf_children(message: bytes, *path: int) -> list[bytes]:
+    """Return the content of every field reached by following the field numbers
+    in *path* down from *message*."""
     messages = [message]
-    for field_number in (2, 3, 3):
+    for field_number in path:
         messages = [
             value
             for message in messages
             for number, value in _protobuf_bytes_fields(message)
             if number == field_number
         ]
-    # A name may carry a signature, as in "add:fp32_fp32".
-    return {name.decode().split(":")[0] for name in messages}
+    return messages
 
 
 def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
-    """Yield the number and content of each length-delimited protobuf field."""
+    """Yield the number and content of each protobuf field that is not a varint."""
     position = 0
 
     def varint() -> int:
@@ -567,12 +633,11 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
         wire_type = tag & 7
         if wire_type == 0:
             varint()
-        elif wire_type == 2:
-            size = varint()
-            yield tag >> 3, message[position : position + size]
-            position += size
-        else:
-            position += 8 if wire_type == 1 else 4
+            continue
+        # fixed64, fixed32 or length-delimited
+        size = 8 if wire_type == 1 else 4 if wire_type == 5 else varint()
+        yield tag >> 3, message[position : position + size]
+        position += size
 
 
 def _substrait_bindable_field(
@@ -637,15 +702,35 @@ def _serialize_expression(
                 serialized = serialize_expressions(
                     [expression], ["my_filter"], us_schema
                 )
-            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            except pa.ArrowException:
                 pass
         if serialized is None:
             try:
                 serialized = serialize_expressions(
                     [expression], ["my_filter"], wide_schema
                 )
-            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-                raise err
+            except pa.ArrowException:
+                # PyArrow also casts a dictionary column to compare it.
+                decoded_schema = pa.schema(
+                    [
+                        field.with_type(
+                            _widen_for_substrait(field.type, decode_dictionaries=True)
+                        )
+                        for field in us_schema
+                    ]
+                )
+                try:
+                    serialized = serialize_expressions(
+                        [expression], ["my_filter"], decoded_schema
+                    )
+                except pa.ArrowException:
+                    raise err
+                # Lance and PyArrow differ on `isin` with a float list and large
+                # integers, on `if_else` with a null condition, and on NaN. Keep
+                # rejecting them here, so that a filter does not select, or
+                # delete, rows that PyArrow leaves out.
+                if not _substrait_only_calls_functions(bytes(serialized)):
+                    raise err
             # Wider columns do not change what a comparison returns, but they do
             # change the result of arithmetic: PyArrow would widen the other
             # operand of `float32 + float32` as well.
@@ -679,6 +764,38 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     [10, 30]
     """
     return _serialize_row_addrs(list(addrs))
+
+
+def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
+    try:
+        return query.cast(target)
+    except pa.ArrowNotImplementedError:
+        # Older Arrow versions lack the Float16 -> Float32 kernel. Keep all
+        # other casts in Arrow, including its checks for integer queries.
+        if isinstance(query, (pa.ListArray, pa.LargeListArray)):
+            if (
+                query.type.value_type != pa.float16()
+                or target.value_type != pa.float32()
+            ):
+                raise
+            offsets = query.offsets
+            start = offsets[0].as_py()
+            values = query.values.slice(start, offsets[-1].as_py() - start)
+            return type(query).from_arrays(
+                pc.subtract(offsets, offsets[0]),
+                _cast_query_array(values, target.value_type),
+                type=target,
+                mask=query.is_null() if query.null_count else None,
+            )
+        if query.type != pa.float16() or target != pa.float32():
+            raise
+
+    # NumPy represents null Float16 values as NaNs. Restore the Arrow mask
+    # rather than treating a valid NaN as a missing coordinate.
+    mask = query.is_null().to_numpy(zero_copy_only=False) if query.null_count else None
+    with np.errstate(invalid="ignore"):
+        values = query.to_numpy(zero_copy_only=False).astype(np.float32)
+    return pa.array(values, mask=mask)
 
 
 def _coerce_query_vector(
@@ -722,7 +839,7 @@ def _coerce_query_vector(
                 return query, dim
             # The child array includes values outside the query slice.
             values = query.values.slice(query.offset * dim, len(query) * dim)
-            values = values.cast(value_field.type)
+            values = _cast_query_array(values, value_field.type)
             null_count = query.null_count
             validity = query.is_valid().buffers()[1] if null_count else None
             result = pa.Array.from_buffers(
@@ -739,7 +856,7 @@ def _coerce_query_vector(
             if isinstance(query, pa.LargeListArray)
             else pa.list_(value_field)
         )
-        return query.cast(query_type), dim
+        return _cast_query_array(query, query_type), dim
 
     # Convert nested Python inputs to a ListArray.
     first = None
@@ -1805,6 +1922,7 @@ class ScannerBuilder:
         columns: Optional[List[str]] = None,
         *,
         index_name: Optional[str] = None,
+        minimum_should_match: Optional[int] = None,
     ) -> ScannerBuilder:
         """
         Filter rows by full text searching. *Experimental API*,
@@ -1831,6 +1949,12 @@ class ScannerBuilder:
             Omitting the name preserves default selection: the first compatible
             index in snapshot metadata order, including indices with empty
             coverage. Calling this method again replaces the query and name.
+        minimum_should_match : int, optional
+            For a root BooleanQuery, require this many immediate SHOULD clauses
+            to match before ranking. Each nested query counts as one clause.
+            MUST and MUST_NOT keep their existing meaning. This uses complete
+            clause results and is limited to ordinary row-level lexical searches
+            (no combined vector/query filters, cursor pagination or total_hits).
 
         Examples
         --------
@@ -1838,7 +1962,11 @@ class ScannerBuilder:
 
             builder.full_text_search("hello", index_name="text_raw")
         """
-        if isinstance(query, FullTextQuery) and index_name is None:
+        if (
+            isinstance(query, FullTextQuery)
+            and index_name is None
+            and minimum_should_match is None
+        ):
             self._full_text_query = query.inner
         else:
             self._full_text_query = {
@@ -1846,6 +1974,8 @@ class ScannerBuilder:
                 "columns": None if isinstance(query, FullTextQuery) else columns,
                 "index_name": index_name,
             }
+            if minimum_should_match is not None:
+                self._full_text_query["minimum_should_match"] = minimum_should_match
         return self
 
     def minhash_search(self, query: MinHashQuery) -> ScannerBuilder:

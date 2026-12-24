@@ -47,7 +47,7 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{BackendWrapper, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
@@ -225,7 +225,7 @@ fn test_observed_operations_report_memory_peaks() {
             // alongside the rest of the workload.
             let retried = tokio::spawn(run_retried_flush());
             build_indices().await;
-            run_nested_scalar_builds(&events).await;
+            Box::pin(run_nested_scalar_builds(&events)).await;
             Box::pin(run_maintenance()).await;
             Box::pin(run_writes()).await;
             retried.await.unwrap();
@@ -1178,7 +1178,7 @@ async fn run_retried_flush() {
         .await
         .unwrap();
     let failing = DatasetBuilder::from_uri(uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![Arc::new(FailingGenerationWrapper::new())],
             ..Default::default()
         })

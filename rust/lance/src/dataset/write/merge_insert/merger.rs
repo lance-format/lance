@@ -6,6 +6,7 @@ use super::assign_action::{
     struct_target_nested_fields,
 };
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
+use super::update_fragments::PartialStruct;
 use super::{
     InsertedKeyTracker, MergeInsertParams, MergeStats, SourceDedupeBehavior, WhenMatched,
     WhenNotMatchedBySource, create_duplicate_row_error, create_matched_row_error,
@@ -157,10 +158,17 @@ pub(super) struct Merger {
     processed_insert_keys: Arc<Mutex<InsertedKeyTracker>>,
     /// Inserted keys for declared primary-key conflict detection; absent otherwise.
     pub(super) inserted_rows_filter: Arc<Mutex<Option<KeyExistenceFilterBuilder>>>,
+    /// Source structs that omit a non-nullable target field, each with the
+    /// column of its target struct in the joined batches.
+    target_struct_checks: Arc<[(usize, PartialStruct)]>,
 }
 
 impl Merger {
     // Creates a new merger with an empty set of deleted rows, compiles expressions, if present
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The merger is built once from the route's schemas, flags, filters and struct checks"
+    )]
     pub(super) fn try_new(
         params: MergeInsertParams,
         update_condition: Option<MergerCondition>,
@@ -169,6 +177,7 @@ impl Merger {
         emit_row_addr: bool,
         enable_stable_row_ids: bool,
         inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
+        partial_structs: Vec<PartialStruct>,
     ) -> Result<Self> {
         let delete_expr = if let WhenNotMatchedBySource::DeleteIf(expr) =
             &params.delete_not_matched_by_source
@@ -223,13 +232,30 @@ impl Merger {
                 ))
             })
         };
+        let target_struct_checks: Vec<(usize, PartialStruct)> = partial_structs
+            .into_iter()
+            .filter(PartialStruct::omits_required)
+            .map(|partial| Ok((column_index(partial.name())?, partial)))
+            .collect::<Result<_>>()?;
         let has_row_addr = emit_row_addr || enable_stable_row_ids;
         let row_id_col = column_index(ROW_ID)?;
         let row_addr_col = has_row_addr.then(|| column_index(ROW_ADDR)).transpose()?;
         let expected_row_id_col = joined_schema.fields().len() - 1 - usize::from(has_row_addr);
+        let target_needs_only_join_keys = !matches!(
+            params.when_matched,
+            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
+        ) && !matches!(
+            params.delete_not_matched_by_source,
+            WhenNotMatchedBySource::DeleteIf(_)
+        ) && match_filter.is_none();
+        let min_target_columns = if target_needs_only_join_keys {
+            params.on.len() + target_struct_checks.len()
+        } else {
+            num_source_columns
+        };
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
-            || row_id_col < 2 * num_source_columns
+            || row_id_col < num_source_columns + min_target_columns
         {
             return Err(Error::internal(format!(
                 "merge insert join schema does not match the merger layout: {joined_schema:?}"
@@ -267,7 +293,23 @@ impl Merger {
             processed_row_ids: Arc::new(Mutex::new(RoaringTreemap::new())),
             processed_insert_keys: Arc::new(Mutex::new(InsertedKeyTracker::default())),
             inserted_rows_filter: Arc::new(Mutex::new(inserted_rows_filter)),
+            target_struct_checks: target_struct_checks.into(),
         })
+    }
+
+    /// Rejects a row whose target struct is null where the source omits a
+    /// non-nullable field of it.
+    ///
+    /// `matched` holds the joined rows about to be written. The join already
+    /// carries the target of every source column, so nothing more is read.
+    fn check_target_structs(
+        checks: &[(usize, PartialStruct)],
+        matched: &RecordBatch,
+    ) -> Result<()> {
+        for (target_col, partial) in checks {
+            partial.validate_target(matched.column(*target_col), None)?;
+        }
+        Ok(())
     }
 
     pub(super) fn output_schema(&self) -> &Arc<Schema> {
@@ -471,6 +513,7 @@ impl Merger {
 
                     // Only process and write if there are remaining rows after filtering duplicates
                     if matched.num_rows() > 0 {
+                        Self::check_target_structs(&self.target_struct_checks, &matched)?;
                         // Record physical addresses for deletion and stable IDs for carried lineage.
                         let row_addrs =
                             matched.column(deleted_row_col).as_primitive::<UInt64Type>();

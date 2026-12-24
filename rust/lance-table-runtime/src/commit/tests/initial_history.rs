@@ -317,7 +317,7 @@ async fn local_initial_cannot_reuse_pruned_version(#[case] winner_v2: bool) {
         .unwrap();
     first
         .state
-        .object_store
+        .storage
         .delete(&first.manifest_location().path)
         .await
         .unwrap();
@@ -341,7 +341,7 @@ impl CommitHandler for LandedWithDurabilityError {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -364,7 +364,7 @@ impl CommitHandler for LandedWithDurabilityError {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -429,7 +429,7 @@ impl CommitHandler for AlternateSchemeThenConflict {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -502,7 +502,7 @@ async fn local_initial_manifest_can_migrate_to_v2() {
         .execute(vec![initial_batch(11)])
         .await
         .unwrap();
-    migrate_scheme_to_v2(&first.state.object_store, &first.state.base)
+    migrate_scheme_to_v2(&first.state.storage, &first.state.base)
         .await
         .unwrap();
     let migrated = read_winner(uri, 1, &[11]).await;

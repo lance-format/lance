@@ -27,9 +27,9 @@ use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexMetadata, pb,
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata as TableIndexMetadata;
 use prost::Message;
@@ -466,14 +466,12 @@ fn parse_and_validate_aux_schema(
 }
 
 async fn read_aux_schema_and_buffers(
-    object_store: &ObjectStore,
+    storage: &Storage,
     scheduler: &Arc<ScanScheduler>,
     aux_file: &Path,
     aux_known_size: Option<u64>,
 ) -> Result<(lance_core::datatypes::Schema, Vec<BufferDescriptor>)> {
-    let reader = object_store
-        .open_range_reader(aux_file, aux_known_size)
-        .await?;
+    let reader = storage.open_range_reader(aux_file, aux_known_size).await?;
     let aux_scheduler = scheduler
         .open_reader(reader.into())
         .with_metadata_read_size(COMPACTION_HEADER_READ_BYTES)?;
@@ -482,16 +480,13 @@ async fn read_aux_schema_and_buffers(
 
 fn scheduler_for_index_store(
     dataset: &Dataset,
-    object_store: &Arc<ObjectStore>,
+    storage: &Arc<Storage>,
     default_scheduler: &Arc<ScanScheduler>,
 ) -> Arc<ScanScheduler> {
-    if Arc::ptr_eq(object_store, &dataset.table_state.object_store) {
+    if Arc::ptr_eq(storage, &dataset.table_state.storage) {
         Arc::clone(default_scheduler)
     } else {
-        ScanScheduler::new(
-            Arc::clone(object_store),
-            SchedulerConfig::max_bandwidth(object_store),
-        )
+        ScanScheduler::new(Arc::clone(storage), SchedulerConfig::max_bandwidth(storage))
     }
 }
 
@@ -514,7 +509,7 @@ pub async fn inspect_compaction_vector_segment(
     }
 
     let uuid = &index_meta.uuid;
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let storage = dataset.storage_for_index(index_meta).await?;
     let index_dir = dataset.indice_files_dir(index_meta)?;
     let index_file = index_dir
         .clone()
@@ -522,8 +517,7 @@ pub async fn inspect_compaction_vector_segment(
         .join(INDEX_FILE_NAME);
 
     // RAM-only warm lookup: never reads or promotes from disk-backed cache tiers.
-    let state_key =
-        IvfIndexStateCacheKey::new(uuid, &object_store.store_prefix, index_file.as_ref());
+    let state_key = IvfIndexStateCacheKey::new(uuid, &storage.store_prefix, index_file.as_ref());
     if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
         return Ok(InspectedCompactionItem {
             segment: match entry.state.compaction_model_snapshot() {
@@ -537,7 +531,7 @@ pub async fn inspect_compaction_vector_segment(
         });
     }
 
-    let scheduler = scheduler_for_index_store(dataset, &object_store, default_scheduler);
+    let scheduler = scheduler_for_index_store(dataset, &storage, default_scheduler);
     let file_sizes = index_meta.file_size_map();
     let index_known_size = file_sizes.get(INDEX_FILE_NAME).copied();
     let aux_known_size = file_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
@@ -555,7 +549,7 @@ pub async fn inspect_compaction_vector_segment(
             .await
             .map_err(|_| Error::internal("compaction model budget semaphore closed".to_owned()))?;
 
-        let io_buffer_size = SchedulerConfig::max_bandwidth(&object_store).io_buffer_size_bytes;
+        let io_buffer_size = SchedulerConfig::max_bandwidth(&storage).io_buffer_size_bytes;
         let target = if io_buffer_size > 0 {
             index_size.min(io_buffer_size)
         } else {
@@ -566,7 +560,7 @@ pub async fn inspect_compaction_vector_segment(
             .max(FOOTER_LEN);
 
         let open_index = async {
-            let reader = object_store
+            let reader = storage
                 .open_range_reader(&index_file, Some(index_size))
                 .await?;
             let index_scheduler = scheduler
@@ -585,7 +579,7 @@ pub async fn inspect_compaction_vector_segment(
         let (index_res, aux_res) = if aux_known_size.is_some() {
             let (idx, aux) = tokio::join!(
                 open_index,
-                read_aux_schema_and_buffers(&object_store, &scheduler, &aux_file, aux_known_size)
+                read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size)
             );
             (idx, Some(aux))
         } else {
@@ -618,13 +612,8 @@ pub async fn inspect_compaction_vector_segment(
                 let (aux_schema, aux_buffers) = match aux_res {
                     Some(res) => res?,
                     None => {
-                        read_aux_schema_and_buffers(
-                            &object_store,
-                            &scheduler,
-                            &aux_file,
-                            aux_known_size,
-                        )
-                        .await?
+                        read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size)
+                            .await?
                     }
                 };
                 let Some(quantizer) = parse_and_validate_aux_schema(
@@ -666,7 +655,7 @@ pub async fn inspect_compaction_vector_segment(
     // Two-step range-bounded path for large (> 16 MiB), unknown-size, or short
     // (< FOOTER_LEN) `index.idx` files: inspect header/GBO first, then reserve
     // exact IVF buffer bytes only for mergeable segments.
-    let index_reader = object_store
+    let index_reader = storage
         .open_range_reader(&index_file, index_known_size)
         .await?;
     let index_scheduler = scheduler
@@ -677,7 +666,7 @@ pub async fn inspect_compaction_vector_segment(
         if aux_known_size.is_some() && index_known_size.is_none_or(|s| s >= FOOTER_LEN as u64) {
             let (idx, aux) = tokio::join!(
                 V2Reader::read_schema_and_global_buffers(&index_scheduler),
-                read_aux_schema_and_buffers(&object_store, &scheduler, &aux_file, aux_known_size)
+                read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size)
             );
             (idx, Some(aux))
         } else {
@@ -704,8 +693,7 @@ pub async fn inspect_compaction_vector_segment(
     let (aux_schema, aux_buffers) = match aux_res {
         Some(res) => res?,
         None => {
-            read_aux_schema_and_buffers(&object_store, &scheduler, &aux_file, aux_known_size)
-                .await?
+            read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size).await?
         }
     };
     let Some(quantizer) = parse_and_validate_aux_schema(
@@ -758,7 +746,7 @@ pub async fn read_compaction_centroids_only(
     default_scheduler: &Arc<ScanScheduler>,
 ) -> Result<Option<FixedSizeListArray>> {
     let uuid = &rep_meta.uuid;
-    let object_store = dataset.object_store_for_index(rep_meta).await?;
+    let storage = dataset.storage_for_index(rep_meta).await?;
     let index_file = match rep_location {
         Some(loc) => loc.index_file.clone(),
         None => dataset
@@ -768,8 +756,7 @@ pub async fn read_compaction_centroids_only(
     };
 
     // Prefer RAM-resident state if still present (zero I/O, zero disk promotion).
-    let state_key =
-        IvfIndexStateCacheKey::new(uuid, &object_store.store_prefix, index_file.as_ref());
+    let state_key = IvfIndexStateCacheKey::new(uuid, &storage.store_prefix, index_file.as_ref());
     if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
         return Ok(entry
             .state
@@ -777,9 +764,9 @@ pub async fn read_compaction_centroids_only(
             .and_then(|snapshot| snapshot.centroids));
     }
 
-    let scheduler = scheduler_for_index_store(dataset, &object_store, default_scheduler);
+    let scheduler = scheduler_for_index_store(dataset, &storage, default_scheduler);
     let ivf_bytes = if let Some(loc) = rep_location {
-        let reader = object_store
+        let reader = storage
             .open_range_reader(&loc.index_file, loc.known_size)
             .await?;
         let file_scheduler = scheduler.open_reader(reader.into());
@@ -788,9 +775,7 @@ pub async fn read_compaction_centroids_only(
             .await?
     } else {
         let known_size = rep_meta.file_size_map().get(INDEX_FILE_NAME).copied();
-        let reader = object_store
-            .open_range_reader(&index_file, known_size)
-            .await?;
+        let reader = storage.open_range_reader(&index_file, known_size).await?;
         let file_scheduler = scheduler
             .open_reader(reader.into())
             .with_metadata_read_size(COMPACTION_HEADER_READ_BYTES)?;

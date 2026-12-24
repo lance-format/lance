@@ -393,7 +393,7 @@ impl FullSchemaMergeInsertExec {
             let _ = pending.wait_all().await;
         }
         cleanup_data_fragments(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             target_bases,
             fragments,
@@ -464,7 +464,7 @@ impl FullSchemaMergeInsertExec {
                     let (fragments, _) = write_fragments_internal_impl(
                         params.write_version(dataset),
                         Some(dataset),
-                        dataset.table_state.object_store.clone(),
+                        dataset.table_state.storage.clone(),
                         &dataset.table_state.base,
                         dataset.schema().clone(),
                         from_datafusion_stream(stream),
@@ -1275,7 +1275,7 @@ mod tests {
         let mut before = exec
             .dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(exec.dataset.data_dir())
             .await
             .unwrap();
@@ -1343,7 +1343,7 @@ mod tests {
         let mut after = exec
             .dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(exec.dataset.data_dir())
             .await
             .unwrap();

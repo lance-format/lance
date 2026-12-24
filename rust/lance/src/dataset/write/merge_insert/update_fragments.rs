@@ -6,6 +6,7 @@ use super::job::fragment_update_session_context;
 use super::{MergeInsertBudget, analysis};
 use super::{MergeInsertJob, exec::MergeInsertWriteResult};
 use crate::dataset::blob::BlobPayloadInventory;
+use crate::dataset::scanner::bound_sort_input;
 use crate::dataset::utils::SchemaAdapter;
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::seeds::collect_write_seeds;
@@ -45,7 +46,7 @@ use lance_core::{
 use lance_datafusion::{
     chunker::chunk_stream,
     dataframe::BatchStreamGrouper,
-    exec::{HardCapBatchSizeExec, LanceExecutionOptions, provider_to_stream},
+    exec::{LanceExecutionOptions, provider_to_stream},
     utils::{from_datafusion_stream, reader_to_stream},
 };
 use lance_file::version::ConcreteFileVersion;
@@ -122,18 +123,43 @@ where
 }
 
 /// A source struct that supplies only part of the target subtree.
-struct PartialStruct {
+#[derive(Debug)]
+pub(super) struct PartialStruct {
     index: usize,
+    name: String,
     path: String,
     children: Vec<Self>,
+    /// The path of a non-nullable target field this struct does not supply,
+    /// if any.
+    omitted_required: Option<String>,
 }
 
 impl PartialStruct {
+    /// The partial structs among the columns of a merge source. `on` names
+    /// the join keys, which are never patched.
+    pub(super) fn from_source(
+        source: &[Arc<Field>],
+        on: &[String],
+        target_fields: &[LanceField],
+    ) -> Vec<Self> {
+        source
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                if on.contains(field.name()) {
+                    return None;
+                }
+                Self::from_fields(index, field, target_fields, &mut Vec::new(), false)
+            })
+            .collect()
+    }
+
     fn from_fields<'a>(
         index: usize,
         source: &'a Field,
         target_fields: &[LanceField],
         ancestors: &mut Vec<&'a str>,
+        nullable_ancestor: bool,
     ) -> Option<Self> {
         let DataType::Struct(source_children) = source.data_type() else {
             return None;
@@ -146,18 +172,33 @@ impl PartialStruct {
         }
 
         ancestors.push(source.name());
+        // This struct can only be null where it or an enclosing struct is nullable.
+        let nullable = nullable_ancestor || target.nullable;
         let children: Vec<_> = source_children
             .iter()
             .enumerate()
             .filter_map(|(index, child)| {
-                Self::from_fields(index, child, &target.children, ancestors)
+                Self::from_fields(index, child, &target.children, ancestors, nullable)
             })
             .collect();
+        let omitted_required = target
+            .children
+            .iter()
+            .find(|child| {
+                nullable && !child.nullable && source_children.find(&child.name).is_none()
+            })
+            .map(|child| {
+                let mut segments: Vec<&str> = ancestors.to_vec();
+                segments.push(&child.name);
+                format_field_path_minimal(&segments)
+            });
         let partial =
             (source_children.len() < target.children.len() || !children.is_empty()).then(|| Self {
                 index,
+                name: source.name().clone(),
                 path: format_field_path_minimal(ancestors),
                 children,
+                omitted_required,
             });
         ancestors.pop();
         partial
@@ -182,6 +223,59 @@ impl PartialStruct {
         // children only need to skip the same unmatched rows.
         for child in &self.children {
             child.validate(array.columns(), unmatched)?;
+        }
+        Ok(())
+    }
+
+    /// The name of the source column that holds this struct.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether this struct, or a struct nested in it, omits a non-nullable
+    /// target field.
+    pub(super) fn omits_required(&self) -> bool {
+        self.omitted_required.is_some() || self.children.iter().any(Self::omits_required)
+    }
+
+    /// Rejects a matched row whose target struct is null where the source
+    /// omits a non-nullable field.
+    ///
+    /// `target` holds this struct as the target stores it, for matched rows
+    /// only. It needs the children the source supplies and no others.
+    /// `ancestors` is the validity of the structs that enclose it.
+    pub(super) fn validate_target(
+        &self,
+        target: &ArrayRef,
+        ancestors: Option<&NullBuffer>,
+    ) -> Result<()> {
+        let Some(target) = target.as_struct_opt() else {
+            return Err(Error::internal(format!(
+                "merge insert join holds {} for the target of partial struct '{}'",
+                target.data_type(),
+                self.path
+            )));
+        };
+        let nulls = NullBuffer::union(ancestors, target.nulls());
+        if let Some(omitted) = &self.omitted_required
+            && nulls.as_ref().is_some_and(|nulls| nulls.null_count() > 0)
+        {
+            // A column patch stores only the supplied leaves. The omitted
+            // field keeps recording the struct as null while the patched
+            // leaves record it as valid, and that row can no longer be read.
+            return Err(Error::invalid_input(format!(
+                "Cannot update a matched row where '{}' is null with a partial struct, because the omitted field '{}' is not nullable; supply the complete struct schema",
+                self.path, omitted
+            )));
+        }
+        for child in self.children.iter().filter(|child| child.omits_required()) {
+            let child_target = target.column_by_name(&child.name).ok_or_else(|| {
+                Error::internal(format!(
+                    "merge insert join is missing the target of partial struct '{}'",
+                    child.path
+                ))
+            })?;
+            child.validate_target(child_target, nulls.as_ref())?;
         }
         Ok(())
     }
@@ -217,17 +311,8 @@ impl MergeInsertJob {
     ) -> Result<MergeInsertWriteResult> {
         let source_schema = source.schema();
         let row_addr_index = source_schema.index_of(ROW_ADDR)?;
-        let partial_structs: Vec<_> = source_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, field)| {
-                if on.contains(field.name()) {
-                    return None;
-                }
-                PartialStruct::from_fields(index, field, &dataset.schema().fields, &mut Vec::new())
-            })
-            .collect();
+        let partial_structs =
+            PartialStruct::from_source(source_schema.fields(), on, &dataset.schema().fields);
 
         // Fully stage the joined updates before starting the fragment sort. An
         // indexed join can keep the merge stream of its target sort live while
@@ -276,35 +361,43 @@ impl MergeInsertJob {
         // Shared across the per-group tasks spawned below; only new fragments
         // are routed to target bases, column patches stay in primary storage.
         let target_bases_info = Arc::new(target_bases_info);
+        // Groups the rows by fragment. A table column can have this name too, and
+        // `with_column` would replace its values, so take a name no column has.
+        let mut fragment_column = "_fragment_id".to_string();
+        while dataset
+            .schema()
+            .fields
+            .iter()
+            .any(|field| field.name == fragment_column)
+        {
+            fragment_column.push('_');
+        }
         // Expected source schema: _rowaddr, updated_cols*
         use datafusion::logical_expr::{col, lit};
         let session_ctx =
             fragment_update_session_context(spill_session_context, spill_execution_options);
-        // Cap input batches at 25 MiB to leave room for DataFusion's per-batch
-        // sort overhead and spill/merge reservation. SortExec must reserve an
-        // entire input batch even when spilling is enabled. This cap reduces
+        // Bound input batches by the budget's share of the pool to leave room for
+        // DataFusion's per-batch sort overhead and spill/merge reservation. SortExec
+        // must reserve an entire input batch even when spilling is enabled, so small
+        // batches are not joined beyond that share either. The cap reduces
         // reservation pressure but cannot guarantee success with a small pool
         // or competing consumers; indivisible oversized rows pass through with
         // a warning.
+        let batch_bytes = MergeInsertBudget::new(spill_execution_options).batch_bytes;
         let sorted = session_ctx
             .read_one_shot(source)?
-            .with_column("_fragment_id", col(ROW_ADDR) >> lit(32))?
+            .with_column(&fragment_column, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
-        // Walk the physical plan and insert HardCapBatchSizeExec below every
-        // sort node to enforce the input cap (deep-copying oversized slices).
+        // Walk the physical plan and bound the input batches of every sort node:
+        // small ones are joined, and oversized ones are cut (deep-copying slices).
         let capped_plan = sorted_plan
             .transform_down(|node| {
                 if node.downcast_ref::<SortExec>().is_some() {
                     let children = node.children();
                     let new_children: Vec<Arc<dyn ExecutionPlan>> = children
                         .into_iter()
-                        .map(|c| {
-                            Arc::new(HardCapBatchSizeExec::new(
-                                c.clone(),
-                                MergeInsertBudget::MAX_BATCH_BYTES,
-                            )) as Arc<dyn ExecutionPlan>
-                        })
+                        .map(|c| bound_sort_input(c.clone(), batch_bytes))
                         .collect();
                     let new_node = replace_children_if_necessary(node, new_children)?;
                     Ok(Transformed::yes(new_node))
@@ -321,14 +414,14 @@ impl MergeInsertJob {
         } else {
             capped_plan.execute(0, session_ctx.task_ctx())?
         };
-        let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
 
         if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
             return adaptive::move_rows(
                 &dataset,
                 &source_schema,
                 on,
-                group_stream,
+                capped_stream,
+                &fragment_column,
                 write_version,
                 &write_params,
                 &target_bases_info,
@@ -338,12 +431,14 @@ impl MergeInsertJob {
             .await;
         }
 
+        let mut group_stream = BatchStreamGrouper::new(capped_stream, fragment_column);
+
         // Can update the fragments in parallel.
         let rewritten = Arc::new(Mutex::new(Vec::<FragmentColumnRewrite>::new()));
         let diagnostics = analysis::scope(spill_session_context);
         let new_fragments = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = JoinSet::new();
-        let task_limit = dataset.table_state.object_store.as_ref().io_parallelism();
+        let task_limit = dataset.table_state.storage.as_ref().io_parallelism();
         let reservation =
             MemoryConsumer::new("MergeInsert").register(session_ctx.task_ctx().memory_pool());
 
@@ -366,7 +461,7 @@ impl MergeInsertJob {
             }
             let written = std::mem::take(&mut *new_fragments.lock().unwrap());
             cleanup_data_fragments(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.base,
                 target_bases_info.as_deref(),
                 &written,
@@ -687,7 +782,7 @@ impl MergeInsertJob {
                 let (fragments, _) = write_fragments_internal_impl(
                     write_version,
                     Some(dataset.as_ref()),
-                    dataset.table_state.object_store.clone(),
+                    dataset.table_state.storage.clone(),
                     &dataset.table_state.base,
                     write_schema,
                     from_datafusion_stream(stream),

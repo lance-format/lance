@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use lance_core::Result;
 use lance_core::cache::{Context, DeepSizeOf, LanceCache, WeakLanceCache};
 use lance_core::error::Error;
+use lance_core::utils::allocation_extent::{MAX_READ_PADDING, extent_containing};
 use lance_core::utils::io_stats::IoStatsRecorder;
 
 use crate::EncodingsIo;
@@ -3224,6 +3225,34 @@ struct FixedFullZipDecodeTask {
     bytes_per_value: usize,
 }
 
+/// Alignment a custom-owned buffer needs to be reused as a decoded page without a copy.
+/// Matches the alignment Lance gives the buffers it allocates itself.
+const PAGE_ALIGNMENT: usize = 64;
+
+/// Whether `buffer` can become a decoded page as it is, without retaining more than the
+/// padding of an aligned read ([`MAX_READ_PADDING`]) beyond the page.
+///
+/// A custom owner can hide an allocation much larger than the bytes it shows, so a small
+/// result could pin a large read. That cannot be read from the buffer: its capacity,
+/// offset and reference count describe the view, not the allocation behind it. The reader
+/// has to have registered that allocation (see [`lance_core::utils::allocation_extent`]).
+/// A buffer in an unregistered custom allocation is never reused. This relaxes the exact
+/// compactness of the standard-allocation path by the padding an aligned read cannot avoid.
+fn is_compact_registered_buffer(buffer: &arrow_buffer::Buffer) -> bool {
+    let start = buffer.as_ptr();
+    if !(start as usize).is_multiple_of(PAGE_ALIGNMENT) {
+        return false;
+    }
+    let Some(extent) = extent_containing(start) else {
+        return false;
+    };
+    // The view must lie inside the allocation it was found in.
+    let Some(view_end) = (start as usize).checked_add(buffer.len()) else {
+        return false;
+    };
+    view_end <= extent.end() && extent.len - buffer.len() <= MAX_READ_PADDING
+}
+
 impl DecodePageTask for FixedFullZipDecodeTask {
     fn decode(self: Box<Self>) -> Result<DecodedPage> {
         let estimated_size_bytes = if self.details.bytes_per_word() == 0 {
@@ -3290,7 +3319,16 @@ impl DecodePageTask for FixedFullZipDecodeTask {
                                 reuse = true;
                                 arrow_buffer::Buffer::from(buffer).into()
                             }
-                            Err(input) => input.into(),
+                            Err(input) => {
+                                // Arrow only converts standard allocations, so a custom
+                                // allocation is copied into a fresh one by default. That
+                                // costs page faults and a full pass over the data for an
+                                // aligned direct-I/O read buffer. If the reader registered
+                                // the allocation and it holds almost nothing but this page,
+                                // the buffer can be the page as it is.
+                                reuse = is_compact_registered_buffer(&input);
+                                input.into()
+                            }
                         }
                     } else {
                         input.into()
@@ -3403,6 +3441,9 @@ pub(super) mod tests {
         make_array,
     };
     use arrow_schema::{DataType, Field as ArrowField};
+    use lance_core::utils::allocation_extent::{
+        ExtentRegistration, MAX_READ_PADDING, register_extent,
+    };
 
     use crate::buffer::LanceBuffer;
     use crate::compression::{
@@ -3785,9 +3826,68 @@ pub(super) mod tests {
         assert_eq!(values.data.len(), num_rows * 4);
     }
 
+    /// Bytes at a chosen alignment, followed by `extra` bytes of hidden capacity.
+    struct OffsetBacking {
+        bytes: Vec<u8>,
+        start: usize,
+        len: usize,
+    }
+
+    impl OffsetBacking {
+        fn new(data: &[u8], extra: usize, misalignment: usize) -> Self {
+            let bytes = vec![0_u8; data.len() + extra + 128];
+            let base = bytes.as_ptr() as usize;
+            let start = (misalignment + 64 - base % 64) % 64;
+            let mut backing = Self {
+                bytes,
+                start,
+                len: data.len() + extra,
+            };
+            backing.bytes[start..start + data.len()].copy_from_slice(data);
+            backing
+        }
+
+        fn region(&self) -> &[u8] {
+            &self.bytes[self.start..self.start + self.len]
+        }
+    }
+
+    struct SharedBacking {
+        // Fields drop in declaration order. Unregister before the allocator can reuse the address.
+        _registration: Option<ExtentRegistration>,
+        backing: Arc<OffsetBacking>,
+    }
+
+    impl SharedBacking {
+        fn new(backing: Arc<OffsetBacking>, registered: bool) -> Self {
+            let region = backing.region();
+            Self {
+                _registration: registered.then(|| register_extent(region.as_ptr(), region.len())),
+                backing,
+            }
+        }
+    }
+
+    impl AsRef<[u8]> for SharedBacking {
+        fn as_ref(&self) -> &[u8] {
+            self.backing.region()
+        }
+    }
+
     #[rstest]
     fn test_fixed_fullzip_real_fsl_reuses_only_compact_input(
-        #[values("owned", "shared", "custom", "prefix", "suffix")] ownership: &str,
+        #[values(
+            "owned",
+            "shared",
+            "custom",
+            "registered",
+            "registered_at_limit",
+            "registered_over_limit",
+            "registered_unaligned",
+            "prefix",
+            "suffix"
+        )]
+        ownership: &str,
         #[values(false, true)] packed: bool,
     ) {
         let num_rows = 64;
@@ -3819,7 +3919,7 @@ pub(super) mod tests {
         let PerValueDataBlock::Fixed(mut plane) = data else {
             panic!("expected fixed-width value plane");
         };
-        let mut owner = None;
+        let mut owner_alive: Option<Box<dyn Fn() -> bool>> = None;
         plane.data = match ownership {
             "owned" => plane.data.deep_copy(),
             "shared" => plane.data,
@@ -3827,9 +3927,35 @@ pub(super) mod tests {
                 let mut bytes = plane.data.to_vec();
                 bytes.resize(expected_size + 4096, 0);
                 let backing: Arc<[u8]> = bytes.into();
-                owner = Some(Arc::downgrade(&backing));
+                let weak = Arc::downgrade(&backing);
+                owner_alive = Some(Box::new(move || weak.upgrade().is_some()));
                 // Slice before wrapping so Arrow cannot see the owner's extra capacity.
                 let visible = bytes::Bytes::from_owner(backing).slice(..expected_size);
+                let input = LanceBuffer::from_bytes(visible, 1);
+                assert_eq!(input.clone().into_buffer().capacity(), expected_size);
+                input
+            }
+            // Custom owners whose allocation the reader registered. Only a compact,
+            // aligned one is reused.
+            "registered"
+            | "registered_at_limit"
+            | "registered_over_limit"
+            | "registered_unaligned" => {
+                let misalignment = if ownership == "registered_unaligned" {
+                    8
+                } else {
+                    0
+                };
+                let hidden = match ownership {
+                    "registered_at_limit" => MAX_READ_PADDING,
+                    "registered_over_limit" => MAX_READ_PADDING + 1,
+                    _ => 4096,
+                };
+                let backing = Arc::new(OffsetBacking::new(&plane.data, hidden, misalignment));
+                let weak = Arc::downgrade(&backing);
+                owner_alive = Some(Box::new(move || weak.upgrade().is_some()));
+                let visible = bytes::Bytes::from_owner(SharedBacking::new(backing, true))
+                    .slice(..expected_size);
                 let input = LanceBuffer::from_bytes(visible, 1);
                 assert_eq!(input.clone().into_buffer().capacity(), expected_size);
                 input
@@ -3861,8 +3987,10 @@ pub(super) mod tests {
         );
         let fsl = decoded.as_fixed_size_list_ref().unwrap();
         let values = fsl.child.as_fixed_width_ref().unwrap();
-        assert_eq!(values.data.as_ptr() == input, ownership == "owned");
-        assert!(owner.is_none_or(|weak| weak.upgrade().is_none()));
+        let reused = matches!(ownership, "owned" | "registered" | "registered_at_limit");
+        assert_eq!(values.data.as_ptr() == input, reused);
+        // A custom owner stays alive exactly when its allocation became the decoded page.
+        assert!(owner_alive.is_none_or(|alive| alive() == reused));
         drop(alias);
         assert_eq!(values.data.len(), expected_size);
         assert_eq!(values.data.clone().into_buffer().capacity(), expected_size);
@@ -3873,6 +4001,52 @@ pub(super) mod tests {
                 .unwrap(),
         );
         assert_eq!(decoded_array.as_ref(), &sample);
+    }
+
+    // A slice of a much larger read must not keep that read alive, whether or not the
+    // reader registered the allocation: the registered extent shows the waste.
+    #[rstest]
+    fn test_fullzip_custom_slice_releases_hidden_capacity(
+        #[values(false, true)] registered: bool,
+        #[values(false, true)] shared_bytes: bool,
+    ) {
+        let backing = Arc::new(OffsetBacking::new(&[7_u8; 8192], 64 * 1024 * 1024, 0));
+        let owner = Arc::downgrade(&backing);
+        let bytes = bytes::Bytes::from_owner(SharedBacking::new(backing, registered));
+        let alias = shared_bytes.then(|| bytes.clone());
+        // The I/O layer slices Bytes before LanceBuffer wraps it in Arrow.
+        let input = LanceBuffer::from_bytes(bytes.slice(4096..8192), 1).into_buffer();
+        drop(bytes);
+        assert_eq!(input.capacity(), 4096);
+        assert_eq!(input.as_ptr() as usize % 64, 0);
+        let decoded = decode_fixed_fullzip_no_levels(
+            Arc::new(ValueDecompressor::from_flat(
+                &crate::format::metadata::Flat { bits_per_value: 8 },
+            )),
+            vec![FullZipDecodeTaskItem {
+                data: PerValueDataBlock::Fixed(FixedWidthDataBlock {
+                    data: input.into(),
+                    bits_per_value: 8,
+                    num_values: 4096,
+                    block_info: BlockInfo::new(),
+                }),
+                rows_in_buf: 4096,
+            }],
+            4096,
+            1,
+        );
+        drop(alias);
+        assert_eq!(
+            decoded.as_fixed_width_ref().unwrap().data.as_ref(),
+            &[7_u8; 4096]
+        );
+        let retains_hidden_capacity = owner.upgrade().is_some();
+        drop(decoded);
+        assert!(owner.upgrade().is_none());
+        assert!(
+            !retains_hidden_capacity,
+            "4 KiB decoded result retained a 64 MiB owner"
+        );
     }
 
     #[test]

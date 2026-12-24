@@ -674,7 +674,7 @@ async fn test_compaction_merges_compatible_vector_segments(
         for file in ["index.idx", "auxiliary.idx"] {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .copy(
                     &dataset
                         .indices_dir()
@@ -805,7 +805,7 @@ async fn test_stale_vector_segment_merge_requires_replan() {
         for file in template.files.as_ref().unwrap() {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .copy(
                     &dataset
                         .indices_dir()

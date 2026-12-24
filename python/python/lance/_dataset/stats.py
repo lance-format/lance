@@ -117,12 +117,11 @@ class LanceStats:
             ``results_are_row_addrs``
                 True if the segment stores row addresses,
                 ``(fragment_id << 32) | offset``, rather than stable row IDs.
-                It is only meaningful on a dataset with stable row IDs. Without
-                stable row IDs a row ID is a row address, yet the value is
-                False for the segments of scalar and vector indices alike, so
-                do not read False there as "stores stable row IDs". On a
-                dataset with stable row IDs, check it on every segment before
-                compacting with ``defer_index_remap=True``.
+                Without stable row IDs, row IDs and addresses coincide, so
+                ignore this flag. With stable row IDs, deferred compaction
+                requires True for every segment. Each index must also apply
+                the fragment reuse index. JSON, FM and MinHash LSH indices
+                block deferred compaction even when the flag is True.
             ``minor_version``, ``current_minor_version``, ``behind``
                 The minor version of the layout the segment was written in,
                 the minor version the index type writes now, and whether the
@@ -269,9 +268,11 @@ class LanceStats:
         data files. ``zone_statistics()`` reports per-zone ``null_count``;
         this method returns the exact positions. Values are row addresses
         when stable row ids are off, and row ids when they are on. Later
-        deletions do not remove stored positions. After compaction and
-        version cleanup, stable row ids are recovered from remaining rewrite
-        metadata when the training snapshot is gone.
+        deletions do not remove stored positions. Positions stored for a
+        fragment that an in-place column rewrite withdrew from the index
+        are left out while that fragment is still in the table. After
+        compaction and version cleanup, stable row ids are recovered from
+        remaining rewrite metadata when the training snapshot is gone.
 
         Parameters
         ----------

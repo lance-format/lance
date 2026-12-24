@@ -13,9 +13,9 @@ use std::{
 
 use bytes::Bytes;
 use futures::FutureExt;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use tokio::sync::{Mutex, OnceCell, oneshot};
 
 use lance_core::datatypes::BlobKind;
@@ -31,7 +31,7 @@ use lance_core::{Error, Result};
 /// existing I/O scheduler.
 #[derive(Debug)]
 pub(super) struct BlobSource {
-    pub(super) object_store: Arc<ObjectStore>,
+    pub(super) storage: Arc<Storage>,
     pub(super) path: Path,
     scheduler: OnceCell<FileScheduler>,
     pending_reads: Mutex<PendingBlobReads>,
@@ -42,9 +42,9 @@ pub(super) struct BlobSource {
 
 impl BlobSource {
     /// Create a shared read context for one physical backing object.
-    pub(super) fn new(object_store: Arc<ObjectStore>, path: Path) -> Self {
+    pub(super) fn new(storage: Arc<Storage>, path: Path) -> Self {
         Self {
-            object_store,
+            storage,
             path,
             scheduler: OnceCell::new(),
             pending_reads: Mutex::new(PendingBlobReads::default()),
@@ -67,10 +67,10 @@ impl BlobSource {
         let scheduler = self
             .scheduler
             .get_or_try_init(|| async {
-                let reader = self.object_store.open(&self.path).await?;
+                let reader = self.storage.open(&self.path).await?;
                 let scheduler = ScanScheduler::new(
-                    self.object_store.clone(),
-                    SchedulerConfig::max_bandwidth(self.object_store.as_ref()),
+                    self.storage.clone(),
+                    SchedulerConfig::max_bandwidth(self.storage.as_ref()),
                 );
                 Ok::<_, Error>(scheduler.open_reader(reader.into()))
             })
@@ -239,7 +239,7 @@ impl BlobSourceKey {
     /// Build the cache key for one shared [`BlobSource`].
     pub(super) fn new(source: &BlobSource) -> Self {
         Self {
-            store_id: Arc::as_ptr(&source.object_store) as usize,
+            store_id: Arc::as_ptr(&source.storage) as usize,
             path: source.path.to_string(),
         }
     }
@@ -251,16 +251,16 @@ impl BlobSourceKey {
 /// single lazy-open scheduler and pending-read queue.
 pub(super) fn shared_blob_source(
     source_cache: &mut HashMap<BlobSourceKey, Arc<BlobSource>>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     path: &Path,
 ) -> Arc<BlobSource> {
     let key = BlobSourceKey {
-        store_id: Arc::as_ptr(&object_store) as usize,
+        store_id: Arc::as_ptr(&storage) as usize,
         path: path.to_string(),
     };
     source_cache
         .entry(key)
-        .or_insert_with(|| Arc::new(BlobSource::new(object_store, path.clone())))
+        .or_insert_with(|| Arc::new(BlobSource::new(storage, path.clone())))
         .clone()
 }
 
@@ -310,18 +310,13 @@ impl BlobFile {
     ///
     /// # Parameters
     ///
-    /// * `object_store` - The store that owns `path`; reads are issued against this store.
+    /// * `storage` - The store that owns `path`; reads are issued against this store.
     /// * `path` - Full path to the data file containing inline blob bytes.
     /// * `position` - Byte offset of the blob payload inside the data file.
     /// * `size` - Blob payload length in bytes.
-    pub fn new_inline(
-        object_store: Arc<ObjectStore>,
-        path: Path,
-        position: u64,
-        size: u64,
-    ) -> Self {
+    pub fn new_inline(storage: Arc<Storage>, path: Path, position: u64, size: u64) -> Self {
         Self::with_source(
-            Arc::new(BlobSource::new(object_store, path)),
+            Arc::new(BlobSource::new(storage, path)),
             position,
             size,
             BlobKind::Inline,
@@ -336,12 +331,12 @@ impl BlobFile {
     ///
     /// # Parameters
     ///
-    /// * `object_store` - The store that owns `path`; reads are issued against this store.
+    /// * `storage` - The store that owns `path`; reads are issued against this store.
     /// * `path` - Full path to the dedicated sidecar blob file.
     /// * `size` - Total byte length to expose from the sidecar file.
-    pub fn new_dedicated(object_store: Arc<ObjectStore>, path: Path, size: u64) -> Self {
+    pub fn new_dedicated(storage: Arc<Storage>, path: Path, size: u64) -> Self {
         Self::with_source(
-            Arc::new(BlobSource::new(object_store, path)),
+            Arc::new(BlobSource::new(storage, path)),
             0,
             size,
             BlobKind::Dedicated,
@@ -356,18 +351,13 @@ impl BlobFile {
     ///
     /// # Parameters
     ///
-    /// * `object_store` - The store that owns `path`; reads are issued against this store.
+    /// * `storage` - The store that owns `path`; reads are issued against this store.
     /// * `path` - Full path to the packed sidecar blob file.
     /// * `position` - Start offset of this blob within the packed sidecar.
     /// * `size` - Blob payload length in bytes.
-    pub fn new_packed(
-        object_store: Arc<ObjectStore>,
-        path: Path,
-        position: u64,
-        size: u64,
-    ) -> Self {
+    pub fn new_packed(storage: Arc<Storage>, path: Path, position: u64, size: u64) -> Self {
         Self::with_source(
-            Arc::new(BlobSource::new(object_store, path)),
+            Arc::new(BlobSource::new(storage, path)),
             position,
             size,
             BlobKind::Packed,
@@ -383,20 +373,20 @@ impl BlobFile {
     ///
     /// # Parameters
     ///
-    /// * `object_store` - The resolved store used to open and read `path`.
+    /// * `storage` - The resolved store used to open and read `path`.
     /// * `path` - The resolved object path that contains external blob bytes.
     /// * `uri` - The original URI recorded in blob metadata for round-tripping.
     /// * `position` - Start offset of the blob payload in the external object.
     /// * `size` - Number of bytes exposed from `position`.
     pub fn new_external(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         path: Path,
         uri: String,
         position: u64,
         size: u64,
     ) -> Self {
         Self::with_source(
-            Arc::new(BlobSource::new(object_store, path)),
+            Arc::new(BlobSource::new(storage, path)),
             position,
             size,
             BlobKind::External,
@@ -703,8 +693,8 @@ impl BlobFile {
 
     /// Store binding for the resolved backing object.
     #[doc(hidden)]
-    pub fn object_store(&self) -> &Arc<ObjectStore> {
-        &self.source.object_store
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.source.storage
     }
 
     pub fn data_path(&self) -> &Path {
@@ -806,7 +796,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_blob_file_read_empty_range_returns_empty_bytes() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("blobs/test.bin");
 
         let empty_blob = BlobFile::new_packed(store.clone(), path.clone(), 1, 0);
@@ -821,7 +811,7 @@ mod tests {
         std::fs::write(&file_path, b"abcd").unwrap();
 
         let path = Path::from_absolute_path(file_path).unwrap();
-        let blob = BlobFile::new_packed(Arc::new(ObjectStore::local()), path, 1, 2);
+        let blob = BlobFile::new_packed(Arc::new(Storage::local()), path, 1, 2);
 
         assert_eq!(blob.read().await.unwrap().as_ref(), b"bc");
         assert_eq!(blob.tell().await.unwrap(), 2);
@@ -888,7 +878,7 @@ mod tests {
         let file_path = test_dir.std_path().join("blob.bin");
         std::fs::write(&file_path, b"abcdefgh").unwrap();
         let path = Path::from_absolute_path(&file_path).unwrap();
-        let blob = BlobFile::new_packed(Arc::new(ObjectStore::local()), path, 2, 4);
+        let blob = BlobFile::new_packed(Arc::new(Storage::local()), path, 2, 4);
         std::fs::OpenOptions::new()
             .write(true)
             .open(&file_path)

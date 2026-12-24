@@ -120,7 +120,7 @@ async fn seed_metadata_concurrency(dataset: &Dataset, indices: &[&IndexMetadata]
     for idx in indices {
         if !seen_bases.contains(&idx.base_id) {
             seen_bases.push(idx.base_id);
-            match dataset.object_store_for_index(idx).await {
+            match dataset.storage_for_index(idx).await {
                 Ok(store) => {
                     min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
                 }
@@ -580,7 +580,7 @@ mod tests {
     use lance_index::scalar::BuiltinIndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::storage::{
         BackendConfig, BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult,
         MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjectPath,
@@ -912,13 +912,13 @@ mod tests {
         });
 
         let main_params = ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(2),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let base_params = ObjectStoreParams {
+        let base_params = StorageParams {
             io_parallelism: Some(1),
             backend_wrappers: vec![wrapper.clone()],
             ..Default::default()
@@ -929,7 +929,7 @@ mod tests {
             .load()
             .await
             .unwrap();
-        assert_eq!(clone.table_state.object_store.io_parallelism(), 2);
+        assert_eq!(clone.table_state.storage.io_parallelism(), 2);
 
         let indices = load_all_indices(&clone).await.unwrap();
         let writers = seed_writers_for(
@@ -956,7 +956,7 @@ mod tests {
         zonemap_gets.store(0, Ordering::SeqCst);
         let cold_clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     io_parallelism: Some(2),
                     ..Default::default()
                 }),
@@ -964,7 +964,7 @@ mod tests {
             })
             .with_base_store_params(
                 source_uri,
-                ObjectStoreParams {
+                StorageParams {
                     io_parallelism: Some(1),
                     backend_wrappers: vec![wrapper],
                     ..Default::default()
@@ -1001,22 +1001,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_seed_writers_for_shallow_clone_transient_base_lookup_falls_back_to_serial() {
-        use lance_io::object_store::{ObjectStoreProvider, ObjectStoreRegistry};
+        use lance_io::storage::{StorageProvider, StorageRegistry};
         use url::Url;
 
         #[derive(Debug)]
         struct FailOnceBaseProvider {
-            inner: Arc<dyn ObjectStoreProvider>,
+            inner: Arc<dyn StorageProvider>,
             target_url: Url,
             source_attempts: Arc<AtomicUsize>,
         }
 
         #[async_trait]
-        impl ObjectStoreProvider for FailOnceBaseProvider {
+        impl StorageProvider for FailOnceBaseProvider {
             async fn new_backend(
                 &self,
                 base_path: Url,
-                params: &ObjectStoreParams,
+                params: &StorageParams,
             ) -> Result<BackendConfig> {
                 let target_str = self.target_url.as_str();
                 let base_str = base_path.as_str();
@@ -1068,7 +1068,7 @@ mod tests {
             .await
             .unwrap();
 
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let file_provider = registry
             .get_provider("file")
             .expect("default registry should have file provider");
@@ -1096,7 +1096,7 @@ mod tests {
         let clone = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
             .with_session(session)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     io_parallelism: Some(2),
                     ..Default::default()
                 }),
@@ -1104,7 +1104,7 @@ mod tests {
             })
             .with_base_store_params(
                 source_uri,
-                ObjectStoreParams {
+                StorageParams {
                     io_parallelism: Some(1),
                     backend_wrappers: vec![wrapper],
                     ..Default::default()
@@ -1113,7 +1113,7 @@ mod tests {
             .load()
             .await
             .unwrap();
-        assert_eq!(clone.table_state.object_store.io_parallelism(), 2);
+        assert_eq!(clone.table_state.storage.io_parallelism(), 2);
 
         let mut indices = (*load_all_indices(&clone).await.unwrap()).clone();
         for idx in &mut indices {
@@ -1176,7 +1176,7 @@ mod tests {
 
         let io_limit = 2;
         let read_params = ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(io_limit),
                 backend_wrappers: vec![wrapper],
                 ..Default::default()
@@ -1188,7 +1188,7 @@ mod tests {
             .load()
             .await
             .unwrap();
-        assert_eq!(ds.table_state.object_store.io_parallelism(), io_limit);
+        assert_eq!(ds.table_state.storage.io_parallelism(), io_limit);
 
         let indices = load_all_indices(&ds).await.unwrap();
         let writers = seed_writers_for(&ds, &indices, ds.schema(), None, ZoneMapSeedVersion::V1)

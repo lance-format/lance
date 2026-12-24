@@ -58,7 +58,7 @@ pub(crate) async fn verify_data_files(
         .flat_map(|fragment| fragment.files.iter().map(move |file| (fragment, file)));
     // Limit concurrent metadata reads as well as requests: each scheduler has
     // its own memory budget, independent of the object's store concurrency.
-    let concurrency = dataset.object_store(None).await?.io_parallelism().min(16);
+    let concurrency = dataset.storage(None).await?.io_parallelism().min(16);
     let mut checks = stream::iter(files)
         .map(|(fragment, file)| {
             let dataset = &dataset;

@@ -375,7 +375,7 @@ mod tests {
     use lance_index::vector::pq::PQBuildParams;
     use lance_index::vector::sq::builder::SQBuildParams;
     use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, VectorIndex};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::storage::{
         BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
         ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as OSPath, PutMultipartOptions,
@@ -586,15 +586,15 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct DelayedObjectStore {
+    struct DelayedStorageBackend {
         inner: Arc<dyn StorageBackend>,
         delay: Duration,
         stats: Arc<DelayedStoreStats>,
     }
 
-    impl std::fmt::Display for DelayedObjectStore {
+    impl std::fmt::Display for DelayedStorageBackend {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "DelayedObjectStore({})", self.inner)
+            write!(f, "DelayedStorageBackend({})", self.inner)
         }
     }
 
@@ -610,7 +610,7 @@ mod tests {
             _store_prefix: &str,
             original: Arc<dyn StorageBackend>,
         ) -> Arc<dyn StorageBackend> {
-            Arc::new(DelayedObjectStore {
+            Arc::new(DelayedStorageBackend {
                 inner: original,
                 delay: self.delay,
                 stats: self.stats.clone(),
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl StorageBackend for DelayedObjectStore {
+    impl StorageBackend for DelayedStorageBackend {
         async fn put_opts(
             &self,
             location: &OSPath,
@@ -800,7 +800,7 @@ mod tests {
             Session::default().with_ivf_request_planner(Some(RequestPlannerConfig::default())),
         );
         let delayed_ds = DatasetBuilder::from_uri(uri)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![wrapper],
                 ..Default::default()
             })

@@ -30,6 +30,7 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VarCharVector;
@@ -46,6 +47,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -742,6 +744,133 @@ public class FragmentTest {
     try (Dataset reopened = Dataset.open().uri(datasetPath).build()) {
       assertEquals(3, reopened.countRows());
       assertEquals(1, reopened.countRows("id = 42 AND name = 'Person 1'"));
+    }
+  }
+
+  /**
+   * A 2.3 dataset with {@code id} 1..2 and {@code d} stored as Decimal32(9, 2), in one fragment.
+   */
+  private static Dataset createDecimal32Dataset(RootAllocator allocator, String path)
+      throws IOException {
+    Dataset.write()
+        .allocator(allocator)
+        .schema(decimalSchema(new ArrowType.Decimal(9, 2, 32)))
+        .uri(path)
+        .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
+        .execute()
+        .close();
+    try (VectorSchemaRoot root =
+            decimal128Batch(allocator, null, new int[] {1, 2}, new String[] {"1.00", "2.00"});
+        ArrowReader reader = toReader(allocator, root)) {
+      return Dataset.write()
+          .allocator(allocator)
+          .reader(reader)
+          .uri(path)
+          .mode(WriteParams.WriteMode.APPEND)
+          .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
+          .execute();
+    }
+  }
+
+  private static Schema decimalSchema(ArrowType.Decimal decimal) {
+    return new Schema(
+        Arrays.asList(
+            Field.nullable("id", new ArrowType.Int(32, true)), Field.nullable("d", decimal)));
+  }
+
+  /**
+   * Builds the Decimal128 batch Java callers send. With {@code rowAddresses}, the batch leads with
+   * {@code _rowaddr} and carries only {@code d}, as an overlay of {@code d} expects.
+   */
+  private static VectorSchemaRoot decimal128Batch(
+      RootAllocator allocator, long[] rowAddresses, int[] ids, String[] values) {
+    Field d = Field.nullable("d", new ArrowType.Decimal(18, 2, 128));
+    Schema schema =
+        rowAddresses == null
+            ? new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true)), d))
+            : new Schema(
+                Arrays.asList(
+                    Field.nullable(MetadataColumns.ROWADDR, new ArrowType.Int(64, false)), d));
+    VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+    root.allocateNew();
+    for (int i = 0; i < values.length; i++) {
+      if (rowAddresses == null) {
+        ((IntVector) root.getVector("id")).setSafe(i, ids[i]);
+      } else {
+        ((UInt8Vector) root.getVector(MetadataColumns.ROWADDR)).setSafe(i, rowAddresses[i]);
+      }
+      ((DecimalVector) root.getVector("d")).setSafe(i, new BigDecimal(values[i]));
+    }
+    root.setRowCount(values.length);
+    return root;
+  }
+
+  private static ArrowReader toReader(RootAllocator allocator, VectorSchemaRoot root)
+      throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+      writer.start();
+      writer.writeBatch();
+      writer.end();
+    }
+    return new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+  }
+
+  /**
+   * Java cannot build a Decimal32 vector, so an overlay of a Decimal32 column receives Decimal128
+   * and lance-jni narrows it to the column type, as it does for dataset appends.
+   */
+  @Test
+  void testWriteOverlayNarrowsDecimal128IntoDecimal32Column(@TempDir Path tempDir)
+      throws Exception {
+    String datasetPath = tempDir.resolve("decimal_overlay").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = createDecimal32Dataset(allocator, datasetPath)) {
+      Fragment fragment = dataset.getFragments().get(0);
+      long secondRow = ((long) fragment.getId() << 32) | 1;
+      SourcedTransaction.Builder transaction = dataset.newTransactionBuilder();
+      DataOverlay.DataOverlayGroup group;
+      try (OverlayWriter writer = fragment.writeOverlay(List.of("d"));
+          VectorSchemaRoot batch =
+              decimal128Batch(allocator, new long[] {secondRow}, null, new String[] {"-20.25"})) {
+        writer.writeBatch(batch);
+        group = writer.finish().orElseThrow();
+      }
+
+      try (SourcedTransaction staged =
+              transaction.operation(DataOverlay.builder().groups(List.of(group)).build()).build();
+          Dataset committed = staged.commit();
+          LanceScanner scanner = committed.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        VectorSchemaRoot result = reader.getVectorSchemaRoot();
+        assertEquals(2, result.getRowCount());
+        DecimalVector d = (DecimalVector) result.getVector("d");
+        assertEquals(new BigDecimal("1.00"), d.getObject(0));
+        assertEquals(new BigDecimal("-20.25"), d.getObject(1));
+      }
+    }
+  }
+
+  /** A value that does not fit the column's precision fails the batch instead of becoming null. */
+  @Test
+  void testWriteOverlayRejectsDecimal128Overflow(@TempDir Path tempDir) throws IOException {
+    String datasetPath = tempDir.resolve("decimal_overlay_overflow").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = createDecimal32Dataset(allocator, datasetPath)) {
+      Fragment fragment = dataset.getFragments().get(0);
+      long firstRow = (long) fragment.getId() << 32;
+      try (OverlayWriter writer = fragment.writeOverlay(List.of("d"));
+          // Ten million at scale 2 needs 10 digits, one more than Decimal32(9, 2) holds.
+          VectorSchemaRoot batch =
+              decimal128Batch(
+                  allocator, new long[] {firstRow}, null, new String[] {"10000000.00"})) {
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> writer.writeBatch(batch));
+        assertTrue(
+            error.getMessage().contains("Column 'd' cannot be narrowed"), error.getMessage());
+        assertTrue(error.getMessage().contains("Decimal32(9, 2)"), error.getMessage());
+      }
     }
   }
 

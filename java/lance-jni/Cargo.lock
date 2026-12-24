@@ -4416,6 +4416,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4487,7 +4488,6 @@ dependencies = [
  "bytes",
  "chrono",
  "datafusion",
- "datafusion-common",
  "env_logger",
  "flatbuffers",
  "futures",

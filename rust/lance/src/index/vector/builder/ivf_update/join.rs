@@ -714,7 +714,7 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
     use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use uuid::Uuid;
 
     #[derive(Clone, Copy)]
@@ -770,7 +770,7 @@ mod tests {
                 enable_stable_row_ids: stable_ids,
                 // Avoid caching the entire tiny index file when it is opened,
                 // so survivor partition reads remain visible to the counter.
-                store_params: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(64),
                     ..Default::default()
                 }),
@@ -988,7 +988,7 @@ mod tests {
                 .await?;
             let inner: Arc<dyn VectorIndex> = Arc::new(
                 IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
-                    dataset.table_state.object_store.clone(),
+                    dataset.table_state.storage.clone(),
                     dataset.indices_dir(),
                     id,
                     None,

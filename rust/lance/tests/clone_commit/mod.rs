@@ -11,7 +11,7 @@ use lance::dataset::{
 use lance::session::Session;
 use lance::{Dataset, Error, Result};
 use lance_core::utils::tempfile::TempStrDir;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
 use lance_table::format::{IndexMetadata, Manifest, Transaction as TableTransaction};
 use lance_table::io::commit::{
@@ -47,14 +47,12 @@ impl CommitHandler for GatedCloneCommitHandler {
     async fn resolve_latest_location(
         &self,
         base_path: &lance_io::storage::Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
     ) -> Result<ManifestLocation> {
         if !self.before_commit {
             self.pause().await;
         }
-        self.inner
-            .resolve_latest_location(base_path, object_store)
-            .await
+        self.inner.resolve_latest_location(base_path, storage).await
     }
 
     async fn commit(
@@ -62,7 +60,7 @@ impl CommitHandler for GatedCloneCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &lance_io::storage::Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<TableTransaction>,
@@ -75,7 +73,7 @@ impl CommitHandler for GatedCloneCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
