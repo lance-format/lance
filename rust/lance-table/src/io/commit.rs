@@ -81,9 +81,13 @@ use {
 pub const VERSIONS_DIR: &str = "_versions";
 const MANIFEST_EXTENSION: &str = "manifest";
 const DETACHED_VERSION_PREFIX: &str = "d";
-/// Two keys cover the usual ordered V2 lookup and a commit probe with one
-/// intervening write. Older writers may need the normal-sized continuation.
+/// Two keys cover the usual ordered V2 lookup.
 const MANIFEST_FIRST_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+/// A commit reads every version since its base before it publishes, and loses if
+/// another writer publishes meanwhile. A continuation would make that window longer
+/// than another writer's whole commit, so a writer that fell behind could hardly win
+/// again. S3 lists 32 keys as fast as 2, but a full page takes about 50 ms longer.
+const MANIFEST_CATCH_UP_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 /// File name for the JSON version hint file, stored under `_versions/`.
 ///
 /// The file contains `{"version":N}` where `N` is the latest committed version
@@ -929,7 +933,7 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
         let versions_dir = base_path.clone().join(VERSIONS_DIR);
         let probe = storage.try_read_dir_all_with_first_page_limit(
             versions_dir.clone(),
-            MANIFEST_FIRST_PAGE_LIMIT,
+            MANIFEST_CATCH_UP_PAGE_LIMIT,
         );
         let manifests =
             list_manifests_with_v2_probe(probe, move || storage.read_dir_all(&versions_dir, None));
