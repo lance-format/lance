@@ -2555,6 +2555,7 @@ mod tests {
     };
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
+        with_features,
     };
     use crate::transaction::{DataReplacementGroup, Operation, UpdateMap, UpdateMapEntry};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -2693,10 +2694,7 @@ mod tests {
         #[case] retain_definition: bool,
         #[values(false, true)] add_index: bool,
     ) {
-        let mut read = crate::transaction::test_support::with_features(
-            unbacked_manifest(),
-            &[crate::feature_flags::Feature::ObjectMetadata],
-        );
+        let mut read = with_features(unbacked_manifest(), &[Feature::ObjectMetadata]);
         read.clustering.push(ClusteringDefinition {
             id: 7,
             columns: vec![0],
@@ -3786,9 +3784,8 @@ mod tests {
         assert!(next.is_ok(), "{next:?}");
     }
 
-    /// The object-metadata writer bit is derived from the index list on every
-    /// commit, so an action set has to set it too, or it would drop the fence
-    /// for segments it carries over unchanged.
+    /// An action set keeps the object-metadata writer bit, the fence for segments
+    /// it carries over unchanged.
     #[test]
     fn test_an_action_set_keeps_the_object_metadata_fence() {
         let mut index = sample_index_metadata("idx");
@@ -3797,10 +3794,7 @@ mod tests {
             .insert("org.example.test".into(), "opaque".into());
 
         let (manifest, _) = apply_with_indices(
-            &crate::transaction::test_support::with_features(
-                backed_manifest(),
-                &[crate::feature_flags::Feature::ObjectMetadata],
-            ),
+            &with_features(backed_manifest(), &[Feature::ObjectMetadata]),
             vec![
                 mint_fragment(0),
                 write_data(Ref::Local(0), FieldRef::Committed(0)),
@@ -5916,11 +5910,11 @@ mod tests {
 
     #[test]
     fn test_v2_rebind_covering_field_withdraws_independent_covering_index() {
-        let manifest = crate::transaction::test_support::with_features(
+        let manifest = with_features(
             backed_manifest(),
             &[
-                crate::feature_flags::Feature::CoveredIndexMetadata,
-                crate::feature_flags::Feature::IndependentCoveringFields,
+                Feature::CoveredIndexMetadata,
+                Feature::IndependentCoveringFields,
             ],
         );
         let manifest = apply(
@@ -6321,10 +6315,7 @@ mod tests {
         actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
 
         let (_, next_indices) = apply_with_indices(
-            &crate::transaction::test_support::with_features(
-                backed_manifest(),
-                &[crate::feature_flags::Feature::FragmentReuseIndex],
-            ),
+            &with_features(backed_manifest(), &[Feature::FragmentReuseIndex]),
             actions,
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
         )
@@ -6341,10 +6332,7 @@ mod tests {
     #[case::before(true)]
     #[case::after(false)]
     fn test_tagged_rebind_withdraws_retired_provenance(#[case] before_tombstone: bool) {
-        let mut manifest = crate::transaction::test_support::with_features(
-            backed_manifest(),
-            &[crate::feature_flags::Feature::FragmentReuseIndex],
-        );
+        let mut manifest = with_features(backed_manifest(), &[Feature::FragmentReuseIndex]);
         manifest.max_fragment_id = Some(7);
         let retired_uuid = Uuid::new_v4();
         let add = add_btree_segment(retired_uuid, "idx", vec![7]);
@@ -6381,10 +6369,7 @@ mod tests {
         actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
 
         let (_, next_indices) = apply_with_indices(
-            &crate::transaction::test_support::with_features(
-                backed_manifest(),
-                &[crate::feature_flags::Feature::FragmentReuseIndex],
-            ),
+            &with_features(backed_manifest(), &[Feature::FragmentReuseIndex]),
             actions,
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])]), existing],
         )

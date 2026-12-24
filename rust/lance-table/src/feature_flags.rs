@@ -587,7 +587,9 @@ pub fn finalize_feature_flags(
 }
 
 /// Like [`finalize_feature_flags`] for a caller without the index section: the features
-/// that depend on it stay as they are, and are not checked. `enable_stable_row_id` turns on stable row IDs, which every fragment must have.
+/// that depend on it stay as they are, and are not checked.
+///
+/// `enable_stable_row_id` turns on stable row IDs, which every fragment must have.
 pub fn apply_feature_flags(
     manifest: &mut Manifest,
     enable_stable_row_id: bool,

@@ -3,8 +3,6 @@
 
 mod reconstruction;
 
-use crate::dataset::FeatureChange;
-use lance_table::feature_flags::Feature;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::vec;
@@ -13,6 +11,7 @@ use super::dataset_index::nested_fts_batch;
 
 use crate::Dataset;
 
+use crate::dataset::FeatureChange;
 use crate::dataset::write::{WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::utils::test::copy_test_data_to_tmp;
@@ -44,6 +43,7 @@ use lance_index::scalar::inverted::oracle::{brute_force_bm25f, brute_force_ids};
 use lance_index::scalar::inverted::query::{
     BooleanQuery, CombinedFieldsQuery, FtsQuery, MultiMatchQuery, Occur,
 };
+use lance_table::feature_flags::Feature;
 use rstest::rstest;
 
 /// Whitespace-tokenizing index params, so `brute_force_bm25f` can mirror them.

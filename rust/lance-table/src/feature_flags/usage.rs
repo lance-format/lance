@@ -12,8 +12,8 @@ use super::{
 use crate::format::{IndexMetadata, Manifest};
 use crate::system_index::frag_reuse::metadata::has_frag_reuse_with_stable_row_ids;
 
-/// The features a table has to enable that `manifest` and its `indices` use, each
-/// with the operation that uses it, for error messages.
+/// The features beyond the baseline that `manifest` and `indices` use, each with the
+/// operation to name in an error. The storage contract checks mixed file versions.
 fn features_in_use(
     manifest: &Manifest,
     indices: &[IndexMetadata],
@@ -117,7 +117,8 @@ pub(crate) fn ensure_features_enabled(
     manifest.feature_set.ensure_enabled(&features, operation)
 }
 
-/// Whether `manifest` or its `indices` use `feature`, as far as they record it.
+/// Whether `manifest` or its `indices` use `feature`, as far as they record it. For a
+/// feature that cannot be disabled, tells whether the table has it enabled.
 ///
 /// ```
 /// # use lance_table::{feature_flags::{Feature, is_feature_in_use}, format::Manifest};
@@ -133,9 +134,9 @@ pub fn is_feature_in_use(
     indices: &[IndexMetadata],
     feature: Feature,
 ) -> Result<bool> {
-    // Fragments do not record that a file holds a blob descriptor, so any column
-    // that can is counted.
     Ok(match feature {
+        // Fragments do not record that a file holds a blob descriptor, so any column
+        // that can is counted.
         Feature::ManagedBlobs => {
             managed_blobs_enabled(&manifest.schema)?
                 || manifest
@@ -244,7 +245,7 @@ pub(crate) fn apply_feature_change(
             if is_feature_in_use(current, indices, feature)? {
                 return Err(Error::invalid_input(format!(
                     "Feature '{name}' cannot be disabled because the table uses it. \
-                     See {FEATURES_URL} for how to stop using it"
+                     See {FEATURES_URL} for what uses it"
                 )));
             }
             if feature.disable_rule() == DisableRule::WhenUnusedInHistory {

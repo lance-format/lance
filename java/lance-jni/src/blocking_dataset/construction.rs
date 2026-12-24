@@ -26,7 +26,9 @@ use lance::Error as LanceError;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
-use lance::dataset::{Dataset, FeatureChange, ReadParams, WriteDestination, WriteMode, WriteParams};
+use lance::dataset::{
+    Dataset, FeatureChange, ReadParams, WriteDestination, WriteMode, WriteParams,
+};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::io::{ObjectStore, ObjectStoreParams};
 use lance::session::Session as LanceSession;

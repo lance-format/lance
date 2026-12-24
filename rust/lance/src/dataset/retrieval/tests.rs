@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::dataset::FeatureChange;
-use lance_table::feature_flags::Feature;
 use std::collections::HashSet;
 use std::ops::Not;
 use std::sync::Arc;
@@ -35,6 +33,7 @@ use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, DIST_COL, Query};
 use lance_linalg::distance::DistanceType;
 use lance_select::result::IndexExprResultWireFormat;
 use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowSetOps};
+use lance_table::feature_flags::Feature;
 use roaring::RoaringBitmap;
 use rstest::rstest;
 use uuid::Uuid;
@@ -43,7 +42,7 @@ use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::index::DatasetIndexRemapperOptions;
 use crate::dataset::optimize::{CompactionOptions, CompactionTask, TaskData, commit_compaction};
 use crate::dataset::transaction::Operation;
-use crate::dataset::{WriteDestination, WriteParams};
+use crate::dataset::{FeatureChange, WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::knn::QUERY_INDEX_COL;

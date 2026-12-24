@@ -32,9 +32,11 @@ impl Dataset {
 
     /// Move the table to another edition, or enable and disable single features.
     ///
-    /// This is the only way the features of an existing table change, other than the
-    /// options and operations that ask for one feature by name. It makes at most one
-    /// commit, and none when the table already has the features.
+    /// This makes at most one commit, and none when the table already has the features.
+    /// Other ways to change them are an overwrite with [`WriteParams::features`] and
+    /// the options and operations that need one feature and enable it.
+    ///
+    /// [`WriteParams::features`]: crate::dataset::WriteParams::features
     ///
     /// Enabling a feature can stop older versions of Lance from reading or writing
     /// the table; see [`FeatureSet::min_lance_version`]. Upgrade every client

@@ -611,6 +611,7 @@ impl TryFrom<IndexMetadata> for AddIndexSegmentParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feature_flags::Feature;
     use crate::format::{BasePath, ClusteringDefinition, DataFile};
     use crate::system_index::mem_wal::{MemWalIndexDetails, new_mem_wal_index_meta};
     use crate::transaction::action::test_support::frag_reuse::{
@@ -624,7 +625,9 @@ mod tests {
         AdjustIndexCoverageParts, CompositeOperation, DropField, RemoveIndexSegment, ResetTable,
         TombstoneFieldData, UserStep,
     };
-    use crate::transaction::test_support::{default_build_config, sample_index_metadata};
+    use crate::transaction::test_support::{
+        default_build_config, sample_index_metadata, with_features,
+    };
     use crate::transaction::{Operation, ReadVersionState, Transaction};
     use lance_core::ROW_ID_FIELD_ID;
     use lance_file::version::ConcreteFileVersion;
@@ -660,10 +663,7 @@ mod tests {
         #[case] clustering_id: Option<u32>,
         #[case] has_metadata: bool,
     ) {
-        let mut manifest = crate::transaction::test_support::with_features(
-            backed_manifest(),
-            &[crate::feature_flags::Feature::ObjectMetadata],
-        );
+        let mut manifest = with_features(backed_manifest(), &[Feature::ObjectMetadata]);
         if let Some(id) = clustering_id {
             manifest.clustering.push(ClusteringDefinition {
                 id,
@@ -727,8 +727,7 @@ mod tests {
     ) {
         let mut manifest = backed_manifest();
         if tracked {
-            *manifest.writer_feature_word_mut() |=
-                crate::feature_flags::Feature::IndexMinorVersions.mask();
+            *manifest.writer_feature_word_mut() |= Feature::IndexMinorVersions.mask();
         }
         let mut actions = Vec::new();
         if opt_in {
@@ -1014,10 +1013,7 @@ mod tests {
     #[case::plain(false)]
     #[case::metadata(true)]
     fn test_a_second_segment_extends_the_same_index(#[case] has_metadata: bool) {
-        let manifest = crate::transaction::test_support::with_features(
-            two_fragment_manifest(),
-            &[crate::feature_flags::Feature::ObjectMetadata],
-        );
+        let manifest = with_features(two_fragment_manifest(), &[Feature::ObjectMetadata]);
         let mut existing = sample_index_metadata("by_a");
         existing
             .metadata

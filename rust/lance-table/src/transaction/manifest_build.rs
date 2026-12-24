@@ -11,7 +11,7 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
+    AUTO_CLEANUP_INTERVAL_KEY, Edition, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
     ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
     apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
     apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions, derive_feature_flags,
@@ -2278,6 +2278,17 @@ impl Transaction {
         }
 
         if current_manifest.is_none() {
+            // The features of every table are recorded only while in use.
+            let default_features: Vec<_> = Edition::DEFAULT
+                .features()
+                .filter(|feature| !feature.is_baseline())
+                .collect();
+            if config
+                .feature_change()
+                .is_none_or(|change| change.edition().is_none())
+            {
+                manifest.feature_set = manifest.feature_set.with(&default_features)?;
+            }
             let version = manifest.data_storage_format.lance_file_format();
             if config
                 .feature_change()
@@ -8683,7 +8694,7 @@ mod tests {
     /// Metadata only on an index segment, with no definition and no fragment
     /// metadata, keeps old writers fenced.
     #[test]
-    fn index_segment_metadata_alone_sets_the_writer_flag() {
+    fn index_segment_metadata_keeps_the_writer_flag() {
         let manifest = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
         let mut segment = sample_index_metadata("idx");
         segment

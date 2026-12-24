@@ -1702,7 +1702,7 @@ async fn add_decimal32_and_decimal64_columns_requires_2_3(
 /// reading or appending to a table whose schema they cannot parse. It stays set
 /// after the column is dropped and after restoring a version from before it.
 #[tokio::test]
-async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
+async fn decimal32_and_decimal64_feature_stays_enabled() {
     use lance_table::feature_flags::Feature;
 
     let has_flag = |dataset: &Dataset| {

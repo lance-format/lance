@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
     AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    FeatureChange, InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
-    WriteParams, progress::WriteFragmentProgress,
+    FeatureChange, InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination,
+    WriteMode, WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;

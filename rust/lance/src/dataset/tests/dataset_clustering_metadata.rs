@@ -5,7 +5,6 @@
 //! dataset lifecycle: same-object operations keep them, new objects do not
 //! inherit them, and restore, branch and clone carry them.
 
-use crate::dataset::FeatureChange;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,7 +30,7 @@ use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
-use crate::dataset::{NewColumnTransform, write_manifest_file};
+use crate::dataset::{FeatureChange, NewColumnTransform, write_manifest_file};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use lance_table::format::ManifestBuildConfig;
@@ -683,7 +682,7 @@ async fn index_only_metadata_keeps_its_writer_fence_through_clone_and_branch() {
 }
 
 #[tokio::test]
-async fn metadata_only_on_an_index_segment_sets_the_writer_flag() {
+async fn metadata_only_on_an_index_segment_keeps_the_writer_flag() {
     let dir = TempStrDir::default();
     let mut dataset = write_dataset(&dir).await;
     dataset

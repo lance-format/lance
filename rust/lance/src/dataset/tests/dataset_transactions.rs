@@ -1,4 +1,3 @@
-use crate::dataset::FeatureChange;
 use std::collections::HashMap;
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
@@ -10,8 +9,8 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets};
 use crate::dataset::{
-    ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
-    UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
+    ColumnAlteration, FeatureChange, MergeInsertBuilder, NewColumnTransform, ReadParams,
+    TRANSACTIONS_DIR, UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
 };
 use crate::io::ObjectStoreParams;
 use crate::session::Session;

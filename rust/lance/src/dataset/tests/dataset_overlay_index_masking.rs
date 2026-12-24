@@ -5,7 +5,6 @@
 //! queries stay correct while overlays remain (stale index hits are dropped and new
 //! matches are added by re-evaluating overlay-covered rows on the flat path).
 
-use crate::dataset::FeatureChange;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -60,8 +59,8 @@ use crate::dataset::optimize::{CompactionMode, CompactionOptions, compact_files,
 use crate::dataset::scanner::{IndexSplitPolicy, RowAddrMask, RowAddrTreeMap, SplitOptions};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, RewriteGroup, Transaction};
 use crate::dataset::{
-    ColumnAlteration, CommitBuilder, MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform,
-    UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
+    ColumnAlteration, CommitBuilder, FeatureChange, MergeInsertBuilder, MergeInsertWriteMode,
+    NewColumnTransform, UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};

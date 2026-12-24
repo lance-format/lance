@@ -1389,7 +1389,8 @@ class LanceDataset(pa.dataset.Dataset):
     def min_lance_version(self) -> Optional[str]:
         """
         The first version of Lance that supports every enabled feature, such as
-        ``"16.0"``. None if this version of Lance does not know one of them.
+        ``"16.0"``. None if a feature is unknown to this version of Lance or
+        no release supports it. The data file version can need a newer release.
         """
         return self._ds.min_lance_version
 
@@ -7330,9 +7331,8 @@ class LanceDataset(pa.dataset.Dataset):
         ValueError
             A feature or edition is unknown, or a feature cannot be disabled.
         lance.commit.CommitConflictError
-            A concurrent commit conflicts with this change. If ``retryable``
-            is true, the change may succeed on the latest version. Call
-            :meth:`LanceDataset.checkout_latest` before retrying.
+            A concurrent commit conflicts with this change. Call this method
+            again: it starts from the latest version.
 
         Examples
         --------
@@ -8238,14 +8238,14 @@ def write_dataset(
         existing dataset, use
         :meth:`LanceDataset.migrate_to_non_reusable_field_ids`.
     edition : str, optional
-        The table edition to create the dataset with, such as ``"16"``. An edition
-        is a set of features and a default data file version. Every version of Lance
+        The table edition to create or overwrite the dataset with, such as
+        ``"16"``. An edition is a set of features and a default data file version. Every version of Lance
         from that number on can read and write the table. If you omit it, the library
-        default is used. Appending to a dataset never changes its features; use
+        default is used. Appending with an edition or features is an error; use
         :meth:`LanceDataset.update_features`.
     features : list of str, optional
-        Features to enable when creating the dataset, in addition to those of the
-        edition, such as ``["stable_row_ids"]``.
+        Features to enable when creating or overwriting the dataset, in addition
+        to those of the edition, such as ``["stable_row_ids"]``.
     auto_cleanup_options: optional, AutoCleanupConfig
         Config options for automatic cleanup of the dataset.
         If set, and this is a new dataset, old dataset versions will be automatically

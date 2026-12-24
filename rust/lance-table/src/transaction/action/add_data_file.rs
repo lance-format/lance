@@ -370,6 +370,7 @@ impl TryFrom<pb_actions::AddDataFile> for AddDataFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feature_flags::Feature;
     use crate::format::{IndexMetadata, RowIdMeta};
     use crate::rowids::write_row_ids;
     use crate::transaction::action::test_support::{
@@ -382,7 +383,7 @@ mod tests {
     };
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, overlay_with_field,
-        sample_index_metadata,
+        sample_index_metadata, with_features,
     };
     use crate::transaction::{Operation, ReadVersionState, Transaction};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -690,9 +691,9 @@ mod tests {
         // Spilling row ids takes a dataset that has them.
         let mut fragment = backed_manifest().fragments[0].clone();
         fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&(0..10).into()).into()));
-        let manifest = crate::transaction::test_support::with_features(
+        let manifest = with_features(
             make_stable_row_id_manifest(vec![fragment]),
-            &[crate::feature_flags::Feature::SpilledRowLineage],
+            &[Feature::SpilledRowLineage],
         );
 
         let result = apply(&manifest, actions);

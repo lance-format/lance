@@ -278,6 +278,12 @@ impl FeatureChange {
             .iter()
             .find(|feature| floor.features().any(|included| included == **feature))
         {
+            if included.is_baseline() {
+                return Err(Error::invalid_input(format!(
+                    "Feature '{}' is part of every table and cannot be disabled",
+                    included.name()
+                )));
+            }
             return Err(Error::invalid_input(format!(
                 "Feature '{}' is part of edition {}. To drop it, move the table to an older edition",
                 included.name(),
@@ -364,7 +370,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::baseline("14", "deletion_files", "part of edition 14")]
+    #[case::baseline("14", "deletion_files", "part of every table")]
     #[case::in_edition("16", "inline_deletions", "part of edition 16")]
     fn test_features_of_the_edition_cannot_be_disabled(
         #[case] edition: &str,
@@ -411,8 +417,11 @@ mod tests {
                 DisableRule::WhenUnusedInHistory => "when no retained version uses it",
                 DisableRule::Never => "never",
             };
+            let lance = feature
+                .min_lance_major()
+                .map_or("—".to_string(), |major| major.to_string());
             let row = format!(
-                "| `{}` | {} |{} | {enable} | {disable} | ",
+                "| `{}` | {} |{} | {enable} | {disable} | {lance} | ",
                 feature.name(),
                 *feature as u32,
                 edition.map_or(String::new(), |e| format!(" {}", e.name)),

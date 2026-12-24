@@ -22,8 +22,9 @@ assert ds.features == "16 +stable_row_ids"
 assert ds.min_lance_version == "16.0"
 ```
 
-If you leave out `edition`, Lance uses edition `14`. Edition `14` is always enabled, so every
-table has at least its features.
+If you leave out `edition`, the table gets the features of edition `14`, which every table has.
+It uses the library's `stable` data file version, though, and a table with Blob v2 columns also
+gets `managed_blobs`.
 
 ## Changing the features of a table
 
@@ -49,8 +50,11 @@ to an older edition. `zone_write_seeds` can never be disabled, so leaving editio
 keeping it: `ds.update_features(edition="14", enable=["zone_write_seeds"])`.
 
 Enabling `stable_row_ids` or `non_reusable_field_ids` is permanent. Both are one commit, but
-it conflicts with every write that runs at the same time. If it fails, check out the latest
-version and try again. To get rid of either feature, write the data to a new table.
+it conflicts with every write that runs at the same time. If it fails with a conflict, call
+`update_features` again. To get rid of either feature, write the data to a new table.
+
+Versions of Lance from before editions can drop a feature that is enabled but not used yet.
+Enable `pinned_features` to make them refuse the table instead.
 
 ## What happens without a feature
 
@@ -65,8 +69,12 @@ not enabled. Enable it with update_features(enable=["mixed_data_file_versions"])
 data_storage_version to write the table's default (2.1).
 ```
 
-An option or call that asks for one feature by name also enables it. Examples are
-`enable_stable_row_ids=True` when you create a table and `defer_index_remap=True` when you
-compact it.
+Some options and calls need a feature and enable it too:
+
+- `enable_stable_row_ids=True` when you create a table, and `defer_index_remap=True` when you
+  compact it
+- setting `lance.deletions.inline_max_bytes` or `lance.row_lineage.spill`
+- defining a clustering
+- creating a table with a `decimal32` or `decimal64` column
 
 The [list of features](../format/features.md) shows what each one needs.

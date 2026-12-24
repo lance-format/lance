@@ -128,12 +128,11 @@ define_features! {
     /// the two are retained together while the independent bit is set.
     ///
     /// A reader decodes the index section under [`CoveringContract::Independent`]
-    /// when this bit is set. A commit sets it only while some index
-    /// [`requires_independent_contract`](crate::format::IndexMetadata::requires_independent_contract).
+    /// when this bit is set.
     IndependentCoveringFields = 13,
     /// Blob v2 descriptors may independently address Lance-owned objects. Readers
     /// must resolve their explicit bases and writers/GC must preserve those references.
-    /// This capability is sticky, including across restore, and requires both words.
+    /// Requires both words.
     ManagedBlobs = 14,
     /// Field IDs are allocated from a persistent high-water mark and are never reused.
     /// Writers must understand this allocation contract. It does not change how
@@ -145,7 +144,7 @@ define_features! {
     ZoneWriteSeeds = 16,
     /// Writer-only protection for clustering definitions, ID allocation, references,
     /// and generic fragment/index segment metadata maintenance.
-    /// Set whenever a manifest carries any of them; a writer that does not preserve
+    /// A writer that does not preserve
     /// them must refuse the dataset. Ordinary readers can ignore this metadata; all
     /// covered features share this one bit.
     ObjectMetadata = 17,
@@ -161,12 +160,12 @@ define_features! {
     InlineDeletions = 19,
     /// Local fragment aliases (`IndexMetadata.local_fragment_aliases`).
     /// Both reader and writer bits are required while any retained index segment
-    /// has aliases. The flag is non-sticky and currently supported for scalar
+    /// has aliases. Currently supported for scalar
     /// indexes that implement batch row-id remapping.
     LocalFragmentAliases = 20,
     /// Some fragment sets `DeletionFile.path` instead of deriving the path from `fragment_id`.
-    /// The reader bit is set while any fragment sets `path`, and the writer bit remains set
-    /// on subsequent versions so cleanup preserves files referenced by retained versions.
+    /// Releases before editions cleared the reader bit once no fragment set `path`, so the
+    /// writer bit can be set alone.
     DeletionFilePaths = 21,
     /// Keeps released writers away from BTree segments whose `BTreeIndexDetails`
     /// sets `key_layout`.
@@ -179,11 +178,11 @@ define_features! {
     /// Reserved ahead of its implementation. This build does not support
     /// the feature, so it refuses to write a table that sets the bit.
     BtreeKeyLayout = 22,
-    /// The schema contains, or a snapshot this one derives from contained, a
+    /// The schema contains a
     /// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Released
     /// builds cannot parse these logical types, and this bit makes them refuse the
     /// table instead of failing on the schema or appending rows that leave the
-    /// fields null. Paired and sticky.
+    /// fields null.
     Decimal32AndDecimal64 = 23,
     /// Some index segment retained by the manifest declares a nonzero
     /// `IndexMetadata.index_feature_flags`, the segment-level word naming the
@@ -561,9 +560,9 @@ impl FeatureSet {
         for &feature in Feature::KNOWN {
             let in_reader = reader & feature.mask() != 0;
             let in_writer = writer & feature.mask() != 0;
-            // Lenient: the writer bit for deletion file paths is sticky, so it
-            // outlives the reader bit, which clears with the last path. This is a
-            // historical accident, not a precedent: do not exempt other features.
+            // Lenient: older releases cleared the reader bit for deletion file paths
+            // with the last path but kept the writer bit. This is a historical
+            // accident, not a precedent: do not exempt other features.
             let is_sticky_writer_bit = feature == Feature::DeletionFilePaths && in_writer;
             if feature.scope() == FeatureScope::ReadersAndWriters
                 && in_reader != in_writer

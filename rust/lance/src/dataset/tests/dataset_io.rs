@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::dataset::FeatureChange;
-use lance_table::feature_flags::Feature;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -26,7 +24,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
-    DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
+    DatasetRuntimeConfig, FeatureChange, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
@@ -88,6 +86,7 @@ use lance_io::storage::{
 use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::Feature;
 use lance_table::io::commit::{ConditionalPutCommitHandler, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
 use rand::{SeedableRng, rngs::StdRng};

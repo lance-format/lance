@@ -17,9 +17,9 @@
 //! still listed and still translating, and that the history is untouched.
 
 use super::*;
-use crate::dataset::FeatureChange;
 use crate::dataset::{
-    MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
+    FeatureChange, MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched,
+    WhenNotMatched,
 };
 use lance_table::feature_flags::Feature;
 use lance_table::format::IndexMetadata;

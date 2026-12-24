@@ -874,7 +874,7 @@ mod tests {
         let mut concurrent_base = read_base.as_ref().clone();
         concurrent_base.feature_set = concurrent_base
             .feature_set
-            .with(&[crate::feature_flags::Feature::InlineDeletions])
+            .with(&[Feature::InlineDeletions])
             .unwrap();
         concurrent_base.version = 3;
         concurrent_base.next_row_id = 10;

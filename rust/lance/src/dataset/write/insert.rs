@@ -586,7 +586,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn concurrent_exact_version_appends_derive_capability_from_final_manifest() {
+    async fn concurrent_exact_version_appends_keep_mixed_versions_enabled() {
         let create_params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
             features: FeatureChange::enabling([Feature::MixedDataFileVersions]),

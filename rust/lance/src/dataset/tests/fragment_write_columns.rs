@@ -6,8 +6,6 @@
 //! whose coverage may not line up with any single file -- the case a computed
 //! column reaches once compaction folds it into a shared base file.
 
-use crate::dataset::FeatureChange;
-use lance_table::feature_flags::Feature;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
@@ -28,13 +26,14 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
+use lance_table::feature_flags::Feature;
 use rstest::rstest;
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::schema_evolution::NewColumnTransform;
 use crate::dataset::transaction::{DataReplacementGroup, Operation};
 use crate::dataset::write::WriteParams;
-use crate::dataset::{WriteDestination, fragment::FileFragment};
+use crate::dataset::{FeatureChange, WriteDestination, fragment::FileFragment};
 use crate::{Dataset, Result};
 
 fn batch_of(fields: Vec<ArrowField>, columns: Vec<ArrayRef>) -> RecordBatch {
