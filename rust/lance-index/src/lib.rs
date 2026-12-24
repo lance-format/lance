@@ -79,6 +79,10 @@ pub const INDEX_METADATA_SCHEMA_KEY: &str = "lance:index";
 pub const VECTOR_INDEX_VERSION: u32 = 1;
 /// [`VECTOR_INDEX_VERSION`] for row-id-domain IVF_RQ indices.
 pub const IVF_RQ_INDEX_VERSION: u32 = 2;
+/// Version for IVF_VAMANA_* indices storing logical row IDs.
+pub const IVF_VAMANA_INDEX_VERSION: u32 = IndexType::IvfVamanaSq.row_id_domain_version() as u32;
+/// Version for IVF_VAMANA_* indices storing physical row addresses.
+pub const IVF_VAMANA_ROW_ADDR_VERSION: u32 = IndexType::IvfVamanaSq.version() as u32;
 
 /// The factor of threshold to trigger split / join for vector index.
 ///
@@ -147,19 +151,32 @@ mod tests {
     }
 
     #[test]
+    fn test_ivf_vamana_has_dedicated_index_version() {
+        for index_type in [
+            IndexType::IvfVamanaFlat,
+            IndexType::IvfVamanaSq,
+            IndexType::IvfVamanaPq,
+        ] {
+            assert!(index_type.version() > IndexType::IvfRq.version());
+            assert_eq!(
+                index_type.row_id_domain_version() as u32,
+                IVF_VAMANA_INDEX_VERSION
+            );
+            assert_eq!(index_type.version() as u32, IVF_VAMANA_ROW_ADDR_VERSION);
+        }
+    }
+
+    #[test]
     fn test_max_vector_version_tracks_highest_supported() {
         assert!(IndexType::IvfHnswRq.row_id_domain_version() as u32 > IVF_RQ_INDEX_VERSION);
-        assert_eq!(
-            IndexType::max_vector_version(),
-            VECTOR_ROW_ADDR_DOMAIN_VERSION
-        );
+        assert_eq!(IndexType::max_vector_version(), IVF_VAMANA_ROW_ADDR_VERSION);
     }
 
     /// Every vector subtype moved to the row-address domain together, so a
     /// reader cannot tell them apart by version any more -- and must not, or
     /// one subtype's segments would be skipped while another's were read.
     #[test]
-    fn test_every_vector_subtype_shares_the_row_addr_domain_version() {
+    fn test_migrated_vector_subtypes_share_the_row_addr_domain_version() {
         for index_type in [
             IndexType::Vector,
             IndexType::IvfFlat,
@@ -213,6 +230,9 @@ mod tests {
             IndexType::IvfHnswFlat,
             IndexType::IvfRq,
             IndexType::IvfHnswRq,
+            IndexType::IvfVamanaFlat,
+            IndexType::IvfVamanaSq,
+            IndexType::IvfVamanaPq,
         ];
 
         for index_type in all {
@@ -261,6 +281,9 @@ mod tests {
             ("IVF_HNSW_SQ", IndexType::IvfHnswSq),
             ("IVF_HNSW_PQ", IndexType::IvfHnswPq),
             ("IVF_HNSW_RQ", IndexType::IvfHnswRq),
+            ("IVF_VAMANA_FLAT", IndexType::IvfVamanaFlat),
+            ("IVF_VAMANA_SQ", IndexType::IvfVamanaSq),
+            ("IVF_VAMANA_PQ", IndexType::IvfVamanaPq),
             ("FragmentReuse", IndexType::FragmentReuse),
             ("MemWal", IndexType::MemWal),
         ];

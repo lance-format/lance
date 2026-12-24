@@ -1411,6 +1411,7 @@ fn make_vector_query(key: Vec<f32>, k: usize, metric: DistanceType) -> Query {
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     }
 }
 

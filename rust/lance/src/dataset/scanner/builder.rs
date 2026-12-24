@@ -1079,6 +1079,7 @@ impl Scanner {
             dist_q_c: 0.0,
             approx_mode: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         });
         self.quantized_refine_factor = None;
@@ -1222,6 +1223,43 @@ impl Scanner {
             log::warn!("ef is not set because nearest has not been called yet");
         }
         self
+    }
+
+    /// Stop each IVF_VAMANA_* walk once none of its unexpanded candidates is
+    /// among the `k` nearest or nearer than `1 + margin` times the length to
+    /// the `k`-th: adaptive beam search, where a query whose neighbors stand
+    /// clear stops soon after finding them and a crowded one walks further.
+    ///
+    /// The margin is a finite fraction of at least zero; at zero a walk
+    /// expands its `k` nearest and stops. [`Self::ef`] stays the most
+    /// candidates a walk keeps and becomes a cap: unset, it gives a list a
+    /// margin can only cut short, so set it to a length no walk reaches, such
+    /// as 2048, for the margin to decide where each walk stops. Under a filter
+    /// or a distance range, a walk the margin leaves without enough rows is
+    /// walked again without it, up to that cap. Other index types ignore the
+    /// margin. Call [`Self::nearest`] first; calling it again clears the
+    /// margin.
+    ///
+    /// ```
+    /// # use arrow_array::Float32Array;
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, vector: &Float32Array) -> Result<()> {
+    /// let mut scanner = dataset.scan();
+    /// scanner.nearest("vector", vector, 10)?.ef(2048).stop_margin(0.05)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stop_margin(&mut self, margin: f32) -> Result<&mut Self> {
+        let query = self.nearest.as_mut().ok_or_else(|| {
+            Error::invalid_input("stop_margin requires nearest to be called first")
+        })?;
+        let stop = lance_index::vector::vamana::AdaptiveStop {
+            margin,
+            rank: query.k,
+        };
+        stop.validate(query.k)?;
+        query.adaptive_stop = Some(stop);
+        Ok(self)
     }
 
     /// Set how the delta segments of an HNSW index are searched relative to

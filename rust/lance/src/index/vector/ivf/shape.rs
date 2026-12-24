@@ -1195,9 +1195,22 @@ pub async fn inspect_vector_segment_planning_model(
             IndexType::IvfHnswPq => (SubIndexType::Hnsw, QuantizationType::Product),
             IndexType::IvfHnswSq => (SubIndexType::Hnsw, QuantizationType::Scalar),
             IndexType::IvfHnswRq => (SubIndexType::Hnsw, QuantizationType::Rabit),
+            IndexType::IvfVamanaFlat => (SubIndexType::Vamana, QuantizationType::Flat),
+            IndexType::IvfVamanaSq => (SubIndexType::Vamana, QuantizationType::Scalar),
+            IndexType::IvfVamanaPq => (SubIndexType::Vamana, QuantizationType::Product),
             _ => return Ok(None),
         };
         let type_id = match sub_index_type {
+            (SubIndexType::Vamana, QuantizationType::Flat) => {
+                TypeId::of::<v2::IVFIndex<lance_index::vector::vamana::Vamana, FlatQuantizer>>()
+            }
+            (SubIndexType::Vamana, QuantizationType::Scalar) => {
+                TypeId::of::<v2::IVFIndex<lance_index::vector::vamana::Vamana, ScalarQuantizer>>()
+            }
+            (SubIndexType::Vamana, QuantizationType::Product) => {
+                TypeId::of::<v2::IVFIndex<lance_index::vector::vamana::Vamana, ProductQuantizer>>()
+            }
+            (SubIndexType::Vamana, _) => return Ok(None),
             (SubIndexType::Flat, QuantizationType::Flat) => {
                 TypeId::of::<v2::IVFIndex<FlatIndex, FlatQuantizer>>()
             }

@@ -15,6 +15,7 @@ nav:
       - Scalar Indexes: scalar_indexing.md
       - Full-Text Search: full_text_search.md
       - Vector Search: vector_search.md
+      - Vamana Vector Index: vamana.md
       - Tokenizers: tokenizer.md
     - Production and Maintenance:
       - Object Store Configuration: object_store.md

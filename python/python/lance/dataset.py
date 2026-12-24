@@ -5529,6 +5529,9 @@ class LanceDataset(pa.dataset.Dataset):
             "IVF_HNSW_SQ",
             "IVF_HNSW_RQ",
             "IVF_RQ",
+            "IVF_VAMANA_FLAT",
+            "IVF_VAMANA_PQ",
+            "IVF_VAMANA_SQ",
         ]
         if index_type not in valid_index_types:
             raise NotImplementedError(
@@ -5945,7 +5948,10 @@ class LanceDataset(pa.dataset.Dataset):
         index_type : str
             The type of the index. Vector index types are ``"IVF_FLAT"``,
             ``"IVF_PQ"``, ``"IVF_SQ"``, ``"IVF_RQ"``, ``"IVF_HNSW_FLAT"``,
-            ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, and ``"IVF_HNSW_RQ"``.
+            ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, ``"IVF_HNSW_RQ"``,
+            ``"IVF_VAMANA_FLAT"``,
+            ``"IVF_VAMANA_SQ"``,
+            and ``"IVF_VAMANA_PQ"``.
             Int8 index builds support L2 with IVF_PQ/IVF_HNSW_PQ and L2 or dot with
             IVF_RQ/IVF_HNSW_RQ. UInt8 binary vectors support hamming with
             IVF_FLAT/IVF_HNSW_FLAT. Multivectors require cosine distance.
@@ -6128,6 +6134,18 @@ class LanceDataset(pa.dataset.Dataset):
                 Int, the number of edges per node in the graph.
             ef_construction
                 Int, the number of nodes to examine during the construction.
+
+        Optional parameters for `IVF_VAMANA_*`, which support the l2 and cosine
+        metrics only:
+            max_degree
+                Int, the most out-edges a vertex of a partition's graph keeps.
+                Default is 64.
+            search_list_size
+                Int, the candidates each search keeps while the graph is built.
+                Default is 100.
+            alpha
+                Float of at least 1.0, the pruning slack of the second build pass.
+                Default is 1.2.
 
         Examples
         --------

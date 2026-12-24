@@ -918,6 +918,42 @@ pub async fn probe_vector_segment_compatibility(
             )
             .await?
         }
+        "IVF_VAMANA_FLAT" => {
+            IVFIndex::<lance_index::vector::vamana::Vamana, FlatQuantizer>::probe_query_compatibility_from_readers(
+                storage,
+                &index_dir,
+                uuid,
+                &index_file_scheduler,
+                &index_reader,
+                storage_reader,
+                &open_context,
+            )
+            .await?
+        }
+        "IVF_VAMANA_SQ" => {
+            IVFIndex::<lance_index::vector::vamana::Vamana, ScalarQuantizer>::probe_query_compatibility_from_readers(
+                storage,
+                &index_dir,
+                uuid,
+                &index_file_scheduler,
+                &index_reader,
+                storage_reader,
+                &open_context,
+            )
+            .await?
+        }
+        "IVF_VAMANA_PQ" => {
+            IVFIndex::<lance_index::vector::vamana::Vamana, ProductQuantizer>::probe_query_compatibility_from_readers(
+                storage,
+                &index_dir,
+                uuid,
+                &index_file_scheduler,
+                &index_reader,
+                storage_reader,
+                &open_context,
+            )
+            .await?
+        }
         "IVF_HNSW_PQ" => {
             IVFIndex::<HNSW, ProductQuantizer>::probe_query_compatibility_from_readers(
                 storage,

@@ -269,6 +269,7 @@ mod test {
                 approx_mode: Default::default(),
                 segment_ef: Default::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let idx = make_idx.clone()(expected_query_at_subindex, metric).await;
             let (partition_ids, _) = idx.find_partitions(&q).unwrap();

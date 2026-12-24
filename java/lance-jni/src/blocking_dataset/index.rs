@@ -238,6 +238,7 @@ fn partition_query(column: String, key: Float32Array, k: usize, metric: Distance
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     }
 }
 
@@ -682,7 +683,10 @@ fn inner_create_index<'local>(
         | IndexType::IvfHnswSq
         | IndexType::IvfHnswPq
         | IndexType::IvfHnswFlat
-        | IndexType::IvfHnswRq => {
+        | IndexType::IvfHnswRq
+        | IndexType::IvfVamanaFlat
+        | IndexType::IvfVamanaSq
+        | IndexType::IvfVamanaPq => {
             // For vector indices, use the existing parameter handling
             get_vector_index_params(env, params_jobj)
         }

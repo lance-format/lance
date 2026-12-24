@@ -892,7 +892,7 @@ pub(crate) async fn optimize_vector_indices(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+pub(super) async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     dataset: &Dataset,
     column: &str,
     index_dir: Path,
@@ -927,6 +927,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             ))
         })?;
     let build_options = BuildOptions::<S, Q> {
+        transpose_codes: S::name() != lance_index::vector::vamana::Vamana::name(),
         progress: options.progress.clone(),
         optimize_options: Some(options.clone()),
         target_partition_size,
@@ -1201,6 +1202,24 @@ pub(crate) async fn optimize_vector_indices_v2(
                 quantizer.try_into()?,
                 existing_indices,
                 unindexed,
+            )
+            .await?
+        }
+        (SubIndexType::Vamana, quantization_type) => {
+            super::vamana::optimize(
+                dataset,
+                unindexed,
+                vector_column,
+                index_dir,
+                distance_type,
+                shuffler,
+                ivf_model,
+                quantizer,
+                quantization_type,
+                &existing_indices,
+                frag_reuse_index,
+                options,
+                target_partition_size,
             )
             .await?
         }
@@ -2461,6 +2480,19 @@ pub(crate) async fn remap_index_file_v3_with_budget(
             )
             .await
         }
+        (SubIndexType::Vamana, quantization_type) => {
+            super::vamana::remap(
+                dataset,
+                column,
+                index_dir,
+                index,
+                mapping,
+                owned_fragments,
+                shared_budget,
+                quantization_type,
+            )
+            .await
+        }
     }
 }
 
@@ -2692,7 +2724,7 @@ pub(crate) async fn merge_segments(
                 dataset,
                 owned_fragments,
                 &no_deleted_fragments,
-                false,
+                segment.results_are_row_addrs(),
             )
             .await?
             .ok_or_else(|| {
@@ -2786,6 +2818,7 @@ async fn merge_segments_inner(
     if segments.len() == 1 && !merge_lone_segment {
         return Ok(segments.into_iter().next().unwrap());
     }
+    super::vamana::segments::check_mergeable(storage, indices_dir, &segments).await?;
 
     let mut merged_segment = segments[0].clone();
     let mut fragment_bitmap = RoaringBitmap::new();
@@ -3097,6 +3130,19 @@ async fn write_root_vector_index_from_auxiliary(
                 distance_type: dt,
             }
         };
+    if idx_meta.index_type.starts_with("IVF_VAMANA") {
+        // Each partition's graph is drawn over its merged rows.
+        return super::vamana::segments::write_merged_root(
+            storage,
+            index_dir,
+            aux_reader,
+            &ivf_model,
+            &idx_meta,
+            centroid_source_index_paths,
+            progress,
+        )
+        .await;
+    }
     if let Some(source_hnsw_index_metadata) =
         read_hnsw_index_metadata_from_sources(storage, &scheduler, centroid_source_index_paths)
             .await?
@@ -6566,6 +6612,7 @@ mod tests {
                     approx_mode: Default::default(),
                     segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
+                    adaptive_stop: None,
                 };
                 let (partitions, _) = index.find_partitions(&query).unwrap();
                 let nearest_partition_id = partitions.value(0) as usize;

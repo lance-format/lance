@@ -732,6 +732,7 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
@@ -971,6 +972,7 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
@@ -6575,6 +6577,7 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         dist_q_c: f32::NAN,
         approx_mode: ApproxMode::Fast,
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     };
     // Training may change which partition ranks first. The scoring check needs
@@ -6791,6 +6794,7 @@ async fn test_selected_scoring_excludes_null_and_non_finite_stored_vectors(#[cas
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Accurate,
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     };
     let scored = index
@@ -8197,6 +8201,7 @@ async fn test_global_topk_search_bounds_in_flight_prepared_partitions() {
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
     let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
     assert_eq!(partitions.len(), num_partitions);
@@ -10197,6 +10202,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
         dist_q_c: f32::NAN,
         approx_mode: ApproxMode::Accurate,
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     };
     let (partitions, centroid_distances) = index.find_partitions(&query).unwrap();
@@ -10850,6 +10856,7 @@ async fn test_request_planner_preloads_partitions(
                 dist_q_c: 0.0,
                 approx_mode: Default::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
             let num_partitions = partitions.len();
@@ -11358,6 +11365,7 @@ async fn test_shared_quantized_search_runs_in_its_holder_scope() {
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
     super::SharedQuantizedPartition::search(&partition, &query)
         .await

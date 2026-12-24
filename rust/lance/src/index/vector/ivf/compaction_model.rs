@@ -391,6 +391,10 @@ fn parse_index_header(
             validate_sub_meta(FlatIndex::metadata_key())?;
             ExpectedAuxQuantizer::Unmergeable
         }
+        "IVF_VAMANA_FLAT" | "IVF_VAMANA_SQ" | "IVF_VAMANA_PQ" => {
+            validate_sub_meta(lance_index::vector::vamana::Vamana::metadata_key())?;
+            ExpectedAuxQuantizer::Unmergeable
+        }
         "IVF_HNSW_FLAT" | "IVF_HNSW_SQ" | "IVF_HNSW_PQ" | "IVF_HNSW_RQ" => {
             validate_sub_meta(HNSW::metadata_key())?;
             ExpectedAuxQuantizer::Unmergeable

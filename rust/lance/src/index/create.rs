@@ -243,13 +243,6 @@ fn resolve_segment_target(
             ))
         })?
     };
-    if let Some(params) = params.as_any().downcast_ref::<VectorIndexParams>() {
-        super::vector::utils::validate_vector_index(
-            params.index_type(),
-            params.metric_type,
-            &field.data_type(),
-        )?;
-    }
     // Reconstruct the column path with correct case from schema
     // Use quoted format for SQL parsing (special chars are quoted)
     let names: Vec<&str> = field_path.iter().map(|f| f.name.as_str()).collect();
@@ -258,6 +251,31 @@ fn resolve_segment_target(
         .as_ref()
         .map(|resolved| resolved.canonical_path.clone())
         .unwrap_or(quoted_column);
+    if let Some(params) = params.as_any().downcast_ref::<VectorIndexParams>() {
+        let vamana = super::vector::vamana::vamana_stage(params).is_some();
+        if vamana {
+            super::vector::vamana::check_params(schema, &column, params)?;
+        } else {
+            super::vector::utils::validate_vector_index(
+                params.index_type(),
+                params.metric_type,
+                &field.data_type(),
+            )?;
+        }
+        if index_type != IndexType::Vector
+            && index_type != params.index_type()
+            && (vamana
+                || matches!(
+                    index_type,
+                    IndexType::IvfVamanaFlat | IndexType::IvfVamanaPq | IndexType::IvfVamanaSq
+                ))
+        {
+            return Err(Error::invalid_input(format!(
+                "Requested {index_type} but parameters describe {}",
+                params.index_type()
+            )));
+        }
+    }
     let default_name_prefix = resolved_fts_field
         .as_ref()
         .map(|resolved| {
@@ -401,6 +419,12 @@ fn execute_segment<'a>(
             is_builtin_vector_index(options.index_type, options.params)
                 .then(|| effective_vector_fragments(dataset, options.fragments.as_deref()))
                 .flatten();
+        // A Vamana shard over every fragment is still a shard.
+        let vector_fragments_for_validation = super::vector::vamana::shard_fragments(
+            options.params.as_any().downcast_ref::<VectorIndexParams>(),
+            options.fragments.as_deref(),
+            vector_fragments_for_validation,
+        );
         let vector_minimum_rows = match options.params.as_any().downcast_ref::<VectorIndexParams>()
         {
             Some(params) => {
@@ -592,7 +616,10 @@ fn execute_segment<'a>(
                 | IndexType::IvfHnswFlat
                 | IndexType::IvfHnswPq
                 | IndexType::IvfHnswSq
-                | IndexType::IvfHnswRq,
+                | IndexType::IvfHnswRq
+                | IndexType::IvfVamanaFlat
+                | IndexType::IvfVamanaPq
+                | IndexType::IvfVamanaSq,
                 LANCE_VECTOR_INDEX,
             ) => {
                 let vec_params = options
@@ -608,6 +635,12 @@ fn execute_segment<'a>(
 
                 let effective_fragments =
                     effective_vector_fragments(dataset, options.fragments.as_deref());
+                // A Vamana shard over every fragment is still a shard.
+                let effective_fragments = super::vector::vamana::shard_fragments(
+                    Some(vec_params),
+                    options.fragments.as_deref(),
+                    effective_fragments,
+                );
                 let (files, built_target) = if train {
                     // Only vector index builds consume the fragment reuse index during build.
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
@@ -1413,6 +1446,9 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
                 | IndexType::IvfHnswPq
                 | IndexType::IvfHnswSq
                 | IndexType::IvfHnswRq
+                | IndexType::IvfVamanaFlat
+                | IndexType::IvfVamanaPq
+                | IndexType::IvfVamanaSq
         )
         && params.as_any().is::<VectorIndexParams>()
 }

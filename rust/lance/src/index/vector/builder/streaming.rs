@@ -4165,6 +4165,7 @@ mod tests {
                 approx_mode: Default::default(),
                 segment_ef: Default::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let pre_filter = Arc::new(lance_index::prefilter::NoFilter);
             let (got_parts, _) = streamed_idx.find_partitions(&query).unwrap();
@@ -5079,6 +5080,7 @@ mod tests {
                 approx_mode: Default::default(),
                 segment_ef: Default::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let pre_filter = Arc::new(lance_index::prefilter::NoFilter);
             let (got_parts, _) = streamed_idx.find_partitions(&query).unwrap();

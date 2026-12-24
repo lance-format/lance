@@ -5977,6 +5977,7 @@ async fn test_quantized_refinement_cache_snapshot_identity(#[case] change: fn(&m
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Normal,
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     };
     let options = QuantizedRefinementOptions {
@@ -6157,6 +6158,7 @@ async fn check_hnsw_sq_candidates(
                 dist_q_c: 0.0,
                 approx_mode: ApproxMode::default(),
                 rq_graph_scoring: Default::default(),
+                adaptive_stop: None,
             };
             let result = hnsw
                 .search_in_partition_with_candidates(
@@ -7862,6 +7864,7 @@ async fn test_fused_ivf_rq_quantized_refine_bit_exact_parity_and_concurrency() {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         })
         .unwrap();
@@ -7886,6 +7889,7 @@ async fn test_fused_ivf_rq_quantized_refine_bit_exact_parity_and_concurrency() {
             dist_q_c,
             approx_mode: ApproxMode::Fast,
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         };
         let discovered = raw_index
@@ -8184,6 +8188,7 @@ async fn test_fused_ivf_rq_quantized_refine_fri_remap_across_32_row_boundary() {
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Fast,
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     };
     let (_, q_c_dists) = raw_index.find_partitions(&coarse_q).unwrap();
@@ -8312,6 +8317,7 @@ async fn test_fused_ivf_rq_quantized_refine_late_search_stops_per_partition() {
         dist_q_c: 0.0,
         approx_mode: ApproxMode::Fast,
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
         segment_ef: Default::default(),
     };
     let (ordered_parts, _) = raw_index.find_partitions(&probe_q).unwrap();

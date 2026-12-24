@@ -1760,7 +1760,7 @@ impl Dataset {
                         && cached.env == env
                         && let Some(index) = cached.index.upgrade()
                     {
-                        return Ok(index);
+                        return vector::vamana::wrap_for_search(self, index_meta, column, index);
                     }
                     true
                 } else {
@@ -2151,7 +2151,7 @@ impl Dataset {
                 )
                 .await;
             }
-            return Ok(index);
+            return vector::vamana::wrap_for_search(self, index_meta, column, index);
         }
 
         if ticket.is_some()
@@ -2659,6 +2659,60 @@ impl Dataset {
                             .await?;
                             Ok(wrap_ivf(ivf, admit_to_cache))
                         }
+                        "IVF_VAMANA_FLAT" => {
+                            let ivf = IVFIndex::<lance_index::vector::vamana::Vamana, FlatQuantizer>::try_new_with_readers(
+                                storage.clone(),
+                                index_dir,
+                                uuid.to_owned(),
+                                remapping,
+                                file_metadata_cache,
+                                index_cache,
+                                scheduler.clone(),
+                                index_reader,
+                                storage_reader,
+                                open_context,
+                            )
+                            .await?;
+                            Ok(wrap_ivf(ivf, admit_to_cache))
+                        }
+                        "IVF_VAMANA_SQ" => {
+                            let ivf = IVFIndex::<
+                                lance_index::vector::vamana::Vamana,
+                                ScalarQuantizer,
+                            >::try_new_with_readers(
+                                storage.clone(),
+                                index_dir,
+                                uuid.to_owned(),
+                                remapping,
+                                file_metadata_cache,
+                                index_cache,
+                                scheduler.clone(),
+                                index_reader,
+                                storage_reader,
+                                open_context,
+                            )
+                            .await?;
+                            Ok(wrap_ivf(ivf, admit_to_cache))
+                        }
+                        "IVF_VAMANA_PQ" => {
+                            let ivf = IVFIndex::<
+                                lance_index::vector::vamana::Vamana,
+                                ProductQuantizer,
+                            >::try_new_with_readers(
+                                storage.clone(),
+                                index_dir,
+                                uuid.to_owned(),
+                                remapping,
+                                file_metadata_cache,
+                                index_cache,
+                                scheduler.clone(),
+                                index_reader,
+                                storage_reader,
+                                open_context,
+                            )
+                            .await?;
+                            Ok(wrap_ivf(ivf, admit_to_cache))
+                        }
 
                         "IVF_HNSW_PQ" => {
                             let ivf = IVFIndex::<HNSW, ProductQuantizer>::try_new_with_readers(
@@ -2686,7 +2740,7 @@ impl Dataset {
             };
         let (index, ivf_entry) = result?;
         if inspection_only {
-            return Ok(index);
+            return vector::vamana::wrap_for_search(self, index_meta, column, index);
         }
         metrics.record_index_load();
         // Attribute the one-time index-open I/O (file footers, IVF centroids,
@@ -2700,7 +2754,7 @@ impl Dataset {
             io_stats.add_scan_stats(&open_stats);
         }
         if !admit_to_cache {
-            return Ok(index);
+            return vector::vamana::wrap_for_search(self, index_meta, column, index);
         }
         if let Some(ivf_entry) = ivf_entry {
             let entry_arc = Arc::new(ivf_entry);
@@ -2758,7 +2812,7 @@ impl Dataset {
                 .insert_with_key(&cache_key, Arc::new(CachedLegacyVectorIndex(index.clone())))
                 .await;
         }
-        Ok(index)
+        vector::vamana::wrap_for_search(self, index_meta, column, index)
     }
 
     /// Pin a live query handle to the cache entries that actually own and

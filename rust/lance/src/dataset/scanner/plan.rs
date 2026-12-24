@@ -852,6 +852,9 @@ impl Scanner {
         }
         if let Some(QueryFilter::Vector(query)) = &self.filter.query_filter {
             query.validate_search_effort()?;
+            if let Some(stop) = &query.adaptive_stop {
+                stop.validate(query.k)?;
+            }
         }
         if self.batch_readahead == 0 {
             return Err(Error::invalid_input_source(

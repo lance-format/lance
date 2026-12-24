@@ -281,6 +281,7 @@ impl QuantizedRefinementKey {
             approx_mode,
             rq_graph_scoring,
             segment_ef,
+            adaptive_stop,
             column: _,
             key: _,
         } = query;
@@ -316,6 +317,10 @@ impl QuantizedRefinementKey {
             RqGraphScoring::OneBitRerank => 1,
         });
         builder.write_str(&format!("{segment_ef:?}"));
+        if let Some(stop) = adaptive_stop {
+            builder.write_u32(stop.margin.to_bits());
+            builder.write_u64(stop.rank as u64);
+        }
         builder.finish()
     }
 }
@@ -814,6 +819,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Normal,
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         }
     }

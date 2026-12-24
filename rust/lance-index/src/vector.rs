@@ -50,6 +50,7 @@ pub mod storage;
 pub mod transform;
 pub mod utils;
 pub mod v3;
+pub mod vamana;
 pub mod warp;
 
 use super::pb;
@@ -264,6 +265,10 @@ pub struct Query {
     /// How an `IVF_HNSW_RQ` graph search scores visited nodes. Other index
     /// types ignore this setting.
     pub rq_graph_scoring: RqGraphScoring,
+    /// How far past its `k`-th candidate an IVF_VAMANA_* walk goes on
+    /// expanding; see [`vamana::AdaptiveStop`]. `None` walks each partition's
+    /// list of `ef` candidates to its end. Other index types ignore it.
+    pub adaptive_stop: Option<vamana::AdaptiveStop>,
 }
 
 impl Query {

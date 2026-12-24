@@ -483,7 +483,8 @@ pub fn validate_distance_type_for(
 /// [`IndexType::IvfPq`]), rather than [`IndexType::Vector`]. Other build parameters,
 /// such as dimension divisibility and training data size, are checked separately.
 ///
-/// Float16/Float32/Float64 support L2, cosine and dot on all vector index types.
+/// Float16/Float32/Float64 support L2, cosine and dot, except that Vamana
+/// supports only L2 and cosine on a single vector per row.
 /// UInt8 supports hamming on IVF_FLAT and IVF_HNSW_FLAT. Int8 supports L2 on
 /// IVF_PQ/IVF_HNSW_PQ and L2/dot on IVF_RQ/IVF_HNSW_RQ. Multivectors require cosine.
 ///
@@ -513,6 +514,17 @@ pub fn validate_vector_index(
     }
 
     let supported = match (&element_type, index_type) {
+        (
+            DataType::Float16 | DataType::Float32 | DataType::Float64,
+            IndexType::IvfVamanaFlat | IndexType::IvfVamanaPq | IndexType::IvfVamanaSq,
+        ) => {
+            if !matches!(distance_type, DistanceType::L2 | DistanceType::Cosine) {
+                return Err(Error::not_supported(format!(
+                    "IVF_VAMANA supports the l2 and cosine distances, not {distance_type}"
+                )));
+            }
+            matches!(data_type, DataType::FixedSizeList(_, _))
+        }
         (
             DataType::Float16 | DataType::Float32 | DataType::Float64,
             IndexType::IvfFlat

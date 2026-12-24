@@ -403,6 +403,9 @@ pub fn get_query(env: &mut JNIEnv, query_obj: JObject) -> Result<Option<Query>> 
             segment_ef: Default::default(),
             // Java does not expose `rq_graph_scoring` yet.
             rq_graph_scoring: Default::default(),
+            // Only the scanner reads a stop margin; this parse serves
+            // JniTestHelper.
+            adaptive_stop: None,
         };
         query.validate_search_effort()?;
         Ok(query)
@@ -532,6 +535,8 @@ pub fn get_vector_index_params(
             if let Some(hnsw_params) = hnsw_params {
                 stages.push(StageParams::Hnsw(hnsw_params));
             }
+
+            stages.extend(crate::vamana::stage(env, &vector_index_params_obj)?);
 
             // Parse PQBuildParams
             let pq_params = env.get_optional_from_method(

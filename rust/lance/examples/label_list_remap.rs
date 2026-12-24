@@ -177,11 +177,11 @@ async fn main() -> Result<()> {
     match args[1].as_str() {
         "build" => build(&args[2], stride).await,
         "run" if args.len() == 5 => {
-            run(
+            Box::pin(run(
                 &args[2],
                 stride,
                 args[4].parse().expect("number of fragments"),
-            )
+            ))
             .await
         }
         _ => panic!("expected build URI STRIDE or run URI STRIDE REWRITTEN"),

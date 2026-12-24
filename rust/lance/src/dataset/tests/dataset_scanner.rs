@@ -563,6 +563,7 @@ async fn test_vector_filter_fts_search() {
         approx_mode: Default::default(),
         segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
+        adaptive_stop: None,
     };
 
     // Refine the approximate IVF-PQ distances so adjacent vectors have a

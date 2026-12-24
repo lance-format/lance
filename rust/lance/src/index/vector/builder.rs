@@ -705,7 +705,7 @@ type FreshWindowBuildStream =
 /// the only `S × Q`-specific step of partition building, so the scheduling
 /// around it is compiled once.
 type BuildPartitionFn = Arc<
-    dyn Fn(usize, Vec<RecordBatch>, f64, Vec<OldPartitionGraph>) -> Result<Option<BuiltPartition>>
+    dyn Fn(usize, Vec<RecordBatch>, f64, PartitionGraphs) -> Result<Option<BuiltPartition>>
         + Send
         + Sync,
 >;
@@ -834,6 +834,12 @@ struct MergeLayout {
 struct QuantizerMetadataWriter {
     extra_buffer: Option<bytes::Bytes>,
     serialize: Box<dyn FnOnce(Option<u32>) -> Result<String> + Send>,
+}
+
+enum PartitionGraphs {
+    Rebuild,
+    Hnsw(Vec<OldPartitionGraph>),
+    Vamana(super::vamana::merge::MergeBase),
 }
 
 /// One existing HNSW graph of a partition, with the row id of each node:
@@ -1992,7 +1998,7 @@ fn build_fresh_partitions_windowed(
                                         )
                                     })?;
                                 let built =
-                                    spawn_cpu(move || build_partition(partition_id, input.batches, loss, Vec::new()))
+                                    spawn_cpu(move || build_partition(partition_id, input.batches, loss, PartitionGraphs::Rebuild))
                                 .await?;
                                 Ok::<_, Error>((
                                     PartitionBuildResult::built(partition_id, built),
@@ -2447,6 +2453,18 @@ async fn merge_partitions(
     let storage_writer = storage_writer
         .as_mut()
         .expect("storage writer must be initialized before final metadata write");
+    // A standalone Vamana shard must retain its IVF model and graph type.
+    // Inferring the type from PQ codes alone would transpose them on merge.
+    if index_type_str.starts_with("IVF_VAMANA_") {
+        storage_ivf.centroids = index_ivf.centroids.clone();
+        storage_writer.add_schema_metadata(
+            INDEX_METADATA_SCHEMA_KEY,
+            serde_json::to_string(&IndexMetadata {
+                index_type: index_type_str.clone(),
+                distance_type: distance_type.to_string(),
+            })?,
+        );
+    }
     let storage_ivf_pb = pb::Ivf::try_from(&storage_ivf)?;
     storage_writer.add_schema_metadata(DISTANCE_TYPE_KEY, distance_type.to_string());
     let ivf_buffer_pos = storage_writer
@@ -4190,6 +4208,7 @@ mod tests {
                 params.clone(),
                 vec![partition_rows(&all, rows)],
                 "vec".to_owned(),
+                None,
                 None,
                 None,
             )

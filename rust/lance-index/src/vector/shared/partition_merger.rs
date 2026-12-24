@@ -40,6 +40,9 @@ pub enum SupportedIvfIndexType {
     IvfHnswPq,
     IvfHnswSq,
     IvfHnswRq,
+    IvfVamanaFlat,
+    IvfVamanaPq,
+    IvfVamanaSq,
 }
 
 impl SupportedIvfIndexType {
@@ -54,6 +57,9 @@ impl SupportedIvfIndexType {
             Self::IvfHnswPq => "IVF_HNSW_PQ",
             Self::IvfHnswSq => "IVF_HNSW_SQ",
             Self::IvfHnswRq => "IVF_HNSW_RQ",
+            Self::IvfVamanaFlat => "IVF_VAMANA_FLAT",
+            Self::IvfVamanaPq => "IVF_VAMANA_PQ",
+            Self::IvfVamanaSq => "IVF_VAMANA_SQ",
         }
     }
 
@@ -70,6 +76,9 @@ impl SupportedIvfIndexType {
             "IVF_HNSW_PQ" => Some(Self::IvfHnswPq),
             "IVF_HNSW_SQ" => Some(Self::IvfHnswSq),
             "IVF_HNSW_RQ" => Some(Self::IvfHnswRq),
+            "IVF_VAMANA_FLAT" => Some(Self::IvfVamanaFlat),
+            "IVF_VAMANA_PQ" => Some(Self::IvfVamanaPq),
+            "IVF_VAMANA_SQ" => Some(Self::IvfVamanaSq),
             _ => None,
         }
     }
@@ -126,6 +135,26 @@ impl SupportedIvfIndexType {
             }
         };
 
+        if let Some(raw) = reader
+            .metadata()
+            .file_schema
+            .metadata
+            .get(INDEX_METADATA_SCHEMA_KEY)
+        {
+            let declared: IndexMetaSchema = serde_json::from_str(raw)?;
+            if declared.index_type.starts_with("IVF_VAMANA_") {
+                return match (declared.index_type.as_str(), index_type) {
+                    ("IVF_VAMANA_FLAT", Self::IvfFlat) => Ok(Self::IvfVamanaFlat),
+                    ("IVF_VAMANA_SQ", Self::IvfSq) => Ok(Self::IvfVamanaSq),
+                    ("IVF_VAMANA_PQ", Self::IvfPq) => Ok(Self::IvfVamanaPq),
+                    _ => Err(Error::index(format!(
+                        "Declared {} conflicts with auxiliary schema for {}",
+                        declared.index_type,
+                        index_type.as_str()
+                    ))),
+                };
+            }
+        }
         Ok(index_type)
     }
 }

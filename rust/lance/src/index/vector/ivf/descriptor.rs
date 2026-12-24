@@ -45,6 +45,7 @@ use lance_index::{
         sq::{ScalarQuantizer, builder::SQBuildParams, storage::ScalarQuantizationMetadata},
         storage::STORAGE_METADATA_KEY,
         v3::subindex::{IvfSubIndex, SubIndexType},
+        vamana::{Vamana, VamanaBuildParams, VamanaMetadata},
     },
 };
 use lance_io::storage::Path;
@@ -286,6 +287,7 @@ pub struct PhysicalVectorSegmentDescriptor {
     pub(crate) centroids_locator: Option<FileRangeLocator>,
     pub(crate) quantizer_summary: NormalizedQuantizerSummary,
     pub(crate) hnsw_params: Option<HnswBuildParams>,
+    vamana_params: Option<VamanaBuildParams>,
     pub(crate) legacy_unreadable_error: Option<String>,
     pub(crate) state_cache_locator: Option<StateCacheLocator>,
     pub(crate) file_context: SegmentFileContext,
@@ -318,6 +320,7 @@ impl PhysicalVectorSegmentDescriptor {
             (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
             (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
             (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
+            (SubIndexType::Vamana, q) => super::super::vamana::index_type(q),
         }
     }
 
@@ -351,6 +354,20 @@ impl PhysicalVectorSegmentDescriptor {
                 .map(|s| s.capacity())
                 .unwrap_or(0)
     }
+}
+
+fn vamana_params_from_metadata(
+    kind: SubIndexType,
+    entries: &[String],
+) -> Result<Option<VamanaBuildParams>> {
+    if !matches!(kind, SubIndexType::Vamana) {
+        return Ok(None);
+    }
+    entries
+        .iter()
+        .find(|raw| !raw.is_empty())
+        .map(|raw| Ok(serde_json::from_str::<VamanaMetadata>(raw)?.params))
+        .transpose()
 }
 
 fn hnsw_params_from_sub_index_metadata(sub_index_metadata: &[String]) -> HnswBuildParams {
@@ -461,6 +478,9 @@ fn parse_v2_index_types(
         "IVF_HNSW_PQ" => Ok((SubIndexType::Hnsw, QuantizationType::Product)),
         "IVF_HNSW_SQ" => Ok((SubIndexType::Hnsw, QuantizationType::Scalar)),
         "IVF_HNSW_RQ" => Ok((SubIndexType::Hnsw, QuantizationType::Rabit)),
+        "IVF_VAMANA_FLAT" => Ok((SubIndexType::Vamana, QuantizationType::Flat)),
+        "IVF_VAMANA_SQ" => Ok((SubIndexType::Vamana, QuantizationType::Scalar)),
+        "IVF_VAMANA_PQ" => Ok((SubIndexType::Vamana, QuantizationType::Product)),
         other => Err(Error::index(format!("Unsupported index type: {}", other))),
     }
 }
@@ -557,6 +577,9 @@ fn descriptor_from_loaded_index(
             || id == TypeId::of::<super::v2::IVFIndex<HNSW, ProductQuantizer>>()
             || id == TypeId::of::<super::v2::IVFIndex<HNSW, ScalarQuantizer>>()
             || id == TypeId::of::<super::v2::IVFIndex<HNSW, RabitQuantizer>>()
+            || id == TypeId::of::<super::v2::IVFIndex<Vamana, FlatQuantizer>>()
+            || id == TypeId::of::<super::v2::IVFIndex<Vamana, ScalarQuantizer>>()
+            || id == TypeId::of::<super::v2::IVFIndex<Vamana, ProductQuantizer>>()
     ) {
         VectorStorageFormat::V2 {
             sub_index: sub_index_type,
@@ -606,6 +629,9 @@ fn descriptor_from_loaded_index(
         centroids_locator: None,
         quantizer_summary,
         hnsw_params,
+        vamana_params: matches!(sub_index_type, SubIndexType::Vamana)
+            .then(|| super::super::vamana::derive_params(index))
+            .transpose()?,
         legacy_unreadable_error,
         state_cache_locator,
         file_context,
@@ -902,6 +928,7 @@ pub async fn probe_vector_segment_descriptor(
             centroids_locator: None,
             quantizer_summary,
             hnsw_params,
+            vamana_params: vamana_params_from_metadata(sub_index_type, state.sub_index_metadata())?,
             legacy_unreadable_error: None,
             state_cache_locator: Some(state_cache_locator),
             file_context,
@@ -1020,6 +1047,7 @@ async fn try_probe_tier1_v2(
     let sub_index_meta_key = match sub_index_type {
         SubIndexType::Flat => FlatIndex::metadata_key(),
         SubIndexType::Hnsw => HNSW::metadata_key(),
+        SubIndexType::Vamana => Vamana::metadata_key(),
     };
     let sub_index_metadata_raw = index_file_meta
         .file_schema
@@ -1028,6 +1056,7 @@ async fn try_probe_tier1_v2(
         .ok_or_else(|| Error::index(format!("{} not found", sub_index_meta_key)))?;
     let sub_index_metadata: Vec<String> = serde_json::from_str(sub_index_metadata_raw)?;
     let hnsw_params = match sub_index_type {
+        SubIndexType::Vamana => None,
         SubIndexType::Hnsw => {
             if let Some(cols) = HNSW::read_columns() {
                 lance_file::versions::reader_projection_from_column_names(
@@ -1154,6 +1183,7 @@ async fn try_probe_tier1_v2(
         centroids_locator,
         quantizer_summary,
         hnsw_params,
+        vamana_params: vamana_params_from_metadata(sub_index_type, &sub_index_metadata)?,
         legacy_unreadable_error: None,
         state_cache_locator: Some(state_cache_locator),
         file_context,
@@ -1868,6 +1898,33 @@ pub fn fresh_vector_segment_params_from_descriptor(
     };
 
     Ok(match (desc.sub_index_type, desc.quantization_type) {
+        (SubIndexType::Vamana, q) => {
+            let params = super::super::vamana::details::recorded_params(metadata)
+                .or_else(|| desc.vamana_params.clone())
+                .unwrap_or_default();
+            match q {
+                QuantizationType::Flat => {
+                    VectorIndexParams::ivf_vamana(metric_type, ivf_params, params)
+                }
+                QuantizationType::Product => VectorIndexParams::with_ivf_vamana_pq_params(
+                    metric_type,
+                    ivf_params,
+                    params,
+                    pq_params()?,
+                ),
+                QuantizationType::Scalar => VectorIndexParams::with_ivf_vamana_sq_params(
+                    metric_type,
+                    ivf_params,
+                    params,
+                    sq_params()?,
+                ),
+                _ => {
+                    return Err(Error::not_supported(format!(
+                        "IVF_VAMANA does not support {q} codes"
+                    )));
+                }
+            }
+        }
         (SubIndexType::Flat, QuantizationType::Flat | QuantizationType::FlatBin) => {
             VectorIndexParams::with_ivf_flat_params(metric_type, ivf_params)
         }

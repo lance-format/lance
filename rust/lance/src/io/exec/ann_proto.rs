@@ -18,6 +18,7 @@ use lance_core::{Error, Result};
 use lance_datafusion::pb::TableIdentifier;
 use lance_index::pb as index_pb;
 use lance_index::vector::segment_ef::{SegmentEfParams, SegmentEfPolicy};
+use lance_index::vector::vamana::AdaptiveStop;
 use lance_index::vector::{ApproxMode, DEFAULT_QUERY_PARALLELISM, Query, RqGraphScoring};
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata;
@@ -117,6 +118,10 @@ fn rq_graph_scoring_from_proto(value: i32) -> Result<RqGraphScoring> {
 
 pub fn query_to_proto(query: &Query) -> Result<pb::VectorQueryProto> {
     query.validate_search_effort()?;
+    // Only the margin crosses the wire; its rank is the query's k.
+    if let Some(stop) = &query.adaptive_stop {
+        stop.validate(query.k)?;
+    }
     let query_vector_arrow_ipc = query_vector_to_ipc_bytes(query.key.as_ref())?;
 
     let metric_type = query
@@ -144,6 +149,7 @@ pub fn query_to_proto(query: &Query) -> Result<pb::VectorQueryProto> {
         // "materialize every covering column declared". See `CoveringProjection`.
         covering_projection: None,
         segment_ef: Some(segment_ef_to_proto(&query.segment_ef)),
+        stop_margin: query.adaptive_stop.map(|stop| stop.margin),
     })
 }
 
@@ -224,8 +230,15 @@ pub fn query_from_proto(proto: pb::VectorQueryProto) -> Result<Query> {
         approx_mode: approx_mode_from_proto(proto.approx_mode),
         segment_ef: segment_ef_from_proto(proto.segment_ef)?,
         rq_graph_scoring: rq_graph_scoring_from_proto(proto.rq_graph_scoring)?,
+        adaptive_stop: proto.stop_margin.map(|margin| AdaptiveStop {
+            margin,
+            rank: proto.k as usize,
+        }),
     };
     query.validate_search_effort()?;
+    if let Some(stop) = &query.adaptive_stop {
+        stop.validate(query.k)?;
+    }
     Ok(query)
 }
 
@@ -472,6 +485,10 @@ mod tests {
             approx_mode: ApproxMode::Accurate,
             segment_ef: Default::default(),
             rq_graph_scoring: RqGraphScoring::OneBitRerank,
+            adaptive_stop: Some(AdaptiveStop {
+                margin: 0.05,
+                rank: 10,
+            }),
         };
 
         let proto = query_to_proto(&query).unwrap();
@@ -493,6 +510,7 @@ mod tests {
         assert_eq!(query.dist_q_c, back.dist_q_c);
         assert_eq!(query.approx_mode, back.approx_mode);
         assert_eq!(query.rq_graph_scoring, back.rq_graph_scoring);
+        assert_eq!(query.adaptive_stop, back.adaptive_stop);
         assert_eq!(query.key.len(), back.key.len());
         assert_eq!(query.key.data_type(), back.key.data_type());
     }
@@ -561,6 +579,7 @@ mod tests {
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
 
         let proto = query_to_proto(&query).unwrap();
@@ -570,6 +589,7 @@ mod tests {
         assert_eq!(back.approx_mode, ApproxMode::Normal);
         assert_eq!(back.rq_graph_scoring, RqGraphScoring::MultiBit);
         assert_eq!(back.search_effort, 0.5);
+        assert_eq!(back.adaptive_stop, None);
 
         let mut proto = query_to_proto(&query).unwrap();
         proto.rq_graph_scoring = i32::MAX;
@@ -663,6 +683,7 @@ mod tests {
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
 
         let exec = ANNIvfPartitionExec::try_new(
@@ -724,6 +745,7 @@ mod tests {
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
 
         // Use a TestMemoryExec as a mock input child (provides the KNN_PARTITION_SCHEMA)
@@ -805,6 +827,7 @@ mod tests {
             approx_mode: ApproxMode::Normal,
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
         let input: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
             TestMemoryExec::try_new_exec(
@@ -1059,5 +1082,66 @@ mod tests {
             err.to_string().contains("external_mask"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A stop margin crosses the wire alone, its rank being the query's k on
+    /// both sides, and only as one a walk can stop by, either way.
+    #[test]
+    fn a_stop_margin_crosses_the_wire_as_a_margin_off_the_query_k() {
+        let refused = |error: Error, reason: &str| {
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains(reason), "{error}");
+        };
+        let mut query = Query {
+            column: "v".to_string(),
+            key: Arc::new(Float32Array::from(vec![1.0])),
+            k: 10,
+            lower_bound: None,
+            upper_bound: None,
+            minimum_nprobes: 1,
+            maximum_nprobes: None,
+            search_effort: 0.5,
+            ef: Some(2048),
+            refine_factor: None,
+            metric_type: None,
+            use_index: true,
+            query_parallelism: DEFAULT_QUERY_PARALLELISM,
+            dist_q_c: 0.0,
+            approx_mode: ApproxMode::Normal,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
+            adaptive_stop: Some(AdaptiveStop {
+                margin: 0.05,
+                rank: 10,
+            }),
+        };
+        let proto = query_to_proto(&query).unwrap();
+        assert_eq!(proto.stop_margin, Some(0.05));
+        let mut wider = proto.clone();
+        wider.k = 20;
+        assert_eq!(
+            query_from_proto(wider).unwrap().adaptive_stop,
+            Some(AdaptiveStop {
+                margin: 0.05,
+                rank: 20
+            })
+        );
+        for (margin, k, reason) in [
+            (-0.1, 10, "finite fraction"),
+            (f32::NAN, 10, "finite fraction"),
+            (1e20, 10, "finite fraction"),
+            (0.05, 0, "k is zero"),
+        ] {
+            let mut proto = proto.clone();
+            (proto.stop_margin, proto.k) = (Some(margin), k);
+            refused(query_from_proto(proto).unwrap_err(), reason);
+        }
+        for (margin, rank, reason) in [
+            (f32::INFINITY, 10, "finite fraction"),
+            (0.05, 7, "carries rank 7 for a query of k 10"),
+        ] {
+            query.adaptive_stop = Some(AdaptiveStop { margin, rank });
+            refused(query_to_proto(&query).unwrap_err(), reason);
+        }
     }
 }

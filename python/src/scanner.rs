@@ -1010,6 +1010,7 @@ impl PySearchFilter {
             rq_graph_scoring,
             search_effort,
             segment_ef: Default::default(),
+            adaptive_stop: None,
         };
         vector_query
             .validate_search_effort()

@@ -324,6 +324,10 @@ pub struct VectorIndexDetails {
     #[prost(map = "string, string", tag = "9")]
     pub runtime_hints:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// Set on an IVF_VAMANA_* index, whose partitions each hold a Vamana graph;
+    /// absent on every other vector index.
+    #[prost(message, optional, tag = "10")]
+    pub vamana_index_config: ::core::option::Option<VamanaParameters>,
     #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
     pub compression: ::core::option::Option<vector_index_details::Compression>,
 }
@@ -442,6 +446,29 @@ impl ::prost::Name for VectorIndexDetails {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.index.pb.VectorIndexDetails".into()
+    }
+}
+/// How the Vamana (DiskANN) graph of each IVF partition was built.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct VamanaParameters {
+    /// R: the most out-edges a vertex keeps.
+    #[prost(uint32, tag = "1")]
+    pub max_degree: u32,
+    /// L: the candidates each build-time search keeps.
+    #[prost(uint32, tag = "2")]
+    pub search_list_size: u32,
+    /// The pruning slack of the second build pass, at least 1.
+    #[prost(float, tag = "3")]
+    pub alpha: f32,
+}
+impl ::prost::Name for VamanaParameters {
+    const NAME: &'static str = "VamanaParameters";
+    const PACKAGE: &'static str = "lance.index.pb";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.index.pb.VamanaParameters".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.index.pb.VamanaParameters".into()
     }
 }
 /// Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

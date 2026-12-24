@@ -941,6 +941,14 @@ impl Scanner {
         let Some(metric @ MetricType::Cosine) = query.metric_type else {
             return Ok((1.0, 1.0));
         };
+        // Vamana rescoring consumes cosine bounds and scales them for the graph walk itself.
+        if query.refine_factor.is_none()
+            && segments
+                .iter()
+                .all(crate::index::vector::vamana::is_vamana_segment)
+        {
+            return Ok((1.0, 1.0));
+        }
         let types = self
             .dataset
             .vector_index_types_for_segments(&query.column, segments)

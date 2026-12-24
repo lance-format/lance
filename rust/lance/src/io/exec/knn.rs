@@ -4823,6 +4823,7 @@ mod tests {
             approx_mode: Default::default(),
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
         let plan = new_knn_exec(
             dataset,
@@ -5010,6 +5011,7 @@ mod tests {
             approx_mode: Default::default(),
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         }
     }
 
@@ -7051,6 +7053,7 @@ mod tests {
             approx_mode: Default::default(),
             segment_ef: Default::default(),
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
         };
 
         async fn multivector_scoring(
@@ -8640,6 +8643,7 @@ mod tests {
             dist_q_c: 0.0,
             approx_mode: ApproxMode::Fast,
             rq_graph_scoring: Default::default(),
+            adaptive_stop: None,
             segment_ef: Default::default(),
         };
         let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
