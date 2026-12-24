@@ -643,13 +643,17 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
 
 
 def _substrait_bindable_field(
-    field: pa.Field, index: int, nested: bool = False
+    field: pa.Field, index: int, nested: bool = False, named: bool = False
 ) -> pa.Field:
     """Return *field*, or a placeholder in its position, for binding a filter.
 
     Inside a struct, only the fields that need a placeholder are replaced, so
     filters can still name the other fields of the struct. *nested* is True
     for a field inside a struct.
+
+    A filter cannot refer to a placeholder, unless *named* is True. Then the
+    placeholder is an empty struct with the name of the field, which only a null
+    check accepts.
     """
     if not _needs_substrait_placeholder(field.type, nested):
         return field
@@ -657,13 +661,15 @@ def _substrait_bindable_field(
         # Field metadata does not affect a filter, and Substrait rejects it.
         children = [
             _substrait_bindable_field(
-                field.type.field(i).remove_metadata(), i, nested=True
+                field.type.field(i).remove_metadata(), i, nested=True, named=named
             )
             for i in range(field.type.num_fields)
         ]
         struct_type = pa.struct(children)
         if not _needs_substrait_placeholder(struct_type, nested):
             return field.with_type(struct_type)
+    if named:
+        return pa.field(field.name, pa.struct([]))
     return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
 
 
@@ -712,13 +718,21 @@ def _serialize_expression(
                     [expression], ["my_filter"], wide_schema
                 )
             except pa.ArrowException:
-                # PyArrow also casts a dictionary column to compare it.
+                # PyArrow also casts a dictionary column to compare it. A column
+                # that needs a placeholder can still be checked for nulls.
+                named_schema = [
+                    _substrait_bindable_field(field, i, named=True)
+                    for i, field in enumerate(schema)
+                ]
                 decoded_schema = pa.schema(
                     [
                         field.with_type(
-                            _widen_for_substrait(field.type, decode_dictionaries=True)
+                            _widen_for_substrait(
+                                _bind_nanoseconds_as_microseconds(field.type),
+                                decode_dictionaries=True,
+                            )
                         )
-                        for field in us_schema
+                        for field in named_schema
                     ]
                 )
                 try:
