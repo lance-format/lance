@@ -7297,6 +7297,73 @@ def test_plan_splits(tmp_path: Path, filter_options):
             dataset.scanner().plan_splits(**{cap: 0})
 
 
+@pytest.mark.parametrize(
+    ("predicate", "max_rows", "late_materialization"),
+    [(None, None, False), (None, 3, True), ("id >= 5", 3, ["value"])],
+    ids=["whole-fragments", "sliced", "sliced-filtered"],
+)
+def test_scan_partial_state(tmp_path: Path, predicate, max_rows, late_materialization):
+    data = pa.table({"id": range(12), "value": [1, None, 2] * 4})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    dataset.create_scalar_index("id", "ZONEMAP")
+    dataset.delete("id IN (2, 9)")
+    columns = ["id", "value"]
+    scanner = dataset.scanner(columns=columns, filter=predicate)
+    expected = scanner.to_table()
+    states = [
+        dataset.serialize_partial_state(split)
+        for split in scanner.plan_splits(max_rows=max_rows)
+    ]
+
+    # Workers read the planned snapshot, not the latest version.
+    planned_version = dataset.version
+    dataset.delete("id = 11")
+    session = lance.Session()
+    stats = []
+    batches = []
+    for state in states:
+        reader = lance.scan_partial_state(
+            dataset.uri,
+            state,
+            columns,
+            predicate,
+            storage_options={},
+            base_store_params={},
+            session=session,
+            batch_size=1,
+            batch_readahead=2,
+            fragment_readahead=1,
+            io_buffer_size=1 << 20,
+            late_materialization=late_materialization,
+            scan_stats_callback=stats.append,
+        )
+        batches.extend(reader)
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert pa.Table.from_batches(batches, expected.schema) == expected
+    assert len(stats) == len(states)
+    # The partial manifests must not reach the session's caches.
+    full = lance.dataset(tmp_path, version=planned_version, session=session)
+    assert full.count_rows() == 10
+
+
+def test_scan_partial_state_errors(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"id": range(3)}), tmp_path)
+    [split] = dataset.scanner().plan_splits()
+    state = dataset.serialize_partial_state(split)
+    with pytest.raises(ValueError, match="partial table state"):
+        lance.scan_partial_state(dataset.uri, state[:-1], ["id"])
+    # Zero the first tag of the manifest embedded as the state's first field.
+    corrupt = bytearray(state)
+    length_end = 1
+    while corrupt[length_end] & 0x80:
+        length_end += 1
+    corrupt[length_end + 1] = 0
+    with pytest.raises(ValueError, match="failed to decode Protobuf"):
+        lance.scan_partial_state(dataset.uri, bytes(corrupt), ["id"])
+    with pytest.raises(NotImplementedError, match="_rowoffset"):
+        lance.scan_partial_state(dataset.uri, state, ["_rowoffset"])
+
+
 def _substrait_aggregate(table, sql):
     from datafusion import SessionContext
     from datafusion.substrait import Plan, Producer
