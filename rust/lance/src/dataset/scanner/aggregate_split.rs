@@ -10,7 +10,9 @@ use arrow_schema::SchemaRef;
 use datafusion::functions_aggregate::{
     array_agg::ArrayAgg,
     average::Avg,
+    correlation::Correlation,
     count::Count,
+    covariance::{CovariancePopulation, CovarianceSample},
     first_last::{FirstValue, LastValue},
     min_max::{Max, Min},
     stddev::{Stddev, StddevPop},
@@ -114,6 +116,8 @@ impl Scanner {
     /// states per group, without `DISTINCT` or aggregate `ORDER BY`. Null inputs
     /// are skipped. Like other floating-point aggregates, results may vary slightly
     /// with split boundaries.
+    /// `CORR`, `COVAR_SAMP` and `COVAR_POP` follow the same split restrictions
+    /// and use only rows where both numeric arguments are non-null.
     ///
     /// `FIRST_VALUE` and `LAST_VALUE` require an explicit `ORDER BY` and do
     /// not support `DISTINCT`. Workers send the selected value and its sort
@@ -302,10 +306,13 @@ impl Scanner {
                 || implementation.is::<VariancePopulation>()
                 || implementation.is::<Stddev>()
                 || implementation.is::<StddevPop>()
+                || implementation.is::<Correlation>()
+                || implementation.is::<CovarianceSample>()
+                || implementation.is::<CovariancePopulation>()
             {
                 if function.params.distinct || !function.params.order_by.is_empty() {
                     return Err(Error::not_supported(format!(
-                        "cannot split aggregate {expr}: variance and standard deviation do not support DISTINCT or ORDER BY in split scans"
+                        "cannot split aggregate {expr}: variance, standard deviation, correlation and covariance do not support DISTINCT or ORDER BY in split scans"
                     )));
                 }
                 continue;
@@ -317,7 +324,7 @@ impl Scanner {
                 || implementation.is::<Avg>())
             {
                 return Err(Error::not_supported(format!(
-                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, variance, standard deviation, or ordered FIRST_VALUE, LAST_VALUE, ARRAY_AGG or STRING_AGG"
+                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, variance, standard deviation, correlation, covariance, or ordered FIRST_VALUE, LAST_VALUE, ARRAY_AGG or STRING_AGG"
                 )));
             }
             if function.params.distinct && arity > 1 && !implementation.is::<Count>() {

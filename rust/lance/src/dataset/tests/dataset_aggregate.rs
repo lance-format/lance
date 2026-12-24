@@ -1106,6 +1106,139 @@ async fn dispersion_aggregate_splits_from_substrait(#[values(false, true)] group
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped: bool) {
+    let data = record_batch!(
+        ("k", Int32, [1, 1, 2, 3, 1, 2, 3, 4, 1, 4, 2]),
+        (
+            "x",
+            Int32,
+            [
+                Some(2),
+                Some(4),
+                Some(7),
+                None,
+                Some(12),
+                None,
+                Some(9),
+                Some(5),
+                Some(30),
+                Some(5),
+                None
+            ]
+        ),
+        (
+            "y",
+            Float64,
+            [
+                Some(4.0),
+                Some(8.0),
+                Some(3.0),
+                Some(4.0),
+                Some(24.0),
+                Some(2.0),
+                None,
+                Some(2.0),
+                None,
+                Some(6.0),
+                None
+            ]
+        )
+    )
+    .unwrap();
+    let schema = data.schema();
+    let ctx = SessionContext::new();
+    ctx.register_batch("source", data.clone()).unwrap();
+    let functions = "CORR(x,y), COVAR_SAMP(x,y), COVAR_POP(x,y)";
+    let sql = if grouped {
+        format!("SELECT k, {functions} FROM source GROUP BY k")
+    } else {
+        format!("SELECT {functions} FROM source")
+    };
+    let query = ctx.sql(&sql).await.unwrap();
+    let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
+        .unwrap()
+        .encode_to_vec();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut scan = ds.scan();
+    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    let unsplit = scan.try_into_batch().await.unwrap();
+
+    let check = |batch: &RecordBatch| {
+        assert_eq!(batch.num_rows(), if grouped { 4 } else { 1 });
+        for row in 0..batch.num_rows() {
+            let expected = if grouped {
+                match batch["k"].as_primitive::<Int32Type>().value(row) {
+                    1 => [Some(1.0), Some(56.0), Some(112.0 / 3.0)],
+                    2 => [None, None, Some(0.0)],      // one pair
+                    3 => [None, None, None],           // no paired non-null inputs
+                    4 => [None, Some(0.0), Some(0.0)], // constant x
+                    key => panic!("unexpected group {key}"),
+                }
+            } else {
+                // Six non-null pairs: sums x=35, y=47, xy=389, x^2=263, y^2=705.
+                let cross = 389.0 - 35.0 * 47.0 / 6.0;
+                let xx: f64 = 263.0 - 35.0 * 35.0 / 6.0;
+                let yy: f64 = 705.0 - 47.0 * 47.0 / 6.0;
+                [
+                    Some(cross / (xx * yy).sqrt()),
+                    Some(cross / 5.0),
+                    Some(cross / 6.0),
+                ]
+            };
+            for (i, expected) in expected.into_iter().enumerate() {
+                let column = i + usize::from(grouped);
+                let values = batch.column(column).as_primitive::<Float64Type>();
+                assert_eq!(
+                    values.is_null(row),
+                    expected.is_none(),
+                    "column {column}, row {row}"
+                );
+                if let Some(expected) = expected {
+                    let actual = values.value(row);
+                    assert!(
+                        (actual - expected).abs() < 1e-10,
+                        "column {column}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    };
+    check(&unsplit);
+
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(4),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 3);
+    let worker = scan.clone();
+    let partials = stream::iter(plan.splits().to_vec().into_iter().rev())
+        .then(move |split| {
+            let worker = worker.clone();
+            async move { worker.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let batches = plan
+        .merge(partials)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(merged.schema(), unsplit.schema());
+    check(&merged);
+}
+
 #[tokio::test]
 async fn ordered_collections_from_substrait() {
     let batch = record_batch!(

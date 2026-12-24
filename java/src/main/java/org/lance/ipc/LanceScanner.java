@@ -369,9 +369,10 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    * required. The byte estimate includes grouping, argument, sort and filter columns.
    *
    * <p>Use COUNT, SUM, MIN, MAX and AVG with or without DISTINCT, or FIRST_VALUE and LAST_VALUE
-   * with ORDER BY. VAR_SAMP, VAR_POP, STDDEV_SAMP and STDDEV_POP accept neither DISTINCT nor ORDER
-   * BY in split scans. A cap bounds the scan input per task. Distinct states and the final merge
-   * can require more memory as the number of distinct values grows.
+   * with ORDER BY. VAR_SAMP, VAR_POP, STDDEV_SAMP, STDDEV_POP, CORR, COVAR_SAMP and COVAR_POP
+   * accept neither DISTINCT nor ORDER BY in split scans. Pairwise measures skip rows where either
+   * argument is null. A cap bounds the scan input per task. Distinct states and the final merge can
+   * require more memory as the number of distinct values grows.
    *
    * <p>The plan can outlive this scanner. Keep the dataset's allocator open until the plan and all
    * readers have closed. See {@link AggregateSplitPlan} for a complete example.
