@@ -5688,7 +5688,7 @@ async fn test_delete_preserves_sibling_created_during_cleanup(#[case] during_rem
             Ok(())
         }),
     );
-    let mut store = dataset.table_state.object_store.as_ref().clone();
+    let mut store = dataset.table_state.storage.as_ref().clone();
     store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
@@ -5754,12 +5754,12 @@ async fn test_delete_branch_removes_all_of_its_storage(#[case] store: &str) {
     let base = deleted.table_state.base.clone();
     for directory in ["_blobs", "_fri", "_a1b2c3d4_mem_wal"] {
         root.table_state
-            .object_store
+            .storage
             .put(&base.clone().join(directory).join("file"), b"x")
             .await
             .unwrap();
     }
-    let object_store = root.table_state.object_store.clone();
+    let object_store = root.table_state.storage.clone();
     let list = |prefix: Path| {
         let store = object_store.clone();
         async move {
