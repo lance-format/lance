@@ -230,7 +230,7 @@ impl FixedSizeListValues<'_> {
                     .map(u32::try_from)
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|_| Error::invalid_input("FSL validity buffer exceeds u32 bytes"))?;
-                chunk.buffer_sizes.splice(..0, sizes);
+                chunk.buffer_sizes.insert_many(0, sizes);
                 row_offset += rows;
             }
             validity.extend(compressed.data);

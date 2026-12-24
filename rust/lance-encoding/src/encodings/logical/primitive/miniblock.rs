@@ -18,6 +18,7 @@ use std::sync::{Arc, LazyLock};
 
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::{Error, Result, utils::tokio::spawn_cpu};
+use smallvec::SmallVec;
 
 pub const MAX_MINIBLOCK_BYTES: u64 = 8 * 1024 - 6;
 /// Maximum framed chunk size in a u32 metadata word.
@@ -211,7 +212,7 @@ pub struct MiniBlockChunk {
     //
     // In Lance 2.1, the chunk size is limited to 32KiB, so only 16-bits are used.
     // Since Lance 2.2, the chunk size uses u32 to support larger chunk size
-    pub buffer_sizes: Vec<u32>,
+    pub buffer_sizes: SmallVec<[u32; 1]>,
     // The log (base 2) of the number of values in the chunk.  If this is the final chunk
     // then this should be 0 (the number of values will be calculated by subtracting the
     // size of all other chunks from the total size of the page)

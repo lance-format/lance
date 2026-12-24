@@ -4395,6 +4395,7 @@ dependencies = [
  "pco",
  "prost",
  "serde_json",
+ "smallvec",
  "tokio",
  "tracing",
  "xxhash-rust",

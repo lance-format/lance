@@ -193,7 +193,7 @@ impl FixedSizeListValues<'_> {
                     .validity_bytes(rows)
                     .chain(std::iter::once(bytes))
                     .map(u32::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .collect::<std::result::Result<smallvec::SmallVec<[u32; 1]>, _>>()
                     .ok()?;
                 Some(MiniBlockChunk {
                     buffer_sizes,

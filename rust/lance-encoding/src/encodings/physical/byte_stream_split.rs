@@ -166,7 +166,7 @@ impl ListGeneralEncoder {
             let bytes = u32::try_from(compressed.len() - start)
                 .map_err(|_| Error::invalid_input("Compressed FSL buffer exceeds u32 bytes"))?;
             chunks.push(MiniBlockChunk {
-                buffer_sizes: vec![bytes],
+                buffer_sizes: smallvec::smallvec![bytes],
                 log_num_values: MiniBlockChunk::log_for_fixed_width_chunk(
                     (input.len() / bytes_per_row) as u64,
                 ),
@@ -499,7 +499,7 @@ impl MiniBlockCompressor for ByteStreamSplitEncoder {
 
                     debug_assert!(chunk_bytes > 0);
                     chunks.push(MiniBlockChunk {
-                        buffer_sizes: vec![chunk_bytes as u32],
+                        buffer_sizes: smallvec::smallvec![chunk_bytes as u32],
                         log_num_values,
                     });
 

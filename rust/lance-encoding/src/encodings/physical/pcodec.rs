@@ -239,7 +239,7 @@ fn compress_page<T: Number + ArrowNativeType>(
         })?;
         let is_last = (chunk_idx + 1) * chunk_rows >= num_rows;
         chunks.push(MiniBlockChunk {
-            buffer_sizes: vec![size],
+            buffer_sizes: smallvec::smallvec![size],
             // The last chunk's row count is implied by the page row count.
             log_num_values: if is_last { 0 } else { rows.ilog2() as u8 },
         });

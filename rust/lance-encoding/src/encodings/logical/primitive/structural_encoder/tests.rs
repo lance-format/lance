@@ -1512,11 +1512,11 @@ fn test_v2_1_miniblock_serializes_log_num_values_15() {
         data: vec![LanceBuffer::from(vec![1_u8; 16])],
         chunks: vec![
             MiniBlockChunk {
-                buffer_sizes: vec![8],
+                buffer_sizes: smallvec::smallvec![8],
                 log_num_values: 15,
             },
             MiniBlockChunk {
-                buffer_sizes: vec![8],
+                buffer_sizes: smallvec::smallvec![8],
                 log_num_values: 0,
             },
         ],

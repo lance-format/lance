@@ -4997,6 +4997,7 @@ dependencies = [
  "rand_xoshiro 0.7.0",
  "rstest",
  "serde_json",
+ "smallvec",
  "test-log",
  "tokio",
  "tracing",

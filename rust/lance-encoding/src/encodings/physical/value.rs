@@ -104,7 +104,7 @@ impl ValueEncoder {
                 // We can make a full chunk
                 chunks.push(MiniBlockChunk {
                     log_num_values: log_vals_per_chunk,
-                    buffer_sizes: vec![bytes_per_chunk],
+                    buffer_sizes: smallvec::smallvec![bytes_per_chunk],
                 });
                 row_offset += vals_per_chunk;
                 bytes_counter += bytes_per_chunk as u64;
@@ -114,7 +114,7 @@ impl ValueEncoder {
                 let num_bytes = u32::try_from(num_bytes).unwrap();
                 chunks.push(MiniBlockChunk {
                     log_num_values: 0,
-                    buffer_sizes: vec![num_bytes],
+                    buffer_sizes: smallvec::smallvec![num_bytes],
                 });
                 break;
             } else {
@@ -174,12 +174,13 @@ impl ValueEncoder {
         row_offset: usize,
         num_rows: usize,
         validity_buffers: &mut [Vec<u8>],
-    ) -> Vec<u32> {
+    ) -> smallvec::SmallVec<[u32; 1]> {
         let mut row_offset = row_offset;
         let mut num_values = num_rows;
         let mut buffer_counter = 0;
-        let mut buffer_sizes =
-            Vec::with_capacity(validity_buffers.len() + usize::from(bits_per_item.is_some()));
+        let mut buffer_sizes = smallvec::SmallVec::with_capacity(
+            validity_buffers.len() + usize::from(bits_per_item.is_some()),
+        );
         for layer in layers {
             row_offset *= layer.dimension as usize;
             num_values *= layer.dimension as usize;
@@ -1617,7 +1618,7 @@ mod tests {
         assert_eq!(data.num_values, 3);
         assert_eq!(data.data.len(), 3);
         assert_eq!(data.chunks.len(), 1);
-        assert_eq!(data.chunks[0].buffer_sizes, vec![1, 2, 48]);
+        assert_eq!(data.chunks[0].buffer_sizes.as_slice(), &[1, 2, 48]);
         assert_eq!(data.chunks[0].log_num_values, 0);
 
         let Compression::FixedSizeList(fsl) = compression.compression.unwrap() else {

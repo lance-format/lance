@@ -696,7 +696,7 @@ impl RleEncoder {
             let lengths_size = all_lengths.len() - lengths_start;
 
             chunks.push(MiniBlockChunk {
-                buffer_sizes: vec![values_size as u32, lengths_size as u32],
+                buffer_sizes: smallvec::smallvec![values_size as u32, lengths_size as u32],
                 log_num_values,
             });
 
@@ -760,7 +760,7 @@ impl RleEncoder {
             ]
             .into_iter()
             .map(u32::try_from)
-            .collect::<std::result::Result<Vec<_>, _>>()
+            .collect::<std::result::Result<smallvec::SmallVec<[u32; 1]>, _>>()
             .map_err(|_| Error::invalid_input("FSL RLE buffer exceeds u32 bytes"))?;
             chunks.push(MiniBlockChunk {
                 buffer_sizes,
@@ -1510,7 +1510,10 @@ impl MiniBlockCompressor for RleEncoder {
                     .into_iter()
                     .enumerate()
                     .map(|(idx, chunk)| MiniBlockChunk {
-                        buffer_sizes: vec![values.chunk_sizes[idx], run_lengths.chunk_sizes[idx]],
+                        buffer_sizes: smallvec::smallvec![
+                            values.chunk_sizes[idx],
+                            run_lengths.chunk_sizes[idx]
+                        ],
                         log_num_values: chunk.log_num_values,
                     })
                     .collect();

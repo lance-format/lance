@@ -230,7 +230,9 @@ impl InlineBitpacking {
                 output.set_len(output_len + packed_chunk_size);
             }
             chunks.push(MiniBlockChunk {
-                buffer_sizes: vec![((1 + packed_chunk_size) * std::mem::size_of::<T>()) as u32],
+                buffer_sizes: smallvec::smallvec![
+                    ((1 + packed_chunk_size) * std::mem::size_of::<T>()) as u32
+                ],
                 log_num_values: if i + 1 == num_chunks {
                     0
                 } else {
@@ -258,7 +260,9 @@ impl InlineBitpacking {
                 output.set_len(output_len + packed_chunk_size);
             }
             chunks.push(MiniBlockChunk {
-                buffer_sizes: vec![((1 + packed_chunk_size) * std::mem::size_of::<T>()) as u32],
+                buffer_sizes: smallvec::smallvec![
+                    ((1 + packed_chunk_size) * std::mem::size_of::<T>()) as u32
+                ],
                 log_num_values: 0,
             });
         }
@@ -1124,7 +1128,9 @@ fn append_u128_chunk(
     // words), matching the framing formula exactly.
     unsafe { pack_u128_chunk(bit_width, src, body_dest) };
     chunks.push(MiniBlockChunk {
-        buffer_sizes: vec![((1 + packed_chunk_size) * std::mem::size_of::<u128>()) as u32],
+        buffer_sizes: smallvec::smallvec![
+            ((1 + packed_chunk_size) * std::mem::size_of::<u128>()) as u32
+        ],
         log_num_values,
     });
 }

@@ -412,7 +412,7 @@ impl ShiftedBitpacking {
                 Error::invalid_input("FSL shifted bitpacking chunk exceeds u32 bytes")
             })?;
             chunks.push(MiniBlockChunk {
-                buffer_sizes: vec![bytes],
+                buffer_sizes: smallvec::smallvec![bytes],
                 log_num_values: MiniBlockChunk::log_for_fixed_width_chunk(
                     (chunk.len() / items_per_row) as u64,
                 ),

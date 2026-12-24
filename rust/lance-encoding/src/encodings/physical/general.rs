@@ -1716,7 +1716,7 @@ mod tests {
         let num_chunks = PARALLEL_MIN_BYTES / chunk_size as usize;
         let chunks = (0..num_chunks)
             .map(|i| MiniBlockChunk {
-                buffer_sizes: vec![chunk_size],
+                buffer_sizes: smallvec::smallvec![chunk_size],
                 log_num_values: if i + 1 == num_chunks { 0 } else { 11 },
             })
             .collect::<Vec<_>>();

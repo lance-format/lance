@@ -137,7 +137,7 @@ fn chunk_offsets<N: OffsetSizeTrait>(
             } else {
                 num_values_in_this_chunk.trailing_zeros() as u8
             },
-            buffer_sizes: vec![padded_chunk_size as u32],
+            buffer_sizes: smallvec::smallvec![padded_chunk_size as u32],
         });
         if this_last_offset_in_orig_idx == offsets.len() - 1 {
             break;
@@ -405,7 +405,8 @@ fn build_generic_chunks<N: OffsetSizeTrait>(
                 data.data.len()
             ))
         })?;
-        let mut buffer_sizes = Vec::with_capacity(1 + usize::from(codec.has_payload()));
+        let mut buffer_sizes =
+            smallvec::SmallVec::with_capacity(1 + usize::from(codec.has_payload()));
         if let Some(payload) = payload {
             buffer_sizes.push(
                 u32::try_from(payload.len())
@@ -2421,7 +2422,7 @@ mod tests {
         expected.extend_from_slice(&18_i32.to_le_bytes());
         expected.extend_from_slice(&[0, 0, 0, 1, 1, 1]);
         expected.extend_from_slice(&[72, 72]);
-        assert_eq!(compressed.chunks[0].buffer_sizes, [20]);
+        assert_eq!(compressed.chunks[0].buffer_sizes.as_slice(), &[20]);
         assert_eq!(compressed.data[0].as_ref(), expected);
 
         let generic_encoder = BinaryMiniBlockEncoder::with_generic_offsets(

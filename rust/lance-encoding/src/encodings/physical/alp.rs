@@ -507,7 +507,7 @@ struct AlpChunking {
 impl AlpChunking {
     fn chunk(self, items: usize, sizes: [u32; 4]) -> MiniBlockChunk {
         MiniBlockChunk {
-            buffer_sizes: sizes.to_vec(),
+            buffer_sizes: sizes.iter().copied().collect(),
             log_num_values: if items == self.items_per_chunk {
                 self.full_chunk_log
             } else {

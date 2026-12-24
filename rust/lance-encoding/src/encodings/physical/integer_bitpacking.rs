@@ -400,7 +400,7 @@ impl<T: Word> PagePlan<T> {
         {
             plan.encode(values, &mut buffer);
             chunks.push(MiniBlockChunk {
-                buffer_sizes: vec![plan.len as u32],
+                buffer_sizes: smallvec::smallvec![plan.len as u32],
                 log_num_values: if index + 1 == self.chunks.len() {
                     0
                 } else {
@@ -1548,7 +1548,7 @@ mod tests {
                 MiniBlockCompressed {
                     data: vec![LanceBuffer::from(vec![0_u8; 8])],
                     chunks: vec![MiniBlockChunk {
-                        buffer_sizes: vec![8],
+                        buffer_sizes: smallvec::smallvec![8],
                         log_num_values: 0,
                     }],
                     num_values: page.num_values(),
