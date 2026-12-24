@@ -299,13 +299,20 @@ pub(super) fn residual_competitive_score_floor(
     Some(next_up(f32::from_bits(lower_bits)))
 }
 
+#[cold]
+#[inline(never)]
+fn non_finite_score_error(score: f32, context: &str) -> Error {
+    Error::invalid_input(format!(
+        "{context} produced a non-finite FTS score: {score}"
+    ))
+}
+
+#[inline]
 pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {
     if score.is_finite() {
         Ok(score)
     } else {
-        Err(Error::invalid_input(format!(
-            "{context} produced a non-finite FTS score: {score}"
-        )))
+        Err(non_finite_score_error(score, context))
     }
 }
 
@@ -8599,5 +8606,22 @@ mod tests {
             + (bm25.query_weight("alpha") * bm25.doc_weight(1, 10)
                 + bm25.query_weight("beta") * bm25.doc_weight(1, 10));
         assert_eq!(results[0].score.to_bits(), expected_512.to_bits());
+    }
+
+    #[test]
+    fn checked_score_preserves_finite_bits_and_non_finite_error() {
+        for score in [0.0_f32, -0.0_f32, 1.25_f32, f32::MAX] {
+            let ok = checked_score(score, "unit test").unwrap();
+            assert_eq!(ok.to_bits(), score.to_bits());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = checked_score(bad, "unit test").unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("unit test produced a non-finite FTS score: {bad}")),
+                "{err}"
+            );
+        }
     }
 }
