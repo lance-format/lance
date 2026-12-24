@@ -346,8 +346,27 @@ impl LanceNamespace for DirectoryNamespace {
             let is_listed_root = self.table_discovery_mode.has_directory_listing()
                 && request.id.as_ref().is_some_and(|id| id.len() == 1);
             let not_found = match manifest_ns.drop_table(request.clone()).await {
+                Ok(response) => {
+                    if is_listed_root
+                        && let Ok(table_name) = Self::table_name_from_id(&request.id)
+                        && let Some(legacy) = self.legacy_marker_dir(&table_name)
+                        && response.location.as_deref().is_some_and(|loc| {
+                            self.storage_path_from_uri(loc).ok().as_ref()
+                                == Some(&self.table_path(&table_name))
+                        })
+                    {
+                        for marker in [".lance-reserved", ".lance-deregistered"] {
+                            let path = legacy.clone().join(marker);
+                            match self.storage.delete(&path).await {
+                                Ok(()) | Err(StorageError::NotFound { .. }) => {}
+                                Err(e) => return Err(Self::classify_storage_error(e.into())),
+                            }
+                        }
+                    }
+                    return Ok(response);
+                }
                 Err(e) if is_listed_root && Self::is_manifest_table_absent_error(&e) => e,
-                result => return result,
+                Err(e) => return Err(e),
             };
             // Reads also find a root table that only its directory records, such
             // as one written before the manifest existed. Drop that directory
@@ -707,21 +726,11 @@ impl LanceNamespace for DirectoryNamespace {
         request: lance_namespace::models::RegisterTableRequest,
     ) -> Result<lance_namespace::models::RegisterTableResponse> {
         self.record_op("register_table");
-        // If manifest is enabled, delegate to manifest namespace, and clear any
-        // deregistration marker when re-registering a listed root at its own path.
+        // If manifest is enabled, delegate directly to manifest namespace.
+        // Keeping any on-disk `.lance-deregistered` marker avoids a race where a
+        // paused register removes the marker after a concurrent deregister.
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            let response =
-                LanceNamespace::register_table(manifest_ns.as_ref(), request.clone()).await?;
-            let is_listed_root = self.table_discovery_mode.has_directory_listing()
-                && request.id.as_ref().is_some_and(|id| id.len() == 1);
-            if is_listed_root
-                && let Ok(table_name) = Self::table_name_from_id(&request.id)
-                && manifest_ns.location_storage_path(&request.location)?
-                    == self.table_path(&table_name)
-            {
-                self.remove_deregistered_markers(&table_name).await?;
-            }
-            return Ok(response);
+            return LanceNamespace::register_table(manifest_ns.as_ref(), request).await;
         }
 
         // Without manifest, register_table is not supported
@@ -758,7 +767,7 @@ impl LanceNamespace for DirectoryNamespace {
                         LanceNamespace::deregister_table(manifest_ns.as_ref(), request).await?;
                     if registered_path == table_path {
                         let status = self.check_table_status(&table_name).await?;
-                        if status.exists && !status.is_deregistered {
+                        if status.exists {
                             self.write_deregistered_marker(&table_name, true).await?;
                         }
                     }
@@ -767,18 +776,18 @@ impl LanceNamespace for DirectoryNamespace {
             } else {
                 let status = self.check_table_status(&table_name).await?;
                 let removed_response = if manifest_path.is_some() {
-                    match LanceNamespace::deregister_table(manifest_ns.as_ref(), request.clone())
-                        .await
-                    {
-                        Ok(response) => Some(response),
-                        Err(e) if Self::is_manifest_table_absent_error(&e) => None,
-                        Err(e) => return Err(e),
-                    }
+                    Some(
+                        LanceNamespace::deregister_table(manifest_ns.as_ref(), request.clone())
+                            .await?,
+                    )
                 } else {
                     None
                 };
                 if status.exists && !status.is_deregistered {
-                    self.write_deregistered_marker(&table_name, false).await?;
+                    let ignore_already_exists =
+                        removed_response.is_some() && manifest_path.as_ref() == Some(&table_path);
+                    self.write_deregistered_marker(&table_name, ignore_already_exists)
+                        .await?;
                     let location = if manifest_path.as_ref() == Some(&table_path) {
                         removed_response.and_then(|response| response.location)
                     } else {

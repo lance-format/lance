@@ -121,8 +121,12 @@ To recover, upgrade the writers, then rebuild the index with its original option
   and `overwrite`) and `declare_table` calls on that root name now return
   `TableAlreadyExists`, and `drop_table` returns `TableNotFound`. To restore or
   purge a deregistered root table, call `register_table` with its own
-  `<name>.lance` path first. Creating over a declared-only table with an invalid
-  `create_mode` now also returns `InvalidInput` instead of skipping mode parsing.
+  `<name>.lance` path first. The marker file stays on disk after
+  `register_table` restores the table. Namespaces with `manifest_enabled=false`,
+  and older Lance releases that use directory listing for root tables, still
+  treat the table as deregistered. Creating over a declared-only table with an
+  invalid `create_mode` now also returns `InvalidInput` instead of skipping mode
+  parsing.
 
 ## Unreleased: Rust Storage API
 

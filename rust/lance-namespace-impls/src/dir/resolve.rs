@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatchIterator;
 use arrow_ipc::reader::StreamReader;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use lance::dataset::refs::check_valid_branch;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
@@ -253,7 +253,8 @@ impl DirectoryNamespace {
                 .collect();
 
             // Each candidate needs its own `check_table_status` round trip (a `read_dir` probe
-            // for a deregistration marker), so this is linear in the number of listed entries;
+            // for a deregistration marker, plus a manifest check when a marker is present and
+            // manifest mode is enabled), so this is linear in the number of listed entries;
             // run a bounded number concurrently rather than one at a time.
             let mut stream =
                 futures::stream::iter(candidates.into_iter().map(|(table_name, dir)| async move {
@@ -563,25 +564,13 @@ impl DirectoryNamespace {
         }
     }
 
-    pub(super) async fn remove_deregistered_markers(&self, table_name: &str) -> Result<()> {
-        let mut paths = vec![self.table_deregistered_file_path(table_name)];
-        if let Some(legacy) = self.legacy_marker_dir(table_name) {
-            paths.push(legacy.join(".lance-deregistered"));
-        }
-        for path in paths {
-            match self.storage.delete(&path).await {
-                Ok(()) | Err(StorageError::NotFound { .. }) => {}
-                Err(e) => return Err(Self::classify_storage_error(e.into())),
-            }
-        }
-        Ok(())
-    }
-
     /// The state of root table `id` when directory listing applies and the
     /// directory either holds a deregistered table or holds data missing from
     /// the manifest. In `ManifestFirst`, an existing manifest row means the
     /// table is live, so this returns `ListedRootTableState::None` even if a
-    /// `.lance-deregistered` marker exists on disk.
+    /// `.lance-deregistered` marker exists on disk. In `DirectoryFirst`,
+    /// `check_table_status_at` also treats a root table as live when the
+    /// manifest maps it to its own directory path.
     pub(super) async fn listed_root_table_state(
         &self,
         manifest_ns: &manifest::ManifestNamespace,
@@ -963,11 +952,14 @@ impl DirectoryNamespace {
         (legacy != self.table_path(table_name)).then_some(legacy)
     }
 
-    /// Atomically check table existence and deregistration status.
+    /// Check table existence and effective deregistration status.
     ///
-    /// This performs a single directory listing to get a consistent snapshot of the
-    /// table's state, avoiding race conditions between checking existence and
-    /// checking deregistration status.
+    /// This performs a directory listing to get a consistent snapshot of the
+    /// table's directory state, avoiding race conditions between checking
+    /// existence and checking marker files. When a deregistration marker is
+    /// present and manifest mode is enabled, [`Self::check_table_status_at`]
+    /// also checks the manifest so a root table registered at its own path
+    /// reads as live.
     ///
     /// Markers that an earlier release wrote to [`Self::legacy_marker_dir`] are
     /// counted too, so a table declared or deregistered before an upgrade keeps
@@ -991,6 +983,19 @@ impl DirectoryNamespace {
             status.is_deregistered |= legacy.is_deregistered;
             status.has_reserved_file |= legacy.has_reserved_file;
             status.exists |= legacy.is_deregistered || legacy.has_reserved_file;
+        }
+        if status.is_deregistered && self.table_discovery_mode.has_manifest() {
+            self.ensure_read_manifest().boxed().await?;
+            if let Some(manifest_ns) = self.manifest_ns_for_read()
+                && manifest_ns
+                    .table_storage_path(&[table_name.to_string()])
+                    .boxed()
+                    .await?
+                    .as_ref()
+                    == Some(&self.table_path(table_name))
+            {
+                status.is_deregistered = false;
+            }
         }
         Ok(status)
     }

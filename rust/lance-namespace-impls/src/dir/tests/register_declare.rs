@@ -1487,7 +1487,8 @@ async fn test_reregister_deregistered_root_table(#[values(false, true)] migratio
         ErrorCode::TableNotFound
     );
 
-    // Re-registering t1 at its own path clears the marker and restores full access.
+    // Re-registering t1 at its own path restores full access while keeping the
+    // on-disk marker to avoid racing a concurrent deregister_table.
     namespace
         .register_table(RegisterTableRequest {
             id: Some(vec!["t1".to_string()]),
@@ -1495,7 +1496,7 @@ async fn test_reregister_deregistered_root_table(#[values(false, true)] migratio
         })
         .await
         .unwrap();
-    assert!(!temp_dir.join("t1.lance/.lance-deregistered").exists());
+    assert!(temp_dir.join("t1.lance/.lance-deregistered").exists());
     namespace.table_exists(exists_req.clone()).await.unwrap();
 
     let mut list_req = ListTablesRequest::new();
@@ -1563,7 +1564,7 @@ async fn test_reregister_deregistered_root_table(#[values(false, true)] migratio
     let mut drop_req = DropTableRequest::new();
     drop_req.id = Some(vec!["t1".to_string()]);
     assert_eq!(
-        mutation_error_code(namespace.drop_table(drop_req).await.unwrap_err()),
+        mutation_error_code(namespace.drop_table(drop_req.clone()).await.unwrap_err()),
         ErrorCode::TableNotFound
     );
     let table_uri = temp_dir.join("t1.lance");
@@ -1576,6 +1577,29 @@ async fn test_reregister_deregistered_root_table(#[values(false, true)] migratio
             .unwrap(),
         1
     );
+
+    // Re-registering again and dropping removes both the table directory and marker.
+    namespace
+        .register_table(RegisterTableRequest {
+            id: Some(vec!["t1".to_string()]),
+            ..RegisterTableRequest::new("t1.lance".to_string())
+        })
+        .await
+        .unwrap();
+    assert!(table_uri.join(".lance-deregistered").exists());
+    // Remove earlier alias registrations on t1.lance so drop_table's overlap guard allows the drop.
+    for alias_id in [
+        vec!["t2".to_string()],
+        vec!["ns".to_string(), "t1".to_string()],
+    ] {
+        let mut alias_deregister = DeregisterTableRequest::new();
+        alias_deregister.id = Some(alias_id);
+        namespace.deregister_table(alias_deregister).await.unwrap();
+    }
+    assert!(table_uri.join(".lance-deregistered").exists());
+    namespace.drop_table(drop_req).await.unwrap();
+    assert!(!table_uri.exists());
+    assert!(!table_uri.join(".lance-deregistered").exists());
 }
 
 #[rstest]
@@ -2051,8 +2075,13 @@ async fn test_deregister_root_table_special_chars(#[values(false, true)] migrati
                 })
                 .await
                 .unwrap();
-            assert!(!legacy_marker.exists());
+            assert!(legacy_marker.exists());
             namespace.table_exists(exists_req).await.unwrap();
+            let mut drop_req = DropTableRequest::new();
+            drop_req.id = Some(vec!["t[1]".to_string()]);
+            namespace.drop_table(drop_req).await.unwrap();
+            assert!(!legacy_marker.exists());
+            assert!(!temp_dir.join("t[1].lance").exists());
         }
     }
 }
@@ -2940,4 +2969,315 @@ async fn test_root_table_name_keeps_spaces_and_dots(
             .unwrap(),
         3
     );
+}
+
+#[rstest]
+#[case::default_mode(false)]
+#[case::migration_mode(true)]
+#[tokio::test]
+async fn test_deregister_while_register_paused_after_manifest_insert(
+    #[case] migration_enabled: bool,
+) {
+    use std::ops::Range;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use futures::stream::BoxStream;
+    use lance_io::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
+        RenameOptions, Result as OSResult,
+    };
+    use lance_namespace::models::DeregisterTableRequest;
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct PauseAfterManifestCommitBackend {
+        target: Arc<dyn StorageBackend>,
+        armed: Arc<AtomicBool>,
+        manifest_committed: Arc<Notify>,
+        resume_register: Arc<Notify>,
+    }
+
+    impl PauseAfterManifestCommitBackend {
+        async fn maybe_pause(&self, location: &lance_io::storage::Path) {
+            let path = location.as_ref();
+            if path.contains("__manifest/_versions/")
+                && path.ends_with(".manifest")
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                self.manifest_committed.notify_one();
+                self.resume_register.notified().await;
+            }
+        }
+    }
+
+    impl std::fmt::Display for PauseAfterManifestCommitBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PauseAfterManifestCommitBackend({})", self.target)
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for PauseAfterManifestCommitBackend {
+        async fn put_opts(
+            &self,
+            location: &lance_io::storage::Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> OSResult<PutResult> {
+            let result = self.target.put_opts(location, payload, opts).await?;
+            self.maybe_pause(location).await;
+            Ok(result)
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &lance_io::storage::Path,
+            opts: PutMultipartOptions,
+        ) -> OSResult<Box<dyn MultipartUpload>> {
+            self.target.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &lance_io::storage::Path,
+            options: GetOptions,
+        ) -> OSResult<GetResult> {
+            self.target.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &lance_io::storage::Path,
+            ranges: &[Range<u64>],
+        ) -> OSResult<Vec<Bytes>> {
+            self.target.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, OSResult<lance_io::storage::Path>>,
+        ) -> BoxStream<'static, OSResult<lance_io::storage::Path>> {
+            self.target.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&lance_io::storage::Path>,
+            offset: &lance_io::storage::Path,
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            self.target.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> OSResult<ListResult> {
+            self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: CopyOptions,
+        ) -> OSResult<()> {
+            self.target.copy_opts(from, to, opts).await?;
+            self.maybe_pause(to).await;
+            Ok(())
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: RenameOptions,
+        ) -> OSResult<()> {
+            self.target.rename_opts(from, to, opts).await?;
+            self.maybe_pause(to).await;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct PauseAfterManifestCommitProvider {
+        armed: Arc<AtomicBool>,
+        manifest_committed: Arc<Notify>,
+        resume_register: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl lance_io::storage::StorageProvider for PauseAfterManifestCommitProvider {
+        async fn new_backend(
+            &self,
+            base_path: Url,
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
+            let mut config = FileStoreProvider.new_backend(base_path, params).await?;
+            config.backend = Arc::new(PauseAfterManifestCommitBackend {
+                target: config.backend,
+                armed: self.armed.clone(),
+                manifest_committed: self.manifest_committed.clone(),
+                resume_register: self.resume_register.clone(),
+            });
+            Ok(config)
+        }
+
+        fn extract_path(&self, url: &Url) -> Result<lance_io::storage::Path> {
+            FileStoreProvider.extract_path(url)
+        }
+
+        fn calculate_storage_prefix(
+            &self,
+            url: &Url,
+            storage_options: Option<&HashMap<String, String>>,
+        ) -> Result<String> {
+            FileStoreProvider.calculate_storage_prefix(url, storage_options)
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let manifest_committed = Arc::new(Notify::new());
+    let resume_register = Arc::new(Notify::new());
+
+    let registry = Arc::new(StorageRegistry::default());
+    registry.insert(
+        "file-pause-manifest",
+        Arc::new(PauseAfterManifestCommitProvider {
+            armed: armed.clone(),
+            manifest_committed: manifest_committed.clone(),
+            resume_register: resume_register.clone(),
+        }),
+    );
+    let pause_session = Arc::new(lance::session::Session::new(0, 0, registry));
+    let file_url = uri_to_url(temp_dir.to_str().unwrap()).unwrap();
+    let mut pause_url = Url::parse("file-pause-manifest:///").unwrap();
+    pause_url.set_path(file_url.path());
+
+    let ns_register = Arc::new(
+        DirectoryNamespaceBuilder::new(pause_url.to_string())
+            .manifest_enabled(true)
+            .dir_listing_enabled(true)
+            .dir_listing_to_manifest_migration_enabled(migration_enabled)
+            .session(pause_session)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let ns_deregister = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(true)
+        .dir_listing_enabled(true)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let id = Some(vec!["t1".to_string()]);
+    ns_deregister
+        .create_table(
+            CreateTableRequest {
+                id: id.clone(),
+                ..Default::default()
+            },
+            Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    let deregister_req = DeregisterTableRequest {
+        id: id.clone(),
+        ..Default::default()
+    };
+    ns_deregister
+        .deregister_table(deregister_req.clone())
+        .await
+        .unwrap();
+    let marker = temp_dir.join("t1.lance/.lance-deregistered");
+    assert!(marker.exists());
+
+    armed.store(true, Ordering::SeqCst);
+    let register_handle = {
+        let ns_register = ns_register.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            ns_register
+                .register_table(RegisterTableRequest {
+                    id,
+                    ..RegisterTableRequest::new("t1.lance".to_string())
+                })
+                .await
+                .unwrap();
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), manifest_committed.notified())
+        .await
+        .expect("register_table should commit to __manifest");
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ns_deregister.deregister_table(deregister_req),
+    )
+    .await
+    .expect("deregister_table should complete while register_table is paused")
+    .unwrap();
+    resume_register.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), register_handle)
+        .await
+        .expect("register_table should finish after resume")
+        .unwrap();
+
+    assert_eq!(
+        mutation_error_code(
+            ns_deregister
+                .table_exists(TableExistsRequest {
+                    id: id.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::TableNotFound
+    );
+    let listed = ns_deregister
+        .list_tables(ListTablesRequest {
+            id: Some(vec![]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .tables;
+    assert!(!listed.contains(&"t1".to_string()), "{listed:?}");
+    assert_eq!(
+        mutation_error_code(
+            ns_deregister
+                .drop_table(DropTableRequest {
+                    id,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::TableNotFound
+    );
+    let dataset = Dataset::open(temp_dir.join("t1.lance").to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
 }

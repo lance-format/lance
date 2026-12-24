@@ -2705,10 +2705,6 @@ impl ManifestNamespace {
         Ok(Some(self.join_location(&info.location)?))
     }
 
-    pub(super) fn location_storage_path(&self, location: &str) -> Result<lance_io::storage::Path> {
-        self.join_location(location)
-    }
-
     async fn location_has_actual_manifests(&self, location: &str) -> Result<bool> {
         let path = self.join_location(location)?;
         Self::path_has_actual_manifests(&self.storage, &path).await

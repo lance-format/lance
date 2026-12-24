@@ -137,7 +137,8 @@ pub(crate) fn build_column_alterations(
 pub(crate) struct TableStatus {
     /// Whether the table directory exists (has any files)
     pub(crate) exists: bool,
-    /// Whether the table has a `.lance-deregistered` marker file
+    /// Effective deregistered state: true when a `.lance-deregistered` marker
+    /// file exists and, in manifest modes, no own-path manifest row overrides it.
     pub(crate) is_deregistered: bool,
     /// Whether the table has a `.lance-reserved` marker file (declared but not written)
     pub(crate) has_reserved_file: bool,
