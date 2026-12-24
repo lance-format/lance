@@ -741,6 +741,43 @@ fn apply_deletions_as_nulls(batch: RecordBatch, mask: &BooleanArray) -> Result<R
     )?)
 }
 
+fn version_values_for_sliced_selection(
+    sequence: &crate::rowids::version::RowDatasetVersionSequence,
+    cursor: &mut crate::rowids::version::RowDatasetVersionCursor,
+    selection: &ReadBatchParams,
+    num_rows: u32,
+) -> Result<Vec<u64>> {
+    if sequence.runs.len() == 1 {
+        return Ok(vec![sequence.runs[0].version(); num_rows as usize]);
+    }
+
+    let mut versions = Vec::with_capacity(num_rows as usize);
+    match selection {
+        ReadBatchParams::Indices(indices) => {
+            for &idx in indices.values() {
+                let start = idx as usize;
+                cursor.extend_range(sequence, start..start + 1, &mut versions)?;
+            }
+        }
+        ReadBatchParams::Range(range) => {
+            cursor.extend_range(sequence, range.start..range.end, &mut versions)?;
+        }
+        ReadBatchParams::Ranges(ranges) => {
+            for r in ranges.as_ref() {
+                cursor.extend_range(sequence, r.start as usize..r.end as usize, &mut versions)?;
+            }
+        }
+        ReadBatchParams::RangeTo(range) => {
+            cursor.extend_range(sequence, 0..range.end, &mut versions)?;
+        }
+        ReadBatchParams::RangeFull | ReadBatchParams::RangeFrom(_) => {
+            // Preserve the panic behavior of `ReadBatchParams::to_ranges().unwrap()`.
+            let _ = selection.to_ranges().unwrap();
+        }
+    }
+    Ok(versions)
+}
+
 /// Extract version values for a batch selection with a reusable RLE cursor.
 /// Single-run fragments (the common case) take the O(1) fast path.
 fn version_values_for_selection_with_cursor(
@@ -752,19 +789,8 @@ fn version_values_for_selection_with_cursor(
 ) -> Result<Vec<u64>> {
     let selection = params
         .slice(batch_offset as usize, num_rows as usize)
-        .unwrap()
-        .to_ranges()
         .unwrap();
-
-    if sequence.runs.len() == 1 {
-        return Ok(vec![sequence.runs[0].version(); num_rows as usize]);
-    }
-
-    let mut versions = Vec::with_capacity(num_rows as usize);
-    for r in &selection {
-        cursor.extend_range(sequence, r.start as usize..r.end as usize, &mut versions)?;
-    }
-    Ok(versions)
+    version_values_for_sliced_selection(sequence, cursor, &selection, num_rows)
 }
 
 fn version_values_for_selection(
@@ -775,21 +801,13 @@ fn version_values_for_selection(
 ) -> Result<Vec<u64>> {
     // Preserve the common direct-call path without constructing a cursor.
     // Keep the selection validation in the same order as the general path.
-    let _selection = params
+    let selection = params
         .slice(batch_offset as usize, num_rows as usize)
-        .unwrap()
-        .to_ranges()
         .unwrap();
     if sequence.runs.len() == 1 {
         return Ok(vec![sequence.runs[0].version(); num_rows as usize]);
     }
-    version_values_for_selection_with_cursor(
-        sequence,
-        &mut sequence.cursor(),
-        params,
-        batch_offset,
-        num_rows,
-    )
+    version_values_for_sliced_selection(sequence, &mut sequence.cursor(), &selection, num_rows)
 }
 
 /// Configuration needed to apply row ids and deletions to a batch
@@ -2770,6 +2788,149 @@ mod tests {
                 .as_primitive::<UInt64Type>()
                 .values(),
             &[14, 11, 13]
+        );
+    }
+
+    #[test]
+    fn test_version_values_for_selection_variants_and_cursor() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::version::{RowDatasetVersionRun, RowDatasetVersionSequence};
+
+        let single_run = RowDatasetVersionSequence {
+            runs: vec![RowDatasetVersionRun {
+                span: U64Segment::Range(0..10),
+                version: 7,
+            }],
+        };
+        let multi_run = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..3),
+                    version: 10,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(3..6),
+                    version: 20,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(6..10),
+                    version: 30,
+                },
+            ],
+        };
+
+        let cases = [
+            (
+                ReadBatchParams::RangeFull,
+                2_u32,
+                5_u32,
+                vec![10, 20, 20, 20, 30],
+            ),
+            (ReadBatchParams::Range(1..8), 1, 4, vec![10, 20, 20, 20]),
+            (ReadBatchParams::RangeTo(..6), 1, 4, vec![10, 10, 20, 20]),
+            (ReadBatchParams::RangeFrom(4..), 1, 4, vec![20, 30, 30, 30]),
+            (
+                ReadBatchParams::Ranges(vec![0..2, 1..4, 7..9].into()),
+                1,
+                5,
+                vec![10, 10, 10, 20, 30],
+            ),
+            (
+                ReadBatchParams::Indices(UInt32Array::from(vec![8, 2, 5, 2, 0])),
+                0,
+                5,
+                vec![30, 10, 20, 10, 10],
+            ),
+            (ReadBatchParams::RangeFull, 3, 0, vec![]),
+        ];
+
+        for (params, offset, num_rows, expected_multi) in cases {
+            let expected_single = vec![7; num_rows as usize];
+            assert_eq!(
+                super::version_values_for_selection(&single_run, &params, offset, num_rows)
+                    .unwrap(),
+                expected_single
+            );
+            assert_eq!(
+                super::version_values_for_selection_with_cursor(
+                    &single_run,
+                    &mut single_run.cursor(),
+                    &params,
+                    offset,
+                    num_rows,
+                )
+                .unwrap(),
+                expected_single
+            );
+            assert_eq!(
+                super::version_values_for_selection(&multi_run, &params, offset, num_rows).unwrap(),
+                expected_multi
+            );
+            assert_eq!(
+                super::version_values_for_selection_with_cursor(
+                    &multi_run,
+                    &mut multi_run.cursor(),
+                    &params,
+                    offset,
+                    num_rows,
+                )
+                .unwrap(),
+                expected_multi
+            );
+        }
+
+        // Verify reusable cursor across sequential sliced batches.
+        let params = ReadBatchParams::Ranges(vec![0..2, 4..7, 8..10].into());
+        let mut cursor = multi_run.cursor();
+        let batch0 =
+            super::version_values_for_selection_with_cursor(&multi_run, &mut cursor, &params, 0, 3)
+                .unwrap();
+        let batch1 =
+            super::version_values_for_selection_with_cursor(&multi_run, &mut cursor, &params, 3, 4)
+                .unwrap();
+        assert_eq!(batch0, vec![10, 10, 20]);
+        assert_eq!(batch1, vec![20, 30, 30, 30]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_version_values_for_selection_single_run_validates_bounds() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::version::{RowDatasetVersionRun, RowDatasetVersionSequence};
+
+        let single_run = RowDatasetVersionSequence {
+            runs: vec![RowDatasetVersionRun {
+                span: U64Segment::Range(0..4),
+                version: 1,
+            }],
+        };
+        let _ =
+            super::version_values_for_selection(&single_run, &ReadBatchParams::Range(0..2), 0, 3);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_version_values_for_sliced_selection_unbounded_panics() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::version::{RowDatasetVersionRun, RowDatasetVersionSequence};
+
+        let multi_run = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..2),
+                    version: 1,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(2..4),
+                    version: 2,
+                },
+            ],
+        };
+        let _ = super::version_values_for_sliced_selection(
+            &multi_run,
+            &mut multi_run.cursor(),
+            &ReadBatchParams::RangeFull,
+            4,
         );
     }
 }

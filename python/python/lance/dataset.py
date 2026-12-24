@@ -1485,7 +1485,11 @@ class LanceDataset(pa.dataset.Dataset):
             immutable row-level expressions are accepted. Resolve query-local
             values such as ``now()`` to literals before distributing the query.
         index_name : str
-            Explicit logical index. Initially only B-tree is supported.
+            Explicit logical B-tree, Bitmap, or LabelList index. The complete
+            predicate must have an exact native index plan; LabelList requires
+            format version 1 or newer and supports exact membership predicates
+            (such as ``array_has``, ``array_has_any``, and ``array_has_all``),
+            not whole-list equality. Other families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric
             version alone is insufficient; historical handles without an identity

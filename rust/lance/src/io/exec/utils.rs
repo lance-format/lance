@@ -55,6 +55,9 @@ use crate::dataset::rowids::DomainMask;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::session::Session;
 
+mod scoped_rows;
+pub(crate) use scoped_rows::ScopedFilteredRowsExec;
+
 /// Open fragments on cancellation-safe tasks while preserving the stream's
 /// ordering and readahead bound.
 pub(crate) fn buffered_fragment_opens<S, Open, OpenFuture, Reader>(
@@ -274,7 +277,7 @@ impl ExecutionPlan for SharedPreFilterExec {
         _context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         Err(DataFusionError::Internal(
-            "shared prefilter must be materialized by its FTS consumer".to_string(),
+            "shared prefilter must be materialized by its search consumer".to_string(),
         ))
     }
 
@@ -305,6 +308,15 @@ impl PreFilterMasks {
             external_mask: external_mask.map(DomainMask::row_ids),
         }
     }
+}
+
+/// Share one query-local materialization even when the planner does not yet
+/// know how many indexed or flat search branches will consume the source.
+pub(crate) fn shared_prefilter_source(source: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    Arc::new(SharedPreFilterExec::new(
+        source,
+        Arc::new(SharedPreFilterMaterialization::new()),
+    ))
 }
 
 impl PreFilterSource {
