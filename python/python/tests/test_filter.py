@@ -95,6 +95,11 @@ def test_simple_predicates(dataset):
         pytest.param(pc.field("i64").isin([float(2**53)]), id="int64"),
         pytest.param(pc.field("u64").isin([float(2**53)]), id="uint64"),
         pytest.param(pc.field("s", "f32").isin([0.1]), id="struct_field"),
+        pytest.param(pc.field("f32").isin([0.1, 1e300]), id="float32_overflow"),
+        pytest.param(~pc.field("f32").isin([0.1, 1e300]), id="float32_overflow_not"),
+        pytest.param(pc.field("f32").isin([0.1, 1e-300]), id="float32_underflow"),
+        pytest.param(pc.field("i64").isin([-0.0, float(2**53)]), id="int64_zero"),
+        pytest.param(pc.field("u64").isin([-0.0, float(2**53)]), id="uint64_zero"),
     ],
 )
 @pytest.mark.parametrize("use_index", [False, True])
@@ -104,12 +109,12 @@ def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
     makes 2**53 match 2**53 + 1 as well."""
     table = pa.table(
         {
-            "id": range(4),
-            "f32": pa.array([0.1, 0.5, 0.7, 1.0], pa.float32()),
-            "i64": pa.array([1, 2**53, 2**53 + 1, 5], pa.int64()),
-            "u64": pa.array([1, 2**53, 2**53 + 1, 5], pa.uint64()),
+            "id": range(6),
+            "f32": pa.array([0.1, 0.5, 0.7, 1.0, float("inf"), 0.0], pa.float32()),
+            "i64": pa.array([1, 2**53, 2**53 + 1, 5, 0, 7], pa.int64()),
+            "u64": pa.array([1, 2**53, 2**53 + 1, 5, 0, 7], pa.uint64()),
             "s": pa.array(
-                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0]],
+                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0, 2.0, 3.0]],
                 pa.struct([("f32", pa.float32())]),
             ),
         }
@@ -123,6 +128,7 @@ def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
     assert 0 < len(expected) < table.num_rows
     assert sorted(dataset.to_table(filter=expr)["id"].to_pylist()) == expected
     assert dataset.count_rows(filter=expr) == len(expected)
+    assert dataset.delete(expr)["num_deleted_rows"] == len(expected)
 
 
 @pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
