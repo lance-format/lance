@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
     AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
+    FeatureChange, InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
     WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -297,6 +297,10 @@ pub fn get_write_params(
         {
             p.enable_non_reusable_field_ids = enable_non_reusable_field_ids;
         }
+        let edition = get_dict_opt::<String>(options, "edition")?;
+        let features = get_dict_opt::<Vec<String>>(options, "features")?.unwrap_or_default();
+        let disabled: &[String] = &[];
+        p.features = FeatureChange::parse(edition.as_deref(), &features, disabled).infer_error()?;
         if let Some(enable_v2_manifest_paths) =
             get_dict_opt::<bool>(options, "enable_v2_manifest_paths")?
         {

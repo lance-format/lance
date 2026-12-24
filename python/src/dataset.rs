@@ -54,7 +54,7 @@ use lance::dataset::{
     ColumnAlteration, MissingRowPolicy, ProjectionRequest, TakeBuilder,
     validate_dataset_root_for_drop,
 };
-use lance::dataset::{CommitBuilder, NewColumnTransform, WriteDestination};
+use lance::dataset::{CommitBuilder, FeatureChange, NewColumnTransform, WriteDestination};
 use lance::dataset::{
     Dataset as LanceDataset, DatasetRuntimeConfig, DeleteBuilder, ReadParams, UpdateBuilder,
     Version, VersionRef,
@@ -1079,6 +1079,16 @@ impl Dataset {
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
+    }
+
+    #[getter]
+    fn features(&self) -> String {
+        self.ds.features().to_string()
+    }
+
+    #[getter]
+    fn min_lance_version(&self) -> Option<String> {
+        self.ds.features().min_lance_version()
     }
 
     #[getter(data_storage_version)]
@@ -4236,6 +4246,20 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_manifest_paths_v2())?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    fn update_features(
+        &mut self,
+        edition: Option<&str>,
+        enable: Vec<String>,
+        disable: Vec<String>,
+    ) -> PyResult<()> {
+        let change = FeatureChange::parse(edition, &enable, &disable).infer_error()?;
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.update_features(&change))?
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }

@@ -26,7 +26,7 @@ use lance::Error as LanceError;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
-use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
+use lance::dataset::{Dataset, FeatureChange, ReadParams, WriteDestination, WriteMode, WriteParams};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::io::{ObjectStore, ObjectStoreParams};
 use lance::session::Session as LanceSession;
@@ -422,6 +422,61 @@ fn inner_native_migrate_to_stable_row_ids(env: &mut JNIEnv, java_dataset: JObjec
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
     block_on(dataset_guard.inner.migrate_to_stable_row_ids())?;
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeUpdateFeatures(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    edition: JObject, // Optional<String>
+    enable: JObject,  // List<String>
+    disable: JObject, // List<String>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_native_update_features(&mut env, java_dataset, edition, enable, disable)
+    )
+}
+
+fn inner_native_update_features(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    edition: JObject,
+    enable: JObject,
+    disable: JObject,
+) -> Result<()> {
+    let edition = env.get_string_opt(&edition)?;
+    let enable = env.get_strings(&enable)?;
+    let disable = env.get_strings(&disable)?;
+    let change = FeatureChange::parse(edition.as_deref(), &enable, &disable)?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.update_features(&change))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeFeatures<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JString<'local> {
+    ok_or_throw_with_return!(
+        env,
+        inner_native_features(&mut env, java_dataset),
+        JString::from(JObject::null())
+    )
+}
+
+fn inner_native_features<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+) -> Result<JString<'local>> {
+    let features = {
+        let dataset_guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+        dataset_guard.inner.features().to_string()
+    };
+    Ok(env.new_string(features)?)
 }
 
 #[unsafe(no_mangle)]

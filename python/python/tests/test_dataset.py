@@ -12413,6 +12413,7 @@ def test_mixed_version_mutations_preserve_data(tmp_path: Path, versions, mode):
         uri,
         max_rows_per_file=2,
         data_storage_version=versions[0],
+        features=["mixed_data_file_versions"],
         enable_table_uuid=True,
     )
     table_uuid = dataset.uuid
@@ -12501,6 +12502,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
             uri,
             mode="create" if i == 0 else "append",
             data_storage_version=version,
+            features=["mixed_data_file_versions"] if i == 0 else None,
         )
     snapshot = dataset.version
     assert {
@@ -15481,7 +15483,12 @@ def test_mixed_version_overlays_preserve_data(
 ):
     uri = tmp_path / "dataset"
     data = pa.table({"id": range(6), "value": [10, 20, 30, 40, 50, 60]})
-    dataset = lance.write_dataset(data.slice(0, 3), uri, data_storage_version="2.0")
+    dataset = lance.write_dataset(
+        data.slice(0, 3),
+        uri,
+        data_storage_version="2.0",
+        features=["mixed_data_file_versions"],
+    )
     dataset = lance.write_dataset(
         data.slice(3), dataset, mode="append", data_storage_version="2.1"
     )
