@@ -270,9 +270,14 @@ class LanceStats:
         when stable row ids are off, and row ids when they are on. Later
         deletions do not remove stored positions. Positions stored for a
         fragment that an in-place column rewrite withdrew from the index
-        are left out while that fragment is still in the table. After
-        compaction and version cleanup, stable row ids are recovered from
-        remaining rewrite metadata when the training snapshot is gone.
+        are left out while that fragment is still in the table. So are the
+        positions of a fragment whose indexed values were replaced by a data
+        overlay committed after the index segment was built. Positions stored
+        for a fragment that compaction has since replaced are still returned,
+        unless such an overlay came after a compaction that deferred the
+        index remap. After compaction and version cleanup, stable row ids are
+        recovered from remaining rewrite metadata when the training snapshot
+        is gone.
 
         Parameters
         ----------
@@ -310,7 +315,9 @@ class LanceStats:
         Counts are membership at index-build time: later deletions are not
         subtracted. Each segment contributes only fragments it currently
         covers, so leftover postings after an in-place rewrite are not
-        counted with a later replacement. ``fragment_ids`` limits the result
+        counted with a later replacement. A fragment whose indexed values
+        were replaced by a data overlay committed after the segment was built
+        is left out in the same way. ``fragment_ids`` limits the result
         to those fragments.
 
         Parameters

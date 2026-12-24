@@ -42,7 +42,7 @@ use roaring::RoaringBitmap;
 
 use super::index::IndexReadSchedulers;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
-use super::rowids::{get_row_id_index_with, load_row_id_sequence};
+use super::rowids::{get_row_id_index_with, load_row_id_sequence, resolve_row_ids};
 use super::transaction::Operation;
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
@@ -449,11 +449,14 @@ impl<'a> DatasetStatistics<'a> {
     /// positions. Each segment leaves out the positions it stored for a
     /// fragment that is still in the table but no longer in the segment's
     /// `fragment_bitmap`, so values replaced by an in-place column rewrite are
-    /// not reported as null. Positions stored for a fragment that compaction
-    /// has since replaced are still returned. After compaction and version
-    /// cleanup, stable row ids are recovered from remaining rewrite metadata
-    /// when the training snapshot is gone. If those exact positions cannot be
-    /// reconstructed, the call returns an error instead of a partial list.
+    /// not reported as null. The same holds for a fragment whose indexed values
+    /// were replaced by a data overlay committed after the segment was built.
+    /// Positions stored for a fragment that compaction has since replaced are
+    /// still returned, unless such an overlay came after a compaction that
+    /// deferred the index remap. After compaction and version cleanup, stable
+    /// row ids are recovered from remaining rewrite metadata when the training
+    /// snapshot is gone. If those exact positions cannot be reconstructed, the
+    /// call returns an error instead of a partial list.
     ///
     /// # Example
     ///
@@ -493,7 +496,9 @@ impl<'a> DatasetStatistics<'a> {
         // unioning them first would treat provisional or compacted addresses as
         // current dataset rows.
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
         let mut values = Vec::new();
+        let mut stale_fragments = RoaringBitmap::new();
         let mut lineage_snapshots = HashMap::new();
         let mut remaining_fragments = None;
         for idx in &segments {
@@ -516,12 +521,13 @@ impl<'a> DatasetStatistics<'a> {
             let Some(stored_nulls) = zonemap.persisted_null_rows().await? else {
                 return Ok(None);
             };
+            let stale = overlay_stale_fragments(dataset, idx, &overlaid)?;
             let withdrawn = withdrawn_fragments(
                 dataset,
                 idx.fragment_bitmap.as_ref(),
                 stored_nulls.as_ref(),
                 &idx.local_fragment_aliases,
-            );
+            ) | &stale;
             if stable_row_ids {
                 let aliased = apply_local_fragment_aliases(
                     stored_nulls.as_ref(),
@@ -538,6 +544,7 @@ impl<'a> DatasetStatistics<'a> {
                 )
                 .await?;
                 values.extend(segment_ids);
+                stale_fragments |= stale;
             } else {
                 let Some(segment_nulls) = zonemap.remapped_null_rows().await? else {
                     return Ok(None);
@@ -545,6 +552,22 @@ impl<'a> DatasetStatistics<'a> {
                 let segment_nulls = without_fragments(&segment_nulls, &withdrawn);
                 values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
             }
+        }
+
+        // An update or a deferred compaction can have moved a row into an overlaid
+        // fragment after a segment stored it under another one, so look up where the
+        // rows are now.
+        if !stale_fragments.is_empty()
+            && let Some(addresses) = resolve_row_ids(dataset, &values, true).await?
+        {
+            values = values
+                .into_iter()
+                .zip(addresses)
+                .filter(|(_, address)| {
+                    address.is_none_or(|address| !stale_fragments.contains(address.fragment_id()))
+                })
+                .map(|(row_id, _)| row_id)
+                .collect();
         }
 
         values.sort_unstable();
@@ -566,7 +589,9 @@ impl<'a> DatasetStatistics<'a> {
     /// Row-address and row-id domains are both attributed back to fragment
     /// ids. Each segment contributes only fragments in its current
     /// `fragment_bitmap`, so postings left behind after an in-place rewrite
-    /// are not counted with a later replacement.
+    /// are not counted with a later replacement. A fragment whose indexed
+    /// values were replaced by a data overlay committed after the segment was
+    /// built is left out in the same way.
     ///
     /// # Example
     ///
@@ -621,6 +646,7 @@ impl<'a> DatasetStatistics<'a> {
 
         let fragment_filter = fragment_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
         let physical_rows = fragment_physical_rows(dataset);
+        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let row_id_index = if stable_row_ids {
             get_row_id_index_with(dataset, false).await?
@@ -666,6 +692,7 @@ impl<'a> DatasetStatistics<'a> {
                     stable_row_ids,
                     None,
                     fragment_filter.as_ref(),
+                    &overlaid,
                     &physical_rows,
                     row_id_index.as_deref(),
                 )
@@ -685,6 +712,7 @@ impl<'a> DatasetStatistics<'a> {
             let limit = limiter.budget.limit();
             let is_constrained = limiter.is_constrained();
             let fragment_filter = fragment_filter.as_ref();
+            let overlaid = &overlaid;
             let physical_rows = &physical_rows;
             let row_id_index = row_id_index.as_deref();
             let futures: Vec<_> = segments
@@ -723,6 +751,7 @@ impl<'a> DatasetStatistics<'a> {
                         stable_row_ids,
                         Some((stored, schedulers)),
                         fragment_filter,
+                        overlaid,
                         physical_rows,
                         row_id_index,
                     )
@@ -766,6 +795,18 @@ fn apply_local_fragment_aliases(
     translated
 }
 
+/// Fragments the segment covers whose indexed values were replaced by a data
+/// overlay committed after the segment was built.
+fn overlay_stale_fragments(
+    dataset: &Dataset,
+    idx: &IndexMetadata,
+    overlaid: &HashMap<u32, &Fragment>,
+) -> Result<RoaringBitmap> {
+    let mut stale = RoaringBitmap::new();
+    collect_overlay_stale_frags(idx, overlaid, &mut stale, dataset.schema())?;
+    Ok(stale)
+}
+
 /// Fragments a segment stored null positions for that are still in the table
 /// but no longer in the segment's coverage.
 ///
@@ -793,8 +834,9 @@ fn withdrawn_fragments(
 
 /// `null_addrs` without the positions of the `withdrawn` fragments.
 ///
-/// A withdrawn fragment was not compacted, so it has the same id before and
-/// after fragment-reuse remapping.
+/// A fragment that lost its coverage was not compacted, so it has the same id
+/// before and after fragment-reuse remapping. An overlaid fragment can be the
+/// output of a deferred compaction, and then only remapped positions name it.
 fn without_fragments<'a>(
     null_addrs: &'a RowAddrTreeMap,
     withdrawn: &RoaringBitmap,
@@ -1643,6 +1685,7 @@ async fn load_and_fold_bitmap_segment(
     stable_row_ids: bool,
     shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
     fragment_filter: Option<&HashSet<u32>>,
+    overlaid: &HashMap<u32, &Fragment>,
     physical_rows: &HashMap<u32, u64>,
     row_id_index: Option<&lance_table::rowids::RowIdIndex>,
 ) -> Result<(DataType, HashMap<(u32, CountKey), u64>)> {
@@ -1650,7 +1693,15 @@ async fn load_and_fold_bitmap_segment(
         load_segment_value_bitmaps(dataset, idx, field_path, stable_row_ids, shared).await?;
     // Apply coverage after remapping so leftover postings from a
     // withdrawn fragment are dropped in the current fragment domain.
-    let segment_filter = segment_fragment_filter(fragment_filter, idx.fragment_bitmap.as_ref());
+    let stale = overlay_stale_fragments(dataset, idx, overlaid)?;
+    let coverage = if stale.is_empty() {
+        idx.fragment_bitmap.clone()
+    } else {
+        // A segment without a bitmap covers every fragment.
+        let recorded = idx.fragment_bitmap.as_ref();
+        Some(recorded.unwrap_or(dataset.table_state.fragment_bitmap.as_ref()) - &stale)
+    };
+    let segment_filter = segment_fragment_filter(fragment_filter, coverage.as_ref());
     let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();
     for (value, bitmap) in value_bitmaps {
         let key = CountKey::from_scalar(&value);
@@ -2540,6 +2591,180 @@ mod tests {
             2
         );
         assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    /// Commits a data overlay that replaces the fields of `values` other than
+    /// `_rowaddr` in one fragment.
+    async fn commit_overlay(dataset: Dataset, fragment_id: usize, values: RecordBatch) -> Dataset {
+        let columns = values.schema();
+        let columns: Vec<_> = columns
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .filter(|name| *name != "_rowaddr")
+            .collect();
+        let mut overlay = dataset
+            .get_fragment(fragment_id)
+            .unwrap()
+            .write_overlay(&dataset.schema().project(&columns).unwrap())
+            .await
+            .unwrap();
+        overlay.write_batch(&values).await.unwrap();
+        let group = overlay.finish().await.unwrap().unwrap();
+        let read_version = dataset.version().version;
+        Dataset::commit(
+            WriteDestination::Dataset(Arc::new(dataset)),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_leave_out_overlaid_fragment(#[case] stable_row_ids: bool) {
+        // The overlay fills in the null of row 5 and clears row 4, both in
+        // fragment 1. The segment still lists fragment 1 in its coverage.
+        let dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        let before = zone_null_rows(&dataset).await;
+        assert_eq!(before.len(), 3);
+        let first = 1_u64 << 32;
+
+        // An overlay of another column changes nothing.
+        let ids = record_batch!(("_rowaddr", UInt64, [first]), ("id", Int32, [40])).unwrap();
+        let dataset = commit_overlay(dataset, 1, ids).await;
+        assert_eq!(zone_null_rows(&dataset).await, before);
+
+        let values = record_batch!(
+            ("_rowaddr", UInt64, [first, first + 1]),
+            ("x", Int32, [None, Some(50)])
+        )
+        .unwrap();
+        let mut dataset = commit_overlay(dataset, 1, values).await;
+        let indices = dataset.load_indices_by_name("x_zonemap").await.unwrap();
+        assert_eq!(
+            indices[0].fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([0, 1])
+        );
+        assert_eq!(zone_null_rows(&dataset).await, before[..2]);
+
+        // A rebuild indexes the overlaid fragment again, which brings its nulls back.
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &zonemap_null_bitmap_params(),
+                true,
+            )
+            .await
+            .unwrap();
+        let live_nulls = expected_null_positions(&dataset, stable_row_ids).await;
+        assert_eq!(live_nulls.len(), 3);
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_keep_row_moved_out_of_overlaid_fragment() {
+        // The update moves row 1 to fragment 2. Fragment 0 still lists its row id.
+        let dataset = write_null_zonemap_dataset(true, true).await;
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 1")
+            .unwrap()
+            .set("id", "101")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &zonemap_null_bitmap_params(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        let values = record_batch!(("_rowaddr", UInt64, [0]), ("x", Int32, [10])).unwrap();
+        let dataset = commit_overlay(dataset, 0, values).await;
+        assert_eq!(zone_null_rows(&dataset).await, [1, 5]);
+    }
+
+    #[rstest::rstest]
+    #[case::merged_segment(OptimizeOptions::merge(10))]
+    #[case::second_segment(OptimizeOptions::append())]
+    #[tokio::test]
+    async fn test_zone_null_rows_leave_out_row_moved_into_overlaid_fragment(
+        #[case] options: OptimizeOptions,
+    ) {
+        // The update moves row 1 to fragment 2, and the index then covers it there.
+        // The position it had in fragment 0 is still stored.
+        let dataset = write_null_zonemap_dataset(true, true).await;
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 1")
+            .unwrap()
+            .set("id", "101")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        dataset.optimize_indices(&options).await.unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        let values = record_batch!(("_rowaddr", UInt64, [2_u64 << 32]), ("x", Int32, [10]));
+        let dataset = commit_overlay(dataset, 2, values.unwrap()).await;
+        assert_eq!(zone_null_rows(&dataset).await, [3, 5]);
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_leave_out_overlay_after_deferred_compaction(
+        #[case] stable_row_ids: bool,
+    ) {
+        // The positions are stored under fragments 0 and 1, and the overlay is
+        // on the fragment that replaced them.
+        let mut dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zone_null_rows(&dataset).await.len(), 3);
+
+        let fragment_id = dataset.fragments()[0].id;
+        let values = record_batch!(
+            ("_rowaddr", UInt64, [(fragment_id << 32) + 1]),
+            ("x", Int32, [20])
+        )
+        .unwrap();
+        let dataset = commit_overlay(dataset, fragment_id as usize, values).await;
+        assert!(zone_null_rows(&dataset).await.is_empty());
     }
 
     #[rstest::rstest]
@@ -3798,6 +4023,59 @@ mod tests {
                 ((1, Some("UNKNOWN".to_owned())), 2),
             ])
         );
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_leave_out_overlaid_fragment(#[case] stable_row_ids: bool) {
+        // The overlay replaces one value of fragment 0. The segment still lists
+        // fragment 0 in its coverage.
+        async fn counts(
+            dataset: &Dataset,
+            fragment_ids: Option<&[u32]>,
+        ) -> BTreeMap<(u64, Option<String>), u64> {
+            let batch = dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", fragment_ids)
+                .await
+                .unwrap();
+            counts_map(&batch)
+        }
+        let dataset = write_status_dataset("memory://", stable_row_ids).await;
+        let values =
+            record_batch!(("_rowaddr", UInt64, [0]), ("status", Utf8, ["CHANGED"])).unwrap();
+        let mut dataset = commit_overlay(dataset, 0, values).await;
+
+        let second_fragment = BTreeMap::from([
+            ((1, Some("PAID".to_owned())), 2),
+            ((1, Some("UNKNOWN".to_owned())), 2),
+        ]);
+        assert_eq!(counts(&dataset, None).await, second_fragment);
+        assert_eq!(counts(&dataset, Some(&[0])).await, BTreeMap::new());
+
+        // A rebuild indexes the overlaid fragment again, which brings its counts back.
+        dataset
+            .create_index(
+                &["status"],
+                lance_index::IndexType::Bitmap,
+                Some("status_bitmap".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::Bitmap,
+                ),
+                true,
+            )
+            .await
+            .unwrap();
+        let mut expected = second_fragment;
+        expected.extend([
+            ((0, Some("CHANGED".to_owned())), 1),
+            ((0, Some("CREATED".to_owned())), 1),
+            ((0, Some("PAID".to_owned())), 1),
+            ((0, None), 1),
+        ]);
+        assert_eq!(counts(&dataset, None).await, expected);
     }
 
     #[tokio::test]
