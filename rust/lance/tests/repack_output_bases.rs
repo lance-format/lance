@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::fmt;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,8 +11,6 @@ use arrow_array::{
     cast::AsArray, types::Int64Type,
 };
 use arrow_schema::{DataType, Field, Schema};
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::optimize::{
@@ -27,10 +24,8 @@ use lance_core::Error as LanceError;
 use lance_derive::async_trait;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path as ObjPath, ReadOptions, ReadResponse,
+    Result as OSResult, StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{Storage, StorageParams};
 use lance_table::format::{BasePath, IndexMetadata, Manifest, Transaction};
@@ -55,124 +50,70 @@ impl fmt::Display for CountingStore {
 
 #[async_trait]
 impl StorageBackend for CountingStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.as_ref().unwrap().capabilities()
+    }
+    async fn write(
         &self,
         location: &ObjPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
         let idx = self.puts.fetch_add(1, Ordering::SeqCst);
         if self.fail_put_at == Some(idx) {
-            return Err(StorageError::Generic {
-                store: "CountingStore",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: "injected mid-write put failure".into(),
             });
         }
         self.inner
             .as_ref()
             .unwrap()
-            .put_opts(location, payload, opts)
+            .write(location, payload, opts)
             .await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &ObjPath,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
         let idx = self.puts.fetch_add(1, Ordering::SeqCst);
         if self.fail_put_at == Some(idx) {
-            return Err(StorageError::Generic {
-                store: "CountingStore",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: "injected mid-write multipart failure".into(),
             });
         }
-        self.inner
-            .as_ref()
-            .unwrap()
-            .put_multipart_opts(location, opts)
-            .await
+        self.inner.as_ref().unwrap().writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &ObjPath, options: GetOptions) -> OSResult<GetResult> {
+    async fn stat(&self, location: &ObjPath, options: StatOptions) -> OSResult<Metadata> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .as_ref()
-            .unwrap()
-            .get_opts(location, options)
-            .await
+        self.inner.as_ref().unwrap().stat(location, options).await
     }
-
-    async fn get_ranges(&self, location: &ObjPath, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        self.reads.fetch_add(ranges.len(), Ordering::SeqCst);
-        self.inner
-            .as_ref()
-            .unwrap()
-            .get_ranges(location, ranges)
-            .await
+    async fn read(&self, location: &ObjPath, options: ReadOptions) -> OSResult<ReadResponse> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.as_ref().unwrap().read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<ObjPath>>,
-    ) -> BoxStream<'static, OSResult<ObjPath>> {
-        self.inner.as_ref().unwrap().delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.as_ref().unwrap().delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&ObjPath>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.as_ref().unwrap().list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&ObjPath>,
-        offset: &ObjPath,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner
-            .as_ref()
-            .unwrap()
-            .list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.as_ref().unwrap().list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
-        self.inner
-            .as_ref()
-            .unwrap()
-            .list_with_delimiter(prefix)
-            .await
+    async fn copy(&self, from: &ObjPath, to: &ObjPath, options: WriteCondition) -> OSResult<()> {
+        self.inner.as_ref().unwrap().copy(from, to, options).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.inner
-            .as_ref()
-            .unwrap()
-            .list_paginated(prefix, options)
-            .await
-    }
-
-    async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> OSResult<()> {
-        self.inner
-            .as_ref()
-            .unwrap()
-            .copy_opts(from, to, options)
-            .await
-    }
-
-    async fn rename_opts(
-        &self,
-        from: &ObjPath,
-        to: &ObjPath,
-        options: RenameOptions,
-    ) -> OSResult<()> {
-        self.inner
-            .as_ref()
-            .unwrap()
-            .rename_opts(from, to, options)
-            .await
+    async fn rename(&self, from: &ObjPath, to: &ObjPath, options: WriteCondition) -> OSResult<()> {
+        self.inner.as_ref().unwrap().rename(from, to, options).await
     }
 }
 

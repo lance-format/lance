@@ -3,19 +3,16 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use bytes::Bytes;
 use datafusion::execution::TaskContext;
 use datafusion::prelude::SessionConfig;
 use datafusion::scalar::ScalarValue;
 use futures::TryStreamExt;
-use futures::stream::BoxStream;
 use lance::Dataset;
 use lance::dataset::CommitBuilder;
 use lance::dataset::WriteParams;
@@ -31,9 +28,8 @@ use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::read_budget::QueryId;
 use lance_io::storage::StorageParams;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result as StoreResult, StorageBackend,
+    BackendWrapper, Metadata, Path, ReadOptions, ReadResponse, Result as StoreResult, StatOptions,
+    StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use serde_json::json;
 
@@ -158,9 +154,12 @@ impl fmt::Display for ProbedStore {
 
 #[async_trait]
 impl StorageBackend for ProbedStore {
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.store.capabilities()
+    }
+    async fn stat(&self, path: &Path, options: StatOptions) -> StoreResult<Metadata> {
         let is_zonemap_path = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
-        let is_zonemap = is_zonemap_path && !options.head;
+        let is_zonemap = is_zonemap_path && false;
         let is_slow_seg = is_zonemap_path
             && self
                 .probe
@@ -169,7 +168,7 @@ impl StorageBackend for ProbedStore {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|uuid| path.as_ref().contains(uuid));
-        if is_slow_seg && (!options.head || self.probe.slow_on_head) && self.probe.slow_ms > 0 {
+        if is_slow_seg && (self.probe.slow_on_head) && self.probe.slow_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.probe.slow_ms)).await;
             self.probe.slow_saw_other_completed.fetch_max(
                 self.probe.other_completed.load(Ordering::SeqCst),
@@ -177,7 +176,7 @@ impl StorageBackend for ProbedStore {
             );
         }
         if !is_zonemap {
-            let res = self.store.get_opts(path, options).await;
+            let res = self.store.stat(path, options).await;
             if is_zonemap_path && !is_slow_seg {
                 self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
             }
@@ -196,32 +195,37 @@ impl StorageBackend for ProbedStore {
         } else if self.probe.hold_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.probe.hold_ms)).await;
         }
-        let res = self.store.get_opts(path, options).await;
+        let res = self.store.stat(path, options).await;
         self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
         if !is_slow_seg {
             self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
         }
         res
     }
-
-    async fn get_ranges(&self, path: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> {
-        let is_zonemap = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
-        if !is_zonemap {
-            return self.store.get_ranges(path, ranges).await;
-        }
-        let is_slow_seg = self
-            .probe
-            .slow_uuid
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|uuid| path.as_ref().contains(uuid));
-        if is_slow_seg && self.probe.slow_ms > 0 {
+    async fn read(&self, path: &Path, options: ReadOptions) -> StoreResult<ReadResponse> {
+        let is_zonemap_path = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
+        let is_zonemap = is_zonemap_path;
+        let is_slow_seg = is_zonemap_path
+            && self
+                .probe
+                .slow_uuid
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|uuid| path.as_ref().contains(uuid));
+        if is_slow_seg && (true || self.probe.slow_on_head) && self.probe.slow_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.probe.slow_ms)).await;
             self.probe.slow_saw_other_completed.fetch_max(
                 self.probe.other_completed.load(Ordering::SeqCst),
                 Ordering::SeqCst,
             );
+        }
+        if !is_zonemap {
+            let res = self.store.read(path, options).await;
+            if is_zonemap_path && !is_slow_seg {
+                self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
+            }
+            return res;
         }
         self.probe.total_gets.fetch_add(1, Ordering::SeqCst);
         let cur = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -236,68 +240,46 @@ impl StorageBackend for ProbedStore {
         } else if self.probe.hold_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.probe.hold_ms)).await;
         }
-        let res = self.store.get_ranges(path, ranges).await;
+        let res = self.store.read(path, options).await;
         self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
         if !is_slow_seg {
             self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
         }
         res
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StoreResult<PutResult> {
-        self.store.put_opts(path, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StoreResult<Option<String>> {
+        self.store.write(path, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        opts: PutMultipartOptions,
-    ) -> StoreResult<Box<dyn MultipartUpload>> {
-        self.store.put_multipart_opts(path, opts).await
+        opts: WriteCondition,
+    ) -> StoreResult<Box<dyn StorageWriter>> {
+        self.store.writer(path, opts).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        paths: BoxStream<'static, StoreResult<Path>>,
-    ) -> BoxStream<'static, StoreResult<Path>> {
-        self.store.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.store.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.store.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.store.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.store.list(req)
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StoreResult<PaginatedListResult> {
-        self.store.list_paginated(prefix, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+        self.store.rename(from, to, options).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> StoreResult<()> {
-        self.store.rename_opts(from, to, options).await
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-        self.store.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
-        self.store.copy_opts(from, to, options).await
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+        self.store.copy(from, to, options).await
     }
 }
 

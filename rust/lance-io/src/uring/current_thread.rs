@@ -376,8 +376,9 @@ impl UringCurrentThreadReader {
                 request,
             )),
             Err(e) => Box::pin(async move {
-                Err(StorageError::Generic {
-                    store: "io_uring_ct",
+                Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: Box::new(e),
                 })
             }),

@@ -3096,13 +3096,11 @@ mod tests {
         use std::io::{self, ErrorKind};
         use std::sync::Arc;
 
-        use futures::stream::BoxStream;
         use lance_derive::async_trait;
         use lance_io::storage::{
-            BackendConfig, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-            MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult,
-            PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-            Result as StorageResult, StorageBackend,
+            BackendConfig, Error as StorageError, Metadata, ReadOptions, ReadResponse,
+            Result as StorageResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+            WritePayload,
         };
         use lance_io::utils::testing::TestStorageProvider;
 
@@ -3118,110 +3116,84 @@ mod tests {
 
         #[async_trait]
         impl StorageBackend for DiskFullStorage {
-            async fn put_opts(
+            fn capabilities(&self) -> lance_io::storage::Capabilities {
+                Default::default()
+            }
+            async fn write(
                 &self,
                 _location: &lance_io::storage::Path,
-                _bytes: PutPayload,
-                _opts: PutOptions,
-            ) -> StorageResult<PutResult> {
-                Err(StorageError::Generic {
-                    store: "DiskFullStore",
+                _bytes: WritePayload,
+                _opts: WriteCondition,
+            ) -> StorageResult<Option<String>> {
+                Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: Box::new(io::Error::new(
                         ErrorKind::StorageFull,
                         "No space left on device",
                     )),
                 })
             }
-
-            async fn put_multipart_opts(
+            async fn writer(
                 &self,
                 _location: &lance_io::storage::Path,
-                _opts: PutMultipartOptions,
-            ) -> StorageResult<Box<dyn MultipartUpload>> {
+                _opts: WriteCondition,
+            ) -> StorageResult<Box<dyn StorageWriter>> {
                 Err(StorageError::NotSupported {
                     source: "Multipart upload not supported".into(),
                 })
             }
-
-            async fn get_opts(
+            async fn stat(
                 &self,
                 _location: &lance_io::storage::Path,
-                _options: GetOptions,
-            ) -> StorageResult<GetResult> {
+                _options: StatOptions,
+            ) -> StorageResult<Metadata> {
                 Err(StorageError::NotFound {
                     path: "".into(),
                     source: "".into(),
                 })
             }
-
-            async fn get_ranges(
+            async fn read(
                 &self,
                 _location: &lance_io::storage::Path,
-                _ranges: &[std::ops::Range<u64>],
-            ) -> StorageResult<Vec<bytes::Bytes>> {
+                _options: ReadOptions,
+            ) -> StorageResult<ReadResponse> {
                 Err(StorageError::NotFound {
                     path: "".into(),
                     source: "".into(),
                 })
             }
-
-            fn delete_stream(
+            async fn delete(
                 &self,
-                locations: BoxStream<'static, StorageResult<lance_io::storage::Path>>,
-            ) -> BoxStream<'static, StorageResult<lance_io::storage::Path>> {
-                locations
+                targets: &[lance_io::storage::DeleteTarget],
+            ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+                Ok(lance_io::storage::DeleteReport {
+                    outcomes: targets.iter().map(|_| Ok(())).collect(),
+                    request_error: None,
+                })
             }
-
             fn list(
                 &self,
-                _prefix: Option<&lance_io::storage::Path>,
-            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+                _req: lance_io::storage::ListRequest,
+            ) -> futures::stream::BoxStream<
+                'static,
+                lance_io::storage::Result<lance_io::storage::ListPage>,
+            > {
                 Box::pin(futures::stream::empty())
             }
-
-            fn list_with_offset(
-                &self,
-                _prefix: Option<&lance_io::storage::Path>,
-                _offset: &lance_io::storage::Path,
-            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-                Box::pin(futures::stream::empty())
-            }
-
-            async fn list_with_delimiter(
-                &self,
-                _prefix: Option<&lance_io::storage::Path>,
-            ) -> StorageResult<ListResult> {
-                Ok(ListResult {
-                    common_prefixes: vec![],
-                    objects: vec![],
-                    extensions: Default::default(),
-                })
-            }
-
-            async fn list_paginated(
-                &self,
-                _prefix: Option<&str>,
-                _options: PaginatedListOptions,
-            ) -> StorageResult<PaginatedListResult> {
-                Err(StorageError::NotSupported {
-                    source: "list_paginated not supported".into(),
-                })
-            }
-
-            async fn copy_opts(
+            async fn copy(
                 &self,
                 _from: &lance_io::storage::Path,
                 _to: &lance_io::storage::Path,
-                _options: CopyOptions,
+                _options: WriteCondition,
             ) -> StorageResult<()> {
                 Ok(())
             }
-
-            async fn rename_opts(
+            async fn rename(
                 &self,
                 _from: &lance_io::storage::Path,
                 _to: &lance_io::storage::Path,
-                _options: RenameOptions,
+                _options: WriteCondition,
             ) -> StorageResult<()> {
                 Ok(())
             }
@@ -3230,7 +3202,6 @@ mod tests {
         // Use a non-"file" scheme so writes go through ObjectWriter (which
         // uses the DiskFullStorage) instead of the optimized LocalWriter.
         let mut config = BackendConfig::new(Arc::new(DiskFullStorage), "mock");
-        config.list_is_lexically_ordered = true;
         config.io_parallelism = lance_io::storage::DEFAULT_LOCAL_IO_PARALLELISM;
         let storage = Arc::new(TestStorageProvider(config).build(
             url::Url::parse("mock:///test").unwrap(),

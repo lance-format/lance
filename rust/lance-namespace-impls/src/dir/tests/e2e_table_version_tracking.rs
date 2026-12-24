@@ -15,7 +15,7 @@ use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_io::storage::Storage;
-use lance_io::storage::{BackendWrapper, ObjectMeta, Path, StorageBackend};
+use lance_io::storage::{BackendWrapper, Metadata, Path, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use lance_namespace::models::{
     AnalyzeTableQueryPlanRequest, ExplainTableQueryPlanRequest, FtsQuery as NamespaceFtsQuery,
@@ -747,7 +747,7 @@ async fn test_registered_manifest_size_on_refreshed_external_path(
     let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "key-scoped-etag",
-        Arc::new(move |_: &str, mut meta: ObjectMeta| {
+        Arc::new(move |_: &str, mut meta: Metadata| {
             meta.e_tag = store_etag.map(str::to_string);
             Ok(meta)
         }),
@@ -1491,7 +1491,7 @@ async fn managed_commit_uses_registered_history(
             let mut policy = ProxyBackendPolicy::new();
             policy.set_obj_meta_policy(
                 "key-scoped-etag",
-                Arc::new(move |_: &str, mut meta: ObjectMeta| {
+                Arc::new(move |_: &str, mut meta: Metadata| {
                     if meta.location == original {
                         meta.e_tag = Some(token.clone());
                     }

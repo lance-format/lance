@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::storage::{Error as StorageError, GetOptions, ObjectMeta, Result as StorageResult};
+use lance_io::storage::{Error as StorageError, Metadata, ReadOptions, Result as StorageResult};
 use lance_io::storage::{Storage, strong_etag};
 use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
@@ -140,74 +140,34 @@ async fn read_consistent_manifest_from_offset(
     path: &lance_io::storage::Path,
     hint_offset: u64,
     expected_size: Option<u64>,
-) -> Result<(ObjectMeta, std::ops::Range<u64>, Bytes, usize)> {
-    let mut try_full = false;
-    let first_attempt = storage
-        .read_object_stream(
-            path,
-            GetOptions {
-                range: Some(hint_offset..u64::MAX),
-                ..Default::default()
-            },
-        )
-        .await;
-    let (meta, range, bytes) = match first_attempt {
-        Ok((meta, range, stream)) => {
-            let bytes = collect_byte_stream(stream, Some(range.end - range.start))
-                .await
-                .map_err(|err| match err {
-                    StorageError::NotFound { path, source } => {
-                        Error::dataset_not_found(path, source)
-                    }
-                    other => Error::io(format!("failed to read manifest {}: {}", path, other)),
-                })?;
-            (meta, range, bytes)
-        }
-        Err(StorageError::NotSupported { .. }) => {
-            try_full = true;
-            (
-                ObjectMeta {
-                    location: path.clone(),
-                    last_modified: Default::default(),
-                    size: 0,
-                    e_tag: None,
-                    version: None,
-                },
-                0..0,
-                Bytes::new(),
-            )
-        }
-        Err(StorageError::Generic { ref source, .. })
-            if {
-                let msg = source.to_string();
-                msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
-            } =>
-        {
-            try_full = true;
-            (
-                ObjectMeta {
-                    location: path.clone(),
-                    last_modified: Default::default(),
-                    size: 0,
-                    e_tag: None,
-                    version: None,
-                },
-                0..0,
-                Bytes::new(),
-            )
-        }
-        Err(StorageError::NotFound { path, source }) => {
-            return Err(Error::dataset_not_found(path, source));
-        }
-        Err(err) => {
-            return Err(Error::io(format!(
-                "failed to read manifest {}: {}",
-                path, err
-            )));
-        }
+) -> Result<(Metadata, std::ops::Range<u64>, Bytes, usize)> {
+    let map_error = |err| match err {
+        StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
+        other => Error::io(format!("failed to read manifest {path}: {other}")),
     };
-
-    if !try_full {
+    let mut span = lance_io::storage::ReadSpan::Range(hint_offset..u64::MAX);
+    loop {
+        let full = matches!(span, lance_io::storage::ReadSpan::Full);
+        let (meta, range, stream) = match storage
+            .read_snapshot_stream(
+                path,
+                ReadOptions {
+                    span,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(StorageError::NotSupported { .. } | StorageError::InvalidRange { .. }) if !full => {
+                span = lance_io::storage::ReadSpan::Full;
+                continue;
+            }
+            Err(error) => return Err(map_error(error)),
+        };
+        let bytes = collect_byte_stream(stream, Some(range.end - range.start))
+            .await
+            .map_err(map_error)?;
         check_expected_manifest_size(path, expected_size, meta.size)?;
         let size = usize::try_from(meta.size).map_err(|_| {
             Error::invalid_input(format!("manifest size {} exceeds usize::MAX", meta.size))
@@ -231,56 +191,20 @@ async fn read_consistent_manifest_from_offset(
                 format!("invalid manifest offset {offset} for {size} bytes"),
             ));
         }
-        if range.end == meta.size && (offset as u64) >= range.start {
-            return Ok((meta, range, bytes, offset));
+        if !full && (range.end != meta.size || (offset as u64) < range.start) {
+            span = lance_io::storage::ReadSpan::Full;
+            continue;
         }
+        if full && (range.start != 0 || range.end != meta.size || bytes.len() != size) {
+            return Err(Error::io(format!(
+                "manifest full read for {} returned {} bytes for size {}",
+                path,
+                bytes.len(),
+                size
+            )));
+        }
+        return Ok((meta, range, bytes, offset));
     }
-
-    let (meta, range, stream) = storage
-        .read_object_stream(path, GetOptions::default())
-        .await
-        .map_err(|err| match err {
-            StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
-            other => Error::io(format!("failed to read manifest {}: {}", path, other)),
-        })?;
-    let bytes = collect_byte_stream(stream, Some(range.end - range.start))
-        .await
-        .map_err(|err| match err {
-            StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
-            other => Error::io(format!("failed to read manifest {}: {}", path, other)),
-        })?;
-    check_expected_manifest_size(path, expected_size, meta.size)?;
-    let size = usize::try_from(meta.size).map_err(|_| {
-        Error::invalid_input(format!("manifest size {} exceeds usize::MAX", meta.size))
-    })?;
-    if size < 16 {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!("Invalid format: manifest is only {size} bytes (minimum 16)"),
-        ));
-    }
-    if !bytes.ends_with(MAGIC) {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!("Invalid format: magic number does not match, manifest is {size} bytes"),
-        ));
-    }
-    let offset = read_metadata_offset(&bytes)?;
-    if offset > size.saturating_sub(20) {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!("invalid manifest offset {offset} for {size} bytes"),
-        ));
-    }
-    if range.start != 0 || range.end != meta.size || bytes.len() != size {
-        return Err(Error::io(format!(
-            "manifest full read for {} returned {} bytes for size {}",
-            path,
-            bytes.len(),
-            size
-        )));
-    }
-    Ok((meta, range, bytes, offset))
 }
 
 pub async fn read_index_section_conditional(
@@ -1489,14 +1413,16 @@ fn unquote_etag(etag: &str) -> &str {
 }
 
 pub fn etags_match(scheme: &str, left: &str, right: &str) -> bool {
-    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
-    left == right || (matches!(scheme, "az" | "abfss") && unquote_etag(left) == unquote_etag(right))
+    // Azure and the Hugging Face Hub can quote an identifier only on GET.
+    left == right
+        || (matches!(scheme, "az" | "abfss" | "abfs" | "azure" | "hf")
+            && unquote_etag(left) == unquote_etag(right))
 }
 
 fn catch_up_snapshot_location<'a>(
     scheme: &str,
     listed: &'a ManifestLocation,
-    meta: ObjectMeta,
+    meta: Metadata,
 ) -> Result<(ManifestLocation, Option<&'a str>)> {
     if listed.size.is_some_and(|size| size != meta.size) {
         return Err(snapshot_conflict(listed));
@@ -1509,10 +1435,12 @@ fn catch_up_snapshot_location<'a>(
         // The Hub lists an LFS SHA-256 OID. Its download can report a Xet hash instead.
         (Some(expected), Some(_))
             if scheme == "hf"
-                && expected.len() == 64
-                && expected.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                && unquote_etag(expected).len() == 64
+                && unquote_etag(expected)
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()) =>
         {
-            expected_lfs_oid = Some(expected);
+            expected_lfs_oid = Some(unquote_etag(expected));
             false
         }
         (Some(_), Some(_)) => return Err(snapshot_conflict(listed)),
@@ -1578,6 +1506,8 @@ mod tests {
     #[case::adls("abfss", "0x123", "\"0x123\"", 8, Ok(Some("\"0x123\"")))]
     #[case::replaced("az", "0x123", "\"0x456\"", 8, Err(()))]
     #[case::different_size("az", "0x123", "\"0x123\"", 9, Err(()))]
+    #[case::hub_oid("hf", "abc", "\"abc\"", 8, Ok(Some("\"abc\"")))]
+    #[case::hub_nested_quotes("hf","abc","\"\"abc\"\"",8,Err(()))]
     #[case::other_provider("s3", "0x123", "\"0x123\"", 8, Err(()))]
     #[case::weak("az", "W/\"0x123\"", "\"0x123\"", 8, Ok(None))]
     fn test_catch_up_snapshot_metadata(
@@ -1593,7 +1523,7 @@ mod tests {
         listed.size = Some(8);
         listed.e_tag = Some(listed_etag.to_owned());
         listed.last_modified = Some(modified);
-        let fetched = ObjectMeta {
+        let fetched = Metadata {
             location: listed.path.clone(),
             last_modified: modified,
             size: get_size,

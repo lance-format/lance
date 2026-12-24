@@ -8,14 +8,13 @@ use crate::dataset::{DatasetBuilder, ReadParams, WriteParams};
 use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
-use futures::stream::BoxStream;
+
 use lance_core::utils::tempfile::TempStdDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
 use lance_io::storage::{
-    BackendConfig, BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    BackendConfig, BackendWrapper, Metadata, ReadOptions, ReadResponse, Result as StorageResult,
+    StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
 use lance_io::utils::testing::memory_backend;
@@ -62,7 +61,6 @@ impl StorageProvider for BlobProvider {
             config = config.with_block_size(block_size);
         }
         config.use_constant_size_upload_parts = false;
-        config.list_is_lexically_ordered = true;
         config.io_parallelism = 4;
         config.is_local = false;
         config.is_remote = false;
@@ -87,6 +85,7 @@ impl StorageProvider for BlobProvider {
 
 #[derive(Debug)]
 struct ReadThroughCache {
+    uncached_reads: Arc<AtomicUsize>,
     cache: Arc<dyn StorageBackend>,
     original: Arc<dyn StorageBackend>,
 }
@@ -99,81 +98,77 @@ impl std::fmt::Display for ReadThroughCache {
 
 #[async_trait]
 impl StorageBackend for ReadThroughCache {
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        if self.cache.head(path).await.is_err() {
-            let bytes = self.original.get(path).await?.bytes().await?;
-            self.cache.put(path, bytes.into()).await?;
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.original.capabilities()
+    }
+    async fn stat(&self, path: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        if !options.cacheable {
+            return self.original.stat(path, options).await;
         }
-        self.cache.get_opts(path, options).await
+        if self.cache.stat(path, Default::default()).await.is_err() {
+            let bytes = self
+                .original
+                .read(path, Default::default())
+                .await?
+                .bytes()
+                .await?;
+            self.cache
+                .write(path, bytes.into(), WriteCondition::Overwrite)
+                .await?;
+        }
+        self.cache.stat(path, options).await
     }
-
-    async fn get_ranges(
+    async fn read(&self, path: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        if !options.cacheable {
+            self.uncached_reads.fetch_add(1, Ordering::Relaxed);
+            return self.original.read(path, options).await;
+        }
+        if self.cache.stat(path, Default::default()).await.is_err() {
+            let bytes = self
+                .original
+                .read(path, Default::default())
+                .await?
+                .bytes()
+                .await?;
+            self.cache
+                .write(path, bytes.into(), WriteCondition::Overwrite)
+                .await?;
+        }
+        self.cache.read(path, options).await
+    }
+    async fn write(
         &self,
         path: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.original.get_ranges(path, ranges).await
+        bytes: WritePayload,
+        options: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.original.write(path, bytes, options).await
     }
-
-    async fn put_opts(
+    async fn writer(
         &self,
         path: &Path,
-        bytes: PutPayload,
-        options: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.original.put_opts(path, bytes, options).await
+        options: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.original.writer(path, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn delete(
         &self,
-        path: &Path,
-        options: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.original.put_multipart_opts(path, options).await
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.original.delete(targets).await
     }
-
-    fn delete_stream(
+    fn list(
         &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        self.original.delete_stream(locations)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.original.list(req)
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.original.list(prefix)
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.original.copy(from, to, options).await
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.original.list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        self.original.list_with_delimiter(prefix).await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        self.original.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
-        self.original.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: RenameOptions,
-    ) -> StorageResult<()> {
-        self.original.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.original.rename(from, to, options).await
     }
 }
 
@@ -182,14 +177,14 @@ impl StorageBackend for ReadThroughCache {
 #[derive(Debug)]
 struct ImmutableCache {
     cache: Arc<dyn StorageBackend>,
-    external_wraps: AtomicUsize,
+    uncached_reads: Arc<AtomicUsize>,
 }
 
 impl Default for ImmutableCache {
     fn default() -> Self {
         Self {
             cache: memory_backend(),
-            external_wraps: AtomicUsize::new(0),
+            uncached_reads: Arc::default(),
         }
     }
 }
@@ -197,19 +192,10 @@ impl Default for ImmutableCache {
 impl BackendWrapper for ImmutableCache {
     fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ReadThroughCache {
+            uncached_reads: self.uncached_reads.clone(),
             cache: self.cache.clone(),
             original,
         })
-    }
-
-    fn wrap_external_blob(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn StorageBackend>,
-        _wrapped: Arc<dyn StorageBackend>,
-    ) -> Arc<dyn StorageBackend> {
-        self.external_wraps.fetch_add(1, Ordering::Relaxed);
-        original
     }
 }
 
@@ -506,7 +492,11 @@ async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
     let provider = Arc::new(BlobProvider::default());
     provider
         .origin
-        .put(&Path::from("payload"), b"old".as_slice().into())
+        .write(
+            &Path::from("payload"),
+            b"old".as_slice().into(),
+            Default::default(),
+        )
         .await
         .unwrap();
     let registry = Arc::new(StorageRegistry::default());
@@ -616,7 +606,7 @@ async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
     assert_eq!(file.read().await.unwrap().as_ref(), b"old");
     assert!(provider.calls.load(Ordering::Relaxed) > 0);
     assert!(provider.tracker.stats().read_iops > 0);
-    assert_eq!(cache.external_wraps.load(Ordering::Relaxed) > 0, is_wrapped);
+    assert_eq!(cache.uncached_reads.load(Ordering::Relaxed) > 0, is_wrapped);
     for seen in provider.params.lock().unwrap().iter() {
         assert!(seen.storage_options().is_none(), "{seen:?}");
     }
@@ -699,7 +689,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
     let payload_path = Path::from("base/payload");
     provider
         .origin
-        .put(&payload_path, b"old".as_slice().into())
+        .write(&payload_path, b"old".as_slice().into(), Default::default())
         .await
         .unwrap();
     let registry = Arc::new(StorageRegistry::default());
@@ -776,10 +766,10 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
             .unwrap();
     }
     let external_file = locator.locate(&external, 0).await.unwrap();
-    assert!(!Arc::ptr_eq(
-        managed_file.storage(),
-        external_file.storage()
-    ));
+    assert_eq!(
+        Arc::ptr_eq(managed_file.storage(), external_file.storage()),
+        is_registered
+    );
     observer.incremental_stats();
     assert_eq!(external_file.read().await.unwrap().as_ref(), b"old");
     assert!(observer.incremental_stats().read_iops > 0);
@@ -787,9 +777,25 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
     let next_payload: &[u8] = if prefetch { b"new-size" } else { b"new" };
     provider
         .origin
-        .put(&payload_path, next_payload.into())
+        .write(&payload_path, next_payload.into(), Default::default())
         .await
         .unwrap();
+    // A caller may resolve an external URI to the same binding and path as
+    // a managed blob. A coalesced read must keep the two cache policies apart.
+    let direct = lance_table_runtime::blob::BlobFile::new_external(
+        managed_file.storage().clone(),
+        payload_path.clone(),
+        external_uri.to_owned(),
+        0,
+        3,
+    );
+    let reads = lance_table_runtime::blob::read_blob_files([Some(&managed_file), Some(&direct)])
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(reads[0].data.as_deref(), Some(b"old".as_slice()));
+    assert_eq!(reads[1].data.as_deref(), Some(b"new".as_slice()));
+    assert!(provider.tracker.incremental_stats().read_iops > 0);
     let mut next_locator = BlobLocator::new(&table, field_id);
     if prefetch {
         next_locator
@@ -826,7 +832,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         let payload: &[u8] = if batch % 2 == 0 { b"new" } else { b"now" };
         provider
             .origin
-            .put(&payload_path, payload.into())
+            .write(&payload_path, payload.into(), Default::default())
             .await
             .unwrap();
         let mut locator = BlobLocator::new(&table, field_id);
@@ -883,7 +889,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         assert_eq!(provider.params.lock().unwrap().len(), expected_bindings);
     }
     assert!(observer.stats().read_iops > 0);
-    assert!(cache.external_wraps.load(Ordering::Relaxed) > 0);
+    assert!(cache.uncached_reads.load(Ordering::Relaxed) > 0);
     assert_eq!(provider.params.lock().unwrap().len(), expected_bindings);
     for params in provider.params.lock().unwrap().iter() {
         assert_eq!(params.storage_options().unwrap(), &options);
@@ -1188,7 +1194,6 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
                 HuggingfaceStoreProvider
                     .calculate_storage_prefix(&uri, params.storage_options())?,
             );
-            config.list_is_lexically_ordered = true;
             config.is_local = false;
             config.is_remote = true;
             Ok(config)
@@ -1251,7 +1256,11 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
         .unwrap();
     let path = Path::from("external/payload");
     backing
-        .put(&path, bytes::Bytes::from_static(b"fixture").into())
+        .write(
+            &path,
+            bytes::Bytes::from_static(b"fixture").into(),
+            Default::default(),
+        )
         .await
         .unwrap();
 

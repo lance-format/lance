@@ -3308,7 +3308,6 @@ mod tests {
         config.has_explicit_block_size = block_size.is_some();
         config.is_local = false;
         config.is_remote = is_remote;
-        config.list_is_lexically_ordered = true;
         let params = StorageParams {
             storage_options_accessor: storage_options
                 .cloned()
@@ -4717,25 +4716,24 @@ mod tests {
         let some_path = Path::parse("foo").unwrap();
         let base_store = memory_backend();
         base_store
-            .put(&some_path, vec![0; 1000].into())
+            .write(&some_path, vec![0; 1000].into(), Default::default())
             .await
             .unwrap();
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(0));
         let mut obj_store = MockStorageBackend::default();
+        obj_store.expect_capabilities().returning(Default::default);
         let semaphore_copy = semaphore.clone();
-        obj_store
-            .expect_get_opts()
-            .returning(move |location, options| {
-                let semaphore = semaphore.clone();
-                let base_store = base_store.clone();
-                let location = location.clone();
-                async move {
-                    semaphore.acquire().await.unwrap().forget();
-                    base_store.get_opts(&location, options).await
-                }
-                .boxed()
-            });
+        obj_store.expect_read().returning(move |location, options| {
+            let semaphore = semaphore.clone();
+            let base_store = base_store.clone();
+            let location = location.clone();
+            async move {
+                semaphore.acquire().await.unwrap().forget();
+                base_store.read(&location, options).await
+            }
+            .boxed()
+        });
         let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let config = SchedulerConfig {
@@ -4796,25 +4794,24 @@ mod tests {
         let some_path = Path::parse("foo").unwrap();
         let base_store = memory_backend();
         base_store
-            .put(&some_path, vec![0; 1000].into())
+            .write(&some_path, vec![0; 1000].into(), Default::default())
             .await
             .unwrap();
 
         let semaphore = Arc::new(tokio::sync::Semaphore::new(0));
         let mut obj_store = MockStorageBackend::default();
+        obj_store.expect_capabilities().returning(Default::default);
         let semaphore_copy = semaphore.clone();
-        obj_store
-            .expect_get_opts()
-            .returning(move |location, options| {
-                let semaphore = semaphore.clone();
-                let base_store = base_store.clone();
-                let location = location.clone();
-                async move {
-                    semaphore.acquire().await.unwrap().forget();
-                    base_store.get_opts(&location, options).await
-                }
-                .boxed()
-            });
+        obj_store.expect_read().returning(move |location, options| {
+            let semaphore = semaphore.clone();
+            let base_store = base_store.clone();
+            let location = location.clone();
+            async move {
+                semaphore.acquire().await.unwrap().forget();
+                base_store.read(&location, options).await
+            }
+            .boxed()
+        });
         let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let scheduler = ScanScheduler::new(
@@ -4916,24 +4913,25 @@ mod tests {
         let some_path = Path::parse("foo").unwrap();
         let base_store = memory_backend();
         base_store
-            .put(&some_path, vec![0; 100000].into())
+            .write(&some_path, vec![0; 100000].into(), Default::default())
             .await
             .unwrap();
 
         let bytes_read = Arc::new(AtomicU64::from(0));
         let mut obj_store = MockStorageBackend::default();
+        obj_store.expect_capabilities().returning(Default::default);
         let bytes_read_copy = bytes_read.clone();
         // Wraps the obj_store to keep track of how many bytes have been read
-        obj_store
-            .expect_get_opts()
-            .returning(move |location, options| {
-                let range = options.range.as_ref().unwrap();
-                let num_bytes = range.end - range.start;
-                bytes_read_copy.fetch_add(num_bytes, Ordering::Release);
-                let location = location.clone();
-                let base_store = base_store.clone();
-                async move { base_store.get_opts(&location, options).await }.boxed()
-            });
+        obj_store.expect_read().returning(move |location, options| {
+            let crate::storage::ReadSpan::Range(range) = &options.span else {
+                panic!("expected bounded range")
+            };
+            let num_bytes = range.end - range.start;
+            bytes_read_copy.fetch_add(num_bytes, Ordering::Release);
+            let location = location.clone();
+            let base_store = base_store.clone();
+            async move { base_store.read(&location, options).await }.boxed()
+        });
         let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let config = SchedulerConfig {
@@ -5151,8 +5149,9 @@ mod tests {
                 Box::pin(async move {
                     failure_release.acquire().await.unwrap().forget();
                     failure_finished.add_permits(1);
-                    Err(StorageError::Generic {
-                        store: "controlled failure reader",
+                    Err(StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: Box::new(io::Error::other("injected range failure")),
                     })
                 })
@@ -5297,18 +5296,21 @@ mod tests {
         let path = Path::from("small-index.lance");
         let base_store = memory_backend();
         base_store
-            .put(&path, Bytes::from(vec![0x5a; 1024]).into())
+            .write(
+                &path,
+                Bytes::from(vec![0x5a; 1024]).into(),
+                Default::default(),
+            )
             .await
             .unwrap();
         let mut mock = MockStorageBackend::default();
-        mock.expect_get_opts()
-            .once()
-            .returning(move |location, opt| {
-                assert_eq!(opt.range, Some(1016..1024));
-                let base_store = base_store.clone();
-                let location = location.clone();
-                async move { base_store.get_opts(&location, opt).await }.boxed()
-            });
+        mock.expect_capabilities().returning(Default::default);
+        mock.expect_read().once().returning(move |location, opt| {
+            assert_eq!(opt.span, crate::storage::ReadSpan::Range(1016..1024));
+            let base_store = base_store.clone();
+            let location = location.clone();
+            async move { base_store.read(&location, opt).await }.boxed()
+        });
         let store = test_storage(Arc::new(mock), "mem", Some(4096), 1, false, None);
         let scheduler = ScanScheduler::new(
             store,
@@ -5821,7 +5823,7 @@ mod tests {
         let some_path = Path::parse("foo").unwrap();
         let base_store = memory_backend();
         base_store
-            .put(&some_path, vec![0; 1000].into())
+            .write(&some_path, vec![0; 1000].into(), Default::default())
             .await
             .unwrap();
 
@@ -5829,30 +5831,29 @@ mod tests {
         let max_in_flight = Arc::new(AtomicU64::new(0));
         let first_two_started = Arc::new(tokio::sync::Barrier::new(2));
         let mut obj_store = MockStorageBackend::default();
+        obj_store.expect_capabilities().returning(Default::default);
         let (in_flight_copy, max_in_flight_copy, first_two_started_copy) = (
             in_flight.clone(),
             max_in_flight.clone(),
             first_two_started.clone(),
         );
-        obj_store
-            .expect_get_opts()
-            .returning(move |location, options| {
-                let in_flight = in_flight_copy.clone();
-                let max_in_flight = max_in_flight_copy.clone();
-                let first_two_started = first_two_started_copy.clone();
-                let base_store = base_store.clone();
-                let location = location.clone();
-                async move {
-                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_in_flight.fetch_max(now, Ordering::SeqCst);
-                    if now <= 2 {
-                        first_two_started.wait().await;
-                    }
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
-                    base_store.get_opts(&location, options).await
+        obj_store.expect_read().returning(move |location, options| {
+            let in_flight = in_flight_copy.clone();
+            let max_in_flight = max_in_flight_copy.clone();
+            let first_two_started = first_two_started_copy.clone();
+            let base_store = base_store.clone();
+            let location = location.clone();
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(now, Ordering::SeqCst);
+                if now <= 2 {
+                    first_two_started.wait().await;
                 }
-                .boxed()
-            });
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                base_store.read(&location, options).await
+            }
+            .boxed()
+        });
         // The store allows 8 requests at once; the scheduler is limited to 2.
         let obj_store = test_storage(Arc::new(obj_store), "mem", Some(10), 8, false, None);
         // Asking for the lite scheduler too must not lift the limit.
@@ -5896,7 +5897,7 @@ mod tests {
         let some_path = Path::parse("foo").unwrap();
         let base_store = memory_backend();
         base_store
-            .put(&some_path, vec![42u8; 64].into())
+            .write(&some_path, vec![42u8; 64].into(), Default::default())
             .await
             .unwrap();
 
@@ -6163,23 +6164,24 @@ mod tests {
         let some_path = Path::parse("foo").unwrap();
         let base_store = memory_backend();
         base_store
-            .put(&some_path, vec![0u8; 1000].into())
+            .write(&some_path, vec![0u8; 1000].into(), Default::default())
             .await
             .unwrap();
 
         let bytes_dispatched = Arc::new(AtomicU64::from(0));
         let mut obj_store = MockStorageBackend::default();
+        obj_store.expect_capabilities().returning(Default::default);
         let bytes_dispatched_copy = bytes_dispatched.clone();
-        obj_store
-            .expect_get_opts()
-            .returning(move |location, options| {
-                let range = options.range.as_ref().unwrap();
-                let num_bytes = range.end - range.start;
-                bytes_dispatched_copy.fetch_add(num_bytes, Ordering::Release);
-                let location = location.clone();
-                let base_store = base_store.clone();
-                async move { base_store.get_opts(&location, options).await }.boxed()
-            });
+        obj_store.expect_read().returning(move |location, options| {
+            let crate::storage::ReadSpan::Range(range) = &options.span else {
+                panic!("expected bounded range")
+            };
+            let num_bytes = range.end - range.start;
+            bytes_dispatched_copy.fetch_add(num_bytes, Ordering::Release);
+            let location = location.clone();
+            let base_store = base_store.clone();
+            async move { base_store.read(&location, options).await }.boxed()
+        });
         let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         // Budget = 10 bytes.
@@ -6813,8 +6815,9 @@ mod tests {
                 if range.start == 0 {
                     Some(Ok(self.data.slice(0..8)))
                 } else if range.start == 16 {
-                    Some(Err(StorageError::Generic {
-                        store: "test",
+                    Some(Err(StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: "boom".into(),
                     }))
                 } else {
@@ -7289,7 +7292,9 @@ mod tests {
         // Build a cloud-scheme Storage (s3://) backed by InMemory.
         // Fix io_parallelism explicitly so LANCE_IO_THREADS cannot perturb the test.
         let mem = memory_backend();
-        mem.put(&path, payload.clone().into()).await.unwrap();
+        mem.write(&path, payload.clone().into(), Default::default())
+            .await
+            .unwrap();
         let cloud_store = test_storage(mem.clone(), "s3", None, 4, true, None);
         assert!(cloud_store.is_cloud());
         assert!(!cloud_store.has_explicit_block_size());

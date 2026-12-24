@@ -392,10 +392,9 @@ mod tests {
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_io::storage::StorageParams;
     use lance_io::storage::{
-        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        Result as StoreResult, StorageBackend,
+        BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+        Result as StoreResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+        WritePayload,
     };
     use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 
@@ -534,14 +533,18 @@ mod tests {
         }
     }
 
-    #[lance_derive::async_trait]
-    impl StorageBackend for ObservedIndexStore {
-        async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+    impl ObservedIndexStore {
+        async fn observe<T>(
+            &self,
+            path: &Path,
+            count_read: bool,
+            request: impl std::future::Future<Output = StoreResult<T>>,
+        ) -> StoreResult<T> {
             let reads = match path.filename() {
                 Some(FRAG_REUSE_DETAILS_FILE_NAME) => &self.probe.ledger_reads,
                 Some(ZONEMAP_INDEX_FILENAME | BLOOMFILTER_FILENAME) => &self.probe.index_reads,
                 Some(name) if name.ends_with(".manifest") => &self.probe.manifest_reads,
-                _ => return self.store.get_opts(path, options).await,
+                _ => return request.await,
             };
             if let Some(reads) = &self.probe.out_of_order_reads {
                 if path == &reads.second {
@@ -561,91 +564,70 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                return self.store.get_opts(path, options).await;
+                return request.await;
             }
 
             let in_flight = self.probe.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
             self.probe.peak.fetch_max(in_flight, Ordering::Relaxed);
-            if !options.head {
+            if count_read {
                 reads.fetch_add(1, Ordering::Relaxed);
             }
             // Keep each request pending long enough for the other cold opens to run.
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let result = self.store.get_opts(path, options).await;
+            let result = request.await;
             self.probe.in_flight.fetch_sub(1, Ordering::Relaxed);
             result
         }
+    }
 
-        async fn get_ranges(
+    #[lance_derive::async_trait]
+    impl StorageBackend for ObservedIndexStore {
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.store.capabilities()
+        }
+        async fn stat(&self, path: &Path, options: StatOptions) -> StoreResult<Metadata> {
+            self.observe(path, false, self.store.stat(path, options))
+                .await
+        }
+        async fn read(&self, path: &Path, options: ReadOptions) -> StoreResult<ReadResponse> {
+            self.observe(path, true, self.store.read(path, options))
+                .await
+        }
+        async fn write(
             &self,
             path: &Path,
-            ranges: &[std::ops::Range<u64>],
-        ) -> StoreResult<Vec<bytes::Bytes>> {
-            self.store.get_ranges(path, ranges).await
+            payload: WritePayload,
+            opts: WriteCondition,
+        ) -> StoreResult<Option<String>> {
+            self.store.write(path, payload, opts).await
         }
-
-        async fn put_opts(
+        async fn writer(
             &self,
             path: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> StoreResult<PutResult> {
-            self.store.put_opts(path, payload, opts).await
+            opts: WriteCondition,
+        ) -> StoreResult<Box<dyn StorageWriter>> {
+            self.store.writer(path, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn delete(
             &self,
-            path: &Path,
-            opts: PutMultipartOptions,
-        ) -> StoreResult<Box<dyn MultipartUpload>> {
-            self.store.put_multipart_opts(path, opts).await
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.store.delete(targets).await
         }
-
-        fn delete_stream(
-            &self,
-            paths: stream::BoxStream<'static, StoreResult<Path>>,
-        ) -> stream::BoxStream<'static, StoreResult<Path>> {
-            self.store.delete_stream(paths)
-        }
-
         fn list(
             &self,
-            prefix: Option<&Path>,
-        ) -> stream::BoxStream<'static, StoreResult<ObjectMeta>> {
-            self.store.list(prefix)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.store.list(req)
         }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> stream::BoxStream<'static, StoreResult<ObjectMeta>> {
-            self.store.list_with_offset(prefix, offset)
+        async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+            self.store.copy(from, to, options).await
         }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-            self.store.list_with_delimiter(prefix).await
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StoreResult<PaginatedListResult> {
-            self.store.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
-            self.store.copy_opts(from, to, options).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: RenameOptions,
-        ) -> StoreResult<()> {
-            self.store.rename_opts(from, to, options).await
+        async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+            self.store.rename(from, to, options).await
         }
     }
 

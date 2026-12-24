@@ -59,11 +59,11 @@ use crate::dataset::version_retention::ProtectedVersions;
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure, copy_test_data_to_tmp};
 use futures::StreamExt as _;
 use futures::TryStreamExt;
-use futures::stream::BoxStream;
+
 use lance_core::Error;
 use lance_io::storage::{
-    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, StorageBackend,
+    self, Metadata, Path, ReadOptions, ReadResponse, StatOptions, StorageBackend, StorageWriter,
+    WriteCondition, WritePayload,
 };
 use prost::Message;
 use rstest::rstest;
@@ -5881,89 +5881,86 @@ impl std::fmt::Display for DirectoryMarkerStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for DirectoryMarkerStore {
-    async fn get_ranges(
-        &self,
-        path: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> storage::Result<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(path, ranges).await
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: storage::PaginatedListOptions,
-    ) -> storage::Result<storage::PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         from: &Path,
         to: &Path,
-        opts: storage::RenameOptions,
+        opts: storage::WriteCondition,
     ) -> storage::Result<()> {
-        self.inner.rename_opts(from, to, opts).await
+        self.inner.rename(from, to, opts).await
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> storage::Result<PutResult> {
-        self.inner.put_opts(path, payload, options).await
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> storage::Result<Option<String>> {
+        self.inner.write(path, payload, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        options: PutMultipartOptions,
-    ) -> storage::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        options: WriteCondition,
+    ) -> storage::Result<Box<dyn StorageWriter>> {
+        self.inner.writer(path, options).await
     }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
-        self.inner.get_opts(path, options).await
+    async fn stat(&self, path: &Path, options: StatOptions) -> storage::Result<Metadata> {
+        self.inner.stat(path, options).await
     }
-
-    fn delete_stream(
+    async fn read(&self, path: &Path, options: ReadOptions) -> storage::Result<ReadResponse> {
+        self.inner.read(path, options).await
+    }
+    async fn delete(
         &self,
-        paths: BoxStream<'static, storage::Result<Path>>,
-    ) -> BoxStream<'static, storage::Result<Path>> {
-        self.inner.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
-        let mut entries = self.inner.list_with_delimiter(prefix).await?;
-        if prefix == Some(&self.marker) {
-            // Fail promptly if cleanup requeues the marker instead of hanging.
-            if self.listings.fetch_add(1, AtomicOrdering::SeqCst) > 0 {
-                return Err(storage::Error::Generic {
-                    store: "DirectoryMarkerStore",
-                    source: "shared directory was listed more than once".into(),
-                });
-            }
-            // Hierarchical OpenDAL stores can return the listed directory itself.
-            entries.common_prefixes.push(self.marker.clone());
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        use futures::{FutureExt, StreamExt, TryStreamExt};
+        if req.mode != storage::ListMode::Children
+            || req.prefix.as_deref() != Some(self.marker.as_ref())
+        {
+            return self.inner.list(req);
         }
-        Ok(entries)
+        if self.listings.fetch_add(1, AtomicOrdering::SeqCst) > 0 {
+            return futures::stream::iter([Err(storage::Error::Io {
+                status: None,
+                retryable: false,
+                source: "shared directory was listed more than once".into(),
+            })])
+            .boxed();
+        }
+        let marker = self.marker.clone();
+        self.inner
+            .list(req)
+            .try_collect::<Vec<_>>()
+            .into_stream()
+            .map_ok(move |pages| {
+                let mut entries = pages
+                    .into_iter()
+                    .flat_map(|p| p.entries)
+                    .collect::<Vec<_>>();
+                entries.push(storage::ListEntry::Prefix {
+                    location: marker.clone(),
+                    raw_key: None,
+                });
+                storage::ListPage {
+                    entries,
+                    next_token: None,
+                }
+            })
+            .boxed()
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> storage::Result<()> {
+        self.inner.copy(from, to, options).await
     }
 }
 
@@ -6493,85 +6490,72 @@ impl std::fmt::Display for GateSpelledRefsStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for GateSpelledRefsStore {
-    async fn get_ranges(
-        &self,
-        path: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> storage::Result<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(path, ranges).await
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: storage::PaginatedListOptions,
-    ) -> storage::Result<storage::PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         from: &Path,
         to: &Path,
-        opts: storage::RenameOptions,
+        opts: storage::WriteCondition,
     ) -> storage::Result<()> {
-        self.inner.rename_opts(from, to, opts).await
+        self.inner.rename(from, to, opts).await
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> storage::Result<PutResult> {
-        self.inner.put_opts(path, payload, options).await
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> storage::Result<Option<String>> {
+        self.inner.write(path, payload, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        options: PutMultipartOptions,
-    ) -> storage::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        options: WriteCondition,
+    ) -> storage::Result<Box<dyn StorageWriter>> {
+        self.inner.writer(path, options).await
     }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
-        self.inner.get_opts(path, options).await
+    async fn stat(&self, path: &Path, options: StatOptions) -> storage::Result<Metadata> {
+        self.inner.stat(path, options).await
     }
-
-    fn delete_stream(
+    async fn read(&self, path: &Path, options: ReadOptions) -> storage::Result<ReadResponse> {
+        self.inner.read(path, options).await
+    }
+    async fn delete(
         &self,
-        paths: BoxStream<'static, storage::Result<Path>>,
-    ) -> BoxStream<'static, storage::Result<Path>> {
-        self.inner.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
-        let mut entries = self.inner.list_with_delimiter(prefix).await?;
-        if prefix == Some(&self.root) {
-            for directory in &mut entries.common_prefixes {
-                if directory.filename() == Some("_refs") {
-                    *directory = self.root.clone().join(self.spelling);
-                }
-            }
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        use futures::{StreamExt, TryStreamExt};
+        if req.mode != storage::ListMode::Children
+            || req.prefix.as_deref() != Some(self.root.as_ref())
+        {
+            return self.inner.list(req);
         }
-        Ok(entries)
+        let path = self.root.clone().join(self.spelling);
+        self.inner
+            .list(req)
+            .map_ok(move |mut page| {
+                for entry in &mut page.entries {
+                    if let storage::ListEntry::Prefix { location, .. } = entry
+                        && location.filename() == Some("_refs")
+                    {
+                        *location = path.clone();
+                    }
+                }
+                page
+            })
+            .boxed()
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> storage::Result<()> {
+        self.inner.copy(from, to, options).await
     }
 }
 
@@ -7437,64 +7421,37 @@ impl std::fmt::Display for ManifestReadProbeStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for ManifestReadProbeStore {
-    async fn get_ranges(
-        &self,
-        path: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> storage::Result<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(path, ranges).await
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: storage::PaginatedListOptions,
-    ) -> storage::Result<storage::PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         from: &Path,
         to: &Path,
-        opts: storage::RenameOptions,
+        opts: storage::WriteCondition,
     ) -> storage::Result<()> {
-        self.inner.rename_opts(from, to, opts).await
+        self.inner.rename(from, to, opts).await
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> storage::Result<PutResult> {
-        self.inner.put_opts(path, payload, options).await
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> storage::Result<Option<String>> {
+        self.inner.write(path, payload, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        options: PutMultipartOptions,
-    ) -> storage::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        options: WriteCondition,
+    ) -> storage::Result<Box<dyn StorageWriter>> {
+        self.inner.writer(path, options).await
     }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> storage::Result<GetResult> {
+    async fn stat(&self, path: &Path, options: StatOptions) -> storage::Result<Metadata> {
         if !path.as_ref().contains("_versions/") {
-            return self.inner.get_opts(path, options).await;
+            return self.inner.stat(path, options).await;
         }
-        let is_head = options.head;
-        if !is_head {
-            self.manifest_gets.fetch_add(1, AtomicOrdering::SeqCst);
-        }
+
         let spill_replacement = self.spill_replacement.as_ref().filter(|r| &r.path == path);
         if let Some(replacement) = spill_replacement
             && replacement.full_reads.load(AtomicOrdering::SeqCst) > 0
@@ -7503,12 +7460,12 @@ impl StorageBackend for ManifestReadProbeStore {
                 .reads_after_replacement
                 .fetch_add(1, AtomicOrdering::SeqCst);
         }
-        if self.reject_if_match && options.if_match.is_some() {
+        if self.reject_if_match && matches!(options.guard, Some(storage::ReadGuard::IfMatch(_))) {
             return Err(storage::Error::NotSupported {
                 source: "conditional reads unavailable".into(),
             });
         }
-        if options.if_match.is_some()
+        if matches!(options.guard, Some(storage::ReadGuard::IfMatch(_)))
             && let Some(replacement) = &self.replacement
             && path == &replacement.path
             && replacement
@@ -7518,27 +7475,60 @@ impl StorageBackend for ManifestReadProbeStore {
         {
             std::fs::rename(&replacement.staged_file, to_local_path(path)).map_err(Error::from)?;
         }
-        if options.if_match.is_some() && self.interrupt_if_match.swap(false, AtomicOrdering::SeqCst)
+        let mut meta = self.inner.stat(path, options).await?;
+        if self.omit_listing_etag {
+            meta.e_tag = None;
+        }
+        Ok(meta)
+    }
+    async fn read(&self, path: &Path, options: ReadOptions) -> storage::Result<ReadResponse> {
+        if !path.as_ref().contains("_versions/") {
+            return self.inner.read(path, options).await;
+        }
+
+        self.manifest_gets.fetch_add(1, AtomicOrdering::SeqCst);
+        let spill_replacement = self.spill_replacement.as_ref().filter(|r| &r.path == path);
+        if let Some(replacement) = spill_replacement
+            && replacement.full_reads.load(AtomicOrdering::SeqCst) > 0
         {
-            let mut result = self.inner.get_opts(path, options).await?;
-            result.payload = storage::GetResultPayload::Stream(
-                futures::stream::once(async {
-                    Err(storage::Error::Generic {
-                        store: "ManifestReadProbe",
-                        source: "interrupted download".into(),
-                    })
+            replacement
+                .reads_after_replacement
+                .fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        if self.reject_if_match && matches!(options.guard, Some(storage::ReadGuard::IfMatch(_))) {
+            return Err(storage::Error::NotSupported {
+                source: "conditional reads unavailable".into(),
+            });
+        }
+        if matches!(options.guard, Some(storage::ReadGuard::IfMatch(_)))
+            && let Some(replacement) = &self.replacement
+            && path == &replacement.path
+            && replacement
+                .guarded_reads
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                == replacement.replace_at
+        {
+            std::fs::rename(&replacement.staged_file, to_local_path(path)).map_err(Error::from)?;
+        }
+        if matches!(options.guard, Some(storage::ReadGuard::IfMatch(_)))
+            && self.interrupt_if_match.swap(false, AtomicOrdering::SeqCst)
+        {
+            let mut result = self.inner.read(path, options).await?;
+            result.body = futures::stream::once(async {
+                Err(storage::Error::Io {
+                    status: None,
+                    retryable: true,
+                    source: "interrupted download".into(),
                 })
-                .boxed(),
-            );
+            })
+            .boxed();
             return Ok(result);
         }
         let in_flight = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         let _in_flight = InFlightManifestRead(&self.in_flight);
         self.peak_in_flight
             .fetch_max(in_flight, AtomicOrdering::SeqCst);
-        if let Some(gate) = &self.get_gate
-            && !is_head
-        {
+        if let Some(gate) = &self.get_gate {
             if gate.wait_for_start.as_ref() == Some(path) {
                 gate.started.notified().await;
             }
@@ -7554,15 +7544,11 @@ impl StorageBackend for ManifestReadProbeStore {
             }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let omit_etag = if is_head {
-            self.omit_listing_etag
-        } else {
-            self.omit_body_etag
-        };
-        let full_get = !is_head && options.range.is_none() && options.suffix.is_none();
+        let omit_etag = self.omit_body_etag;
+        let full_get = matches!(options.span, storage::ReadSpan::Full);
         let result = self
             .inner
-            .get_opts(path, options)
+            .read(path, options)
             .await
             .map_err(|error| {
                 if matches!(error, storage::Error::NotFound { .. })
@@ -7571,8 +7557,9 @@ impl StorageBackend for ManifestReadProbeStore {
                         .as_ref()
                         .is_some_and(|gate| gate.wrap_not_found && &gate.path == path)
                 {
-                    storage::Error::Generic {
-                        store: "ManifestReadProbe",
+                    storage::Error::Io {
+                        status: None,
+                        retryable: true,
                         source: Box::new(error),
                     }
                 } else {
@@ -7582,6 +7569,7 @@ impl StorageBackend for ManifestReadProbeStore {
             .and_then(|mut result| {
                 if omit_etag {
                     result.meta.e_tag = None;
+                    result.resume = None;
                 }
                 if full_get
                     && let Some(replacement) = spill_replacement
@@ -7593,22 +7581,28 @@ impl StorageBackend for ManifestReadProbeStore {
                 Ok(result)
             });
         if let Some(gate) = &self.get_gate
-            && !is_head
             && gate.resume_after_get.as_ref() == Some(path)
         {
             gate.resume.notify_one();
         }
         result
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        paths: BoxStream<'static, storage::Result<Path>>,
-    ) -> BoxStream<'static, storage::Result<Path>> {
-        self.inner.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let prefix = req
+            .prefix
+            .as_deref()
+            .and_then(|p| lance_io::storage::Path::parse(p).ok());
+        let prefix = prefix.as_ref();
         if let Some(prefix) = prefix.filter(|path| path.filename() == Some("_versions")) {
             self.manifest_lists.fetch_add(1, AtomicOrdering::SeqCst);
             if self.fail_manifest_list {
@@ -7622,30 +7616,24 @@ impl StorageBackend for ManifestReadProbeStore {
         let listed_manifests = self.listed_manifests.clone();
         let omit_listing_etag = self.omit_listing_etag;
         self.inner
-            .list(prefix)
-            .map(move |mut entry| {
-                // Count the entries `list_manifests` accepts, not every key in the
-                // directory, and only once the stream yields them.
-                if entry
-                    .as_ref()
-                    .is_ok_and(|meta| ManifestLocation::try_from(meta.clone()).is_ok())
-                {
-                    listed_manifests.fetch_add(1, AtomicOrdering::SeqCst);
-                    if omit_listing_etag && let Ok(meta) = &mut entry {
-                        meta.e_tag = None;
+            .list(req)
+            .map_ok(move |mut page| {
+                for entry in &mut page.entries {
+                    if let storage::ListEntry::Object { meta, .. } = entry
+                        && ManifestLocation::try_from(meta.clone()).is_ok()
+                    {
+                        listed_manifests.fetch_add(1, AtomicOrdering::SeqCst);
+                        if omit_listing_etag {
+                            meta.e_tag = None;
+                        }
                     }
                 }
-                entry
+                page
             })
             .boxed()
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> storage::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> storage::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> storage::Result<()> {
+        self.inner.copy(from, to, options).await
     }
 }
 

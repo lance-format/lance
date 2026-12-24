@@ -9,9 +9,8 @@ use arrow_array::{Int32Array, record_batch};
 use futures::TryStreamExt;
 use lance_core::Error;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    BackendWrapper, Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult,
+    StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{StorageOptionsAccessor, StorageParams};
 use lance_io::utils::testing::{CountingBackend, memory_backend};
@@ -95,117 +94,109 @@ impl BackendWrapper for PaginatedS3 {
 
 #[lance_derive::async_trait]
 impl StorageBackend for PaginatedS3 {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        lance_io::storage::Capabilities {
+            ordered_list: true,
+            pagination: if self.disable_pagination {
+                lance_io::storage::Pagination::Stream
+            } else {
+                lance_io::storage::Pagination::Resizable
+            },
+            ..Default::default()
+        }
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.objects.put_opts(location, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.objects.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.objects.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.objects.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        self.objects.get_opts(location, options).await
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        self.objects.stat(location, options).await
     }
-
-    async fn get_ranges(
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        self.objects.read(location, options).await
+    }
+    async fn delete(
         &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.objects.get_ranges(location, ranges).await
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.objects.delete(targets).await
     }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
-        self.objects.delete_stream(locations)
-    }
-
     fn list(
         &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-        CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone()).list(prefix)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-        CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone())
-            .list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone())
-            .list_with_delimiter(prefix)
-            .await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        if self.disable_pagination {
-            return Err(lance_io::storage::Error::NotSupported {
-                source: "pagination disabled".into(),
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        use futures::StreamExt;
+        use lance_io::storage::{ListEntry, ListPage};
+        if req.limit.is_none() && req.page_token.is_none() {
+            return CountingBackend::new(self.objects.clone(), self.ordinary_lists.clone())
+                .list(req);
+        }
+        let store = self.clone();
+        futures::stream::once(async move {
+            assert_eq!(req.prefix.as_deref(), Some("table/_versions/"));
+            assert!(!store.disable_pagination);
+            let max_keys = req.limit.map(|v| v.get() as usize);
+            store.requests.lock().unwrap().push(ListRequest {
+                max_keys,
+                continued: req.page_token.is_some(),
             });
-        }
-        assert!(options.delimiter.is_none());
-        assert_eq!(prefix, Some("table/_versions/"));
-        self.requests.lock().unwrap().push(ListRequest {
-            max_keys: options.max_keys,
-            continued: options.page_token.is_some(),
-        });
-        let prefix = prefix.map(Path::parse).transpose()?;
-        let mut objects = self
-            .objects
-            .list(prefix.as_ref())
-            .try_collect::<Vec<_>>()
-            .await?;
-        objects.sort_by(|left, right| left.location.cmp(&right.location));
-        if let Some(token) = &options.page_token {
-            // Resume after the page boundary against the current keys. A newly
-            // committed V2 manifest sorts before that position.
-            objects.retain(|object| object.location.as_ref() > token.as_str());
-        }
-        let limit = options.max_keys.unwrap_or(self.page_cap).min(self.page_cap);
-        let page_token = (objects.len() > limit).then(|| objects[limit - 1].location.to_string());
-        objects.truncate(limit);
-
-        let pause = self.pause_next.lock().unwrap().take();
-        if let Some(pause) = pause {
-            pause.first_page_ready.notify_one();
-            pause.release.notified().await;
-        }
-        Ok(PaginatedListResult {
-            result: ListResult {
-                objects,
-                common_prefixes: Vec::new(),
-                extensions: Default::default(),
-            },
-            page_token,
+            let mut objects = store
+                .objects
+                .list(lance_io::storage::ListRequest {
+                    prefix: Some("table/_versions".into()),
+                    ..Default::default()
+                })
+                .try_fold(Vec::new(), |mut objects, page| async move {
+                    objects.extend(page.entries.into_iter().filter_map(|e| match e {
+                        ListEntry::Object { meta, .. } => Some(meta),
+                        _ => None,
+                    }));
+                    Ok(objects)
+                })
+                .await?;
+            objects.sort_by(|a, b| a.location.cmp(&b.location));
+            if let Some(token) = req.page_token {
+                objects.retain(|m| m.location.as_ref() > token.as_str());
+            }
+            let limit = max_keys.unwrap_or(store.page_cap).min(store.page_cap);
+            let next_token =
+                (objects.len() > limit).then(|| objects[limit - 1].location.to_string());
+            let pause = store.pause_next.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.first_page_ready.notify_one();
+                pause.release.notified().await;
+            }
+            Ok(ListPage {
+                entries: objects
+                    .into_iter()
+                    .take(limit)
+                    .map(|meta| ListEntry::Object {
+                        meta,
+                        raw_key: None,
+                    })
+                    .collect(),
+                next_token,
+            })
         })
+        .boxed()
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-        self.objects.copy_opts(from, to, opts).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.objects.copy(from, to, opts).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
-        self.objects.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.objects.rename(from, to, opts).await
     }
 }
 
@@ -399,7 +390,9 @@ async fn test_v1_discovery_restarts_listing_to_check_intervening_overwrite() {
         if !matches!(version, 2 | 3) {
             store
                 .objects
-                .delete(&naming.manifest_path(&base, version))
+                .delete(&[lance_io::storage::DeleteTarget::Object(
+                    naming.manifest_path(&base, version).clone(),
+                )])
                 .await
                 .unwrap();
         }

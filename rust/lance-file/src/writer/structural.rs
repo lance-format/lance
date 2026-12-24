@@ -2744,8 +2744,9 @@ mod eager_tests {
                     }
                     in_flight.fetch_sub(1, Ordering::AcqRel);
                     if fail_offset == Some(range.start) {
-                        return Err(StorageError::Generic {
-                            store: "fake",
+                        return Err(StorageError::Io {
+                            status: None,
+                            retryable: true,
                             source: Box::new(std::io::Error::other("injected chunk read error")),
                         });
                     }

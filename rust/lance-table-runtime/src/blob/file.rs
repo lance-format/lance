@@ -33,6 +33,7 @@ use lance_core::{Error, Result};
 pub(super) struct BlobSource {
     pub(super) storage: Arc<Storage>,
     pub(super) path: Path,
+    cacheable: bool,
     scheduler: OnceCell<FileScheduler>,
     pending_reads: Mutex<PendingBlobReads>,
     /// Calls to [`BlobSource::read_ranges`]. Shared by every handle on this
@@ -46,10 +47,19 @@ impl BlobSource {
         Self {
             storage,
             path,
+            cacheable: true,
             scheduler: OnceCell::new(),
             pending_reads: Mutex::new(PendingBlobReads::default()),
             range_submissions: AtomicUsize::new(0),
         }
+    }
+
+    pub(super) async fn open(&self) -> Result<Box<dyn lance_io::traits::Reader>> {
+        Ok(if self.cacheable {
+            self.storage.open(&self.path).await?
+        } else {
+            self.storage.open_external(&self.path).await?
+        })
     }
 
     /// Read one or more physical ranges from this source.
@@ -67,7 +77,7 @@ impl BlobSource {
         let scheduler = self
             .scheduler
             .get_or_try_init(|| async {
-                let reader = self.storage.open(&self.path).await?;
+                let reader = self.open().await?;
                 let scheduler = ScanScheduler::new(
                     self.storage.clone(),
                     SchedulerConfig::max_bandwidth(self.storage.as_ref()),
@@ -231,6 +241,7 @@ async fn fulfill_pending_blob_reads(scheduler: &FileScheduler, batch: Vec<Pendin
 /// even when two stores use the same prefix and path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct BlobSourceKey {
+    cacheable: bool,
     pub(super) store_id: usize,
     pub(super) path: String,
 }
@@ -239,6 +250,7 @@ impl BlobSourceKey {
     /// Build the cache key for one shared [`BlobSource`].
     pub(super) fn new(source: &BlobSource) -> Self {
         Self {
+            cacheable: source.cacheable,
             store_id: Arc::as_ptr(&source.storage) as usize,
             path: source.path.to_string(),
         }
@@ -247,20 +259,27 @@ impl BlobSourceKey {
 
 /// Return a shared [`BlobSource`] for the given physical object.
 ///
-/// This keeps all blob handles that resolve to the same `(store, path)` on a
-/// single lazy-open scheduler and pending-read queue.
+/// Handles share a scheduler and pending-read queue only when the store, path
+/// and cache policy match.
 pub(super) fn shared_blob_source(
     source_cache: &mut HashMap<BlobSourceKey, Arc<BlobSource>>,
     storage: Arc<Storage>,
     path: &Path,
+    cacheable: bool,
 ) -> Arc<BlobSource> {
     let key = BlobSourceKey {
+        cacheable,
         store_id: Arc::as_ptr(&storage) as usize,
         path: path.to_string(),
     };
     source_cache
         .entry(key)
-        .or_insert_with(|| Arc::new(BlobSource::new(storage, path.clone())))
+        .or_insert_with(|| {
+            Arc::new(BlobSource {
+                cacheable,
+                ..BlobSource::new(storage, path.clone())
+            })
+        })
         .clone()
 }
 
@@ -386,7 +405,10 @@ impl BlobFile {
         size: u64,
     ) -> Self {
         Self::with_source(
-            Arc::new(BlobSource::new(storage, path)),
+            Arc::new(BlobSource {
+                cacheable: false,
+                ..BlobSource::new(storage, path)
+            }),
             position,
             size,
             BlobKind::External,

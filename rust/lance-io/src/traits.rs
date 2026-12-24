@@ -24,8 +24,9 @@ pub trait ProtoStruct {
 pub type ByteStream = BoxStream<'static, StorageResult<Bytes>>;
 
 pub(crate) fn checked_usize(value: u64) -> StorageResult<usize> {
-    usize::try_from(value).map_err(|_| StorageError::Generic {
-        store: "Reader",
+    usize::try_from(value).map_err(|_| StorageError::Io {
+        status: None,
+        retryable: true,
         source: format!("byte offset or size {value} exceeds usize::MAX").into(),
     })
 }
@@ -34,8 +35,9 @@ pub(crate) fn range_length(range: &Range<u64>) -> StorageResult<u64> {
     range
         .end
         .checked_sub(range.start)
-        .ok_or_else(|| StorageError::Generic {
-            store: "Reader",
+        .ok_or_else(|| StorageError::Io {
+            status: None,
+            retryable: true,
             source: format!("invalid byte range {range:?}: start exceeds end").into(),
         })
 }
@@ -49,8 +51,9 @@ pub(crate) fn buffer_length(range: &Range<u64>) -> StorageResult<usize> {
     let len = range_length(range)?;
     isize::try_from(len)
         .map(|len| len as usize)
-        .map_err(|_| StorageError::Generic {
-            store: "Reader",
+        .map_err(|_| StorageError::Io {
+            status: None,
+            retryable: true,
             source: format!("byte range {range:?} cannot be read into a single buffer").into(),
         })
 }

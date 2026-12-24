@@ -3,13 +3,11 @@
 
 use std::{future::Future, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
-use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use rand::Rng;
 use tokio::time::Sleep;
 
-use crate::storage::hf_throttle::is_storage_huggingface_rate_limited;
-use crate::storage::{Error, ObjectMeta, Path, Result as StorageResult, StorageBackend};
+use crate::storage::{Metadata, Path, Result as StorageResult, StorageBackend};
 
 const DEFAULT_BASE_RETRY_DELAY: Duration = Duration::from_millis(100);
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -20,9 +18,9 @@ const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// such as the error `error decoding response body` from queries to GCS.
 pub struct ListRetryStream {
     backend: Arc<dyn StorageBackend>,
-    current_stream: BoxStream<'static, StorageResult<ObjectMeta>>,
+    current_stream: super::operations::KeyedObjects,
     prefix: Option<Path>,
-    last_successful_key: Option<Path>,
+    last_successful_key: Option<String>,
     is_lexically_ordered: bool,
     is_done: bool,
     max_retries: usize,
@@ -34,7 +32,8 @@ pub struct ListRetryStream {
 
 impl ListRetryStream {
     pub fn new(backend: Arc<dyn StorageBackend>, prefix: Option<Path>, max_retries: usize) -> Self {
-        let current_stream = backend.list(prefix.as_ref());
+        let current_stream =
+            super::operations::keyed_objects(backend.as_ref(), prefix.as_ref(), None);
         Self::with_initial_stream(backend, prefix, max_retries, current_stream)
     }
 
@@ -42,7 +41,7 @@ impl ListRetryStream {
         backend: Arc<dyn StorageBackend>,
         prefix: Option<Path>,
         max_retries: usize,
-        current_stream: BoxStream<'static, StorageResult<ObjectMeta>>,
+        current_stream: super::operations::KeyedObjects,
     ) -> Self {
         Self {
             backend,
@@ -83,17 +82,6 @@ impl ListRetryStream {
         stream
     }
 
-    fn is_retryable(error: &Error) -> bool {
-        !is_storage_huggingface_rate_limited(error)
-            && !matches!(
-                error,
-                Error::NotFound { .. }
-                    | Error::InvalidPath { .. }
-                    | Error::InvalidInput { .. }
-                    | Error::NotSupported { .. }
-            )
-    }
-
     fn retry_delay(&self) -> Duration {
         let exponent = self.current_retries.saturating_sub(1).min(16) as u32;
         let base_ms = self.base_retry_delay.as_millis().max(1);
@@ -110,15 +98,19 @@ impl ListRetryStream {
 
     fn recreate_stream(&mut self) {
         self.current_stream = if let Some(offset) = self.last_successful_key.as_ref() {
-            self.backend.list_with_offset(self.prefix.as_ref(), offset)
+            super::operations::keyed_objects(
+                self.backend.as_ref(),
+                self.prefix.as_ref(),
+                Some(offset.clone()),
+            )
         } else {
-            self.backend.list(self.prefix.as_ref())
+            super::operations::keyed_objects(self.backend.as_ref(), self.prefix.as_ref(), None)
         };
     }
 }
 
 impl Stream for ListRetryStream {
-    type Item = StorageResult<ObjectMeta>;
+    type Item = StorageResult<Metadata>;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,
@@ -140,14 +132,15 @@ impl Stream for ListRetryStream {
             }
 
             match this.current_stream.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(meta))) => {
-                    this.last_successful_key = Some(meta.location.clone());
+                Poll::Ready(Some(Ok((meta, raw_key)))) => {
+                    this.last_successful_key =
+                        Some(raw_key.unwrap_or_else(|| meta.location.to_string()));
                     return Poll::Ready(Some(Ok(meta)));
                 }
                 Poll::Ready(None) => {
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Some(Err(error))) if Self::is_retryable(&error) => {
+                Poll::Ready(Some(Err(error))) if error.is_retryable_read() => {
                     if !this.is_lexically_ordered && this.last_successful_key.is_some() {
                         this.is_done = true;
                         return Poll::Ready(Some(Err(error)));
@@ -174,9 +167,10 @@ impl Stream for ListRetryStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::Error;
     use std::collections::VecDeque;
     use std::fmt::{Debug, Display, Formatter};
-    use std::ops::Range;
+
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -187,8 +181,8 @@ mod tests {
     use object_store::memory::InMemory;
 
     use crate::storage::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PaginatedListOptions,
-        PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Metadata, ReadOptions, ReadResponse, StatOptions, StorageWriter, WriteCondition,
+        WritePayload,
     };
 
     fn assert_send<T: Send>() {}
@@ -198,8 +192,8 @@ mod tests {
         assert_send::<ListRetryStream>();
     }
 
-    fn object_meta(path: &str) -> ObjectMeta {
-        ObjectMeta {
+    fn object_meta(path: &str) -> Metadata {
+        Metadata {
             location: Path::from(path),
             last_modified: chrono::Utc::now(),
             size: 1,
@@ -209,8 +203,9 @@ mod tests {
     }
 
     fn retryable_error() -> Error {
-        Error::Generic {
-            store: "scripted",
+        Error::Io {
+            status: None,
+            retryable: true,
             source: "retryable list error".into(),
         }
     }
@@ -224,8 +219,8 @@ mod tests {
 
     struct ScriptedListBackend {
         inner: Arc<dyn StorageBackend>,
-        list_streams: Mutex<VecDeque<Vec<StorageResult<ObjectMeta>>>>,
-        offset_streams: Mutex<VecDeque<Vec<StorageResult<ObjectMeta>>>>,
+        list_streams: Mutex<VecDeque<Vec<StorageResult<Metadata>>>>,
+        offset_streams: Mutex<VecDeque<Vec<StorageResult<Metadata>>>>,
         list_calls: AtomicUsize,
         offset_calls: AtomicUsize,
         last_offset: Mutex<Option<Path>>,
@@ -233,8 +228,8 @@ mod tests {
 
     impl ScriptedListBackend {
         fn new(
-            list_streams: Vec<Vec<StorageResult<ObjectMeta>>>,
-            offset_streams: Vec<Vec<StorageResult<ObjectMeta>>>,
+            list_streams: Vec<Vec<StorageResult<Metadata>>>,
+            offset_streams: Vec<Vec<StorageResult<Metadata>>>,
         ) -> Self {
             Self {
                 inner: crate::storage::backend::object_store::from_object_store(Arc::new(
@@ -275,43 +270,57 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for ScriptedListBackend {
-        async fn put_opts(
+        fn capabilities(&self) -> crate::storage::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn write(
             &self,
             location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> StorageResult<PutResult> {
-            self.inner.put_opts(location, bytes, opts).await
+            bytes: WritePayload,
+            opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
+            self.inner.write(location, bytes, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
+            opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
+            self.inner.writer(location, opts).await
         }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-            self.inner.get_opts(location, options).await
+        async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+            self.inner.stat(location, options).await
         }
-
-        async fn get_ranges(
+        async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+            self.inner.read(location, options).await
+        }
+        async fn delete(
             &self,
-            location: &Path,
-            ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
+            targets: &[crate::storage::DeleteTarget],
+        ) -> crate::storage::Result<crate::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
-        fn delete_stream(
+        fn list(
             &self,
-            locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            req: crate::storage::ListRequest,
+        ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>>
+        {
+            if let Some(offset) = req.offset.as_deref() {
+                self.offset_calls.fetch_add(1, Ordering::SeqCst);
+                *self.last_offset.lock().unwrap() = Some(Path::parse(offset).unwrap());
+                return match self.offset_streams.lock().unwrap().pop_front() {
+                    Some(results) => stream::iter(results)
+                        .map_ok(|meta| crate::storage::ListPage {
+                            entries: vec![crate::storage::ListEntry::Object {
+                                meta,
+                                raw_key: None,
+                            }],
+                            next_token: None,
+                        })
+                        .boxed(),
+                    None => self.inner.list(req),
+                };
+            }
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             let results = self
                 .list_streams
@@ -319,45 +328,21 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_default();
-            stream::iter(results).boxed()
+            stream::iter(results)
+                .map_ok(|meta| crate::storage::ListPage {
+                    entries: vec![crate::storage::ListEntry::Object {
+                        meta,
+                        raw_key: None,
+                    }],
+                    next_token: None,
+                })
+                .boxed()
         }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.offset_calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_offset.lock().unwrap() = Some(offset.clone());
-            match self.offset_streams.lock().unwrap().pop_front() {
-                Some(results) => stream::iter(results).boxed(),
-                None => self.inner.list_with_offset(prefix, offset),
-            }
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.copy(from, to, opts).await
         }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-            self.inner.copy_opts(from, to, opts).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: RenameOptions,
-        ) -> StorageResult<()> {
-            self.inner.rename_opts(from, to, opts).await
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.rename(from, to, opts).await
         }
     }
 
@@ -468,18 +453,30 @@ mod tests {
         let store = Arc::new(ScriptedListBackend::new(vec![first, second], vec![]));
         store
             .inner
-            .put(&Path::from("prefix/a"), Bytes::new().into())
+            .write(
+                &Path::from("prefix/a"),
+                Bytes::new().into(),
+                Default::default(),
+            )
             .await
             .unwrap();
         store
             .inner
-            .put(&Path::from("prefix/b"), Bytes::new().into())
+            .write(
+                &Path::from("prefix/b"),
+                Bytes::new().into(),
+                Default::default(),
+            )
             .await
             .unwrap();
         if is_partial {
             let remaining = store
                 .inner
-                .list_with_offset(Some(&Path::from("prefix")), &Path::from("prefix/b"))
+                .list(crate::storage::ListRequest {
+                    prefix: Some(Path::from("prefix")).map(|v| v.to_string()),
+                    offset: Some("prefix/b".into()),
+                    ..Default::default()
+                })
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
@@ -502,13 +499,7 @@ mod tests {
         }
         if expects_error {
             let error = items.last().unwrap().as_ref().unwrap_err();
-            assert!(matches!(
-                error,
-                Error::Generic {
-                    store: "scripted",
-                    ..
-                }
-            ));
+            assert!(matches!(error, Error::Io { .. }));
             assert_eq!(error.to_string(), retryable_error().to_string());
         } else {
             assert_eq!(items[0].as_ref().unwrap().location, Path::from("prefix/a"));
@@ -517,20 +508,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_retry_stream_lists_and_rejects_non_retryable() {
-        assert!(!ListRetryStream::is_retryable(&Error::InvalidInput {
+        assert!(!Error::is_retryable_read(&Error::InvalidInput {
             source: "bad".into()
         }));
-        assert!(!ListRetryStream::is_retryable(&Error::NotSupported {
+        assert!(!Error::is_retryable_read(&Error::NotSupported {
             source: "unsupported".into()
         }));
         let backend =
             crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new()));
         backend
-            .put(&Path::from("prefix/a"), PutPayload::from_static(b"a"))
+            .write(
+                &Path::from("prefix/a"),
+                WritePayload::from_static(b"a"),
+                Default::default(),
+            )
             .await
             .unwrap();
         backend
-            .put(&Path::from("prefix/b"), PutPayload::from_static(b"b"))
+            .write(
+                &Path::from("prefix/b"),
+                WritePayload::from_static(b"b"),
+                Default::default(),
+            )
             .await
             .unwrap();
         let items: Vec<_> = ListRetryStream::new(backend, Some(Path::from("prefix")), 3)

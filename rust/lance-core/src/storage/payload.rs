@@ -25,15 +25,13 @@ use std::sync::Arc;
 
 /// A cheaply cloneable, ordered collection of [`Bytes`]
 ///
-/// A [`PutPayload`] is fully materialized in memory. To upload large objects
-/// without buffering them entirely in memory, use the multipart API instead:
-/// multipart uploads, the Lance object writer
-///
+/// A [`WritePayload`] is fully materialized in memory. To upload large objects
+/// without buffering them entirely in memory, use a streaming writer.
 #[derive(Debug, Clone, Default)]
-pub struct PutPayload(Arc<[Bytes]>);
+pub struct WritePayload(Arc<[Bytes]>);
 
-impl PutPayload {
-    /// Creates a [`PutPayload`] from a static slice
+impl WritePayload {
+    /// Creates a [`WritePayload`] from a static slice
     pub fn from_static(s: &'static [u8]) -> Self {
         s.into()
     }
@@ -49,44 +47,44 @@ impl PutPayload {
     }
 }
 
-impl From<Bytes> for PutPayload {
+impl From<Bytes> for WritePayload {
     fn from(value: Bytes) -> Self {
         Self(Arc::new([value]))
     }
 }
 
-impl From<Vec<u8>> for PutPayload {
+impl From<Vec<u8>> for WritePayload {
     fn from(value: Vec<u8>) -> Self {
         Self(Arc::new([value.into()]))
     }
 }
 
-impl From<&'static str> for PutPayload {
+impl From<&'static str> for WritePayload {
     fn from(value: &'static str) -> Self {
         Bytes::from(value).into()
     }
 }
 
-impl From<&'static [u8]> for PutPayload {
+impl From<&'static [u8]> for WritePayload {
     fn from(value: &'static [u8]) -> Self {
         Bytes::from(value).into()
     }
 }
 
-impl From<String> for PutPayload {
+impl From<String> for WritePayload {
     fn from(value: String) -> Self {
         Bytes::from(value).into()
     }
 }
 
-impl FromIterator<Bytes> for PutPayload {
+impl FromIterator<Bytes> for WritePayload {
     fn from_iter<T: IntoIterator<Item = Bytes>>(iter: T) -> Self {
         Self(iter.into_iter().collect())
     }
 }
 
-impl From<PutPayload> for Bytes {
-    fn from(value: PutPayload) -> Self {
+impl From<WritePayload> for Bytes {
+    fn from(value: WritePayload) -> Self {
         match value.0.len() {
             0 => Self::new(),
             1 => value.0[0].clone(),

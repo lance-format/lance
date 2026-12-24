@@ -12,10 +12,9 @@ use chrono::Utc;
 use futures::StreamExt;
 use lance_derive::async_trait;
 use lance_io::storage::{
-    Attributes, BackendConfig, CopyOptions, Error as StorageError, GetOptions, GetResult,
-    GetResultPayload, ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions,
-    PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as StorageResult, StorageBackend,
+    BackendConfig, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as StorageResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+    WritePayload,
 };
 use lance_io::storage::{Storage, StorageParams};
 use lance_io::utils::testing::TestStorageProvider;
@@ -87,8 +86,8 @@ impl RecordingRangeStorage {
             .collect()
     }
 
-    pub fn object_meta(&self, location: &Path) -> ObjectMeta {
-        ObjectMeta {
+    pub fn object_meta(&self, location: &Path) -> Metadata {
+        Metadata {
             location: location.clone(),
             last_modified: Utc::now(),
             size: self.data.len() as u64,
@@ -106,31 +105,37 @@ impl std::fmt::Display for RecordingRangeStorage {
 
 #[async_trait]
 impl StorageBackend for RecordingRangeStorage {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        Default::default()
+    }
+    async fn write(
         &self,
         _location: &Path,
-        _bytes: PutPayload,
-        _opts: PutOptions,
-    ) -> StorageResult<PutResult> {
+        _bytes: WritePayload,
+        _opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
         unimplemented!("put_opts is not used by these tests")
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         _location: &Path,
-        _opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
+        _opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
         unimplemented!("put_multipart_opts is not used by these tests")
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        if options.head {
-            self.head_requests.fetch_add(1, Ordering::Relaxed);
-        }
-        let range = match (options.range, options.suffix) {
-            (Some(range), _) => range,
-            (None, None) => 0..self.data.len() as u64,
-            (None, Some(suffix)) => {
+    async fn stat(&self, location: &Path, _options: StatOptions) -> StorageResult<Metadata> {
+        self.head_requests.fetch_add(1, Ordering::Relaxed);
+        self.requested_ranges
+            .lock()
+            .unwrap()
+            .push(0..self.data.len() as u64);
+        Ok(self.object_meta(location))
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        let range = match options.span {
+            lance_io::storage::ReadSpan::Range(range) => range,
+            lance_io::storage::ReadSpan::Full => 0..self.data.len() as u64,
+            lance_io::storage::ReadSpan::Suffix(suffix) => {
                 return Err(StorageError::NotSupported {
                     source: format!("unsupported suffix range request {suffix}").into(),
                 });
@@ -153,91 +158,44 @@ impl StorageBackend for RecordingRangeStorage {
             self.active_blob_requests.fetch_sub(1, Ordering::AcqRel);
         }
         let bytes = self.data.slice(range.start as usize..range.end as usize);
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(
-                futures::stream::once(async move { Ok(bytes) }).boxed(),
-            ),
+        Ok(ReadResponse {
+            body: futures::stream::once(async move { Ok(bytes) }).boxed(),
             meta: self.object_meta(location),
             range,
-            attributes: Attributes::default(),
-            extensions: Default::default(),
+            resume: None,
         })
     }
-
-    async fn get_ranges(
+    async fn delete(
         &self,
-        _location: &Path,
-        _ranges: &[Range<u64>],
-    ) -> StorageResult<Vec<Bytes>> {
-        unimplemented!("get_ranges is not used by these tests")
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        for _ in targets {
+            self.started_blob_requests.fetch_add(1, Ordering::Release);
+            self.request_started.notify_waiters();
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.unwrap().forget();
+            }
+        }
+        Ok(lance_io::storage::DeleteReport {
+            outcomes: targets.iter().map(|_| Ok(())).collect(),
+            request_error: None,
+        })
     }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
-        let started = self.started_blob_requests.clone();
-        let request_started = self.request_started.clone();
-        let gate = self.gate.clone();
-        locations
-            .then(move |location| {
-                let started = started.clone();
-                let request_started = request_started.clone();
-                let gate = gate.clone();
-                async move {
-                    let path = location?;
-                    started.fetch_add(1, Ordering::Release);
-                    request_started.notify_waiters();
-                    if let Some(gate) = gate {
-                        gate.acquire().await.unwrap().forget();
-                    }
-                    Ok(path)
-                }
-            })
-            .boxed()
-    }
-
     fn list(
         &self,
-        _prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+        _req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
         unimplemented!("list is not used by these tests")
     }
-
-    fn list_with_offset(
-        &self,
-        _prefix: Option<&Path>,
-        _offset: &Path,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-        unimplemented!("list_with_offset is not used by these tests")
-    }
-
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _opts: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        unimplemented!("list_paginated is not used by these tests")
-    }
-
-    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
-        unimplemented!("list_with_delimiter is not used by these tests")
-    }
-
-    async fn copy_opts(
-        &self,
-        _from: &Path,
-        _to: &Path,
-        _options: CopyOptions,
-    ) -> StorageResult<()> {
+    async fn copy(&self, _from: &Path, _to: &Path, _options: WriteCondition) -> StorageResult<()> {
         unimplemented!("copy_opts is not used by these tests")
     }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         _from: &Path,
         _to: &Path,
-        _options: RenameOptions,
+        _options: WriteCondition,
     ) -> StorageResult<()> {
         unimplemented!("rename_opts is not used by these tests")
     }
@@ -308,30 +266,37 @@ impl std::fmt::Display for RejectEmptyRangeStorage {
 
 #[async_trait]
 impl StorageBackend for RejectEmptyRangeStorage {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        Default::default()
+    }
+    async fn write(
         &self,
         _location: &Path,
-        _bytes: PutPayload,
-        _opts: PutOptions,
-    ) -> StorageResult<PutResult> {
+        _bytes: WritePayload,
+        _opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
         unimplemented!("put_opts is not used by these tests")
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         _location: &Path,
-        _opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
+        _opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
         unimplemented!("put_multipart_opts is not used by these tests")
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        let Some(range) = options.range else {
+    async fn stat(&self, location: &Path, _options: StatOptions) -> StorageResult<Metadata> {
+        self.read(location, Default::default())
+            .await
+            .map(|r| r.meta)
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        let lance_io::storage::ReadSpan::Range(range) = options.span else {
             unreachable!("blob reads should always request a bounded range")
         };
         if range.start == range.end {
-            return Err(StorageError::Generic {
-                store: "RejectEmptyRangeStorage",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: format!(
                     "Range started at {} and ended at {}",
                     range.start, range.end
@@ -343,63 +308,27 @@ impl StorageBackend for RejectEmptyRangeStorage {
             source: format!("unexpected non-empty range {range:?} for {location}").into(),
         })
     }
-
-    async fn get_ranges(
+    async fn delete(
         &self,
-        _location: &Path,
-        _ranges: &[Range<u64>],
-    ) -> StorageResult<Vec<Bytes>> {
-        unimplemented!("get_ranges is not used by these tests")
-    }
-
-    fn delete_stream(
-        &self,
-        _locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
+        _targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
         unimplemented!("delete_stream is not used by these tests")
     }
-
     fn list(
         &self,
-        _prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+        _req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
         unimplemented!("list is not used by these tests")
     }
-
-    fn list_with_offset(
-        &self,
-        _prefix: Option<&Path>,
-        _offset: &Path,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-        unimplemented!("list_with_offset is not used by these tests")
-    }
-
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _opts: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        unimplemented!("list_paginated is not used by these tests")
-    }
-
-    async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
-        unimplemented!("list_with_delimiter is not used by these tests")
-    }
-
-    async fn copy_opts(
-        &self,
-        _from: &Path,
-        _to: &Path,
-        _options: CopyOptions,
-    ) -> StorageResult<()> {
+    async fn copy(&self, _from: &Path, _to: &Path, _options: WriteCondition) -> StorageResult<()> {
         unimplemented!("copy_opts is not used by these tests")
     }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         _from: &Path,
         _to: &Path,
-        _options: RenameOptions,
+        _options: WriteCondition,
     ) -> StorageResult<()> {
         unimplemented!("rename_opts is not used by these tests")
     }

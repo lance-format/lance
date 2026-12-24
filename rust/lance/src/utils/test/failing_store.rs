@@ -52,8 +52,9 @@ impl FailingProxyStore {
                 if called_method == method && path.as_ref().contains(path_substr) {
                     let count = counter.fetch_add(1, Ordering::SeqCst);
                     if count >= skip {
-                        return Err(StorageError::Generic {
-                            store: "FailingProxyStore",
+                        return Err(StorageError::Io {
+                            status: None,
+                            retryable: true,
                             source: error_message.into(),
                         }
                         .into());
@@ -78,8 +79,9 @@ impl FailingProxyStore {
             Box::leak(policy_name.into_boxed_str()),
             Arc::new(move |called_method, path| {
                 if called_method == method && path.as_ref().contains(path_substr) {
-                    Err(StorageError::Generic {
-                        store: "FailingProxyStore",
+                    Err(StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: error_message.into(),
                     }
                     .into())

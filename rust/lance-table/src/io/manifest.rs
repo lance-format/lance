@@ -108,9 +108,10 @@ async fn read_manifest_tail(
                 }
                 storage.stat(path).await?.size
             }
-            Err(error @ lance_io::storage::Error::Generic { .. })
-                if can_refresh_size && tail_start > 0 =>
-            {
+            Err(
+                error @ (lance_io::storage::Error::InvalidRange { .. }
+                | lance_io::storage::Error::Io { .. }),
+            ) if can_refresh_size && tail_start > 0 => {
                 // Some stores report a range starting past EOF as a generic error.
                 // Retry only if metadata confirms that the start was out of bounds.
                 match storage.stat(path).await {

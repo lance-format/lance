@@ -2003,17 +2003,16 @@ mod tests {
         StringArray, UInt64Array, record_batch, types::Int8Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-    use futures::stream::BoxStream;
+
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_encoding::decoder::DecoderPlugins;
     use lance_file::reader::{FileReader, FileReaderOptions};
     use lance_file::version::LanceFileVersion;
     use lance_io::storage::{
-        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        Result as StoreResult, StorageBackend,
+        BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+        Result as StoreResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+        WritePayload,
     };
     use lance_table::format::DataFile;
 
@@ -3354,8 +3353,9 @@ mod tests {
             tokio::time::sleep(self.probe.delay).await;
             self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
             if self.probe.fail_versions.contains(&version) {
-                return Err(StorageError::Generic {
-                    store: "DelayedTxStore",
+                return Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: format!("injected tx error for version {version}").into(),
                 });
             }
@@ -3365,79 +3365,52 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl StorageBackend for DelayedTxStore {
-        async fn put_opts(
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.target.capabilities()
+        }
+        async fn write(
             &self,
             location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> StoreResult<PutResult> {
-            self.target.put_opts(location, payload, opts).await
+            payload: WritePayload,
+            opts: WriteCondition,
+        ) -> StoreResult<Option<String>> {
+            self.target.write(location, payload, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> StoreResult<Box<dyn MultipartUpload>> {
-            self.target.put_multipart_opts(location, opts).await
+            opts: WriteCondition,
+        ) -> StoreResult<Box<dyn StorageWriter>> {
+            self.target.writer(location, opts).await
         }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        async fn stat(&self, location: &Path, options: StatOptions) -> StoreResult<Metadata> {
             self.on_tx_read(location).await?;
-            self.target.get_opts(location, options).await
+            self.target.stat(location, options).await
         }
-
-        async fn get_ranges(
-            &self,
-            location: &Path,
-            ranges: &[std::ops::Range<u64>],
-        ) -> StoreResult<Vec<bytes::Bytes>> {
+        async fn read(&self, location: &Path, options: ReadOptions) -> StoreResult<ReadResponse> {
             self.on_tx_read(location).await?;
-            self.target.get_ranges(location, ranges).await
+            self.target.read(location, options).await
         }
-
-        fn delete_stream(
+        async fn delete(
             &self,
-            locations: BoxStream<'static, StoreResult<Path>>,
-        ) -> BoxStream<'static, StoreResult<Path>> {
-            self.target.delete_stream(locations)
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.target.delete(targets).await
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-            self.target.list(prefix)
-        }
-
-        fn list_with_offset(
+        fn list(
             &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-            self.target.list_with_offset(prefix, offset)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.target.list(req)
         }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-            self.target.list_with_delimiter(prefix).await
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StoreResult<()> {
+            self.target.copy(from, to, opts).await
         }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StoreResult<PaginatedListResult> {
-            self.target.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
-            self.target.copy_opts(from, to, opts).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: RenameOptions,
-        ) -> StoreResult<()> {
-            self.target.rename_opts(from, to, opts).await
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StoreResult<()> {
+            self.target.rename(from, to, opts).await
         }
     }
 
@@ -4127,11 +4100,14 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl StorageBackend for ObservedBitmapStore {
-        async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.store.capabilities()
+        }
+        async fn stat(&self, path: &Path, options: StatOptions) -> StoreResult<Metadata> {
             let is_lookup =
                 path.filename() == Some(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME);
             if !is_lookup {
-                return self.store.get_opts(path, options).await;
+                return self.store.stat(path, options).await;
             }
 
             if let Some(reads) = &self.probe.out_of_order_reads {
@@ -4150,23 +4126,47 @@ mod tests {
                     )
                     .await;
                 }
-                return self.store.get_opts(path, options).await;
+                return self.store.stat(path, options).await;
             }
 
-            if options.head {
-                let in_flight = self.probe.head_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.probe.head_peak.fetch_max(in_flight, Ordering::SeqCst);
-                if self.probe.hold_until > 1 {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(150), async {
-                        while self.probe.head_peak.load(Ordering::SeqCst) < self.probe.hold_until {
-                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                        }
-                    })
+            let in_flight = self.probe.head_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.head_peak.fetch_max(in_flight, Ordering::SeqCst);
+            if self.probe.hold_until > 1 {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(150), async {
+                    while self.probe.head_peak.load(Ordering::SeqCst) < self.probe.hold_until {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+            }
+            let result = self.store.stat(path, options).await;
+            self.probe.head_in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+        async fn read(&self, path: &Path, options: ReadOptions) -> StoreResult<ReadResponse> {
+            let is_lookup =
+                path.filename() == Some(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME);
+            if !is_lookup {
+                return self.store.read(path, options).await;
+            }
+
+            if let Some(reads) = &self.probe.out_of_order_reads {
+                if path == &reads.second {
+                    reads.second_failed.send_replace(true);
+                    return Err(StorageError::NotFound {
+                        path: path.to_string(),
+                        source: "injected missing bitmap lookup".into(),
+                    });
+                }
+                if path == &reads.first {
+                    let mut rx = reads.second_failed.subscribe();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        rx.wait_for(|failed| *failed),
+                    )
                     .await;
                 }
-                let result = self.store.get_opts(path, options).await;
-                self.probe.head_in_flight.fetch_sub(1, Ordering::SeqCst);
-                return result;
+                return self.store.read(path, options).await;
             }
 
             self.probe.lookup_reads.fetch_add(1, Ordering::SeqCst);
@@ -4180,78 +4180,45 @@ mod tests {
                 })
                 .await;
             }
-            let result = self.store.get_opts(path, options).await;
+            let result = self.store.read(path, options).await;
             self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
             result
         }
-
-        async fn get_ranges(
-            &self,
-            location: &Path,
-            ranges: &[std::ops::Range<u64>],
-        ) -> StoreResult<Vec<bytes::Bytes>> {
-            self.store.get_ranges(location, ranges).await
-        }
-
-        async fn put_opts(
+        async fn write(
             &self,
             path: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> StoreResult<PutResult> {
-            self.store.put_opts(path, payload, opts).await
+            payload: WritePayload,
+            opts: WriteCondition,
+        ) -> StoreResult<Option<String>> {
+            self.store.write(path, payload, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             path: &Path,
-            opts: PutMultipartOptions,
-        ) -> StoreResult<Box<dyn MultipartUpload>> {
-            self.store.put_multipart_opts(path, opts).await
+            opts: WriteCondition,
+        ) -> StoreResult<Box<dyn StorageWriter>> {
+            self.store.writer(path, opts).await
         }
-
-        fn delete_stream(
+        async fn delete(
             &self,
-            paths: BoxStream<'static, StoreResult<Path>>,
-        ) -> BoxStream<'static, StoreResult<Path>> {
-            self.store.delete_stream(paths)
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.store.delete(targets).await
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-            self.store.list(prefix)
-        }
-
-        fn list_with_offset(
+        fn list(
             &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-            self.store.list_with_offset(prefix, offset)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.store.list(req)
         }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-            self.store.list_with_delimiter(prefix).await
+        async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+            self.store.copy(from, to, options).await
         }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StoreResult<PaginatedListResult> {
-            self.store.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
-            self.store.copy_opts(from, to, options).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: RenameOptions,
-        ) -> StoreResult<()> {
-            self.store.rename_opts(from, to, options).await
+        async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+            self.store.rename(from, to, options).await
         }
     }
 

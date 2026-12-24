@@ -2766,13 +2766,9 @@ mod tests {
         else {
             panic!("reversed range must fail");
         };
-        let crate::storage::Error::Generic {
-            store: store_name, ..
-        } = err
-        else {
+        let crate::storage::Error::Io { .. } = err else {
             panic!("expected a reader error, got {err:?}");
         };
-        assert_eq!(store_name, "Reader");
 
         let before = store.metrics().snapshot();
         let bytes = reader.get_range_after_sync_miss_u64(10..60).await.unwrap();
@@ -2785,14 +2781,14 @@ mod tests {
             .get_range_after_sync_miss_u64(50..150)
             .await
             .unwrap_err();
-        let crate::storage::Error::Generic {
-            store: store_name,
+        let crate::storage::Error::Io {
+            status: None,
+            retryable: true,
             source,
         } = err
         else {
             panic!("expected a local filesystem error, got {err:?}");
         };
-        assert_eq!(store_name, "LocalFileSystem");
         assert_eq!(
             source.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::UnexpectedEof

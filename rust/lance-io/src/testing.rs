@@ -1,47 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 use std::fmt::{self, Display, Formatter};
-use std::future::Future;
-use std::ops::Range;
 
-use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance_derive::async_trait;
 use mockall::mock;
 
-use crate::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
-};
-
+use crate::storage::*;
 mock! {
     pub StorageBackend {}
 
     #[async_trait]
     impl StorageBackend for StorageBackend {
-        async fn put_opts(&self, location: &Path, bytes: PutPayload, opts: PutOptions) -> StorageResult<PutResult>;
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>>;
-        fn get_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 Path,
-            options: GetOptions
-        ) -> std::pin::Pin<Box<dyn Future<Output=StorageResult<GetResult> > +Send+'async_trait> > where
-        Self: 'async_trait,
-        'life0: 'async_trait,
-        'life1: 'async_trait;
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> StorageResult<Vec<Bytes>>;
-        fn delete_stream(&self, locations: BoxStream<'static, StorageResult<Path>>) -> BoxStream<'static, StorageResult<Path>>;
-        fn list<'a>(&'a self, prefix: Option<&'a Path>) -> BoxStream<'static, StorageResult<ObjectMeta>>;
-        fn list_with_offset<'a>(&'a self, prefix: Option<&'a Path>, offset: &'a Path) -> BoxStream<'static, StorageResult<ObjectMeta>>;
-        async fn list_with_delimiter<'a, 'b>(&'a self, prefix: Option<&'b Path>) -> StorageResult<ListResult>;
-        async fn list_paginated<'a, 'b>(&'a self, prefix: Option<&'b str>, options: PaginatedListOptions) -> StorageResult<PaginatedListResult>;
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()>;
-        async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()>;
+
+    fn capabilities(&self) -> Capabilities;
+
+    async fn stat(&self, path: &Path, opts: StatOptions) -> Result<Metadata>;
+    fn read<'a,'b,'async_trait>(&'a self,path:&'b Path,opts:ReadOptions)->std::pin::Pin<Box<dyn std::future::Future<Output=Result<ReadResponse>>+Send+'async_trait>> where Self:'async_trait,'a:'async_trait,'b:'async_trait;
+
+    async fn write(
+        &self,
+        path: &Path,
+        data: WritePayload,
+        condition: WriteCondition,
+    ) -> Result<Option<String>>;
+    async fn writer(
+        &self,
+        path: &Path,
+        condition: WriteCondition,
+    ) -> Result<Box<dyn StorageWriter>>;
+
+    async fn copy(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()>;
+    async fn rename(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()>;
+
+    fn list(&self, req: ListRequest) -> BoxStream<'static, Result<ListPage>>;
+    async fn delete(&self, targets: &[DeleteTarget]) -> Result<DeleteReport>;
     }
 }
 

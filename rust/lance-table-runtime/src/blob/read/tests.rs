@@ -60,12 +60,12 @@ async fn test_read_blob_files_isolate_store_instances(#[case] ranges: bool) {
     assert_eq!(first_store.store_prefix, second_store.store_prefix);
     let path = Path::from("blobs/shared.bin");
     let mut cache = HashMap::new();
-    let first_source = shared_blob_source(&mut cache, first_store.clone(), &path);
-    let second_source = shared_blob_source(&mut cache, second_store, &path);
+    let first_source = shared_blob_source(&mut cache, first_store.clone(), &path, true);
+    let second_source = shared_blob_source(&mut cache, second_store, &path, true);
     assert!(!Arc::ptr_eq(&first_source, &second_source));
     assert!(Arc::ptr_eq(
         &first_source,
-        &shared_blob_source(&mut cache, first_store.clone(), &path),
+        &shared_blob_source(&mut cache, first_store.clone(), &path, true),
     ));
     let execution = ReadBlobsExecution::new(None);
     assert!(Arc::ptr_eq(
@@ -211,12 +211,12 @@ async fn test_blob_execution_isolates_store_instances_with_the_same_prefix() {
     assert_eq!(cached.store_prefix, fresh.store_prefix);
     let path = Path::from("blobs/shared.bin");
     let mut sources = HashMap::new();
-    let cached_source = shared_blob_source(&mut sources, cached.clone(), &path);
-    let fresh_source = shared_blob_source(&mut sources, fresh, &path);
+    let cached_source = shared_blob_source(&mut sources, cached.clone(), &path, true);
+    let fresh_source = shared_blob_source(&mut sources, fresh, &path, true);
     assert!(!Arc::ptr_eq(&cached_source, &fresh_source));
     assert!(Arc::ptr_eq(
         &cached_source,
-        &shared_blob_source(&mut sources, cached, &path)
+        &shared_blob_source(&mut sources, cached, &path, true)
     ));
     let entries = [cached_source, fresh_source]
         .into_iter()

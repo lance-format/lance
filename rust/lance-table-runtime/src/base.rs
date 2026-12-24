@@ -284,7 +284,7 @@ impl TableStorage {
             &params,
         )
         .await?;
-        Ok((store.for_external_blobs(), path))
+        Ok((store, path))
     }
 
     async fn base_storage(

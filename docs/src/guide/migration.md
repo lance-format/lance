@@ -156,7 +156,7 @@ Conversion preserves `NotFound`, `InvalidInput` and `NotSupported`. For example,
 `Dataset::deep_clone` now reports a missing managed blob payload as
 `lance_core::Error::NotFound` (previously `IO`). Malformed paths in caller
 URIs produce `InvalidInput`. Other storage errors become `IO`, including
-`InvalidPath` for an invalid key returned by a backend and `External` errors
+`InvalidPath` for an invalid key returned by a backend and `Io` errors
 from readers and callbacks.
 
 Python and Java callers can keep their existing exception handlers for
@@ -170,6 +170,24 @@ Custom providers implement `StorageProvider::new_backend` and return a
 `BackendConfig` containing a `StorageBackend`. Wrap this backend with
 `BackendWrapper` or adapt an existing Arrow store as described in the
 [Rust storage API](object_store.md#rust-storage-api).
+
+The backend contract uses Lance types from `lance_core::storage`, also
+exported by `lance_io::storage`. Migrate custom implementations as follows.
+
+| Previous operation | New contract |
+| --- | --- |
+| `get_opts` with `head` | `stat(path, StatOptions)` |
+| `get_opts` and range reads | `read(path, ReadOptions)` returns metadata, the served range, a byte stream and an optional resume guard |
+| `put_opts` | `write(path, WritePayload, WriteCondition)` returns an optional ETag |
+| `put_multipart_opts` | `writer(path, condition)` returns a `StorageWriter`. Await each `write`, then consume it with `finish` or `abort` |
+| Copy and rename options | Pass a `WriteCondition`. Return `NotSupported` when atomic rename is unavailable |
+| Separate list methods | `list(ListRequest)` streams pages of objects and prefixes |
+| `delete_stream` on a backend | `delete(&[DeleteTarget])` returns one outcome per input and an optional request error |
+
+Report capabilities on the wrapped backend. A wrapper that changes an operation
+must advertise only the guarantees it preserves. Use a single client implementing
+both Arrow traits with `from_object_store_with_pagination`. The C provider ABI
+remains at v1.
 
 ### Refreshing AWS credentials
 

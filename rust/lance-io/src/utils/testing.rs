@@ -3,21 +3,18 @@
 
 //! Testing utilities
 
-use crate::storage::backend::{MultipartUpload, StorageBackend};
+use crate::storage::backend::{StorageBackend, StorageWriter};
 use crate::storage::{
-    CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    Error as OSError, Metadata, ReadOptions, ReadResponse, Result as OSResult, StatOptions,
+    WriteCondition, WritePayload,
 };
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::Result;
 use lance_core::storage::path::Path;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future;
-use std::ops::Range;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -34,10 +31,10 @@ impl Debug for dyn PolicyFnT {
 }
 type PolicyFn = Arc<dyn PolicyFnT>;
 
-// These policy functions receive (and optionally transform) an ObjectMeta
+// These policy functions receive (and optionally transform) an Metadata
 // They apply to functions that list file info
-pub trait ObjectMetaPolicyFnT: Fn(&str, ObjectMeta) -> Result<ObjectMeta> + Send + Sync {}
-impl<F> ObjectMetaPolicyFnT for F where F: Fn(&str, ObjectMeta) -> Result<ObjectMeta> + Send + Sync {}
+pub trait ObjectMetaPolicyFnT: Fn(&str, Metadata) -> Result<Metadata> + Send + Sync {}
+impl<F> ObjectMetaPolicyFnT for F where F: Fn(&str, Metadata) -> Result<Metadata> + Send + Sync {}
 impl Debug for dyn ObjectMetaPolicyFnT {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PolicyFn")
@@ -59,8 +56,8 @@ pub struct ProxyBackendPolicy {
     /// an error then the target method will not be invoked and the error will
     /// be returned instead.
     before_policies: HashMap<String, PolicyFn>,
-    /// Policies which run after calls that return ObjectMeta.  The policy can
-    /// transform the returned ObjectMeta to mock out file listing results.
+    /// Policies which run after calls that return Metadata.  The policy can
+    /// transform the returned Metadata to mock out file listing results.
     object_meta_policies: HashMap<String, ObjectMetaPolicyFn>,
 }
 
@@ -94,11 +91,27 @@ impl ProxyBackendPolicy {
 pub struct ProxyBackend {
     target: Arc<dyn StorageBackend>,
     policy: Arc<Mutex<ProxyBackendPolicy>>,
+    unordered: bool,
+}
+
+/// Simulate a wrapper that cannot guarantee lexical ordering, as on S3 Express.
+pub fn disable_ordered_listing(store: &mut crate::storage::Storage) {
+    store.apply_wrapper(&TestBackendWrapper::new(|target| {
+        Arc::new(ProxyBackend {
+            target,
+            policy: Default::default(),
+            unordered: true,
+        })
+    }));
 }
 
 impl ProxyBackend {
     pub fn new(target: Arc<dyn StorageBackend>, policy: Arc<Mutex<ProxyBackendPolicy>>) -> Self {
-        Self { target, policy }
+        Self {
+            target,
+            policy,
+            unordered: false,
+        }
     }
 
     fn before_method(&self, method: &str, location: &Path) -> OSResult<()> {
@@ -109,34 +122,7 @@ impl ProxyBackend {
         Ok(())
     }
 
-    fn list_with_policy(
-        &self,
-        prefix: Option<&Path>,
-        offset: Option<&Path>,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        if let Err(error) = self.before_method("list", prefix.unwrap_or(&Path::default())) {
-            return futures::stream::once(future::ready(Err(error))).boxed();
-        }
-        let stream = match offset {
-            Some(offset) => self.target.list_with_offset(prefix, offset),
-            None => self.target.list(prefix),
-        };
-        let policy = Arc::clone(&self.policy);
-        stream
-            .and_then(move |meta| {
-                let policy = policy.lock().unwrap();
-                let transformed = policy
-                    .object_meta_policies
-                    .values()
-                    .try_fold(meta, |meta, policy| {
-                        policy("list", meta).map_err(OSError::from)
-                    });
-                future::ready(transformed)
-            })
-            .boxed()
-    }
-
-    fn transform_meta(&self, method: &str, meta: ObjectMeta) -> OSResult<ObjectMeta> {
+    fn transform_meta(&self, method: &str, meta: Metadata) -> OSResult<Metadata> {
         let policy = self.policy.lock().unwrap();
         let mut meta = meta;
         for policy in policy.object_meta_policies.values() {
@@ -154,8 +140,7 @@ impl std::fmt::Display for ProxyBackend {
 
 /// An object store wrapper that counts listing operations.
 ///
-/// This increments the shared counter for `list`, `list_with_offset`, and `list_with_delimiter`
-/// so tests can observe all listing-based directory and version discovery calls.
+/// Counts listing requests for directory and version discovery, including continuations.
 #[derive(Debug)]
 pub struct CountingBackend {
     target: Arc<dyn StorageBackend>,
@@ -183,165 +168,131 @@ impl std::fmt::Display for CountingBackend {
 
 #[async_trait]
 impl StorageBackend for ProxyBackend {
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: crate::storage::PaginatedListOptions,
-    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
-        let _ = (prefix, options);
-        Err(crate::storage::Error::NotSupported {
-            source: "native pagination is unavailable".into(),
-        })
+    fn capabilities(&self) -> crate::storage::Capabilities {
+        let mut caps = self.target.capabilities();
+        caps.ordered_list &= !self.unordered;
+        caps
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
+        bytes: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
         self.before_method("put", location)?;
-        self.target.put_opts(location, bytes, opts).await
+        self.target.write(location, bytes, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
         self.before_method("put_multipart", location)?;
-        self.target.put_multipart_opts(location, opts).await
+        self.target.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
         self.before_method("get_opts", location)?;
-        let is_head = options.head;
-        let mut result = self.target.get_opts(location, options).await?;
-        if is_head {
-            result.meta = self.transform_meta("head", result.meta)?;
+        self.transform_meta("head", self.target.stat(location, options).await?)
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
+        self.before_method("get_opts", location)?;
+
+        self.target.read(location, options).await
+    }
+    async fn delete(
+        &self,
+        targets: &[crate::storage::DeleteTarget],
+    ) -> crate::storage::Result<crate::storage::DeleteReport> {
+        for target in targets {
+            let (crate::storage::DeleteTarget::Object(path)
+            | crate::storage::DeleteTarget::DirectoryMarker(path)) = target;
+            self.before_method("delete", path)?;
         }
-        Ok(result)
+        self.target.delete(targets).await
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        self.before_method("get_ranges", location)?;
-        self.target.get_ranges(location, ranges).await
-    }
-
-    fn delete_stream(
+    fn list(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        let policy = Arc::clone(&self.policy);
-        let checked = locations
-            .and_then(move |location| {
-                let result = {
-                    let policy = policy.lock().unwrap();
-                    policy
-                        .before_policies
-                        .values()
-                        .try_for_each(|policy| policy("delete", &location).map_err(OSError::from))
-                };
-                future::ready(result.map(|_| location))
+        req: crate::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>> {
+        let path = req
+            .prefix
+            .as_deref()
+            .and_then(|p| Path::parse(p).ok())
+            .unwrap_or_default();
+        if let Err(error) = self.before_method("list", &path) {
+            return futures::stream::once(async move { Err(error) }).boxed();
+        }
+        let policy = self.policy.clone();
+        self.target
+            .list(req)
+            .and_then(move |mut page| {
+                let policy = policy.lock().unwrap();
+                let result = page.entries.iter_mut().try_for_each(|entry| {
+                    if let crate::storage::ListEntry::Object { meta, .. } = entry {
+                        for transform in policy.object_meta_policies.values() {
+                            *meta = transform("list", meta.clone()).map_err(OSError::from)?;
+                        }
+                    }
+                    Ok(())
+                });
+                future::ready(result.map(|_| page))
             })
-            .boxed();
-        self.target.delete_stream(checked)
+            .boxed()
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.list_with_policy(prefix, None)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.list_with_policy(prefix, Some(offset))
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.target.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
         self.before_method("copy", from)?;
-        self.target.copy_opts(from, to, opts).await
+        self.target.copy(from, to, opts).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
         self.before_method("rename", from)?;
-        self.target.rename_opts(from, to, opts).await
+        self.target.rename(from, to, opts).await
     }
 }
 
 #[async_trait]
 impl StorageBackend for CountingBackend {
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: crate::storage::PaginatedListOptions,
-    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
-        self.listing_count.fetch_add(1, Ordering::SeqCst);
-        self.target.list_paginated(prefix, options).await
+    fn capabilities(&self) -> crate::storage::Capabilities {
+        self.target.capabilities()
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.target.put_opts(location, bytes, opts).await
+        bytes: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
+        self.target.write(location, bytes, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.target.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        self.target.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        self.target.get_opts(location, options).await
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
+        self.target.stat(location, options).await
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        self.target.get_ranges(location, ranges).await
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
+        self.target.read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.target.delete_stream(locations)
+        targets: &[crate::storage::DeleteTarget],
+    ) -> crate::storage::Result<crate::storage::DeleteReport> {
+        self.target.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.record_listing();
-        self.target.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        req: crate::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>> {
         self.record_listing();
-        self.target.list_with_offset(prefix, offset)
+        self.target.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.record_listing();
-        self.target.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.target.copy(from, to, opts).await
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-        self.target.copy_opts(from, to, opts).await
-    }
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.target.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.target.rename(from, to, opts).await
     }
 }
 
@@ -444,7 +395,7 @@ impl TestStorageProvider {
 
 /// Construct a fresh in-memory [`StorageBackend`] for tests.
 pub fn memory_backend() -> Arc<dyn StorageBackend> {
-    crate::storage::backend::object_store::from_object_store(Arc::new(
+    crate::storage::backend::object_store::ObjectStoreBackend::memory(Arc::new(
         object_store::memory::InMemory::new(),
     ))
 }
@@ -452,6 +403,7 @@ pub fn memory_backend() -> Arc<dyn StorageBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     #[tokio::test]
     async fn offset_precedes_metadata_policy_and_policy_errors_propagate() {
@@ -460,7 +412,11 @@ mod tests {
         ));
         for name in ["a", "b", "c"] {
             backend
-                .put(&name.into(), Bytes::from_static(b"value").into())
+                .write(
+                    &name.into(),
+                    Bytes::from_static(b"value").into(),
+                    Default::default(),
+                )
                 .await
                 .unwrap();
         }
@@ -473,8 +429,7 @@ mod tests {
             }),
         );
         let proxy = ProxyBackend::new(backend, policy.clone());
-        let objects = proxy
-            .list_with_offset(None, &"b".into())
+        let objects = crate::storage::operations::objects(&proxy, None, Some(&Path::from("b")))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -485,7 +440,10 @@ mod tests {
             "rewrite",
             Arc::new(|_, _| Err(lance_core::Error::invalid_input("rejected metadata"))),
         );
-        for stream in [proxy.list(None), proxy.list_with_offset(None, &"b".into())] {
+        for stream in [
+            crate::storage::operations::objects(&proxy, None, None),
+            crate::storage::operations::objects(&proxy, None, Some(&Path::from("b"))),
+        ] {
             let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
             assert!(error.to_string().contains("rejected metadata"));
         }

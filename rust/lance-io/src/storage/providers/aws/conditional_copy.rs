@@ -71,6 +71,21 @@ impl ConditionalS3Store {
         })
     }
 
+    // A replay after a lost acknowledgement would look like a conflict.
+    async fn publication_client(&self) -> Result<&AmazonS3> {
+        self.single_update
+            .get_or_try_init(|| async {
+                self.builder
+                    .clone()
+                    .with_retry(object_store::RetryConfig {
+                        max_retries: 0,
+                        ..Default::default()
+                    })
+                    .build()
+            })
+            .await
+    }
+
     async fn copy_completion_client(&self) -> Result<&AmazonS3> {
         self.copy_completion
             .get_or_try_init(|| async {
@@ -92,6 +107,10 @@ impl ConditionalS3Store {
         self.builder
             .clone()
             .with_client_options(self.client_options.clone().with_default_headers(headers))
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
     }
 
     async fn copy_large(
@@ -103,6 +122,16 @@ impl ConditionalS3Store {
         part_size: u64,
     ) -> Result<()> {
         let upload_id = self.inner.create_multipart(to).await?;
+        let pending = super::multipart_update::PendingUpload::new(
+            (self.inner.clone(), to.clone(), upload_id.clone()),
+            |(store, path, id)| {
+                Box::pin(async move {
+                    if let Err(error) = store.abort_multipart(&path, &id).await {
+                        log::warn!("Failed to abort conditional copy to {path}: {error}");
+                    }
+                })
+            },
+        );
         let result = async {
             let mut parts = Vec::with_capacity(size.div_ceil(part_size) as usize);
             for (index, start) in (0..size).step_by(part_size as usize).enumerate() {
@@ -124,16 +153,14 @@ impl ConditionalS3Store {
                         .await?,
                 );
             }
-            completion.complete_multipart(to, &upload_id, parts).await?;
-            Ok(())
+            Ok::<_, object_store::Error>(parts)
         }
         .await;
-        if result.is_err()
-            && let Err(error) = self.inner.abort_multipart(to, &upload_id).await
-        {
-            log::warn!("Failed to abort conditional copy to {to}: {error}");
-        }
-        result
+        let (_, parts) = pending.staged(result).await?;
+        completion
+            .complete_multipart(to, &upload_id, parts)
+            .await
+            .map(|_| ())
     }
 
     async fn update_large(
@@ -152,13 +179,7 @@ impl ConditionalS3Store {
         // may return NoSuchUpload or a mismatch against our own published ETag.
         // The SDK accepts the signed header on a separate client. Large tag
         // updates pay for another pool and, on S3 Express, a session.
-        let completion = self
-            .completion_builder(IF_MATCH, header)
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()?;
+        let completion = self.completion_builder(IF_MATCH, header).build()?;
         let upload_id = self
             .inner
             .create_multipart_opts(
@@ -166,7 +187,7 @@ impl ConditionalS3Store {
                 PutMultipartOptions {
                     tags: options.tags.clone(),
                     attributes: options.attributes.clone(),
-                    extensions: options.extensions.clone(),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -182,23 +203,31 @@ impl ConditionalS3Store {
         );
         let chunks =
             opendal::Buffer::chunks(&opendal::Buffer::from_iter(payload), update.part_size);
-        let result = async {
-            let parts = stream::iter(chunks.enumerate())
-                .map(|(index, chunk)| {
-                    self.inner
-                        .put_part(path, &upload_id, index, PutPayload::from_iter(chunk))
-                })
-                .buffered(update.concurrency)
-                .try_collect()
-                .await?;
-            completion.complete_multipart(path, &upload_id, parts).await
-        }
-        .await;
-        pending.finish(result).await
+        let parts = stream::iter(chunks.enumerate())
+            .map(|(index, chunk)| {
+                self.inner
+                    .put_part(path, &upload_id, index, PutPayload::from_iter(chunk))
+            })
+            .buffered(update.concurrency)
+            .try_collect()
+            .await;
+        let (_, parts) = pending.staged(parts).await?;
+        completion.complete_multipart(path, &upload_id, parts).await
     }
 }
 
 #[async_trait]
+impl object_store::list::PaginatedListStore for ConditionalS3Store {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: object_store::list::PaginatedListOptions,
+    ) -> Result<object_store::list::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+}
+
+#[lance_derive::async_trait]
 impl ObjectStore for ConditionalS3Store {
     async fn put_opts(
         &self,
@@ -206,27 +235,26 @@ impl ObjectStore for ConditionalS3Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
-        use super::ConditionalUpdate;
-        if let Some(update) = options.extensions.get::<ConditionalUpdate>() {
-            let ConditionalUpdate::Multipart(update) = update else {
+        if matches!(options.mode, object_store::PutMode::Create) {
+            return self
+                .publication_client()
+                .await?
+                .put_opts(path, payload, options)
+                .await;
+        }
+        if let object_store::PutMode::Update(version) = &options.mode {
+            let Some(update) = super::MultipartUpdate::for_payload(
+                version.e_tag.as_deref(),
+                payload.content_length(),
+            )?
+            else {
                 // Share one client across small conditional updates. Generic puts
                 // keep the ordinary client's configured retry and encryption policy.
-                let client = self
-                    .single_update
-                    .get_or_try_init(|| async {
-                        self.builder
-                            .clone()
-                            .with_retry(object_store::RetryConfig {
-                                max_retries: 0,
-                                ..Default::default()
-                            })
-                            .build()
-                    })
-                    .await?;
+                let client = self.publication_client().await?;
                 return client.put_opts(path, payload, options).await;
             };
             return self
-                .update_large(path, payload, &options, update)
+                .update_large(path, payload, &options, &update)
                 .await
                 .map_err(|error| match error {
                     // The missing resource could be an upload ID, not the tag.
@@ -298,7 +326,8 @@ impl ObjectStore for ConditionalS3Store {
         if options.mode == CopyMode::Create && self.multipart_copy {
             let size = self.inner.head(from).await?.size;
             if size == 0 {
-                self.inner
+                self.publication_client()
+                    .await?
                     .put_opts(
                         to,
                         PutPayload::default(),
@@ -316,7 +345,14 @@ impl ObjectStore for ConditionalS3Store {
                 return self.copy_large(completion, from, to, size, part_size).await;
             }
         }
-        self.inner.copy_opts(from, to, options).await
+        if options.mode == CopyMode::Create {
+            self.publication_client()
+                .await?
+                .copy_opts(from, to, options)
+                .await
+        } else {
+            self.inner.copy_opts(from, to, options).await
+        }
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
@@ -335,9 +371,8 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        Error as StorageError, Path as StoragePath, PutMode as StoragePutMode,
-        PutOptions as StoragePutOptions, PutPayload as StoragePutPayload,
-        UpdateVersion as StorageUpdateVersion,
+        Error as StorageError, Path as StoragePath, WriteCondition,
+        WritePayload as StoragePutPayload,
     };
     use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 
@@ -373,6 +408,43 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    #[case::aborted(409, "OperationAborted")]
+    #[case::conflict(409, "ConditionalRequestConflict")]
+    #[case::ambiguous(503, "SlowDown")]
+    #[tokio::test]
+    async fn conditional_create_classifies_one_attempt(
+        #[values(false, true)] opendal: bool,
+        #[case] status: u16,
+        #[case] code: &str,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(header("if-none-match", "*"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(format!(
+                "<Error><Code>{code}</Code><Message>write failed</Message></Error>"
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = provider_store(&server, None, opendal).await;
+        let path = StoragePath::from("wal");
+        let error = store
+            .put_if_absent(&path, "entry".into())
+            .await
+            .unwrap_err();
+        match status {
+            409 => assert!(
+                matches!(&error,StorageError::RetryableContention{path,..} if path=="wal"),
+                "{error}"
+            ),
+            _ => assert!(
+                matches!(&error,StorageError::OutcomeUnknown{path,..} if path=="wal"),
+                "{error}"
+            ),
+        }
+    }
+
     async fn source_metadata(server: &MockServer, size: u64) {
         Mock::given(method("HEAD"))
             .and(path("/bucket/source"))
@@ -401,24 +473,8 @@ mod tests {
             "<CompleteMultipartUploadResult><ETag>\"destination\"</ETag></CompleteMultipartUploadResult>")
     }
 
-    fn multipart_fixture_options() -> StoragePutOptions {
-        let etag = "\"original\"";
-        let mut options: StoragePutOptions = StoragePutMode::Update(StorageUpdateVersion {
-            e_tag: Some(etag.into()),
-            version: None,
-        })
-        .into();
-        // Keep wire fixtures small regardless of the process upload threshold.
-        options
-            .extensions
-            .insert(super::super::ConditionalUpdate::Multipart(
-                super::super::MultipartUpdate {
-                    etag: etag.into(),
-                    part_size: 5 * 1024 * 1024,
-                    concurrency: 1,
-                },
-            ));
-        options
+    fn multipart_fixture_options() -> WriteCondition {
+        WriteCondition::IfMatch("\"original\"".into())
     }
 
     #[rstest]
@@ -474,7 +530,7 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(query_param("uploadId", "upload-1"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(u64::from(status != 200))
+            .expect(0)
             .mount(&server)
             .await;
         // A custom copy policy must not disable conditional update completion.
@@ -500,10 +556,22 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 matches!(error, StorageError::Precondition { .. })
-                    || super::super::is_conditional_put_conflict(&error),
+                    || matches!(error, StorageError::RetryableContention { .. }),
                 conflict,
                 "{error}"
             );
+            if status == 503 {
+                assert!(
+                    matches!(error, StorageError::OutcomeUnknown { .. }),
+                    "{error}"
+                );
+            }
+            if code == "ConditionalRequestConflict" {
+                assert!(
+                    matches!(error, StorageError::RetryableContention { .. }),
+                    "{error}"
+                );
+            }
             assert!(!matches!(error, StorageError::NotFound { .. }), "{error}");
         }
         let requests = server.received_requests().await.unwrap();
@@ -560,7 +628,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(query_param("partNumber", "2"))
             .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"tail\""))
-            .expect(u64::from(retry))
+            .expect(if retry { 1..=1 } else { 0..=1 })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -639,7 +707,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn ordinary_large_conditional_put_remains_single_request(
+    async fn conditional_put_at_threshold_remains_single_request(
         #[values(false, true)] opendal: bool,
     ) {
         let server = MockServer::start().await;
@@ -652,20 +720,13 @@ mod tests {
             .await;
         let store = provider_store(&server, None, opendal).await;
         let path = StoragePath::from("destination");
-        let mode = StoragePutMode::Update(StorageUpdateVersion {
-            e_tag: Some("\"original\"".into()),
-            version: None,
-        });
-        let payload = StoragePutPayload::from(vec![0; 5 * 1024 * 1024 + 1]);
+        let mode = multipart_fixture_options();
+        let payload = StoragePutPayload::from(vec![0; crate::object_writer::initial_upload_size()]);
         store
-            .put_payload_opts(&path, payload.clone(), mode.clone().into())
+            .put_payload_opts(&path, payload.clone(), mode.clone())
             .await
             .unwrap();
-        store
-            .inner
-            .put_opts(&path, payload, mode.into())
-            .await
-            .unwrap();
+        store.inner.write(&path, payload, mode).await.unwrap();
         assert!(
             server
                 .received_requests()
@@ -880,11 +941,7 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(query_param("uploadId", "upload-1"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(if outcome == 200 && !is_embedded_error {
-                0
-            } else {
-                1
-            })
+            .expect(u64::from(outcome == 403))
             .mount(&server)
             .await;
         let options = ClientOptions::new().with_allow_http(true);

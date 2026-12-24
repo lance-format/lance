@@ -342,12 +342,13 @@ impl Reader for TailCachedRangeReader {
     #[allow(deprecated)]
     fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         let len = self.file_len;
-        futures::future::ready(usize::try_from(len).map_err(|_| {
-            lance_io::storage::Error::Generic {
-                store: "TailCachedRangeReader",
+        futures::future::ready(
+            usize::try_from(len).map_err(|_| lance_io::storage::Error::Io {
+                status: None,
+                retryable: true,
                 source: format!("file length {len} exceeds usize::MAX").into(),
-            }
-        }))
+            }),
+        )
         .boxed()
     }
 

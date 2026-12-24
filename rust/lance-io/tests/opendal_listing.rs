@@ -8,10 +8,8 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
-    StorageBackend,
+    BackendWrapper, Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult,
+    StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{ReadDirOptions, Storage, StorageOptionsAccessor, StorageParams};
 use rstest::rstest;
@@ -44,148 +42,91 @@ impl PrefixBackend {
 
 #[lance_derive::async_trait]
 impl StorageBackend for PrefixBackend {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
         self.inner
-            .put_opts(&self.prefixed(location), payload, opts)
+            .write(&self.prefixed(location), payload, opts)
             .await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner
-            .put_multipart_opts(&self.prefixed(location), opts)
-            .await
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(&self.prefixed(location), opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        let mut result = self
-            .inner
-            .get_opts(&self.prefixed(location), options)
-            .await?;
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        let mut result = self.inner.stat(&self.prefixed(location), options).await?;
+        result.location = self.strip(&result.location);
+        Ok(result)
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        let mut result = self.inner.read(&self.prefixed(location), options).await?;
         result.meta.location = self.strip(&result.meta.location);
         Ok(result)
     }
-
-    async fn get_ranges(
+    async fn delete(
         &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.inner
-            .get_ranges(&self.prefixed(location), ranges)
-            .await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
-        let prefix = self.prefix.clone();
-        let strip_prefix = self.prefix.clone();
-        let prefixed = locations
-            .map(move |item| item.map(|path| prefix.parts().chain(path.parts()).collect()))
-            .boxed();
-        self.inner
-            .delete_stream(prefixed)
-            .map(move |item| {
-                item.map(|path| {
-                    path.prefix_match(&strip_prefix)
-                        .map(|parts| parts.collect())
-                        .unwrap_or(path)
-                })
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        use lance_io::storage::DeleteTarget;
+        let targets = targets
+            .iter()
+            .map(|t| match t {
+                DeleteTarget::Object(p) => DeleteTarget::Object(self.prefixed(p)),
+                DeleteTarget::DirectoryMarker(p) => DeleteTarget::DirectoryMarker(self.prefixed(p)),
             })
-            .boxed()
+            .collect::<Vec<_>>();
+        self.inner.delete(&targets).await
     }
-
     fn list(
         &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-        let full = prefix
-            .map(|p| self.prefixed(p))
-            .unwrap_or_else(|| self.prefix.clone());
-        let strip_prefix = self.prefix.clone();
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let mut req = req;
+        req.prefix = Some(
+            req.prefix
+                .as_ref()
+                .map(|p| self.prefixed(&Path::parse(p).unwrap()))
+                .unwrap_or_else(|| self.prefix.clone())
+                .to_string(),
+        );
+        req.offset = req
+            .offset
+            .map(|p| self.prefixed(&Path::parse(p).unwrap()).to_string());
+        let prefix = self.prefix.clone();
         self.inner
-            .list(Some(&full))
-            .map(move |item| {
-                item.map(|mut meta| {
-                    meta.location = meta
-                        .location
-                        .prefix_match(&strip_prefix)
-                        .map(|parts| parts.collect())
-                        .unwrap_or(meta.location);
-                    meta
+            .list(req)
+            .map(move |result| {
+                result.map(|mut page| {
+                    for entry in &mut page.entries {
+                        let location = match entry {
+                            lance_io::storage::ListEntry::Object { meta, .. } => &mut meta.location,
+                            lance_io::storage::ListEntry::Prefix { location, .. } => location,
+                        };
+                        *location = location.prefix_match(&prefix).unwrap().collect();
+                    }
+                    page
                 })
             })
             .boxed()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
-        let full = prefix
-            .map(|p| self.prefixed(p))
-            .unwrap_or_else(|| self.prefix.clone());
-        let full_offset = self.prefixed(offset);
-        let strip_prefix = self.prefix.clone();
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
         self.inner
-            .list_with_offset(Some(&full), &full_offset)
-            .map(move |item| {
-                item.map(|mut meta| {
-                    meta.location = meta
-                        .location
-                        .prefix_match(&strip_prefix)
-                        .map(|parts| parts.collect())
-                        .unwrap_or(meta.location);
-                    meta
-                })
-            })
-            .boxed()
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        let full = prefix
-            .map(|p| self.prefixed(p))
-            .unwrap_or_else(|| self.prefix.clone());
-        let mut result = self.inner.list_with_delimiter(Some(&full)).await?;
-        for meta in &mut result.objects {
-            meta.location = self.strip(&meta.location);
-        }
-        for common in &mut result.common_prefixes {
-            *common = self.strip(common);
-        }
-        Ok(result)
-    }
-
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _options: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        Err(StorageError::NotSupported {
-            source: "PrefixBackend does not implement list_paginated".into(),
-        })
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-        self.inner
-            .copy_opts(&self.prefixed(from), &self.prefixed(to), opts)
+            .copy(&self.prefixed(from), &self.prefixed(to), opts)
             .await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
         self.inner
-            .rename_opts(&self.prefixed(from), &self.prefixed(to), opts)
+            .rename(&self.prefixed(from), &self.prefixed(to), opts)
             .await
     }
 }

@@ -22,6 +22,7 @@ async-trait.workspace = true
 lance-arrow.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 datafusion-common = { workspace = true, optional = true }
 datafusion-sql = { workspace = true, optional = true }
 lance-derive.workspace = true

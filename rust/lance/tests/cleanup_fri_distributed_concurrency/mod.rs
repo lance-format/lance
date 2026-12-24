@@ -13,7 +13,7 @@ use std::time::Duration;
 use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{DateTime, TimeDelta, Utc};
-use futures::stream::{self, BoxStream};
+use futures::stream::{self};
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
@@ -26,10 +26,8 @@ use lance::dataset::{WriteMode, WriteParams};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as OSResult, StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
@@ -193,27 +191,31 @@ impl fmt::Display for ConcurrencyProbeStore {
 
 #[async_trait]
 impl StorageBackend for ConcurrencyProbeStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.inner.put_opts(location, payload, options).await
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> OSResult<Option<String>> {
+        self.inner.write(location, payload, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        options: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
+        options: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, options).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
+        self.inner.stat(location, options).await
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
         let probe = &self.probe;
-        if options.head || !location.as_ref().contains(probe.match_substr) {
-            return self.inner.get_opts(location, options).await;
+        if !location.as_ref().contains(probe.match_substr) {
+            return self.inner.read(location, options).await;
         }
         let path_str = location.to_string();
         {
@@ -230,8 +232,9 @@ impl StorageBackend for ConcurrencyProbeStore {
                 tokio::time::sleep(rule.delay).await;
             }
             if let Some(FailureKind::Generic) = rule.fail {
-                return Err(StorageError::Generic {
-                    store: "ConcurrencyProbeStore",
+                return Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: format!("injected failure for {path_str}").into(),
                 });
             }
@@ -248,66 +251,60 @@ impl StorageBackend for ConcurrencyProbeStore {
             })
             .await;
         }
-        self.inner.get_opts(location, options).await
+        self.inner.read(location, options).await
     }
-
-    async fn get_ranges(
+    async fn delete(
         &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> OSResult<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(location, ranges).await
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn delete_stream(
+    fn list(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        let listing = self.inner.list(prefix);
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let prefix = req
+            .prefix
+            .as_deref()
+            .and_then(|p| lance_io::storage::Path::parse(p).ok());
+        let prefix = prefix.as_ref();
+        let listing = self.inner.list(req);
         if !self.probe.sort_versions_v2 || prefix.is_none_or(|p| !p.as_ref().ends_with("_versions"))
         {
             return listing;
         }
         stream::once(async move {
-            let mut items: Vec<ObjectMeta> = listing.try_collect().await?;
+            let mut items: Vec<Metadata> = listing
+                .try_fold(Vec::new(), |mut items, page| async move {
+                    items.extend(
+                        lance_io::storage::PaginatedListResult::from(page)
+                            .result
+                            .objects,
+                    );
+                    Ok(items)
+                })
+                .await?;
             // V2 filenames invert version numbers, so ascending order is newest-first.
             items.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
-            Ok::<_, StorageError>(stream::iter(items.into_iter().map(Ok)))
+            Ok::<_, StorageError>(lance_io::storage::ListPage {
+                entries: items
+                    .into_iter()
+                    .map(|meta| lance_io::storage::ListEntry::Object {
+                        meta,
+                        raw_key: None,
+                    })
+                    .collect(),
+                next_token: None,
+            })
         })
-        .try_flatten()
         .boxed()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> OSResult<()> {
+        self.inner.copy(from, to, options).await
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> OSResult<()> {
+        self.inner.rename(from, to, options).await
     }
 }
 

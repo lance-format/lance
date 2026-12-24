@@ -20,9 +20,15 @@ async fn open_appender() -> (Arc<Storage>, Path, Arc<FailControls>, WalAppender)
     (store, base, controls, appender)
 }
 
+#[rstest::rstest]
+#[case::lost_ack(false)]
+#[case::contention_before_lost_ack(true)]
 #[tokio::test]
-async fn test_append_recovers_lost_ack_without_duplicate() {
+async fn test_append_recovers_lost_ack_without_duplicate(#[case] contention: bool) {
     let (store, base, controls, appender) = open_appender().await;
+    controls
+        .contend_once
+        .store(contention, std::sync::atomic::Ordering::SeqCst);
     controls.set_lost_ack(true);
     controls.fail_wal_puts(1);
 
@@ -31,7 +37,7 @@ async fn test_append_recovers_lost_ack_without_duplicate() {
     assert_eq!(recovered.entry_position, FIRST_WAL_ENTRY_POSITION);
     assert_eq!(recovered.num_rows, 1);
     assert_eq!(recovered.num_batches, 1);
-    assert_eq!(controls.attempts(), 2);
+    assert_eq!(controls.attempts(), 1 + usize::from(contention));
 
     let tailer = WalTailer::new(store, base, "", appender.shard_id());
     let entry = tailer
@@ -255,12 +261,12 @@ async fn test_append_lost_ack_cannot_recover_cancelled_appends_bytes() {
     })
     .await
     .unwrap();
-    assert_eq!(controls.attempts(), 2);
+    assert_eq!(controls.attempts(), 1);
 
     let error = appender.append(vec![batch]).await.unwrap_err();
     assert_eq!(error.fence_reason(), Some(FenceReason::PersistenceFailure));
     assert!(error.to_string().contains("previous WAL PUT"));
-    assert_eq!(controls.attempts(), 2);
+    assert_eq!(controls.attempts(), 1);
     assert_eq!(
         appender.next_entry_position_hint(),
         FIRST_WAL_ENTRY_POSITION
@@ -342,5 +348,5 @@ async fn test_flush_lost_ack(#[case] wal_only: bool, #[case] fail_read: bool) {
         tailer.next_position().await.unwrap(),
         FIRST_WAL_ENTRY_POSITION + 1
     );
-    assert_eq!(controls.attempts(), 2);
+    assert_eq!(controls.attempts(), 1);
 }

@@ -297,12 +297,12 @@ async fn test_list_versions_under_ordering_and_limit() {
         .build()
         .await
         .unwrap();
-    assert!(ns_mem.storage.list_is_lexically_ordered);
+    assert!(ns_mem.storage.capabilities().ordered_list);
     seed_and_check(&ns_mem).await;
     seed_v1_and_check(&ns_mem).await;
 
     let (ns_fs, _tmp) = create_test_namespace().await;
-    assert!(!ns_fs.storage.list_is_lexically_ordered);
+    assert!(!ns_fs.storage.capabilities().ordered_list);
     seed_and_check(&ns_fs).await;
 }
 
@@ -327,7 +327,7 @@ async fn test_descending_pages_across_manifest_layouts(
         .build()
         .await
         .unwrap();
-    assert!(ns.storage.list_is_lexically_ordered);
+    assert!(ns.storage.capabilities().ordered_list);
     let table = ns.table_path("events");
     let manifests = v1_versions
         .iter()
@@ -508,82 +508,63 @@ impl std::fmt::Display for EntryCountingStore {
 
 #[async_trait]
 impl StorageBackend for EntryCountingStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.target.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.target.put_opts(location, bytes, opts).await
+        bytes: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
+        self.target.write(location, bytes, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.target.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        self.target.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        self.target.get_opts(location, options).await
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
+        self.target.stat(location, options).await
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        self.target.get_ranges(location, ranges).await
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
+        self.target.read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.target.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.target.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.list_calls.fetch_add(1, Ordering::SeqCst);
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        // Count recursive version scans separately from directory discovery.
+        if req.mode == lance_io::storage::ListMode::Children {
+            return self.target.list(req);
+        }
+        if req.offset.is_some() {
+            self.list_with_offset_calls.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+        }
         let entries_listed = self.entries_listed.clone();
         self.target
-            .list(prefix)
-            .inspect(move |_| {
-                entries_listed.fetch_add(1, Ordering::SeqCst);
+            .list(req)
+            .inspect_ok(move |page| {
+                entries_listed.fetch_add(page.entries.len(), Ordering::SeqCst);
             })
             .boxed()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.list_with_offset_calls.fetch_add(1, Ordering::SeqCst);
-        let entries_listed = self.entries_listed.clone();
-        self.target
-            .list_with_offset(prefix, offset)
-            .inspect(move |_| {
-                entries_listed.fetch_add(1, Ordering::SeqCst);
-            })
-            .boxed()
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.target.copy(from, to, opts).await
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.target.list_with_delimiter(prefix).await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.target.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-        self.target.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.target.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.target.rename(from, to, opts).await
     }
 }
 
@@ -604,7 +585,6 @@ impl lance_io::storage::StorageProvider for EntryCountingMemoryProvider {
             list_with_offset_calls: self.list_with_offset_calls.clone(),
         });
         let mut config = BackendConfig::new(backend, base_path.scheme());
-        config.list_is_lexically_ordered = true;
         config.io_parallelism = 1;
         Ok(config)
     }
@@ -656,7 +636,7 @@ async fn entry_counting_s3_namespace(
         .await
         .unwrap();
     assert_eq!(ns.storage.scheme(), "s3");
-    assert!(ns.storage.list_is_lexically_ordered);
+    assert!(ns.storage.capabilities().ordered_list);
     (ns, entries_listed, list_calls, list_with_offset_calls)
 }
 
@@ -802,8 +782,11 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     use lance_table::io::commit::external_manifest::ExternalManifestStore;
     let mut ns = Arc::new(ns);
     for (name, scheme, ordered) in [("v1", V1, true), ("v2", V2, true), ("unordered", V2, false)] {
-        Arc::make_mut(&mut Arc::get_mut(&mut ns).unwrap().storage).list_is_lexically_ordered =
-            ordered;
+        if !ordered {
+            lance_io::utils::testing::disable_ordered_listing(Arc::make_mut(
+                &mut Arc::get_mut(&mut ns).unwrap().storage,
+            ));
+        }
         let base = ns.base_path.clone().join(format!("{name}.lance"));
         for version in 1..=205 {
             ns.storage
@@ -1125,7 +1108,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
     // Unordered s3:// stores (such as S3 Express One Zone) must skip seeks.
     let (mut unordered_ns, _, unordered_list_calls, unordered_offset_calls) =
         entry_counting_s3_namespace("s3://lv-desc-unordered").await;
-    Arc::make_mut(&mut unordered_ns.storage).list_is_lexically_ordered = false;
+    lance_io::utils::testing::disable_ordered_listing(Arc::make_mut(&mut unordered_ns.storage));
     let unordered_table = unordered_ns.table_path("events");
     for v in 1..=200u64 {
         unordered_ns
@@ -1529,13 +1512,11 @@ fn build_listing_counting_session(listing_count: Arc<AtomicUsize>) -> Arc<Sessio
 // Fault-injection store: returns a runtime-toggleable result from
 // `list_with_delimiter` (the call `check_table_status` makes) and delegates
 // everything else, so a table can be created before failures are injected.
-use futures::{TryStreamExt, stream::BoxStream};
+use futures::TryStreamExt;
 use lance_io::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult,
+    Metadata, ReadOptions, ReadResponse, Result as OSResult, StatOptions, StorageWriter,
+    WriteCondition, WritePayload,
 };
-use std::ops::Range;
 
 #[derive(Debug, Clone, Copy)]
 enum ListBehavior {
@@ -1568,107 +1549,133 @@ impl std::fmt::Display for FailingListStore {
 
 #[async_trait]
 impl StorageBackend for FailingListStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.target.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.target.put_opts(location, bytes, opts).await
+        bytes: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
+        self.target.write(location, bytes, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.target.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        self.target.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
         let behavior = *self.behavior.lock().unwrap();
         if matches!(behavior, Some(ListBehavior::ReadUntaggedManifestOnce))
             && let Some((root, version)) = location.as_ref().rsplit_once("/users.lance/_versions/")
         {
             // Manifest reads use the length from HEAD to request the data range.
             let other = Path::from(format!("{root}/untagged.lance/_versions/{version}"));
-            if !options.head {
-                self.behavior.lock().unwrap().take();
-            }
-            return self.target.get_opts(&other, options).await;
+
+            return self.target.stat(&other, options).await;
         }
-        if !options.head {
-            match behavior {
-                Some(ListBehavior::DeleteBranchTagAfterLookup)
-                    if location
-                        .as_ref()
-                        .ends_with("/users.lance/_refs/tags/release.json") =>
-                {
-                    *self.behavior.lock().unwrap() =
-                        Some(ListBehavior::DeleteBranchTagOnManifestRead);
-                }
-                Some(ListBehavior::DeleteBranchTagOnManifestRead)
-                    if let Some((root, _)) =
-                        location.as_ref().rsplit_once("/tree/dev.lance/_versions/") =>
-                {
-                    self.target
-                        .delete(&lance::dataset::refs::tag_path(
-                            &Path::from(root),
-                            "release",
-                        ))
-                        .await?;
-                    self.behavior.lock().unwrap().take();
-                }
-                Some(ListBehavior::DeleteTagOnRead)
-                    if location.as_ref().ends_with("/_refs/tags/release.json") =>
-                {
-                    self.target.delete(location).await?;
-                }
-                Some(ListBehavior::RetargetTagOnBranchRead)
-                    if let Some(root) =
-                        location.as_ref().strip_suffix("/_refs/branches/dev.json") =>
-                {
-                    let root = Path::from(root);
-                    self.target
-                        .copy(
-                            &lance::dataset::refs::tag_path(&root, "replacement"),
-                            &lance::dataset::refs::tag_path(&root, "release"),
-                        )
-                        .await?;
-                }
-                Some(ListBehavior::DeleteTagOnManifestRead)
-                    if let Some((root, _)) = location.as_ref().rsplit_once("/_versions/") =>
-                {
-                    self.behavior.lock().unwrap().take();
-                    self.target
-                        .delete(&lance::dataset::refs::tag_path(
-                            &Path::from(root),
-                            "release",
-                        ))
-                        .await?;
-                }
-                _ => {}
-            }
-        }
-        let mut result = self.target.get_opts(location, options).await?;
+
+        let mut result = self.target.stat(location, options).await?;
         if matches!(behavior, Some(ListBehavior::WithoutEtags)) {
-            result.meta.e_tag = None;
+            result.e_tag = None;
         }
         Ok(result)
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        self.target.get_ranges(location, ranges).await
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
+        let behavior = *self.behavior.lock().unwrap();
+        if matches!(behavior, Some(ListBehavior::ReadUntaggedManifestOnce))
+            && let Some((root, version)) = location.as_ref().rsplit_once("/users.lance/_versions/")
+        {
+            // Manifest reads use the length from HEAD to request the data range.
+            let other = Path::from(format!("{root}/untagged.lance/_versions/{version}"));
+            self.behavior.lock().unwrap().take();
+            return self.target.read(&other, options).await;
+        }
+        match behavior {
+            Some(ListBehavior::DeleteBranchTagAfterLookup)
+                if location
+                    .as_ref()
+                    .ends_with("/users.lance/_refs/tags/release.json") =>
+            {
+                *self.behavior.lock().unwrap() = Some(ListBehavior::DeleteBranchTagOnManifestRead);
+            }
+            Some(ListBehavior::DeleteBranchTagOnManifestRead)
+                if let Some((root, _)) =
+                    location.as_ref().rsplit_once("/tree/dev.lance/_versions/") =>
+            {
+                self.target
+                    .delete(&[lance_io::storage::DeleteTarget::Object(
+                        lance::dataset::refs::tag_path(&Path::from(root), "release"),
+                    )])
+                    .await?
+                    .outcomes
+                    .pop()
+                    .unwrap()?;
+                self.behavior.lock().unwrap().take();
+            }
+            Some(ListBehavior::DeleteTagOnRead)
+                if location.as_ref().ends_with("/_refs/tags/release.json") =>
+            {
+                self.target
+                    .delete(&[lance_io::storage::DeleteTarget::Object(location.clone())])
+                    .await?
+                    .outcomes
+                    .pop()
+                    .unwrap()?;
+            }
+            Some(ListBehavior::RetargetTagOnBranchRead)
+                if let Some(root) = location.as_ref().strip_suffix("/_refs/branches/dev.json") =>
+            {
+                let root = Path::from(root);
+                self.target
+                    .copy(
+                        &lance::dataset::refs::tag_path(&root, "replacement"),
+                        &lance::dataset::refs::tag_path(&root, "release"),
+                        Default::default(),
+                    )
+                    .await?;
+            }
+            Some(ListBehavior::DeleteTagOnManifestRead)
+                if let Some((root, _)) = location.as_ref().rsplit_once("/_versions/") =>
+            {
+                self.behavior.lock().unwrap().take();
+                self.target
+                    .delete(&[lance_io::storage::DeleteTarget::Object(
+                        lance::dataset::refs::tag_path(&Path::from(root), "release"),
+                    )])
+                    .await?
+                    .outcomes
+                    .pop()
+                    .unwrap()?;
+            }
+            _ => {}
+        }
+        let mut result = self.target.read(location, options).await?;
+        if matches!(behavior, Some(ListBehavior::WithoutEtags)) {
+            result.meta.e_tag = None;
+            result.resume = None;
+        }
+        Ok(result)
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.target.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.target.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let prefix = req
+            .prefix
+            .as_deref()
+            .and_then(|p| lance_io::storage::Path::parse(p).ok());
+        let prefix = prefix.as_ref();
         let behavior = *self.behavior.lock().unwrap();
         if matches!(behavior, Some(ListBehavior::RejectEncodedSlash))
             && prefix.is_some_and(|path| path.as_ref().contains("%2F"))
@@ -1680,84 +1687,56 @@ impl StorageBackend for FailingListStore {
             })
             .boxed();
         }
-        let entries = self.target.list(prefix);
+        if req.mode == lance_io::storage::ListMode::Children {
+            let error = match behavior {
+                Some(ListBehavior::EmptyListing) => return futures::stream::empty().boxed(),
+                Some(ListBehavior::Throttle) => Some(StorageError::Io {
+                    status: Some(503),
+                    retryable: true,
+                    source: "503 Service Unavailable: ServerBusy: The server is busy".into(),
+                }),
+                Some(ListBehavior::ServiceUnavailable) => Some(StorageError::Io {
+                    status: Some(503),
+                    retryable: true,
+                    source: "Error performing list request: 503 Service Unavailable".into(),
+                }),
+                Some(ListBehavior::Internal) => Some(StorageError::Io {
+                    status: None,
+                    retryable: false,
+                    source: "Error performing list request: catastrophic unclassified failure"
+                        .into(),
+                }),
+                Some(ListBehavior::NotFound) => Some(StorageError::NotFound {
+                    path: "test_table.lance".into(),
+                    source: "entity not found".into(),
+                }),
+                _ => None,
+            };
+            if let Some(error) = error {
+                return futures::stream::iter([Err(error)]).boxed();
+            }
+        }
+        let entries = self.target.list(req);
         if matches!(behavior, Some(ListBehavior::WithoutEtags)) {
             entries
-                .map_ok(|mut meta| {
-                    meta.e_tag = None;
-                    meta
+                .map_ok(|mut page| {
+                    for entry in &mut page.entries {
+                        if let lance_io::storage::ListEntry::Object { meta, .. } = entry {
+                            meta.e_tag = None;
+                        }
+                    }
+                    page
                 })
                 .boxed()
         } else {
             entries
         }
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.target.list_with_offset(prefix, offset)
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.target.copy(from, to, opts).await
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        let behavior = *self.behavior.lock().unwrap();
-        match behavior {
-            None
-            | Some(
-                ListBehavior::WithoutEtags
-                | ListBehavior::RetargetTagOnBranchRead
-                | ListBehavior::DeleteTagOnRead
-                | ListBehavior::DeleteTagOnManifestRead
-                | ListBehavior::DeleteBranchTagAfterLookup
-                | ListBehavior::DeleteBranchTagOnManifestRead
-                | ListBehavior::ReadUntaggedManifestOnce
-                | ListBehavior::RejectEncodedSlash,
-            ) => self.target.list_with_delimiter(prefix).await,
-            Some(ListBehavior::EmptyListing) => Ok(ListResult {
-                common_prefixes: Vec::new(),
-                objects: Vec::new(),
-                extensions: Default::default(),
-            }),
-            // Mirrors the object_store retry-exhaustion message shape for an
-            // Azure ServerBusy response, which is what the incident produced.
-            Some(ListBehavior::Throttle) => Err(StorageError::Generic {
-                store: "test",
-                source: "Error performing list request: response error, after 3 retries, \
-                             max_retries: 3, retry_timeout: 180s - HTTP status server error \
-                             (503 Service Unavailable): ServerBusy: The server is busy"
-                    .into(),
-            }),
-            Some(ListBehavior::ServiceUnavailable) => Err(StorageError::Generic {
-                store: "test",
-                source: "Error performing list request: 503 Service Unavailable".into(),
-            }),
-            Some(ListBehavior::Internal) => Err(StorageError::Generic {
-                store: "test",
-                source: "Error performing list request: catastrophic unclassified failure".into(),
-            }),
-            Some(ListBehavior::NotFound) => Err(StorageError::NotFound {
-                path: "test_table.lance".to_string(),
-                source: "entity not found".into(),
-            }),
-        }
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.target.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-        self.target.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.target.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.target.rename(from, to, opts).await
     }
 }
 

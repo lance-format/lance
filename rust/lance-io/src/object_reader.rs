@@ -12,7 +12,7 @@ use crate::local::read_exact_at;
 use std::os::unix::fs::FileExt;
 
 use crate::storage::{
-    Error as StorageError, GetOptions, GetResult, GetResultPayload, Path, Result as OSResult,
+    Error as StorageError, Path, ReadOptions, ReadResponse, Result as OSResult, StatOptions,
     StorageBackend,
 };
 use bytes::{Bytes, BytesMut};
@@ -29,33 +29,25 @@ use tracing::instrument;
 
 use crate::{
     storage::DEFAULT_CLOUD_IO_PARALLELISM,
-    storage::SnapshotGet,
-    storage::hf_throttle::is_storage_huggingface_rate_limited,
+    storage::{ReadGuard, ReadSpan},
     traits::{ByteStream, Reader, buffer_length, checked_usize, range_length},
 };
 
 mod streaming;
 pub(crate) use streaming::{read_stream_with_meta, read_with_meta};
 
-/// GetResult extension for adapters whose conditional options differ from the
-/// object_store API. Returning an identifier does not imply support for using it.
-#[derive(Clone, Copy)]
-pub(crate) struct ConditionalGetSupport {
-    pub(crate) has_if_match: bool,
-    pub(crate) has_version: bool,
-}
-
 trait StaticGetRange {
     fn path(&self) -> &Path;
-    fn get_range(&self) -> BoxFuture<'static, OSResult<GetResult>>;
+    fn get_range(&self) -> BoxFuture<'static, OSResult<ReadResponse>>;
 }
 
 /// A wrapper around an object store and a path that implements a static
 /// get_range method by assuming self is stored in an Arc.
+#[derive(Clone)]
 struct GetRequest {
     storage: Arc<dyn StorageBackend>,
     path: Path,
-    options: GetOptions,
+    options: ReadOptions,
 }
 
 impl StaticGetRange for Arc<GetRequest> {
@@ -63,12 +55,12 @@ impl StaticGetRange for Arc<GetRequest> {
         &self.path
     }
 
-    fn get_range(&self) -> BoxFuture<'static, OSResult<GetResult>> {
+    fn get_range(&self) -> BoxFuture<'static, OSResult<ReadResponse>> {
         let store_and_path = self.clone();
         Box::pin(async move {
             store_and_path
                 .storage
-                .get_opts(&store_and_path.path, store_and_path.options.clone())
+                .read(&store_and_path.path, store_and_path.options.clone())
                 .await
         })
     }
@@ -79,6 +71,7 @@ impl StaticGetRange for Arc<GetRequest> {
 /// Object Store + Base Path
 #[derive(Debug)]
 pub struct CloudObjectReader {
+    cacheable: bool,
     // Storage backend.
     pub storage: Arc<dyn StorageBackend>,
     // File path
@@ -128,6 +121,7 @@ impl CloudObjectReader {
     ) -> Result<Self> {
         Ok(Self {
             storage,
+            cacheable: true,
             path,
             size: OnceCell::new_with(known_size),
             block_size,
@@ -150,6 +144,10 @@ impl CloudObjectReader {
         self
     }
 
+    pub(crate) fn with_cacheable(mut self, cacheable: bool) -> Self {
+        self.cacheable = cacheable;
+        self
+    }
     pub(crate) fn with_transport_stats(mut self, observe_transport: bool) -> Self {
         self.observe_transport = observe_transport;
         self
@@ -173,13 +171,14 @@ impl CloudObjectReader {
         if let Err(error) = buffer_length(&range) {
             return futures::future::ready(Err(error)).boxed();
         }
-        let mut options = GetOptions {
-            range: Some(range.clone()),
+        let mut options = ReadOptions {
+            span: ReadSpan::Range(range.clone()),
+            cacheable: self.cacheable,
             ..Default::default()
         };
         if let Some((etag, _)) = &self.expected_generation {
-            options.if_match = Some(etag.to_string());
-            options.extensions.insert(SnapshotGet);
+            options.guard = Some(ReadGuard::IfMatch(etag.to_string()));
+            options.snapshot = true;
         }
         let get_request = Arc::new(GetRequest {
             storage: self.storage.clone(),
@@ -217,7 +216,10 @@ impl CloudObjectReader {
         let get_request = Arc::new(GetRequest {
             storage: self.storage.clone(),
             path: self.path.clone(),
-            options: GetOptions::default(),
+            options: ReadOptions {
+                cacheable: self.cacheable,
+                ..Default::default()
+            },
         });
         let download_retry_count = self.download_retry_count;
         Box::pin(async move {
@@ -257,7 +259,7 @@ async fn do_with_retry_observed<'a, O>(
                 // OpenDAL owns the Hugging Face rate-limit response: it either
                 // spent the retry budget or surfaced an over-limit Retry-After.
                 // Repeating the request here would bypass that decision.
-                if retries == 0 || is_storage_huggingface_rate_limited(&err) {
+                if retries == 0 || !err.is_retryable_read() {
                     return Err(err);
                 }
                 retries -= 1;
@@ -272,7 +274,7 @@ enum ExpectedBody {
 }
 
 impl ExpectedBody {
-    fn size(&self, result: &GetResult, path: &Path) -> Result<usize> {
+    fn size(&self, result: &ReadResponse, path: &Path) -> Result<usize> {
         match self {
             Self::WholeObject(size)
                 if result.meta.size == *size as u64 && result.range == (0..*size as u64) =>
@@ -306,6 +308,7 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
     desc: impl Fn() -> String,
     stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> std::result::Result<Bytes, E> {
+    let mut get_request = get_request;
     let mut retries = download_retry_count;
     loop {
         let get_request_clone = get_request.clone();
@@ -317,13 +320,11 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
         }
         .map_err(E::from)?;
         if let Some((size, range)) = &expected_range
-            && (get_result.meta.e_tag != get_request.options.if_match
+            && (get_result.resume != get_request.options.guard
+                || get_result.meta.e_tag.clone().map(ReadGuard::IfMatch)
+                    != get_request.options.guard
                 || get_result.meta.size != *size
-                || &get_result.range != range
-                || get_result
-                    .extensions
-                    .get::<ConditionalGetSupport>()
-                    .is_some_and(|support| !support.has_if_match))
+                || &get_result.range != range)
         {
             return Err(StorageError::Precondition {
                 path: get_request.path().to_string(),
@@ -331,6 +332,7 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
             }
             .into());
         }
+        let resume = get_result.resume.clone();
         let (mut body, body_bytes) = match &expected_body {
             Some(expected_body) => {
                 // Check before allocating or consuming the response body.
@@ -369,6 +371,13 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
         match body {
             Ok(bytes) => return Ok(bytes),
             Err(err) => {
+                if !err.is_retryable_read() {
+                    return Err(err.into());
+                }
+                let Some(guard) = resume else {
+                    return Err(err.into());
+                };
+                Arc::make_mut(&mut get_request).options.guard = Some(guard);
                 if retries == 0 {
                     log::warn!(
                         "Failed to download {} from {} after {} attempts.  This may indicate that cloud storage is overloaded or your timeout settings are too restrictive.  Error details: {:?}",
@@ -392,70 +401,38 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
     }
 }
 
-async fn read_body_observed(result: GetResult) -> (OSResult<Bytes>, u64) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if matches!(&result.payload, GetResultPayload::File(..)) {
-        let body = result.bytes().await;
-        let observed = body.as_ref().map_or(0, |bytes| bytes.len() as u64);
-        return (body, observed);
-    }
-
-    let range_hint =
-        usize::try_from(result.range.end.saturating_sub(result.range.start)).unwrap_or_default();
-    let mut stream = result.into_stream();
-    let mut observed = 0_u64;
-
-    let first = match stream.next().await {
-        Some(Ok(chunk)) => chunk,
-        Some(Err(error)) => return (Err(error), observed),
-        None => return (Ok(Bytes::new()), observed),
-    };
-    observed = observed.saturating_add(first.len() as u64);
-
-    let second = match stream.next().await {
-        Some(Ok(chunk)) => chunk,
-        Some(Err(error)) => return (Err(error), observed),
-        None => return (Ok(first), observed),
-    };
-    observed = observed.saturating_add(second.len() as u64);
-    let initial_len = first.len().saturating_add(second.len());
-
-    let mut bytes = BytesMut::with_capacity(range_hint.max(initial_len));
-    bytes.extend_from_slice(&first);
-    bytes.extend_from_slice(&second);
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => return (Err(error), observed),
-        };
-        observed = observed.saturating_add(chunk.len() as u64);
-        bytes.extend_from_slice(&chunk);
-    }
-    (Ok(bytes.freeze()), observed)
+async fn read_body_observed(result: ReadResponse) -> (OSResult<Bytes>, u64) {
+    let mut observed = 0;
+    let result =
+        crate::storage::backend::collect_body(result.range, result.body, &mut observed).await;
+    (result, observed)
 }
 
-// Keep the existing small-file buffer bounded even if a store returns a body
-// inconsistent with its metadata. Body failures retain the download retry loop.
-async fn read_sized_body(result: GetResult, size: usize) -> OSResult<Bytes> {
+async fn read_sized_body(result: ReadResponse, size: usize) -> OSResult<Bytes> {
     let path = result.meta.location.clone();
     let mut stream = result.into_stream();
     let mut bytes = BytesMut::with_capacity(size);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if chunk.len() > size - bytes.len() {
-            return Err(Error::io(format!(
-                "object body at '{path}' exceeds expected {size} bytes"
-            ))
-            .into());
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
+                source: format!("object body at '{path}' exceeds expected {size} bytes").into(),
+            });
         }
         bytes.extend_from_slice(&chunk);
     }
     if bytes.len() != size {
-        return Err(Error::io(format!(
-            "object body at '{path}' has {} bytes, expected {size}",
-            bytes.len()
-        ))
-        .into());
+        return Err(StorageError::Io {
+            status: None,
+            retryable: true,
+            source: format!(
+                "object body at '{path}' has {} bytes, expected {size}",
+                bytes.len()
+            )
+            .into(),
+        });
     }
     Ok(bytes.freeze())
 }
@@ -482,7 +459,16 @@ impl Reader for CloudObjectReader {
         Box::pin(async move {
             self.size
                 .get_or_try_init(|| async move {
-                    let meta = do_with_retry(|| Box::pin(self.storage.head(&self.path))).await?;
+                    let meta = do_with_retry(|| {
+                        Box::pin(self.storage.stat(
+                            &self.path,
+                            StatOptions {
+                                cacheable: self.cacheable,
+                                guard: None,
+                            },
+                        ))
+                    })
+                    .await?;
                     Ok(meta.size)
                 })
                 .await
@@ -538,7 +524,10 @@ impl Reader for CloudObjectReader {
         let get_request = GetRequest {
             storage: self.storage.clone(),
             path: self.path.clone(),
-            options: GetOptions::default(),
+            options: ReadOptions {
+                cacheable: self.cacheable,
+                ..Default::default()
+            },
         };
         Box::pin(streaming::get_stream(
             get_request,
@@ -562,8 +551,9 @@ impl Reader for CloudObjectReader {
         let get_request = GetRequest {
             storage: self.storage.clone(),
             path: self.path.clone(),
-            options: GetOptions {
-                range: Some(range),
+            options: ReadOptions {
+                span: ReadSpan::Range(range),
+                cacheable: self.cacheable,
                 ..Default::default()
             },
         };
@@ -671,7 +661,7 @@ impl SmallReader {
         let request = Arc::new(GetRequest {
             storage: store,
             path: path.clone(),
-            options: GetOptions::default(),
+            options: ReadOptions::default(),
         });
         // No caller can share the reader until validation succeeds. Propagate
         // the original error so storage can classify a length mismatch.
@@ -748,8 +738,9 @@ impl SmallReaderInner {
 
     fn slice(&self, bytes: Bytes, range: Range<usize>) -> OSResult<Bytes> {
         if range.start > range.end || range.start >= bytes.len() || range.end > bytes.len() {
-            return Err(StorageError::Generic {
-                store: "memory",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: format!(
                     "Invalid range {}..{} for object '{}' of size {} bytes",
                     range.start,
@@ -920,6 +911,7 @@ impl LazyReader {
             block_size: storage.block_size(),
             io_parallelism: storage.io_parallelism(),
             storage,
+
             path,
             size: OnceCell::new_with(known_size),
         }
@@ -1019,7 +1011,6 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    use futures::stream::BoxStream;
     use rstest::rstest;
 
     use super::*;
@@ -1027,20 +1018,18 @@ mod tests {
     use crate::storage::StorageParams;
     use crate::storage::providers::StorageRegistry;
     use crate::storage::{
-        Attributes, BackendConfig, CopyOptions, Error as StorageError, GetResult, GetResultPayload,
-        ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        Result as StorageResult, StorageBackend, backend::object_store::from_object_store,
+        BackendConfig, Error as StorageError, Metadata, Path, ReadResponse,
+        Result as StorageResult, StorageBackend, StorageWriter, WriteCondition, WritePayload,
+        backend::object_store::from_object_store,
     };
     use crate::traits::{WriteExt, Writer};
-    use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
     use crate::utils::tracking_store::{IoStats, IoTrackingBackend};
 
     /// Injects request failures, response metadata, and partial streaming bodies.
     #[derive(Debug)]
     struct PartialBodyStore {
-        responses: Option<Mutex<VecDeque<StorageResult<GetResult>>>>,
-        request_options: Mutex<Vec<GetOptions>>,
+        responses: Option<Mutex<VecDeque<StorageResult<ReadResponse>>>>,
+        request_options: Mutex<Vec<ReadOptions>>,
         metadata_size: u64,
         returned_range: Option<Range<u64>>,
         body: Vec<Bytes>,
@@ -1078,43 +1067,61 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl StorageBackend for PartialBodyStore {
-        async fn put_opts(
+        fn capabilities(&self) -> crate::storage::Capabilities {
+            Default::default()
+        }
+        async fn write(
             &self,
             _location: &Path,
-            _payload: PutPayload,
-            _opts: PutOptions,
-        ) -> StorageResult<PutResult> {
+            _payload: WritePayload,
+            _opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
             unimplemented!("put_opts is not used by these tests")
         }
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             _location: &Path,
-            _opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
+            _opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
             unimplemented!("put_multipart_opts is not used by these tests")
         }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+            self.head_requests.fetch_add(1, Ordering::SeqCst);
+            self.read(
+                location,
+                ReadOptions {
+                    guard: options.guard,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(|r| r.meta)
+        }
+        async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
             let request = self.requests.fetch_add(1, Ordering::SeqCst);
             if let Some(responses) = &self.responses {
                 self.request_options.lock().unwrap().push(options);
                 return responses.lock().unwrap().pop_front().unwrap();
             }
-            if options.head {
-                self.head_requests.fetch_add(1, Ordering::SeqCst);
-            }
-            let range = self.returned_range.clone().unwrap_or_else(|| {
-                options
-                    .range
-                    .map(|r| r.start..r.end.min(self.metadata_size))
-                    .unwrap_or(0..self.metadata_size)
-            });
+
+            let range = self
+                .returned_range
+                .clone()
+                .unwrap_or_else(|| match options.span {
+                    crate::storage::ReadSpan::Range(r) => r.start..r.end.min(self.metadata_size),
+                    crate::storage::ReadSpan::Suffix(n) => {
+                        self.metadata_size.saturating_sub(n)..self.metadata_size
+                    }
+                    _ => 0..self.metadata_size,
+                });
             let chunks: Vec<StorageResult<Bytes>> = if request < self.failed_downloads {
                 self.failed_body
                     .iter()
                     .cloned()
                     .map(Ok)
-                    .chain(std::iter::once(Err(StorageError::Generic {
-                        store: "PartialBodyStore",
+                    .chain(std::iter::once(Err(StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: "connection reset".into(),
                     })))
                     .collect()
@@ -1123,81 +1130,53 @@ mod tests {
             };
             let polls = self.body_polls.clone();
             let gate = self.body_gate.clone();
-            Ok(GetResult {
-                payload: GetResultPayload::Stream(
-                    stream::iter(chunks)
-                        .then(move |chunk| {
-                            let gate = gate.clone();
-                            async move {
-                                if let Some(gate) = gate {
-                                    gate.notified().await;
-                                }
-                                chunk
+            Ok(ReadResponse {
+                body: stream::iter(chunks)
+                    .then(move |chunk| {
+                        let gate = gate.clone();
+                        async move {
+                            if let Some(gate) = gate {
+                                gate.notified().await;
                             }
-                        })
-                        .inspect(move |_| {
-                            polls.fetch_add(1, Ordering::SeqCst);
-                        })
-                        .boxed(),
-                ),
-                meta: ObjectMeta {
+                            chunk
+                        }
+                    })
+                    .inspect(move |_| {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .boxed(),
+                meta: Metadata {
                     location: location.clone(),
                     last_modified: Default::default(),
                     size: self.metadata_size,
-                    e_tag: None,
+                    e_tag: Some("fixture".into()),
                     version: None,
                 },
                 range,
-                attributes: Attributes::default(),
-                extensions: Default::default(),
+                resume: Some(ReadGuard::IfMatch("fixture".into())),
             })
         }
-        async fn get_ranges(
+        async fn delete(
             &self,
-            _location: &Path,
-            _ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            unimplemented!("get_ranges is not used by these tests")
-        }
-        fn delete_stream(
-            &self,
-            _locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
+            _targets: &[crate::storage::DeleteTarget],
+        ) -> crate::storage::Result<crate::storage::DeleteReport> {
             unimplemented!("delete_stream is not used by these tests")
         }
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        fn list(
+            &self,
+            _req: crate::storage::ListRequest,
+        ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>>
+        {
             unimplemented!("list is not used by these tests")
         }
-        fn list_with_offset(
-            &self,
-            _prefix: Option<&Path>,
-            _offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            unimplemented!("list_with_offset is not used by these tests")
-        }
-        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
-            unimplemented!("list_with_delimiter is not used by these tests")
-        }
-        async fn list_paginated(
-            &self,
-            _prefix: Option<&str>,
-            _options: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            unimplemented!("list_paginated is not used by these tests")
-        }
-        async fn copy_opts(
-            &self,
-            _from: &Path,
-            _to: &Path,
-            _opts: CopyOptions,
-        ) -> StorageResult<()> {
+        async fn copy(&self, _from: &Path, _to: &Path, _opts: WriteCondition) -> StorageResult<()> {
             unimplemented!("copy_opts is not used by these tests")
         }
-        async fn rename_opts(
+        async fn rename(
             &self,
             _from: &Path,
             _to: &Path,
-            _opts: RenameOptions,
+            _opts: WriteCondition,
         ) -> StorageResult<()> {
             unimplemented!("rename_opts is not used by these tests")
         }
@@ -1234,7 +1213,7 @@ mod tests {
         .unwrap()
     }
 
-    fn streaming_store(responses: Vec<StorageResult<GetResult>>) -> Arc<PartialBodyStore> {
+    fn streaming_store(responses: Vec<StorageResult<ReadResponse>>) -> Arc<PartialBodyStore> {
         Arc::new(PartialBodyStore {
             responses: Some(Mutex::new(responses.into())),
             ..Default::default()
@@ -1244,10 +1223,10 @@ mod tests {
     fn stream_response(
         range: Range<u64>,
         chunks: Vec<StorageResult<Bytes>>,
-    ) -> StorageResult<GetResult> {
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(stream::iter(chunks).boxed()),
-            meta: ObjectMeta {
+    ) -> StorageResult<ReadResponse> {
+        Ok(ReadResponse {
+            body: stream::iter(chunks).boxed(),
+            meta: Metadata {
                 location: Path::from("test/data.lance"),
                 last_modified: Default::default(),
                 size: 16,
@@ -1255,14 +1234,14 @@ mod tests {
                 version: Some("original-version".into()),
             },
             range,
-            attributes: Attributes::default(),
-            extensions: Default::default(),
+            resume: Some(crate::storage::ReadGuard::IfMatch("original-etag".into())),
         })
     }
 
     fn connection_reset() -> StorageError {
-        StorageError::Generic {
-            store: "PartialBodyStore",
+        StorageError::Io {
+            status: None,
+            retryable: true,
             source: "connection reset".into(),
         }
     }
@@ -1276,8 +1255,10 @@ mod tests {
         let mut response = stream_response(0..16, vec![]).unwrap();
         response.meta.e_tag = Some("W/\"original\"".into());
         let store = streaming_store(vec![Ok(response)]);
-        let mut options = GetOptions::default();
-        options.extensions.insert(SnapshotGet);
+        let options = ReadOptions {
+            snapshot: true,
+            ..Default::default()
+        };
         let error = read_stream_with_meta(store, &Path::from("data.lance"), options, 1)
             .await
             .err()
@@ -1315,9 +1296,18 @@ mod tests {
         assert_eq!(target.read_one_all(&path).await.unwrap().as_ref(), b"abcd");
         let requests = source.request_options.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].range, Some(start..end));
-        assert_eq!(requests[1].range, Some(start + 2..end));
-        assert_eq!(requests[1].if_match.as_deref(), Some("original-etag"));
+        assert_eq!(
+            requests[0].span,
+            crate::storage::ReadSpan::Range(start..end)
+        );
+        assert_eq!(
+            requests[1].span,
+            crate::storage::ReadSpan::Range(start + 2..end)
+        );
+        assert_eq!(
+            requests[1].guard,
+            Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+        );
     }
 
     #[tokio::test]
@@ -1350,9 +1340,12 @@ mod tests {
         assert_eq!(requests.len(), 2);
         for (start, options) in requests.iter().enumerate() {
             let start = start as u64;
-            assert_eq!(options.range, Some(start..size));
+            assert_eq!(options.span, crate::storage::ReadSpan::Range(start..size));
         }
-        assert_eq!(requests[1].if_match.as_deref(), Some("original-etag"));
+        assert_eq!(
+            requests[1].guard,
+            Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+        );
         assert_eq!(copied, size);
     }
 
@@ -1378,11 +1371,11 @@ mod tests {
         });
         let reader = reader(store.clone(), 0);
         let error = reader.get_range_u64(0..end).await.unwrap_err();
-        assert!(matches!(error, StorageError::Generic { .. }));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains(&format!("0..{end}")), "{error}");
         assert_eq!(store.requests.load(Ordering::SeqCst), 0);
         let error = reader.get_all().await.unwrap_err();
-        assert!(matches!(error, StorageError::Generic { .. }));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains("single buffer"), "{error}");
         assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
     }
@@ -1398,17 +1391,21 @@ mod tests {
     ) {
         let mut response = stream_response(0..4, vec![Ok(Bytes::from_static(b"new!"))]).unwrap();
         response.meta.e_tag = response_etag.map(str::to_owned);
-        response.extensions.insert(ConditionalGetSupport {
-            has_if_match,
-            has_version: false,
-        });
+        response.resume = if has_if_match {
+            Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+        } else {
+            None
+        };
         let store = streaming_store(vec![Ok(response)]);
         let reader = reader(store.clone(), 2).with_expected_generation("original-etag", 16);
         let result = reader.get_range_u64(0..4).await;
         assert!(matches!(result, Err(StorageError::Precondition { .. })));
         let options = store.request_options.lock().unwrap();
         assert_eq!(options.len(), 1);
-        assert_eq!(options[0].if_match.as_deref(), Some("original-etag"));
+        assert_eq!(
+            options[0].guard,
+            Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+        );
     }
 
     #[rstest]
@@ -1429,7 +1426,7 @@ mod tests {
         let result = read_with_meta(
             store.clone(),
             &Path::from("test/data.lance"),
-            GetOptions::default(),
+            ReadOptions::default(),
             retries,
         )
         .await;
@@ -1451,8 +1448,11 @@ mod tests {
         let requests = store.request_options.lock().unwrap();
         assert_eq!(requests.len(), 1 + retries);
         if retries > 0 {
-            assert_eq!(requests[1].if_match.as_deref(), Some("original-etag"));
-            assert_eq!(requests[1].range, Some(4..16));
+            assert_eq!(
+                requests[1].guard,
+                Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+            );
+            assert_eq!(requests[1].span, crate::storage::ReadSpan::Range(4..16));
         }
     }
 
@@ -1500,9 +1500,18 @@ mod tests {
         );
         let options = store.request_options.lock().unwrap();
         assert_eq!(options.len(), 2);
-        assert_eq!(options[1].range, Some(offset as u64..requested.end as u64));
-        assert_eq!(options[1].if_match.as_deref(), Some("original-etag"));
-        assert!(options[1].version.is_none());
+        assert_eq!(
+            options[1].span,
+            crate::storage::ReadSpan::Range(offset as u64..requested.end as u64)
+        );
+        assert_eq!(
+            options[1].guard,
+            Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+        );
+        assert!(!matches!(
+            options[1].guard,
+            Some(crate::storage::ReadGuard::Version(_))
+        ));
     }
 
     #[rstest]
@@ -1523,7 +1532,7 @@ mod tests {
             reader.get_stream().await
         };
         let error = result.err().unwrap();
-        assert!(matches!(error, StorageError::Generic { .. }));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains("connection reset"), "{error}");
         assert_eq!(store.requests.load(Ordering::SeqCst), retry_count + 1);
     }
@@ -1545,14 +1554,11 @@ mod tests {
                 vec![Ok(Bytes::from_static(b"abcd")), Err(connection_reset())],
             ));
         }
-        responses.push(Err(crate::storage::backend::object_store::from_error(
-            crate::storage::hf_throttle::mark_huggingface_rate_limited(
-                object_store::Error::Generic {
-                    store: "RateLimited",
-                    source: "handled Hugging Face rate limit".into(),
-                },
-            ),
-        )));
+        responses.push(Err(StorageError::Io {
+            status: Some(429),
+            retryable: false,
+            source: "handled Hugging Face rate limit".into(),
+        }));
         let store = streaming_store(responses);
         let reader = reader(store.clone(), 3);
         let result = if is_range {
@@ -1569,7 +1575,14 @@ mod tests {
         } else {
             result.err().unwrap()
         };
-        assert!(is_storage_huggingface_rate_limited(&error));
+        assert!(matches!(
+            error,
+            StorageError::Io {
+                status: Some(429),
+                retryable: false,
+                ..
+            }
+        ));
         assert!(
             error
                 .to_string()
@@ -1615,7 +1628,7 @@ mod tests {
             assert_eq!(stream.next().await.unwrap().unwrap(), "a");
         }
         let error = stream.next().await.unwrap().unwrap_err();
-        assert!(matches!(error, StorageError::Generic { .. }));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains("connection reset"), "{error}");
         assert!(stream.next().await.is_none());
         assert_eq!(store.requests.load(Ordering::SeqCst), retry_count + 1);
@@ -1646,15 +1659,18 @@ mod tests {
             assert_eq!(next.unwrap(), "efghijklmnop");
         } else {
             let error = next.unwrap_err();
-            assert!(matches!(error, StorageError::Generic { .. }));
+            assert!(matches!(error, StorageError::Io { .. }));
             assert!(error.to_string().contains("connection reset"), "{error}");
         }
         assert!(stream.next().await.is_none());
         assert_eq!(store.requests.load(Ordering::SeqCst), retry_count + 1);
         let options = store.request_options.lock().unwrap();
         for options in &options[2..] {
-            assert_eq!(options.range, Some(4..16));
-            assert_eq!(options.if_match.as_deref(), Some("original-etag"));
+            assert_eq!(options.span, crate::storage::ReadSpan::Range(4..16));
+            assert_eq!(
+                options.guard,
+                Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+            );
         }
     }
 
@@ -1674,6 +1690,15 @@ mod tests {
             if !has_etag {
                 result.meta.e_tag = None;
             }
+            result.resume = if has_etag {
+                Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+            } else if has_version {
+                Some(crate::storage::ReadGuard::Version(
+                    "original-version".into(),
+                ))
+            } else {
+                None
+            };
             if !has_version {
                 result.meta.version = None;
             }
@@ -1686,11 +1711,23 @@ mod tests {
             assert_eq!(result.unwrap(), "abcdefghijklmnop");
             let options = store.request_options.lock().unwrap();
             assert_eq!(options.len(), 2);
-            assert_eq!(options[1].if_match.is_some(), has_etag);
-            assert_eq!(options[1].version.is_some(), has_version);
+            assert_eq!(
+                matches!(
+                    options[1].guard,
+                    Some(crate::storage::ReadGuard::IfMatch(_))
+                ),
+                has_etag
+            );
+            assert_eq!(
+                matches!(
+                    options[1].guard,
+                    Some(crate::storage::ReadGuard::Version(_))
+                ),
+                has_version
+            );
         } else {
             let error = result.unwrap_err();
-            assert!(matches!(error, StorageError::Generic { .. }));
+            assert!(matches!(error, StorageError::Io { .. }));
             assert!(error.to_string().contains("connection reset"), "{error}");
             assert_eq!(store.requests.load(Ordering::SeqCst), 1);
         }
@@ -1707,10 +1744,15 @@ mod tests {
         #[case] has_version: bool,
     ) {
         let mut initial = stream_response(0..16, vec![Err(connection_reset())]).unwrap();
-        initial.extensions.insert(ConditionalGetSupport {
-            has_if_match,
-            has_version,
-        });
+        initial.resume = if has_if_match {
+            Some(crate::storage::ReadGuard::IfMatch("original-etag".into()))
+        } else if has_version {
+            Some(crate::storage::ReadGuard::Version(
+                "original-version".into(),
+            ))
+        } else {
+            None
+        };
         let resumed = if has_if_match {
             Err(StorageError::NotSupported {
                 source: "conditional requests unavailable".into(),
@@ -1726,17 +1768,19 @@ mod tests {
         let options = store.request_options.lock().unwrap();
         if !has_if_match && has_version {
             assert_eq!(result.unwrap(), "abcdefghijklmnop");
-            assert!(options[1].if_match.is_none());
-            assert_eq!(options[1].version.as_deref(), Some("original-version"));
+            assert!(!matches!(
+                options[1].guard,
+                Some(crate::storage::ReadGuard::IfMatch(_))
+            ));
+            assert_eq!(
+                options[1].guard,
+                Some(crate::storage::ReadGuard::Version(
+                    "original-version".into()
+                ))
+            );
         } else {
             let error = result.unwrap_err();
-            assert!(matches!(
-                error,
-                StorageError::Generic {
-                    store: "PartialBodyStore",
-                    ..
-                }
-            ));
+            assert!(matches!(error, StorageError::Io { .. }));
             assert!(error.to_string().contains("connection reset"), "{error}");
         }
         assert_eq!(
@@ -1829,7 +1873,7 @@ mod tests {
                 error
             }
         };
-        assert!(matches!(error, StorageError::Generic { .. }));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains(message), "{error}");
         assert_eq!(
             store.requests.load(Ordering::SeqCst),
@@ -1859,7 +1903,7 @@ mod tests {
         let store = memory_backend();
         let path = Path::from("test/data.lance");
         store
-            .put(&path, Bytes::from_static(data).into())
+            .write(&path, Bytes::from_static(data).into(), Default::default())
             .await
             .unwrap();
         let reader = reader(store, 0);
@@ -1887,7 +1931,7 @@ mod tests {
         let mut stream = reader.get_stream().await.unwrap();
         assert_eq!(stream.next().await.unwrap().unwrap(), "abcdefghijklmnop");
         let error = stream.next().await.unwrap().unwrap_err();
-        assert!(matches!(error, StorageError::Generic { .. }));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains("connection reset"), "{error}");
         assert!(stream.next().await.is_none());
         assert_eq!(store.requests.load(Ordering::SeqCst), 1);
@@ -1954,7 +1998,7 @@ mod tests {
             ..Default::default()
         };
         let result = store
-            .get_opts(&Path::from("multi"), GetOptions::default())
+            .read(&Path::from("multi"), ReadOptions::default())
             .await
             .unwrap();
         let (body, observed) = read_body_observed(result).await;
@@ -1968,7 +2012,7 @@ mod tests {
             ..Default::default()
         };
         let result = store
-            .get_opts(&Path::from("empty"), GetOptions::default())
+            .read(&Path::from("empty"), ReadOptions::default())
             .await
             .unwrap();
         let (body, observed) = read_body_observed(result).await;
@@ -2124,23 +2168,12 @@ mod tests {
     async fn get_range_leaves_the_request_retries_alone() {
         // Counted by the policy: `IoTrackingStore` records only requests that
         // succeed, and none of these do.
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counted = requests.clone();
-        let mut policy = ProxyBackendPolicy::new();
-        policy.set_before_policy(
-            "fail_every_request",
-            Arc::new(move |_, _| {
-                counted.fetch_add(1, Ordering::Relaxed);
-                Err(Error::io("connection reset"))
-            }),
-        );
-        let store = ProxyBackend::new(memory_backend(), Arc::new(Mutex::new(policy)));
-        let reader = reader(Arc::new(store), 10);
-
+        let store = streaming_store((0..4).map(|_| Err(connection_reset())).collect());
+        let reader = reader(store.clone(), 10);
         reader.get_range_u64(0..128).await.unwrap_err();
-
-        assert_eq!(requests.load(Ordering::Relaxed), 4);
+        assert_eq!(store.requests.load(Ordering::Relaxed), 4);
     }
+
     #[rstest]
     #[case::known(false)]
     #[case::verified(true)]
@@ -2201,7 +2234,7 @@ mod tests {
         if mismatched_range {
             for result in [first, second] {
                 let error = result.unwrap_err();
-                assert!(matches!(error, StorageError::External { .. }), "{error}");
+                assert!(matches!(error, StorageError::Io { .. }), "{error}");
                 assert!(
                     error.to_string().contains("expected 512 bytes, got 1024"),
                     "{error}"
@@ -2297,12 +2330,16 @@ mod tests {
         let store = memory_backend();
         let path = Path::from("part");
         store
-            .put(&path, Bytes::from_static(b"old!").into())
+            .write(
+                &path,
+                Bytes::from_static(b"old!").into(),
+                Default::default(),
+            )
             .await
             .unwrap();
         let opening = SmallReader::open_with_expected_size(store.clone(), path.clone(), 3, 4);
         store
-            .put(&path, Bytes::from(vec![0; size]).into())
+            .write(&path, Bytes::from(vec![0; size]).into(), Default::default())
             .await
             .unwrap();
         let error = opening.await.unwrap_err();
@@ -2368,7 +2405,10 @@ mod tests {
         let store = memory_backend();
         let path = Path::from("small_sync");
         let payload = Bytes::from_static(b"0123456789abcdef");
-        store.put(&path, payload.clone().into()).await.unwrap();
+        store
+            .write(&path, payload.clone().into(), Default::default())
+            .await
+            .unwrap();
 
         let reader = SmallReader::new(store, path, 3, payload.len());
         // Force download to finish before testing the synchronous slice path.

@@ -487,23 +487,26 @@ impl StorageProvider for GooseFsStoreProvider {
             Error::invalid_input(format!("Failed to create GooseFS operator: {:?}", e))
         })?;
         let store = finish_opendal_store(operator, storage_options.client_max_retries());
-        let directory_store: Arc<dyn object_store::ObjectStore> = Arc::new(store.directory_view());
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(store);
+
+        let inner = Arc::new(store);
 
         let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(inner),
+            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
+                crate::storage::Cas::Unsupported,
+                params.list_is_lexically_ordered.unwrap_or(false),
+                crate::storage::Pagination::Stream,
+                1,
+                params.use_constant_size_upload_parts,
+            ),
             "goosefs",
         );
-        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
-            directory_store,
-        ));
+
         config.store_prefix =
             Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
         config.block_size = block_size;
         config.has_explicit_block_size = params.block_size.is_some();
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
-        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(false);
         config.opendal_path_encoding = true;
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::GooseFs);
         Ok(config)

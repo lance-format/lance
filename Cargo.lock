@@ -4827,6 +4827,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "chrono",
  "criterion",
  "datafusion-common",
  "datafusion-sql",

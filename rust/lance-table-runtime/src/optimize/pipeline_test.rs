@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -13,16 +12,13 @@ use arrow_array::{
     cast::AsArray, types::Int64Type,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as OSError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    StorageBackend, UploadPart,
+    BackendWrapper, Error as OSError, Metadata, Path as ObjPath, ReadOptions, ReadResponse,
+    Result as OSResult, StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{StorageParams, uri_to_url};
 use lance_table::format::{BasePath, Fragment, ROW_ID_FIELD_ID};
@@ -187,27 +183,25 @@ impl Drop for OwnedInFlightGuard {
 
 #[derive(Debug)]
 struct TrackedUpload {
-    inner: Box<dyn MultipartUpload>,
+    inner: Box<dyn StorageWriter>,
     counters: Arc<ProbeCounters>,
     _guard: Option<OwnedInFlightGuard>,
 }
 
 #[lance_derive::async_trait]
-impl MultipartUpload for TrackedUpload {
-    fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        self.inner.put_part(data)
+impl lance_io::storage::StorageWriter for TrackedUpload {
+    async fn write(&mut self, data: bytes::Bytes) -> lance_io::storage::Result<()> {
+        ({ self.inner.write(data) }).await
     }
-
-    async fn complete(&mut self) -> OSResult<PutResult> {
-        let res = self.inner.complete().await;
+    async fn finish(mut self: Box<Self>) -> lance_io::storage::Result<Option<String>> {
+        let res = self.inner.finish().await;
         if res.is_ok() {
             self.counters.record_put_completed();
         }
         self._guard.take();
         res
     }
-
-    async fn abort(&mut self) -> OSResult<()> {
+    async fn abort(mut self: Box<Self>) -> lance_io::storage::Result<()> {
         let res = self.inner.abort().await;
         self._guard.take();
         res
@@ -228,12 +222,15 @@ impl fmt::Display for ProbeStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for ProbeStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &ObjPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
         let call_num = self.counters.put_calls.fetch_add(1, Ordering::SeqCst) + 1;
         let cur = self.counters.in_flight_puts.fetch_add(1, Ordering::SeqCst) + 1;
         ProbeCounters::record_max(&self.counters.peak_in_flight_puts, cur);
@@ -248,23 +245,23 @@ impl StorageBackend for ProbeStore {
             if wait_completed > 0 {
                 self.counters.wait_for_completed_puts(wait_completed).await;
             }
-            return Err(OSError::Generic {
-                store: "ProbeStore",
+            return Err(OSError::Io {
+                status: None,
+                retryable: true,
                 source: Box::new(std::io::Error::other("injected put failure")),
             });
         }
-        let res = self.inner.put_opts(location, payload, opts).await;
+        let res = self.inner.write(location, payload, opts).await;
         if res.is_ok() {
             self.counters.record_put_completed();
         }
         res
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &ObjPath,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
         let call_num = self.counters.put_calls.fetch_add(1, Ordering::SeqCst) + 1;
         let cur = self.counters.in_flight_puts.fetch_add(1, Ordering::SeqCst) + 1;
         ProbeCounters::record_max(&self.counters.peak_in_flight_puts, cur);
@@ -279,77 +276,48 @@ impl StorageBackend for ProbeStore {
             if wait_completed > 0 {
                 self.counters.wait_for_completed_puts(wait_completed).await;
             }
-            return Err(OSError::Generic {
-                store: "ProbeStore",
+            return Err(OSError::Io {
+                status: None,
+                retryable: true,
                 source: Box::new(std::io::Error::other("injected put failure")),
             });
         }
-        let inner = self.inner.put_multipart_opts(location, opts).await?;
+        let inner = self.inner.writer(location, opts).await?;
         Ok(Box::new(TrackedUpload {
             inner,
             counters: self.counters.clone(),
             _guard: Some(guard),
         }))
     }
-
-    async fn get_opts(&self, location: &ObjPath, options: GetOptions) -> OSResult<GetResult> {
-        if !options.head {
-            self.counters.total_gets.fetch_add(1, Ordering::SeqCst);
-            let cur = self.counters.in_flight_gets.fetch_add(1, Ordering::SeqCst) + 1;
-            ProbeCounters::record_max(&self.counters.peak_in_flight_gets, cur);
-            let _guard = InFlightGuard(&self.counters.in_flight_gets);
-            self.counters.wait_get_barrier().await;
-            return self.inner.get_opts(location, options).await;
-        }
-        self.inner.get_opts(location, options).await
+    async fn stat(&self, location: &ObjPath, options: StatOptions) -> OSResult<Metadata> {
+        self.inner.stat(location, options).await
     }
-
-    async fn get_ranges(&self, location: &ObjPath, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+    async fn read(&self, location: &ObjPath, options: ReadOptions) -> OSResult<ReadResponse> {
         self.counters.total_gets.fetch_add(1, Ordering::SeqCst);
         let cur = self.counters.in_flight_gets.fetch_add(1, Ordering::SeqCst) + 1;
         ProbeCounters::record_max(&self.counters.peak_in_flight_gets, cur);
         let _guard = InFlightGuard(&self.counters.in_flight_gets);
         self.counters.wait_get_barrier().await;
-        self.inner.get_ranges(location, ranges).await
+        self.inner.read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<ObjPath>>,
-    ) -> BoxStream<'static, OSResult<ObjPath>> {
-        self.inner.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&ObjPath>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&ObjPath>,
-        offset: &ObjPath,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        opts: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, opts).await
+    async fn copy(&self, from: &ObjPath, to: &ObjPath, opts: WriteCondition) -> OSResult<()> {
+        self.inner.copy(from, to, opts).await
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, opts: CopyOptions) -> OSResult<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &ObjPath, to: &ObjPath, opts: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &ObjPath, to: &ObjPath, opts: WriteCondition) -> OSResult<()> {
+        self.inner.rename(from, to, opts).await
     }
 }
 

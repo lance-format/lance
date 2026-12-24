@@ -140,8 +140,9 @@ impl Reader for CountMetadataReader {
                 read_exact(&store, &path, range, &reads.budget).await
             }
             .await;
-            result.map_err(|source| lance_io::storage::Error::Generic {
-                store: "count metadata",
+            result.map_err(|source| lance_io::storage::Error::Io {
+                status: None,
+                retryable: true,
                 source: Box::new(source),
             })
         })
@@ -189,8 +190,9 @@ impl StagedTail {
 
     fn get(&self, range: Range<u64>) -> lance_io::storage::Result<Bytes> {
         if range.end < range.start || range.end > self.file_size {
-            return Err(lance_io::storage::Error::Generic {
-                store: "count metadata",
+            return Err(lance_io::storage::Error::Io {
+                status: None,
+                retryable: true,
                 source: "read is outside the admitted file".into(),
             });
         }

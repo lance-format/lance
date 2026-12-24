@@ -14,8 +14,7 @@ use crate::storage::Path;
 use crate::storage::uri_to_url;
 
 use super::{
-    LocalDirOperations, MutationBackend, Storage, StorageOptions, StorageParams,
-    tracing::StorageBackendTracingExt,
+    LocalDirOperations, Storage, StorageOptions, StorageParams, tracing::StorageBackendTracingExt,
 };
 use url::Url;
 
@@ -44,9 +43,6 @@ pub enum LocalIo {
 pub struct BackendConfig {
     /// Replacing the backend invalidates capabilities specific to the original implementation.
     pub backend: Arc<dyn crate::storage::StorageBackend>,
-    capability_owner: Weak<dyn crate::storage::StorageBackend>,
-    /// Optional delete-only view of directory marker keys (wrapped alongside `backend`).
-    pub(crate) directory_backend: Option<Arc<dyn crate::storage::StorageBackend>>,
     /// Stable identity prefix for cache keys; defaults to the provider's calculated prefix.
     pub store_prefix: Option<String>,
     /// Preferred read block size in bytes.
@@ -59,8 +55,6 @@ pub struct BackendConfig {
     pub io_parallelism: usize,
     /// Whether multipart uploads require equal-sized non-final parts (e.g., Cloudflare R2).
     pub use_constant_size_upload_parts: bool,
-    /// Whether backend listings are guaranteed to be lexically ordered.
-    pub list_is_lexically_ordered: bool,
     pub(crate) local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     pub(crate) local_fsync: bool,
     pub(crate) direct_local_io: bool,
@@ -73,9 +67,8 @@ pub struct BackendConfig {
     /// Largest single-request server-side copy supported; `None` means no known limit.
     pub max_single_copy_size: Option<u64>,
     pub(crate) commit_handler_type: Option<CommitHandlerType>,
-    pub(in crate::storage) mutation_backend: Option<MutationBackend>,
+    pub(in crate::storage) external_tag_coordination: bool,
     pub(crate) opendal_path_encoding: bool,
-    pub(crate) native_s3_lister_backend: bool,
     pub(crate) builtin_physical_store: Option<BuiltinPhysicalStoreKind>,
 }
 
@@ -87,9 +80,7 @@ impl BackendConfig {
         scheme: impl Into<String>,
     ) -> Self {
         Self {
-            capability_owner: Arc::downgrade(&backend),
             backend,
-            directory_backend: None,
             store_prefix: None,
             block_size: 64 * 1024,
             has_explicit_block_size: false,
@@ -97,7 +88,6 @@ impl BackendConfig {
             scheme: scheme.into(),
             io_parallelism: super::DEFAULT_CLOUD_IO_PARALLELISM,
             use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: false,
             local_dir_operations: None,
             local_fsync: false,
             direct_local_io: false,
@@ -107,9 +97,8 @@ impl BackendConfig {
             prefers_lite_scheduler: false,
             max_single_copy_size: None,
             commit_handler_type: None,
-            mutation_backend: None,
+            external_tag_coordination: false,
             opendal_path_encoding: false,
-            native_s3_lister_backend: false,
             builtin_physical_store: None,
         }
     }
@@ -575,27 +564,19 @@ impl StorageRegistry {
         } else {
             provider.new_backend(base_path, params).await?
         };
-        // A custom provider can delegate construction to a built-in and then
-        // substitute its own backend. Never bypass that backend via native I/O
-        // or assume it shares the original provider's publication and listing rules.
-        if !config
-            .capability_owner
-            .ptr_eq(&Arc::downgrade(&config.backend))
-        {
-            config.local_io = LocalIo::Backend;
-            config.direct_local_io = false;
-            config.local_dir_operations = None;
-            config.directory_backend = None;
-            config.mutation_backend = None;
-            config.commit_handler_type = None;
-            config.native_s3_lister_backend = false;
-            config.builtin_physical_store = None;
-            config.opendal_path_encoding = false;
-        }
         let builtin_physical_store = provider
             .builtin_physical_provider_token()
             .map(BuiltinPhysicalProviderToken::kind)
             .filter(|kind| config.builtin_physical_store == Some(*kind));
+        if builtin_physical_store.is_none() {
+            config.local_io = LocalIo::Backend;
+            config.direct_local_io = false;
+            // A rooted mapping belongs to the binding. Drop it only if a
+            // different provider supplied a built-in provider's configuration.
+            if config.builtin_physical_store.is_some() {
+                config.local_dir_operations = None;
+            }
+        }
         let commit_handler_type = provider
             .commit_handler()
             .or(config.commit_handler_type)
@@ -612,17 +593,11 @@ impl StorageRegistry {
         store.builtin_physical_store = builtin_physical_store;
 
         store.inner = store.inner.traced();
-        if let Some(directory_backend) = store.directory_backend.take() {
-            store.directory_backend = Some(directory_backend.traced());
-        }
 
         // Label metrics by the store's unique prefix (e.g. `s3$bucket`,
         // `az$container@account`) so multiple stores on one cloud differ, or by
         // the dataset URI when the label mode asks for it.
         crate::storage::meter_store(&mut store.inner, &mut store.io_tracker, metrics_base);
-        if let Some(directory_backend) = &mut store.directory_backend {
-            crate::storage::meter_store(directory_backend, &mut store.io_tracker, metrics_base);
-        }
 
         for wrapper in &params.backend_wrappers {
             store.apply_wrapper(wrapper.as_ref());
@@ -648,15 +623,11 @@ impl StorageRegistry {
                 .download_retry_count();
         Ok(Storage {
             inner: config.backend,
-            external_blob_inner: None,
-            _external_blob_origin: None,
-            mutation_backend: config.mutation_backend,
+            external_tag_coordination: config.external_tag_coordination,
             opendal_path_encoding: config.opendal_path_encoding,
             commit_handler_type: config.commit_handler_type,
-            native_s3_lister_backend: config.native_s3_lister_backend,
             builtin_physical_store: config.builtin_physical_store,
             local_dir_operations: config.local_dir_operations,
-            directory_backend: config.directory_backend,
             local_fsync: config.local_fsync,
             direct_local_io: config.direct_local_io,
             local_io: config.local_io,
@@ -669,7 +640,6 @@ impl StorageRegistry {
             has_explicit_block_size: config.has_explicit_block_size,
             max_iop_size: config.max_iop_size,
             use_constant_size_upload_parts: config.use_constant_size_upload_parts,
-            list_is_lexically_ordered: config.list_is_lexically_ordered,
             io_parallelism,
             download_retry_count,
             scheduler_error_mode,
@@ -1144,23 +1114,6 @@ mod tests {
         }
     }
 
-    /// A failed page request must never be retried as a full listing.
-    struct DeniedLister;
-
-    #[lance_derive::async_trait]
-    impl object_store::list::PaginatedListStore for DeniedLister {
-        async fn list_paginated(
-            &self,
-            _prefix: Option<&str>,
-            _opts: object_store::list::PaginatedListOptions,
-        ) -> object_store::Result<object_store::list::PaginatedListResult> {
-            Err(object_store::Error::PermissionDenied {
-                path: "protected".into(),
-                source: "page access denied".into(),
-            })
-        }
-    }
-
     /// A provider whose backend supports paginated listing, which the memory store does not.
     #[derive(Debug)]
     struct PaginatedProvider;
@@ -1172,11 +1125,22 @@ mod tests {
             _base_path: Url,
             _params: &StorageParams,
         ) -> Result<BackendConfig> {
-            let mem = Arc::new(object_store::memory::InMemory::new());
-            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
-                mem,
-                Arc::new(DeniedLister),
-            );
+            let mut backend = crate::testing::MockStorageBackend::new();
+            backend
+                .expect_capabilities()
+                .returning(|| crate::storage::Capabilities {
+                    pagination: crate::storage::Pagination::Resizable,
+                    ..Default::default()
+                });
+            backend.expect_list().returning(|_| {
+                Box::pin(futures::stream::iter([Err(
+                    crate::storage::Error::PermissionDenied {
+                        path: "protected".into(),
+                        source: "page access denied".into(),
+                    },
+                )]))
+            });
+            let backend = Arc::new(backend);
             let mut config = BackendConfig::new(backend, "memory");
             config.store_prefix = Some("memory".to_string());
             Ok(config)
@@ -1883,6 +1847,6 @@ mod tests {
             Some(CommitHandlerType::TencentCos)
         );
         assert!(config.opendal_path_encoding);
-        assert!(config.directory_backend.is_some());
+        assert!(config.backend.capabilities().directory_markers);
     }
 }

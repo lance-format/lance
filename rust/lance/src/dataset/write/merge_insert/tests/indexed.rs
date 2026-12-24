@@ -4030,18 +4030,15 @@ async fn srid_v2_indexed_merge_insert_compaction_fri_overlays_and_composite() {
 #[tokio::test]
 async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
     use std::fmt::{Display, Formatter};
-    use std::ops::Range;
+
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use arrow_array::{Int64Array, StringArray};
-    use bytes::Bytes;
-    use futures::stream::BoxStream;
+
     use lance_io::storage::{
-        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
-        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
-        StorageParams,
+        BackendWrapper, Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult,
+        StatOptions, StorageBackend, StorageParams, StorageWriter, WriteCondition, WritePayload,
     };
 
     #[derive(Default, Debug)]
@@ -4091,97 +4088,64 @@ async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
 
     #[async_trait]
     impl StorageBackend for CountingDelayStore {
-        async fn put_opts(
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn write(
             &self,
             location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> StorageResult<PutResult> {
+            payload: WritePayload,
+            opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
             if self.stats.enabled.load(Ordering::Acquire) && !self.io_delay.is_zero() {
                 tokio::time::sleep(self.io_delay).await;
             }
-            self.inner.put_opts(location, payload, opts).await
+            self.inner.write(location, payload, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
+            opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
+            self.inner.writer(location, opts).await
         }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+            self.inner.stat(location, options).await
+        }
+        async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
             if self.stats.enabled.load(Ordering::Acquire) && !self.io_delay.is_zero() {
                 tokio::time::sleep(self.io_delay).await;
             }
-            let result = self.inner.get_opts(location, options).await?;
+            let result = self.inner.read(location, options).await?;
             let bytes = result.range.end.saturating_sub(result.range.start);
             self.stats.record_read(location.as_ref(), bytes);
             Ok(result)
         }
-
-        async fn get_ranges(
+        async fn delete(
             &self,
-            location: &Path,
-            ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            if self.stats.enabled.load(Ordering::Acquire) && !self.io_delay.is_zero() {
-                tokio::time::sleep(self.io_delay).await;
-            }
-            let out = self.inner.get_ranges(location, ranges).await?;
-            let bytes: u64 = out.iter().map(|b| b.len() as u64).sum();
-            self.stats.record_read(location.as_ref(), bytes);
-            Ok(out)
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
-        fn delete_stream(
+        fn list(
             &self,
-            locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
-            self.inner.delete_stream(locations)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.inner.list(req)
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list(prefix)
+        async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+            self.inner.copy(from, to, options).await
         }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(
+        async fn rename(
             &self,
             from: &Path,
             to: &Path,
-            options: CopyOptions,
+            options: WriteCondition,
         ) -> StorageResult<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: RenameOptions,
-        ) -> StorageResult<()> {
-            self.inner.rename_opts(from, to, options).await
+            self.inner.rename(from, to, options).await
         }
     }
 

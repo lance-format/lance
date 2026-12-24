@@ -2,17 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::fmt::{Display, Formatter};
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use lance_core::Error;
 use lance_io::storage::Storage;
 use lance_io::storage::{
-    CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PathPart, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    Error as StorageError, Metadata, Path, PathPart, ReadOptions, ReadResponse,
+    Result as StorageResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+    WritePayload,
 };
 use lance_io::utils::testing::TestBackendWrapper;
 use lance_table::io::commit::ConditionalPutCommitHandler;
@@ -49,92 +46,78 @@ impl Display for RecordingStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for RecordingStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        let method = if options.head { "head" } else { "get_opts" };
-        self.record(method, location);
-        self.inner.get_opts(location, options).await
-    }
-
-    async fn get_ranges(
-        &self,
-        location: &Path,
-        ranges: &[Range<u64>],
-    ) -> StorageResult<Vec<Bytes>> {
-        self.record("get_ranges", location);
-        self.inner.get_ranges(location, ranges).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        let recorded = prefix.cloned().unwrap_or_default();
-        self.record("list", &recorded);
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        let recorded = prefix.cloned().unwrap_or_default();
-        self.record("list_with_offset", &recorded);
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        opts: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, opts).await
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        let recorded = prefix.cloned().unwrap_or_default();
-        self.record("list_with_delimiter", &recorded);
-        if self.deny_list {
-            return Err(StorageError::PermissionDenied {
-                path: recorded.to_string(),
-                source: "tag LIST denied".into(),
-            });
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        lance_io::storage::Capabilities {
+            cas: lance_io::storage::Cas::ContentETag,
+            ..self.inner.capabilities()
         }
-        self.inner.list_with_delimiter(prefix).await
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(
+    async fn write(
         &self,
-        from: &Path,
-        to: &Path,
-        options: RenameOptions,
-    ) -> StorageResult<()> {
-        self.inner.rename_opts(from, to, options).await
+        location: &Path,
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(location, payload, options).await
+    }
+    async fn writer(
+        &self,
+        location: &Path,
+        options: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, options).await
+    }
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        let method = "head";
+        self.record(method, location);
+        self.inner.stat(location, options).await
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        let method = "get_opts";
+        self.record(method, location);
+        self.inner.read(location, options).await
+    }
+    async fn delete(
+        &self,
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
+    }
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let prefix = req
+            .prefix
+            .as_deref()
+            .and_then(|p| lance_io::storage::Path::parse(p).ok());
+        let prefix = prefix.as_ref();
+        let recorded = prefix.cloned().unwrap_or_default();
+        let children = req.mode == lance_io::storage::ListMode::Children;
+        self.record(
+            if children {
+                "list_with_delimiter"
+            } else {
+                "list"
+            },
+            &recorded,
+        );
+        if children && self.deny_list {
+            return Box::pin(futures::stream::iter([Err(
+                StorageError::PermissionDenied {
+                    path: recorded.to_string(),
+                    source: "tag LIST denied".into(),
+                },
+            )]));
+        }
+        self.inner.list(req)
+    }
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.inner.copy(from, to, options).await
+    }
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.inner.rename(from, to, options).await
     }
 }
 
@@ -228,6 +211,17 @@ async fn exact_miss_lists_without_reading_bodies(#[case] wanted: &str) {
     let result = refs.tags().list_by_name(wanted).await.unwrap();
     assert!(result.is_empty());
     assert_eq!(drain_log(&log), vec![("list_with_delimiter", dir)]);
+}
+
+#[tokio::test]
+async fn content_etag_cannot_protect_a_tag_snapshot() {
+    let (store, refs, base, _) = fixture(false).await;
+    seed_standard_tags(&store, &base).await;
+    assert!(refs.tags().get("release").await.is_ok());
+    assert!(matches!(
+        refs.tags().observe("release").await,
+        Err(Error::NotSupported { .. })
+    ));
 }
 
 #[tokio::test]

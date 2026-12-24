@@ -734,7 +734,7 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
         .unwrap()
         .set_obj_meta_policy(
             "removed_detached_manifest",
-            Arc::new(move |_, mut meta: ObjectMeta| {
+            Arc::new(move |_, mut meta: lance_io::storage::Metadata| {
                 if meta.location == placeholder {
                     meta.location = removed.clone();
                 }

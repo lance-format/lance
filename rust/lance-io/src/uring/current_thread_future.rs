@@ -41,8 +41,9 @@ impl Future for UringCurrentThreadFuture {
             // Take result and return Ready
             match state.err.take() {
                 Some(err) => {
-                    return Poll::Ready(Err(crate::storage::Error::Generic {
-                        store: "io_uring_ct",
+                    return Poll::Ready(Err(crate::storage::Error::Io {
+                        status: None,
+                        retryable: true,
                         source: Box::new(err),
                     }));
                 }
@@ -73,8 +74,9 @@ impl Future for UringCurrentThreadFuture {
             // Take result and return Ready
             match state.err.take() {
                 Some(err) => {
-                    return Poll::Ready(Err(crate::storage::Error::Generic {
-                        store: "io_uring_ct",
+                    return Poll::Ready(Err(crate::storage::Error::Io {
+                        status: None,
+                        retryable: true,
                         source: Box::new(err),
                     }));
                 }

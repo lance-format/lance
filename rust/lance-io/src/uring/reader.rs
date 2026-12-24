@@ -157,8 +157,9 @@ impl UringReader {
                 URING_THREADS.initialization_errors.join("; ")
             };
             return Box::pin(async move {
-                Err(StorageError::Generic {
-                    store: "UringReader",
+                Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: Box::new(io::Error::other(format!(
                         "no io_uring worker threads are available: {initialization_errors}"
                     ))),
@@ -173,8 +174,9 @@ impl UringReader {
 
         if !thread.is_alive.load(Ordering::Acquire) {
             return Box::pin(async move {
-                Err(StorageError::Generic {
-                    store: "UringReader",
+                Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: Box::new(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "io_uring thread died",
@@ -190,8 +192,9 @@ impl UringReader {
         {
             Ok(()) => Box::pin(UringReadFuture { request }),
             Err(_) => Box::pin(async move {
-                Err(StorageError::Generic {
-                    store: "UringReader",
+                Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: Box::new(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "io_uring thread died",

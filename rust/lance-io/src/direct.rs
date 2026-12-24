@@ -936,7 +936,7 @@ mod tests {
             .unwrap();
         let err = collect_stream(stream).await.unwrap_err();
         let source = match err {
-            crate::storage::Error::Generic { source, .. } => source,
+            crate::storage::Error::Io { source, .. } => source,
             other => panic!("unexpected error: {other}"),
         };
         let io_err = source

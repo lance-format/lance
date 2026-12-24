@@ -4773,7 +4773,7 @@ async fn holds_readable_manifest(storage: &Storage, base: &Path) -> Result<bool>
 }
 
 /// Whether `meta` names a manifest, using the same parsing that manifest discovery uses.
-fn is_manifest_location(meta: &lance_io::storage::ObjectMeta) -> bool {
+fn is_manifest_location(meta: &lance_io::storage::Metadata) -> bool {
     if ManifestLocation::try_from(meta.clone()).is_ok() {
         return true;
     }

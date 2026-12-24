@@ -510,14 +510,13 @@ bindings. Apply it before handing out sessions or store handles; it does not
 revoke handles that already exist. Registered bases still need appropriate
 credentials and deployment restrictions.
 
-Externally owned objects can change independently of table versions. Rust store
-wrappers prepare their external read view through
-`BackendWrapper::wrap_external_blob`, reusing the same physical store,
-credentials, endpoint, and connection pool. This hook retains the regular
-wrapper by default. A service's immutable page-cache wrapper should return the
-provided original view to bypass that cache, while retaining authorization and
-observation wrappers in the chain. Inline, Packed, Dedicated, and Managed
-payloads continue through the regular wrapping path.
+Externally owned objects can change independently of table versions. Lance
+sets `cacheable` to `false` for every external blob read and metadata request.
+A Rust `BackendWrapper` must bypass shared immutable caches on these requests,
+including cache population. The same backend still enforces authorization
+and records I/O. Managed payloads remain eligible for caching even when
+they share a path with an external descriptor. Already opened `BlobFile`
+handles can retain buffered bytes. Open a new handle to see a replacement.
 
 ### Maintenance and cloning with registered external blobs
 

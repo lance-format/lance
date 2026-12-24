@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::record_batch;
-use futures::stream::BoxStream;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheMetricsKind, InternalCacheKey,
     LanceCache, MokaCacheBackend, QuickCacheBackend,
@@ -18,10 +17,9 @@ use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::StorageParams;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as StorageResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+    WritePayload,
 };
 use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
 use lance_table::io::commit::external_manifest::{
@@ -106,33 +104,34 @@ impl fmt::Display for CountingStore {
 
 #[async_trait]
 impl StorageBackend for CountingStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        if options.head {
-            self.counters.head_count.fetch_add(1, Ordering::SeqCst);
-            let mut res = self.inner.get_opts(location, options).await?;
-            if self.counters.strip_etag.load(Ordering::SeqCst) {
-                res.meta.e_tag = None;
-            }
-            return Ok(res);
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        self.counters.head_count.fetch_add(1, Ordering::SeqCst);
+        let mut res = self.inner.stat(location, options).await?;
+        if self.counters.strip_etag.load(Ordering::SeqCst) {
+            res.e_tag = None;
         }
-        if options.range.is_none() && options.suffix.is_some() {
+        Ok(res)
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        if matches!(options.span, lance_io::storage::ReadSpan::Suffix(_)) {
             if self.counters.reject_suffix.load(Ordering::SeqCst) {
                 return Err(StorageError::NotSupported {
                     source: "suffix range disabled in test".into(),
@@ -142,7 +141,10 @@ impl StorageBackend for CountingStore {
                 .suffix_get_count
                 .fetch_add(1, Ordering::SeqCst);
         }
-        if options.if_match.is_some() {
+        if matches!(
+            options.guard,
+            Some(lance_io::storage::ReadGuard::IfMatch(_))
+        ) {
             self.counters.if_match_count.fetch_add(1, Ordering::SeqCst);
             let replacement = self
                 .counters
@@ -152,7 +154,7 @@ impl StorageBackend for CountingStore {
                 .take();
             if let Some((replace_path, payload)) = replacement {
                 self.inner
-                    .put_opts(&replace_path, payload.into(), PutOptions::default())
+                    .write(&replace_path, payload.into(), WriteCondition::default())
                     .await?;
                 return Err(StorageError::Precondition {
                     path: location.to_string(),
@@ -166,7 +168,7 @@ impl StorageBackend for CountingStore {
             }
         }
         self.counters.get_count.fetch_add(1, Ordering::SeqCst);
-        let mut res = self.inner.get_opts(location, options).await?;
+        let mut res = self.inner.read(location, options).await?;
         let len = res.range.end.saturating_sub(res.range.start) as usize;
         self.counters.get_bytes.fetch_add(len, Ordering::SeqCst);
         if location.as_ref().ends_with(".manifest") {
@@ -184,7 +186,7 @@ impl StorageBackend for CountingStore {
                 .take();
             if let Some((replace_path, payload)) = replacement {
                 self.inner
-                    .put_opts(&replace_path, payload.into(), PutOptions::default())
+                    .write(&replace_path, payload.into(), WriteCondition::default())
                     .await?;
             }
             let cache_to_clear = self
@@ -199,60 +201,28 @@ impl StorageBackend for CountingStore {
         }
         if self.counters.strip_etag.load(Ordering::SeqCst) {
             res.meta.e_tag = None;
+            res.resume = None;
         }
         Ok(res)
     }
-
-    async fn get_ranges(
+    async fn delete(
         &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(location, ranges).await
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn delete_stream(
+    fn list(
         &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        self.inner.delete_stream(locations)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list(prefix)
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.inner.copy(from, to, options).await
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        opts: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, opts).await
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: RenameOptions,
-    ) -> StorageResult<()> {
-        self.inner.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.inner.rename(from, to, options).await
     }
 }
 

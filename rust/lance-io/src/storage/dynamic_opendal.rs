@@ -39,7 +39,6 @@ pub(in crate::storage) struct DynamicOpenDalStore {
     protected_keys: Vec<&'static str>,
     fallback_option: Option<(&'static [&'static str], String)>,
     cache: Arc<RwLock<Option<CachedOpenDalStore>>>,
-    is_directory_view: bool,
 }
 
 impl fmt::Debug for DynamicOpenDalStore {
@@ -68,13 +67,7 @@ impl DynamicOpenDalStore {
             protected_keys: Vec::new(),
             fallback_option: None,
             cache: Arc::new(RwLock::new(None)),
-            is_directory_view: false,
         }
-    }
-
-    pub(in crate::storage) fn with_directory_view(mut self) -> Self {
-        self.is_directory_view = true;
-        self
     }
 
     pub(in crate::storage) fn with_protected_keys(
@@ -185,6 +178,29 @@ impl fmt::Display for DynamicOpenDalStore {
 }
 
 #[lance_derive::async_trait]
+impl super::backend::object_store::Bridge for DynamicOpenDalStore {
+    async fn delete_marker(&self, location: &Path) -> object_store::Result<()> {
+        self.current_store()
+            .await
+            .map_err(|e| self.map_store_error(e))?
+            .delete_marker(location)
+            .await
+    }
+    async fn read_bound(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        snapshot: bool,
+    ) -> object_store::Result<(GetResult, bool, bool)> {
+        self.current_store()
+            .await
+            .map_err(|e| self.map_store_error(e))?
+            .read_bound(location, options, snapshot)
+            .await
+    }
+}
+
+#[lance_derive::async_trait]
 impl OSObjectStore for DynamicOpenDalStore {
     async fn put_opts(
         &self,
@@ -240,7 +256,7 @@ impl OSObjectStore for DynamicOpenDalStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let this = self.clone();
-        let is_directory_view = self.is_directory_view;
+
         stream::once(async move {
             let store = this
                 .current_store()
@@ -248,13 +264,7 @@ impl OSObjectStore for DynamicOpenDalStore {
                 .map_err(|e| this.map_store_error(e))?;
             Ok::<_, object_store::Error>((store, locations))
         })
-        .map_ok(move |(store, locations)| {
-            if is_directory_view {
-                store.directory_view().delete_stream(locations)
-            } else {
-                store.delete_stream(locations)
-            }
-        })
+        .map_ok(move |(store, locations)| store.delete_stream(locations))
         .try_flatten()
         .boxed()
     }

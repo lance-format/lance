@@ -1255,9 +1255,14 @@ impl TenantProvider {
     }
 
     async fn base_files(&self, tenant: &str) -> usize {
-        let prefix = "cold/base1".into();
-        let files = self.backend(tenant).list(Some(&prefix));
-        files.try_collect::<Vec<_>>().await.unwrap().len()
+        self.backend(tenant)
+            .list(lance_io::storage::ListRequest {
+                prefix: Some("cold/base1".into()),
+                ..Default::default()
+            })
+            .try_fold(0, |n, page| async move { Ok(n + page.entries.len()) })
+            .await
+            .unwrap()
     }
 }
 
@@ -1266,7 +1271,6 @@ impl StorageProvider for TenantProvider {
     async fn new_backend(&self, url: Url, params: &StorageParams) -> Result<BackendConfig> {
         let tenant = Self::tenant(params.storage_options());
         let mut config = BackendConfig::new(self.backend(&tenant), url.scheme());
-        config.list_is_lexically_ordered = true;
         config.io_parallelism = 4;
         Ok(config)
     }

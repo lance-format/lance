@@ -3,14 +3,11 @@
 
 use futures::future::BoxFuture;
 use object_store::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::task::JoinHandle;
-
-/// Marks a snapshot replacement whose acknowledgement cannot safely be replayed.
-#[derive(Clone)]
-pub(in crate::storage) enum ConditionalUpdate {
-    Single,
-    Multipart(MultipartUpdate),
-}
 
 /// Retry individual upload parts without replaying publication. The service
 /// writer must stay available for abort when a caller cancels a pending part.
@@ -117,7 +114,8 @@ impl opendal::HttpTransport for ConditionalTransport {
             return self.inner.fetch(req).await;
         }
         let completion = req.method() == http::Method::POST;
-        if !req.headers().contains_key(http::header::IF_MATCH)
+        if !(req.headers().contains_key(http::header::IF_MATCH)
+            || req.headers().contains_key(http::header::IF_NONE_MATCH))
             || !(completion || req.method() == http::Method::PUT)
         {
             return self.inner.fetch(req).await;
@@ -126,7 +124,8 @@ impl opendal::HttpTransport for ConditionalTransport {
         let status = response.status();
         // The service adapter loses the S3 error code on conditional multipart
         // 404s. A missing upload is distinct from a deleted destination.
-        if (completion && status == http::StatusCode::NOT_FOUND)
+        if status.is_server_error()
+            || (completion && status == http::StatusCode::NOT_FOUND)
             || status == http::StatusCode::CONFLICT
         {
             let body = response
@@ -138,11 +137,11 @@ impl opendal::HttpTransport for ConditionalTransport {
             let code =
                 crate::storage::throttle::error_document_code(&String::from_utf8_lossy(&body));
             let kind = match (status, code.as_deref()) {
-                (http::StatusCode::NOT_FOUND, Some("NoSuchKey"))
-                | (
+                (http::StatusCode::NOT_FOUND, Some("NoSuchKey")) => ErrorKind::ConditionNotMatch,
+                (
                     http::StatusCode::CONFLICT,
                     Some("ConditionalRequestConflict" | "OperationAborted"),
-                ) => ErrorKind::ConditionNotMatch,
+                ) => ErrorKind::Conflict,
                 _ => ErrorKind::Unexpected,
             };
             return Err(Error::new(
@@ -157,6 +156,30 @@ impl opendal::HttpTransport for ConditionalTransport {
     }
 }
 
+// OpenDAL flushes queued parts during close. Cancellation can still abort
+// until the completion request is handed to the transport.
+#[derive(Debug)]
+struct CompletionTransport {
+    inner: opendal::HttpTransporter,
+    publishing: Arc<AtomicBool>,
+}
+
+impl opendal::HttpTransport for CompletionTransport {
+    async fn fetch(
+        &self,
+        req: http::Request<opendal::Buffer>,
+    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        if req.method() == http::Method::POST
+            && req.uri().query().is_some_and(|query| {
+                url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "uploadId")
+            })
+        {
+            self.publishing.store(true, Ordering::Release);
+        }
+        self.inner.fetch(req).await
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::storage) struct MultipartUpdate {
     pub(super) etag: String,
@@ -166,19 +189,16 @@ pub(in crate::storage) struct MultipartUpdate {
 
 impl MultipartUpdate {
     pub(in crate::storage) fn for_payload(
-        options: &crate::storage::PutOptions,
+        etag: Option<&str>,
         size: usize,
-    ) -> crate::storage::Result<Option<Self>> {
-        let crate::storage::PutMode::Update(version) = &options.mode else {
-            return Ok(None);
-        };
+    ) -> object_store::Result<Option<Self>> {
         let initial = crate::object_writer::initial_upload_size();
-        let Some(etag) = version.e_tag.as_deref().filter(|_| size > initial) else {
+        let Some(etag) = etag.filter(|_| size > initial) else {
             return Ok(None);
         };
         let concurrency = crate::object_writer::max_upload_parallelism();
         if concurrency == 0 {
-            return Err(crate::storage::Error::Generic {
+            return Err(object_store::Error::Generic {
                 store: "S3 conditional update",
                 source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
             });
@@ -215,6 +235,15 @@ impl MultipartUpdate {
         };
         // The bridge sends one write. Exact chunks carry If-Match through
         // OpenDAL's multipart writer to the final completion request.
+        let publishing = Arc::new(AtomicBool::new(false));
+        let context = operator.base_context();
+        let transport = CompletionTransport {
+            inner: context.http_transport().clone(),
+            publishing: publishing.clone(),
+        };
+        let operator = operator
+            .clone()
+            .with_context(context.with_http_transport(opendal::HttpTransporter::new(transport)));
         let writer = operator
             .writer_with(&path)
             .if_match(&self.etag)
@@ -222,20 +251,23 @@ impl MultipartUpdate {
             .concurrent(self.concurrency)
             .await
             .map_err(map_error)?;
-        let mut pending = PendingUpload::new(writer, |mut writer| {
+        let mut pending = PendingUpload::new((writer, publishing), |(mut writer, publishing)| {
             Box::pin(async move {
+                if publishing.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Err(error) = writer.abort().await {
                     log::warn!("Failed to abort conditional S3 upload: {error}");
                 }
             })
         });
-        let writer = pending.resource.as_mut().expect("upload is active");
+        let writer = &mut pending.resource.as_mut().expect("upload is active").0;
         let result = async {
             writer.write(opendal::Buffer::from_iter(payload)).await?;
             writer.close().await
         }
         .await;
-        let meta = pending.finish(result).await.map_err(map_error)?;
+        let (_, meta) = pending.staged(result).await.map_err(map_error)?;
         Ok(object_store::PutResult {
             e_tag: meta.etag().map(str::to_owned),
             version: meta.version().map(str::to_owned),
@@ -277,13 +309,17 @@ impl<T: Send + 'static> PendingUpload<T> {
         Some(self.runtime.as_ref()?.spawn((self.abort)(resource)))
     }
 
-    pub(super) async fn finish<R, E>(mut self, result: Result<R, E>) -> Result<R, E> {
-        if result.is_ok() {
-            self.resource.take();
-        } else if let Some(abort) = self.abort_task() {
-            let _ = abort.await;
+    // Disarm before sending completion. A cancelled completion can have landed.
+    pub(super) async fn staged<R, E>(mut self, result: Result<R, E>) -> Result<(T, R), E> {
+        match result {
+            Ok(value) => Ok((self.resource.take().expect("upload is active"), value)),
+            Err(error) => {
+                if let Some(abort) = self.abort_task() {
+                    let _ = abort.await;
+                }
+                Err(error)
+            }
         }
-        result
     }
 }
 
@@ -336,26 +372,22 @@ mod tests {
 
     #[test]
     fn multipart_update_fits_large_objects_within_s3_part_limit() {
-        let options = crate::storage::PutMode::Update(crate::storage::UpdateVersion {
-            e_tag: Some("\"original\"".into()),
-            version: None,
-        })
-        .into();
+        let options = Some("original");
         let initial = crate::object_writer::initial_upload_size();
         assert!(
-            MultipartUpdate::for_payload(&options, initial)
+            MultipartUpdate::for_payload(options, initial)
                 .unwrap()
                 .is_none()
         );
         for bytes in [6_usize << 30, 5_usize << 40] {
-            let update = MultipartUpdate::for_payload(&options, bytes)
+            let update = MultipartUpdate::for_payload(options, bytes)
                 .unwrap()
                 .unwrap();
             assert!(bytes.div_ceil(update.part_size) <= 10_000);
             assert!((initial..=(5_usize << 30)).contains(&update.part_size));
         }
         assert!(
-            MultipartUpdate::for_payload(&crate::storage::PutMode::Create.into(), 6_usize << 30)
+            MultipartUpdate::for_payload(None, 6_usize << 30)
                 .unwrap()
                 .is_none()
         );

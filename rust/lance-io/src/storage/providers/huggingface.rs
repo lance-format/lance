@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use object_store::ObjectStore as OSObjectStore;
 use opendal::{Operator, services::Huggingface};
 use url::Url;
 
@@ -320,7 +319,7 @@ impl HuggingfaceStoreProvider {
         }
 
         let accessor = params.get_accessor();
-        let inner: Arc<dyn OSObjectStore> =
+        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let mut protected_keys = vec!["repo_type", "repo_id"];
                 if bound_revision.is_some() {
@@ -357,7 +356,13 @@ impl HuggingfaceStoreProvider {
             };
 
         let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(inner),
+            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
+                crate::storage::Cas::Unsupported,
+                params.list_is_lexically_ordered.unwrap_or(true),
+                crate::storage::Pagination::Stream,
+                1,
+                params.use_constant_size_upload_parts,
+            ),
             "hf",
         );
         config.store_prefix =
@@ -366,7 +371,6 @@ impl HuggingfaceStoreProvider {
         config.has_explicit_block_size = params.block_size.is_some();
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
-        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
         config.opendal_path_encoding = true;
         Ok(config)
     }
@@ -1213,7 +1217,11 @@ mod tests {
             .mount(&server)
             .await;
         let store = hf_store(&server, &[("download_mode", "http")]).await;
-        let listed = store.inner.list(None).try_next().await.unwrap().unwrap();
+        let listed = crate::storage::operations::objects(store.inner.as_ref(), None, None)
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
         let (downloaded, _, _) = store
             .read_snapshot_stream(&listed.location, Default::default())
             .await
@@ -1257,7 +1265,7 @@ mod tests {
 
         let data = store
             .inner
-            .get_opts(&Path::from("frames.lance"), Default::default())
+            .read(&Path::from("frames.lance"), Default::default())
             .await
             .unwrap()
             .bytes()
@@ -1310,7 +1318,7 @@ mod tests {
         let store = hf_store(&server, &[("client_max_retries", "2")]).await;
         let err = store
             .inner
-            .get_opts(&Path::from("frames.lance"), Default::default())
+            .read(&Path::from("frames.lance"), Default::default())
             .await
             .unwrap_err();
         assert!(
@@ -1346,7 +1354,7 @@ mod tests {
 
         let data = store
             .inner
-            .get_opts(&Path::from("frames.lance"), Default::default())
+            .read(&Path::from("frames.lance"), Default::default())
             .await
             .unwrap()
             .bytes()
@@ -1376,7 +1384,7 @@ mod tests {
 
         let data = store
             .inner
-            .get_opts(&Path::from("frames.lance"), Default::default())
+            .read(&Path::from("frames.lance"), Default::default())
             .await
             .unwrap()
             .bytes()
@@ -1401,7 +1409,7 @@ mod tests {
 
         let err = store
             .inner
-            .get_opts(&Path::from("frames.lance"), Default::default())
+            .read(&Path::from("frames.lance"), Default::default())
             .await
             .unwrap_err();
         assert!(
@@ -1428,7 +1436,7 @@ mod tests {
         assert!(
             store
                 .inner
-                .get_opts(&Path::from("frames.lance"), Default::default())
+                .read(&Path::from("frames.lance"), Default::default())
                 .await
                 .is_err()
         );

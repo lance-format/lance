@@ -17,10 +17,7 @@ use object_store::{
 use object_store_opendal::OpendalStore as InnerOpendalStore;
 use opendal::{ErrorKind, Operator};
 
-use crate::object_reader::ConditionalGetSupport;
-use crate::storage::SnapshotGet;
-use crate::storage::hf_throttle::mark_huggingface_rate_limited;
-
+use super::backend::object_store::Bridge;
 #[cfg(feature = "test-util")]
 use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 #[cfg(feature = "test-util")]
@@ -35,7 +32,6 @@ use std::sync::{Arc, Mutex};
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
     operator: Operator,
-    is_directory_view: bool,
     snapshot_reads: Option<InnerOpendalStore>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
@@ -47,12 +43,20 @@ impl OpendalStore {
         Self {
             inner: InnerOpendalStore::new(operator.clone()),
             operator,
-            is_directory_view: false,
             snapshot_reads: None,
             is_huggingface: false,
             #[cfg(feature = "aws")]
             s3: None,
         }
+    }
+
+    fn require_atomic_publication(&self) -> object_store::Result<()> {
+        if self.operator.info().scheme() == "azdls" {
+            return Err(object_store::Error::NotSupported {
+                source: "AzDLS does not yet support privately staged atomic publication".into(),
+            });
+        }
+        Ok(())
     }
 
     fn list_files(
@@ -64,14 +68,8 @@ impl OpendalStore {
             format!("{}/", opendal::raw::percent_decode_path(prefix.as_ref()))
         });
         let operator = self.operator.clone();
-        let offset = offset.cloned();
-        // The backend orders raw keys, but Path::from escapes some bytes. For
-        // example, "#x" sorts before "$" while "%23x" sorts after it. If an
-        // escape could move an earlier key past the offset, filter locally.
-        let listed_offset = offset
-            .as_ref()
-            .filter(|key| key.as_ref().bytes().all(|byte| byte > b'%'))
-            .cloned();
+        let offset = offset.map(|path| opendal::raw::percent_decode_path(path.as_ref()));
+        let listed_offset = offset.clone();
         let listed = futures::stream::once(async move {
             let needs_stat =
                 listed_offset.is_some() && operator.info().capability().list_with_start_after;
@@ -80,7 +78,7 @@ impl OpendalStore {
                 .as_ref()
                 .filter(|_| operator.info().capability().list_with_start_after)
             {
-                listing = listing.start_after(offset.as_ref());
+                listing = listing.start_after(offset.as_str());
             }
             let listed = listing.await.map_err(|error| opendal_error(error, &path))?;
             Ok::<_, object_store::Error>(
@@ -124,21 +122,15 @@ impl OpendalStore {
         let is_huggingface = self.is_huggingface;
         listed
             .map(move |result| {
-                result
-                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
+                result.and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
             })
             .try_filter(move |meta| {
-                future::ready(offset.as_ref().is_none_or(|offset| meta.location > *offset))
+                future::ready(offset.as_ref().is_none_or(|offset| {
+                    opendal::raw::percent_decode_path(meta.location.as_ref()).as_str()
+                        > offset.as_str()
+                }))
             })
             .boxed()
-    }
-
-    pub(super) fn directory_view(&self) -> Self {
-        Self {
-            is_directory_view: true,
-            ..self.clone()
-        }
     }
 
     pub(super) fn with_snapshot_reads(mut self, operator: Operator) -> Self {
@@ -184,26 +176,6 @@ fn normalize_huggingface_etag(meta: &mut ObjectMeta) {
     {
         *etag = oid.to_owned();
     }
-}
-
-fn maybe_mark_huggingface_rate_limit(
-    mark: bool,
-    error: object_store::Error,
-) -> object_store::Error {
-    if mark && is_opendal_rate_limited(&error) {
-        mark_huggingface_rate_limited(error)
-    } else {
-        error
-    }
-}
-
-fn is_opendal_rate_limited(error: &object_store::Error) -> bool {
-    let object_store::Error::Generic { source, .. } = error else {
-        return false;
-    };
-    source
-        .downcast_ref::<opendal::Error>()
-        .is_some_and(|error| error.kind() == ErrorKind::RateLimited)
 }
 
 impl fmt::Display for OpendalStore {
@@ -288,6 +260,43 @@ fn normalize_object_meta(
 }
 
 #[async_trait]
+impl Bridge for OpendalStore {
+    async fn delete_marker(&self, location: &Path) -> object_store::Result<()> {
+        let path = format!("{}/", opendal::raw::percent_decode_path(location.as_ref()));
+        self.operator
+            .delete(&path)
+            .await
+            .map_err(|error| opendal_error(error, &path))
+    }
+    async fn read_bound(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        snapshot: bool,
+    ) -> object_store::Result<(GetResult, bool, bool)> {
+        // RetryLayer can reopen a response without disclosing its identity.
+        let inner = if snapshot {
+            self.snapshot_reads.as_ref().unwrap_or(&self.inner)
+        } else {
+            &self.inner
+        };
+        let capability = inner.info().capability();
+        let etag = capability.read_with_if_match && capability.stat_with_if_match;
+        let version = capability.read_with_version && capability.stat_with_version;
+        if (options.if_match.is_some() && !etag) || (options.version.is_some() && !version) {
+            return Err(object_store::Error::NotSupported {
+                source: "unsupported read guard".into(),
+            });
+        }
+        let mut result = inner.get_opts(location, options).await?;
+        if self.is_huggingface {
+            normalize_huggingface_etag(&mut result.meta);
+        }
+        Ok((result, etag, version))
+    }
+}
+
+#[async_trait]
 impl OSObjectStore for OpendalStore {
     async fn put_opts(
         &self,
@@ -295,23 +304,28 @@ impl OSObjectStore for OpendalStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.require_atomic_publication()?;
         #[cfg(feature = "aws")]
         if let Some(operator) = &self.s3
-            && let Some(update) = options
-                .extensions
-                .get::<super::providers::aws::ConditionalUpdate>()
+            && options.mode == object_store::PutMode::Create
         {
-            use super::providers::aws::ConditionalUpdate;
-            return match update {
-                ConditionalUpdate::Single => {
-                    InnerOpendalStore::new(operator.clone())
-                        .put_opts(location, payload, options)
-                        .await
-                }
-                ConditionalUpdate::Multipart(update) => {
-                    update.write_opendal(operator, location, payload).await
-                }
-            };
+            return InnerOpendalStore::new(operator.clone())
+                .put_opts(location, payload, options)
+                .await;
+        }
+        #[cfg(feature = "aws")]
+        if let Some(operator) = &self.s3
+            && let object_store::PutMode::Update(version) = &options.mode
+        {
+            if let Some(update) = super::providers::aws::MultipartUpdate::for_payload(
+                version.e_tag.as_deref(),
+                payload.content_length(),
+            )? {
+                return update.write_opendal(operator, location, payload).await;
+            }
+            return InnerOpendalStore::new(operator.clone())
+                .put_opts(location, payload, options)
+                .await;
         }
         self.inner.put_opts(location, payload, options).await
     }
@@ -321,6 +335,7 @@ impl OSObjectStore for OpendalStore {
         location: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.require_atomic_publication()?;
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -329,39 +344,9 @@ impl OSObjectStore for OpendalStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        // OpenDAL's RetryLayer can resume a body without exposing the new
-        // response's identity. Leave snapshot retries to Lance's reader.
-        let snapshot = options.extensions.get::<SnapshotGet>().is_some();
-        let inner = if snapshot {
-            self.snapshot_reads.as_ref().unwrap_or(&self.inner)
-        } else {
-            &self.inner
-        };
-        let mut result = inner.get_opts(location, options).await.map_err(|error| {
-            if snapshot
-                && let object_store::Error::Generic { source, .. } = &error
-                && source
-                    .downcast_ref::<opendal::Error>()
-                    .is_some_and(opendal::Error::is_temporary)
-            {
-                return error;
-            }
-            maybe_mark_huggingface_rate_limit(self.is_huggingface, error)
-        })?;
-        if self.is_huggingface {
-            normalize_huggingface_etag(&mut result.meta);
-        }
-        // The bridge can fall back to stat, passing the same conditions to both
-        // operations. Require support on both before using a guard to resume.
-        let capability = inner.info().capability();
-        result.extensions.insert(ConditionalGetSupport {
-            has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
-            has_version: capability.read_with_version && capability.stat_with_version,
-        });
-        if snapshot && self.snapshot_reads.is_some() {
-            result.extensions.insert(SnapshotGet);
-        }
-        Ok(result)
+        self.read_bound(location, options, false)
+            .await
+            .map(|(response, _, _)| response)
     }
 
     async fn get_ranges(
@@ -369,56 +354,14 @@ impl OSObjectStore for OpendalStore {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.inner
-            .get_ranges(location, ranges)
-            .await
-            .map_err(|error| maybe_mark_huggingface_rate_limit(self.is_huggingface, error))
+        self.inner.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        if !self.is_directory_view {
-            // The bridge deletes one key at a time but drops its path on
-            // Generic errors. Keep the key alongside the typed OpenDAL error.
-            let inner = self.inner.clone();
-            return locations
-                .and_then(move |location| {
-                    let inner = inner.clone();
-                    async move {
-                        object_store::ObjectStoreExt::delete(&inner, &location)
-                            .await
-                            .map_err(|error| {
-                                if let object_store::Error::Generic { source, .. } = &error
-                                    && let Some(denial) = source.downcast_ref::<opendal::Error>()
-                                    && denial.kind() == ErrorKind::PermissionDenied
-                                    // RetryLayer marks final denials as persistent.
-                                    && !denial.is_temporary()
-                                {
-                                    return super::delete_permission_denied_os(&location, error);
-                                }
-                                error
-                            })?;
-                        Ok(location)
-                    }
-                })
-                .boxed();
-        }
-        let operator = self.operator.clone();
-        locations
-            .and_then(move |location| {
-                let operator = operator.clone();
-                async move {
-                    let path = format!("{}/", opendal::raw::percent_decode_path(location.as_ref()));
-                    operator
-                        .delete(&path)
-                        .await
-                        .map_err(|error| opendal_error(error, &path))?;
-                    Ok(location)
-                }
-            })
-            .boxed()
+        self.inner.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -434,23 +377,20 @@ impl OSObjectStore for OpendalStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let mut result = self
-            .inner
-            .list_with_delimiter(prefix)
-            .await
-            .map_err(|error| maybe_mark_huggingface_rate_limit(self.is_huggingface, error))?;
-        if let Some(prefix) = prefix
-            && let Some(first) = result.objects.first()
-            && !first.location.prefix_matches(prefix)
-        {
-            // OpenDAL falls back to the literal request path on invalid UTF-8.
-            let encode_for_read = !has_invalid_utf8_escape(prefix);
-            result
-                .extensions
-                .insert(super::DecodedFileNames { encode_for_read });
-        }
+        let mut result = self.inner.list_with_delimiter(prefix).await?;
         for object in &mut result.objects {
-            object.location = normalize_delimited_location(&object.location, prefix)?;
+            if let Some(parent) = prefix
+                && !object.location.prefix_matches(parent)
+            {
+                let restored = normalize_delimited_location(&object.location, prefix)?;
+                if let Some(name) = restored.parts().next_back() {
+                    object.location = if has_invalid_utf8_escape(parent) {
+                        parent.clone().join(name)
+                    } else {
+                        parent.clone().join(name.as_ref())
+                    };
+                }
+            }
             if self.is_huggingface {
                 normalize_huggingface_etag(object);
             }
@@ -474,6 +414,7 @@ impl OSObjectStore for OpendalStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        self.require_atomic_publication()?;
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -578,16 +519,17 @@ mod tests {
             max_retries,
         );
         let key = Path::parse("data/a%20b.blob").unwrap();
-        let error = store.delete(&key).await.unwrap_err();
+        let error = crate::storage::backend::object_store::from_error(
+            store.delete(&key).await.unwrap_err(),
+        );
         if status == 403 {
             assert!(
-                matches!(&error, object_store::Error::PermissionDenied { path, source }
-                    if path == key.as_ref() && source.is::<crate::storage::DeletePermissionDenied>()),
+                matches!(&error, crate::storage::Error::PermissionDenied { .. }),
                 "{error:?}"
             );
         } else {
             assert!(
-                matches!(&error, object_store::Error::Generic { source, .. }
+                matches!(&error, crate::storage::Error::Io { source, .. }
                     if source.downcast_ref::<opendal::Error>().is_some_and(|err|
                         err.kind() == ErrorKind::Unexpected && err.is_temporary())),
                 "{error:?}"
@@ -633,7 +575,7 @@ mod tests {
         assert_eq!(
             store
                 .inner
-                .get(selected)
+                .read(selected, Default::default())
                 .await
                 .unwrap()
                 .bytes()
@@ -641,6 +583,39 @@ mod tests {
                 .unwrap(),
             &b"monthly totals"[..]
         );
+    }
+
+    #[tokio::test]
+    async fn raw_listing_offset_preserves_physical_key_order() {
+        use crate::storage::{
+            ListEntry, ListRequest, StorageBackend, backend::object_store::ObjectStoreBackend,
+        };
+        let operator = Operator::new(Memory::default()).unwrap();
+        for key in ["db/#x", "db/$"] {
+            operator.write(key, key.to_owned()).await.unwrap();
+        }
+        let backend = ObjectStoreBackend::bridge(Arc::new(OpendalStore::new(operator)));
+        let mut pages = backend.list(ListRequest {
+            prefix: Some("db".into()),
+            offset: Some("db/#x".into()),
+            ..Default::default()
+        });
+        let page = pages.try_next().await.unwrap().unwrap();
+        let [ListEntry::Object { meta, raw_key }] = page.entries.as_slice() else {
+            panic!("expected one object")
+        };
+        assert_eq!(raw_key.as_deref(), Some("db/$"));
+        assert_eq!(
+            backend
+                .read(&meta.location, Default::default())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+            "db/$"
+        );
+        assert!(pages.try_next().await.unwrap().is_none());
     }
 
     #[rstest]

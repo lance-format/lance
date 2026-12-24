@@ -75,22 +75,13 @@ struct ObserveBlobReads {
 
 impl BackendWrapper for ObserveBlobReads {
     fn wrap(&self, _prefix: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
-        store
-    }
-
-    fn wrap_external_blob(
-        &self,
-        _prefix: &str,
-        _unwrapped: Arc<dyn StorageBackend>,
-        store: Arc<dyn StorageBackend>,
-    ) -> Arc<dyn StorageBackend> {
         let pool = self.pool.clone();
         let observations = self.observations.clone();
         let mut policy = ProxyBackendPolicy::new();
         policy.set_before_policy(
             "observe_blob_reads",
-            Arc::new(move |method, _| {
-                if matches!(method, "get_opts" | "get_ranges") {
+            Arc::new(move |method, path| {
+                if method == "get_opts" && path.filename() == Some("payload.bin") {
                     observations
                         .lock()
                         .unwrap()

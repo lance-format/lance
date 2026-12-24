@@ -11,7 +11,7 @@ use prost::Message;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use uuid::Uuid;
 
-use super::{GetOptions, MAGIC, Manifest, ManifestLocation, Storage, strong_etag};
+use super::{MAGIC, Manifest, ManifestLocation, ReadOptions, Storage, strong_etag};
 
 const FOOTER_BYTES: u64 = 16;
 const LENGTH_BYTES: u64 = 4;
@@ -435,9 +435,9 @@ async fn read_exact(
     if length == 0 {
         return Ok(Vec::new());
     }
-    let options = GetOptions {
-        range: Some(range.clone()),
-        if_match: Some(etag.to_owned()),
+    let options = ReadOptions {
+        span: lance_io::storage::ReadSpan::Range(range.clone()),
+        guard: Some(lance_io::storage::ReadGuard::IfMatch(etag.to_owned())),
         ..Default::default()
     };
     let (meta, observed, mut body) = store

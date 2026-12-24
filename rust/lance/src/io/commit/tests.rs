@@ -3995,7 +3995,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         dataset
             .table_state
             .storage
-            .rename_if_not_exists(&delayed_manifest_path(&target), &target)
+            .publish_staged_if_absent(&delayed_manifest_path(&target), &target)
             .await
             .unwrap();
         let latest = Dataset::open(uri).await.unwrap();
@@ -4126,7 +4126,7 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
     dataset
         .table_state
         .storage
-        .rename_if_not_exists(&delayed_manifest_path(&target), &target)
+        .publish_staged_if_absent(&delayed_manifest_path(&target), &target)
         .await
         .unwrap();
     let latest = Dataset::open(uri).await.unwrap();

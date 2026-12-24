@@ -1558,23 +1558,7 @@ impl WalAppender {
             };
             match outcome {
                 Ok(()) => break,
-                Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
-                    let matches = self.wal_entry_matches(&path, &wal_data).await;
-                    self.manifest_store
-                        .verify_writer_epoch(self.writer_epoch)
-                        .await?;
-                    let detail = match matches {
-                        Ok(true) => break,
-                        Ok(false) => "stored WAL entry differs from the attempted append".into(),
-                        Err(error) => format!("could not read the stored WAL entry: {error}"),
-                    };
-                    return Err(Error::writer_poisoned(format!(
-                        "could not verify WAL position {pos} for shard {} after a failed PUT: \
-                         {detail}; reopen to replay",
-                        self.shard_id
-                    )));
-                }
-                Err(AtomicPutError::AlreadyExists) => {
+                Err(AtomicPutError::AlreadyExists) if io_attempts == 0 => {
                     self.check_fenced().await?;
                     if !allow_conflict_advance {
                         return Err(Error::writer_poisoned(format!(
@@ -1591,6 +1575,13 @@ impl WalAppender {
                         )));
                     }
                     pos = pos.checked_add(1).ok_or_else(position_overflow)?;
+                }
+                Err(
+                    failure @ (AtomicPutError::AlreadyExists | AtomicPutError::OutcomeUnknown(_)),
+                ) => {
+                    self.verify_append(pos, &path, &wal_data, failure, io_attempts)
+                        .await?;
+                    break;
                 }
                 Err(AtomicPutError::Other(error)) => {
                     // Transient manifest read failure after an unconfirmed PUT
@@ -1651,26 +1642,7 @@ impl WalAppender {
             *position = WalAppendPosition::Unconfirmed(pos);
             match atomic_put(self.storage.as_ref(), &path, wal_data.clone()).await {
                 Ok(()) => break,
-                Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
-                    // The key supplies the sequence. The exact IPC bytes include
-                    // the epoch, batches, and any generation or target metadata.
-                    let matches = self.wal_entry_matches(&path, &wal_data).await;
-                    // A successor can claim the epoch while the object is read.
-                    self.manifest_store
-                        .verify_writer_epoch(self.writer_epoch)
-                        .await?;
-                    let detail = match matches {
-                        Ok(true) => break,
-                        Ok(false) => "stored WAL entry differs from the attempted append".into(),
-                        Err(error) => format!("could not read the stored WAL entry: {error}"),
-                    };
-                    return Err(Error::writer_poisoned(format!(
-                        "could not verify WAL position {pos} for shard {} after a failed PUT: \
-                         {detail}; reopen to replay",
-                        self.shard_id
-                    )));
-                }
-                Err(AtomicPutError::AlreadyExists) => {
+                Err(AtomicPutError::AlreadyExists) if io_attempts == 0 => {
                     // First touch of this slot: an ordinary position conflict
                     // (stale cursor, our own earlier entries, or contention). Keep
                     // the slot retryable if the fence check cannot complete.
@@ -1690,6 +1662,13 @@ impl WalAppender {
                         // a position that might hold an earlier append's bytes.
                         pos = pos.max(self.discover_next_position().await?);
                     }
+                }
+                Err(
+                    failure @ (AtomicPutError::AlreadyExists | AtomicPutError::OutcomeUnknown(_)),
+                ) => {
+                    self.verify_append(pos, &path, &wal_data, failure, io_attempts)
+                        .await?;
+                    break;
                 }
                 Err(AtomicPutError::Other(error)) => {
                     // A successor fence is terminal — don't waste the retry budget.
@@ -1733,6 +1712,46 @@ impl WalAppender {
                 )))
             }
         }
+    }
+
+    async fn verify_append(
+        &self,
+        pos: u64,
+        path: &Path,
+        wal_data: &[u8],
+        failure: AtomicPutError,
+        io_attempts: usize,
+    ) -> Result<()> {
+        if let AtomicPutError::OutcomeUnknown(error) = failure {
+            // Stop immediately on a successor's fence. A transient
+            // failure can consume a retry, but never replay the PUT.
+            if let Err(fence_error) = self.check_fenced().await {
+                if is_terminal_failure(&fence_error) {
+                    return Err(fence_error);
+                }
+                if io_attempts >= self.retry.max_retries {
+                    return Err(Error::writer_poisoned(format!(
+                        "could not check writer fence for shard {} at position {pos} after {error}: {fence_error}; reopen to replay",
+                        self.shard_id
+                    )));
+                }
+            }
+        }
+        // The exact IPC bytes include the epoch, batches and target metadata.
+        let matches = self.wal_entry_matches(path, wal_data).await;
+        // A successor can claim the epoch during the read.
+        self.manifest_store
+            .verify_writer_epoch(self.writer_epoch)
+            .await?;
+        let detail = match matches {
+            Ok(true) => return Ok(()),
+            Ok(false) => "stored WAL entry differs from the attempted append".into(),
+            Err(error) => format!("could not read the stored WAL entry: {error}"),
+        };
+        Err(Error::writer_poisoned(format!(
+            "could not verify WAL position {pos} for shard {} after a failed PUT: {detail}; reopen to replay",
+            self.shard_id
+        )))
     }
 
     async fn wal_entry_matches(
@@ -1816,7 +1835,9 @@ impl WalAppender {
                     pos = discovered;
                     existing_positions = listed;
                 }
-                Err(AtomicPutError::Other(error)) => return Err(error),
+                Err(AtomicPutError::Other(error) | AtomicPutError::OutcomeUnknown(error)) => {
+                    return Err(error);
+                }
             }
         };
 
@@ -1919,7 +1940,9 @@ impl WalAppender {
                     }
                     p = p.checked_add(1).ok_or_else(position_overflow)?;
                 }
-                Err(AtomicPutError::Other(error)) => return Err(error),
+                Err(AtomicPutError::Other(error) | AtomicPutError::OutcomeUnknown(error)) => {
+                    return Err(error);
+                }
             }
         }
     }
@@ -2589,6 +2612,7 @@ pub fn read_entry_stamp(bytes: Bytes) -> Result<EntryStamp> {
 
 enum AtomicPutError {
     AlreadyExists,
+    OutcomeUnknown(Error),
     Other(Error),
 }
 
@@ -2597,17 +2621,38 @@ async fn atomic_put(
     path: &Path,
     bytes: Bytes,
 ) -> std::result::Result<(), AtomicPutError> {
-    storage
-        .put_if_absent(path, bytes.into())
-        .await
-        .map_err(|error| match error {
-            lance_io::storage::Error::AlreadyExists { .. }
-            | lance_io::storage::Error::Precondition { .. } => AtomicPutError::AlreadyExists,
-            _ => AtomicPutError::Other(Error::io(format!(
-                "failed to create {} atomically: {}",
-                path, error
-            ))),
-        })
+    use lance_io::storage::Error as StorageError;
+    match create_at_position(storage, path, bytes).await {
+        Ok(()) => Ok(()),
+        Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
+            Err(AtomicPutError::AlreadyExists)
+        }
+        Err(error @ StorageError::OutcomeUnknown { .. }) => {
+            Err(AtomicPutError::OutcomeUnknown(error.into()))
+        }
+        Err(error) => Err(AtomicPutError::Other(error.into())),
+    }
+}
+
+// Contention says nothing about the presence of a WAL entry or manifest.
+// Keep the same key and create condition until the store answers definitively.
+pub(super) async fn create_at_position(
+    storage: &Storage,
+    path: &Path,
+    bytes: Bytes,
+) -> lance_io::storage::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match storage.put_if_absent(path, bytes.clone().into()).await {
+            Err(lance_io::storage::Error::RetryableContention { .. })
+                if attempts < MAX_APPEND_CREATE_CONFLICTS =>
+            {
+                attempts += 1;
+                tokio::task::yield_now().await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Probe forward from a hint position to find the next unwritten position.

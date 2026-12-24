@@ -182,7 +182,7 @@ pub(super) async fn dictionary_snapshot_with_meta(
     store: &Storage,
     location: &ManifestLocation,
     spills: &dyn SpillStore,
-) -> Result<(lance_io::storage::ObjectMeta, Box<dyn Reader>)> {
+) -> Result<(lance_io::storage::Metadata, Box<dyn Reader>)> {
     let (meta, _, body) = store
         .read_object_stream(&location.path, Default::default())
         .await?;

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::storage::{Path, Result, StorageBackend};
-use bytes::Bytes;
+
 use futures::StreamExt;
 
 use super::Storage;
@@ -15,19 +15,11 @@ use super::Storage;
 /// server-side copy.
 const MAX_SERVER_SIDE_COPY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-/// Part size for the read+rewrite fallback. Multipart-capable stores
-/// (S3, GCS) require every part except the last to be >=5 MB and allow up to
-/// 10,000 parts. 100 MB sits comfortably inside both bounds and keeps the
-/// part count low (~140 parts for a 14 GB manifest) without large per-part
-/// RAM.
-const COPY_REWRITE_PART_SIZE: usize = 100 * 1024 * 1024;
-
 impl Storage {
     /// Copy an immutable object whose size is already known.
     ///
     /// Use native copy below 5 GiB and sequential multipart upload above it.
-    /// The streaming fallback uses 100 MiB parts and aborts on read, upload, or
-    /// completion errors. It does not clean up uploads on task cancellation.
+    /// Read and write failures abort staging. Completion consumes the upload.
     /// Source-not-found errors retain their classification for commit recovery.
     ///
     /// ```
@@ -42,7 +34,9 @@ impl Storage {
     /// ```
     pub async fn copy_with_size(&self, from: &Path, to: &Path, size: u64) -> Result<()> {
         if size < MAX_SERVER_SIDE_COPY_BYTES {
-            self.inner.copy(from, to).await
+            self.inner
+                .copy(from, to, super::WriteCondition::Overwrite)
+                .await
         } else {
             copy_via_read_rewrite(self.inner.as_ref(), from, to).await
         }
@@ -51,47 +45,19 @@ impl Storage {
 
 async fn copy_via_read_rewrite(store: &dyn StorageBackend, from: &Path, to: &Path) -> Result<()> {
     // NotFound here propagates upward unchanged.
-    let mut stream = store.get(from).await?.into_stream();
-
-    let mut upload = store.put_multipart(to).await?;
-    let mut part_buf: Vec<u8> = Vec::with_capacity(COPY_REWRITE_PART_SIZE);
-
+    let mut stream = store.read(from, Default::default()).await?.body;
+    let mut writer = store.writer(to, super::WriteCondition::Overwrite).await?;
     while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = upload.abort().await;
-                return Err(e);
-            }
+        let result = match chunk {
+            Ok(data) => writer.write(data).await,
+            Err(e) => Err(e),
         };
-        let mut offset = 0;
-        while offset < chunk.len() {
-            let want = COPY_REWRITE_PART_SIZE - part_buf.len();
-            let take = want.min(chunk.len() - offset);
-            part_buf.extend_from_slice(&chunk[offset..offset + take]);
-            offset += take;
-
-            if part_buf.len() >= COPY_REWRITE_PART_SIZE {
-                let payload =
-                    std::mem::replace(&mut part_buf, Vec::with_capacity(COPY_REWRITE_PART_SIZE));
-                if let Err(e) = upload.put_part(Bytes::from(payload).into()).await {
-                    let _ = upload.abort().await;
-                    return Err(e);
-                }
+        if let Err(error) = result {
+            if let Err(e) = writer.abort().await {
+                log::warn!("Aborting copy to {to}: {e}");
             }
+            return Err(error);
         }
     }
-
-    if !part_buf.is_empty()
-        && let Err(e) = upload.put_part(Bytes::from(part_buf).into()).await
-    {
-        let _ = upload.abort().await;
-        return Err(e);
-    }
-
-    if let Err(e) = upload.complete().await {
-        let _ = upload.abort().await;
-        return Err(e);
-    }
-    Ok(())
+    writer.finish().await.map(|_| ())
 }

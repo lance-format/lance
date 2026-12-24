@@ -269,12 +269,14 @@ pub(crate) async fn join_local_io<T>(
     handle: tokio::task::JoinHandle<std::io::Result<T>>,
 ) -> StorageResult<T> {
     match handle.await {
-        Ok(result) => result.map_err(|err| StorageError::Generic {
-            store: "LocalFileSystem",
+        Ok(result) => result.map_err(|err| StorageError::Io {
+            status: None,
+            retryable: true,
             source: err.into(),
         }),
-        Err(err) => Err(StorageError::Generic {
-            store: "LocalFileSystem",
+        Err(err) => Err(StorageError::Io {
+            status: None,
+            retryable: true,
             source: Box::new(err),
         }),
     }
@@ -721,10 +723,10 @@ mod tests {
         assert!(reader.get_range_u64(1000..1000).await.unwrap().is_empty());
 
         let err = reader.get_range_u64(199_000..300_000).await.unwrap_err();
-        let StorageError::Generic { store, source } = err else {
+        let StorageError::Io { source, .. } = err else {
             panic!("expected a local filesystem error, got {err:?}");
         };
-        assert_eq!(store, "LocalFileSystem");
+
         assert_eq!(
             source.downcast_ref::<std::io::Error>().unwrap().kind(),
             ErrorKind::UnexpectedEof

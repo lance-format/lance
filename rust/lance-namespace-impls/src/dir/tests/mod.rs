@@ -19,7 +19,7 @@ use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::{FtsQuery, Operator};
 use lance_io::storage::providers::local::FileStoreProvider;
-use lance_io::storage::{BackendConfig, Error as StorageError, PutOptions, StorageBackend};
+use lance_io::storage::{BackendConfig, Error as StorageError, StorageBackend};
 use lance_io::storage::{StorageParams, StorageRegistry, uri_to_url};
 use lance_io::utils::testing::CountingBackend;
 use lance_linalg::distance::MetricType;

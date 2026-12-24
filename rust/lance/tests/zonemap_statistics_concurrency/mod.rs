@@ -12,7 +12,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::scalar::ScalarValue;
-use futures::stream::BoxStream;
 use lance::Dataset;
 use lance::dataset::WriteParams;
 use lance::dataset::builder::DatasetBuilder;
@@ -26,10 +25,9 @@ use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::storage::StorageParams;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as StoreResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+    WritePayload,
 };
 use lance_table::format::IndexMetadata;
 use lance_table::io::commit::ManifestNamingScheme;
@@ -103,7 +101,13 @@ impl fmt::Display for ObservedZoneMapStore {
 
 #[async_trait]
 impl StorageBackend for ObservedZoneMapStore {
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.store.capabilities()
+    }
+    async fn stat(&self, path: &Path, options: StatOptions) -> StoreResult<Metadata> {
+        self.store.stat(path, options).await
+    }
+    async fn read(&self, path: &Path, options: ReadOptions) -> StoreResult<ReadResponse> {
         let is_manifest = path
             .filename()
             .is_some_and(|name| name.ends_with(".manifest"));
@@ -113,10 +117,10 @@ impl StorageBackend for ObservedZoneMapStore {
         } else if is_manifest && self.probe.track_manifests {
             &self.probe.manifest_reads
         } else {
-            if is_manifest && !options.head {
+            if is_manifest {
                 self.probe.manifest_reads.fetch_add(1, Ordering::SeqCst);
             }
-            return self.store.get_opts(path, options).await;
+            return self.store.read(path, options).await;
         };
 
         if let Some(reads) = &self.probe.out_of_order_reads {
@@ -134,11 +138,7 @@ impl StorageBackend for ObservedZoneMapStore {
                     tokio::time::timeout(Duration::from_millis(250), rx.wait_for(|failed| *failed))
                         .await;
             }
-            return self.store.get_opts(path, options).await;
-        }
-
-        if options.head {
-            return self.store.get_opts(path, options).await;
+            return self.store.read(path, options).await;
         }
 
         counter.fetch_add(1, Ordering::SeqCst);
@@ -152,73 +152,43 @@ impl StorageBackend for ObservedZoneMapStore {
             })
             .await;
         }
-        let result = self.store.get_opts(path, options).await;
+        let result = self.store.read(path, options).await;
         self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
         result
     }
-
-    async fn get_ranges(
-        &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StoreResult<Vec<bytes::Bytes>> {
-        self.store.get_ranges(location, ranges).await
-    }
-
-    async fn put_opts(
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StoreResult<PutResult> {
-        self.store.put_opts(path, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StoreResult<Option<String>> {
+        self.store.write(path, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        opts: PutMultipartOptions,
-    ) -> StoreResult<Box<dyn MultipartUpload>> {
-        self.store.put_multipart_opts(path, opts).await
+        opts: WriteCondition,
+    ) -> StoreResult<Box<dyn StorageWriter>> {
+        self.store.writer(path, opts).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        paths: BoxStream<'static, StoreResult<Path>>,
-    ) -> BoxStream<'static, StoreResult<Path>> {
-        self.store.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.store.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.store.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.store.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.store.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-        self.store.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+        self.store.copy(from, to, options).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StoreResult<PaginatedListResult> {
-        self.store.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
-        self.store.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> StoreResult<()> {
-        self.store.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StoreResult<()> {
+        self.store.rename(from, to, options).await
     }
 }
 

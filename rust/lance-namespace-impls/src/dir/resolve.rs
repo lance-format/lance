@@ -994,7 +994,7 @@ impl DirectoryNamespace {
     /// `object_store` does not expose HTTP status codes, so match the (deliberately
     /// narrow) canonical status phrases in the message.
     fn is_service_unavailable_error(err: &StorageError) -> bool {
-        if let StorageError::Generic { source, .. } = err {
+        if let StorageError::Io { source, .. } = err {
             let message = source.to_string().to_ascii_lowercase();
             message.contains("503 service unavailable")
                 || message.contains("502 bad gateway")

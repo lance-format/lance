@@ -26,8 +26,9 @@ impl Future for UringReadFuture {
         if state.completed {
             // Operation completed - take the result
             match state.err.take() {
-                Some(err) => Poll::Ready(Err(crate::storage::Error::Generic {
-                    store: "io_uring",
+                Some(err) => Poll::Ready(Err(crate::storage::Error::Io {
+                    status: None,
+                    retryable: true,
                     source: Box::new(err),
                 })),
                 None => {

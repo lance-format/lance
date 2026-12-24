@@ -973,7 +973,7 @@ impl From<crate::storage::Error> for Error {
             crate::storage::Error::NotFound { path, .. } => Self::not_found(path),
             crate::storage::Error::InvalidInput { source } => Self::invalid_input_source(source),
             crate::storage::Error::NotSupported { source } => Self::not_supported_source(source),
-            // External can carry a shared reader failure. Keep it as I/O so a missing
+            // Io can carry a shared reader failure. Keep it as I/O so a missing
             // backing file is not mistaken for a missing dataset.
             other => Self::io_source(Box::new(other)),
         }
@@ -1373,8 +1373,9 @@ mod test {
         // Taken by value while other clones live, a clone becomes `Error::Shared`;
         // is_not_found must still propagate through a downstream error chain.
         let downstream_error = Error::wrapped(Box::new(Error::io_source(Box::new(
-            crate::storage::Error::Generic {
-                store: "N/A",
+            crate::storage::Error::Io {
+                status: None,
+                retryable: false,
                 source: Box::new(cloned.into_inner()),
             },
         ))));
@@ -1397,15 +1398,16 @@ mod test {
         // make sure ? captures the correct location
         // .into() WILL NOT capture the correct location
         let f: Box<dyn Fn() -> Result<()>> = Box::new(|| {
-            Err(crate::storage::Error::Generic {
-                store: "",
+            Err(crate::storage::Error::Io {
+                status: None,
+                retryable: false,
                 source: "".into(),
             })?;
             Ok(())
         });
         match f().unwrap_err() {
             Error::IO { location, .. } => {
-                // +4 is the beginning of crate::storage::Error::Generic...
+                // +4 is the beginning of crate::storage::Error::Io...
                 assert_eq!(location.line(), current_fn.line() + 4, "{}", location)
             }
             #[allow(unreachable_patterns)]

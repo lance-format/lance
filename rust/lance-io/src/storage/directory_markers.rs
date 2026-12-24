@@ -146,7 +146,29 @@ impl HttpService for MarkerService {
             && url
                 .query_pairs()
                 .any(|(key, value)| key == "list-type" && value == "2");
+        let delete_body = if request.method() == Method::POST && url.query() == Some("delete") {
+            Some(request.body().as_bytes().cloned().ok_or_else(|| {
+                http_error(std::io::Error::other(
+                    "expected a buffered DeleteObjects request",
+                ))
+            })?)
+        } else {
+            None
+        };
         let response = self.inner.execute(request).await?;
+        if let Some(request) = delete_body
+            && response.status().is_success()
+        {
+            let (mut parts, body) = response.into_parts();
+            let mut bytes = body.bytes().await?;
+            if let Some(expanded) = validate_delete_result(&request, &bytes)
+                .map_err(|error| HttpError::new_boxed(HttpErrorKind::Decode, error))?
+            {
+                parts.headers.remove(http::header::CONTENT_LENGTH);
+                bytes = expanded.into();
+            }
+            return Ok(HttpResponse::from_parts(parts, bytes.into()));
+        }
         if !is_listing || !response.status().is_success() {
             return Ok(response);
         }
@@ -157,6 +179,98 @@ impl HttpService for MarkerService {
         parts.headers.remove(http::header::CONTENT_LENGTH);
         Ok(HttpResponse::from_parts(parts, filtered.into()))
     }
+}
+
+// The SDK infers success for keys omitted from a quiet response. Validate
+// the entire document and its keys before letting it take that complement.
+fn validate_delete_result(
+    request: &[u8],
+    body: &[u8],
+) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    #[derive(serde::Deserialize)]
+    struct Key {
+        #[serde(rename = "Key")]
+        key: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Delete {
+        #[serde(rename = "Object")]
+        objects: Vec<Key>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Failed {
+        #[serde(rename = "Key")]
+        key: String,
+        #[serde(rename = "Code")]
+        code: String,
+    }
+    #[derive(serde::Deserialize)]
+    enum Outcome {
+        Deleted(Key),
+        Error(Failed),
+    }
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(rename = "$value", default)]
+        outcomes: Vec<Outcome>,
+    }
+    let request: Delete = quick_xml::de::from_reader(request)?;
+    let mut remaining = std::collections::HashMap::new();
+    for object in request.objects {
+        *remaining.entry(object.key).or_insert(0usize) += 1;
+    }
+    let mut reader = Reader::from_reader(body);
+    reader.config_mut().expand_empty_elements = true;
+    let mut root = false;
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    if root || tag.local_name().as_ref() != b"DeleteResult" {
+                        return Err("invalid DeleteObjects response root".into());
+                    }
+                    root = true;
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.checked_sub(1).ok_or("unexpected closing tag")?,
+            Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {}
+            Event::Decl(_) if !root => {}
+            Event::Comment(_) => {}
+            Event::Eof if root && depth == 0 => break,
+            Event::Eof => return Err("incomplete DeleteObjects response".into()),
+            _ if depth <= 1 => return Err("unexpected DeleteObjects response content".into()),
+            _ => {}
+        }
+    }
+    let response: Response = quick_xml::de::from_reader(body)?;
+    // Arrow requires at least one child in DeleteResult. A validated empty
+    // quiet response acknowledges every requested key.
+    if response.outcomes.is_empty() {
+        let mut xml = String::from("<DeleteResult>");
+        for key in remaining.keys() {
+            xml.push_str("<Deleted><Key>");
+            xml.push_str(&quick_xml::escape::escape(key.as_str()));
+            xml.push_str("</Key></Deleted>");
+        }
+        xml.push_str("</DeleteResult>");
+        return Ok(Some(xml));
+    }
+    for outcome in response.outcomes {
+        let key = match outcome {
+            Outcome::Deleted(object) => object.key,
+            Outcome::Error(error) if !error.code.is_empty() => error.key,
+            Outcome::Error(_) => return Err("missing DeleteObjects error code".into()),
+        };
+        let count = remaining
+            .get_mut(&key)
+            .ok_or("unrequested DeleteObjects key")?;
+        *count = count
+            .checked_sub(1)
+            .ok_or("duplicate DeleteObjects outcome")?;
+    }
+    Ok(None)
 }
 
 /// Remove marker entries before the upstream parser erases their trailing slash.
@@ -315,14 +429,6 @@ mod tests {
 
     impl BackendWrapper for DirectoryRemovalTracker {
         fn wrap(&self, _: &str, backend: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
-            backend
-        }
-
-        fn wrap_directory_removal(
-            &self,
-            _: &str,
-            backend: Arc<dyn StorageBackend>,
-        ) -> Arc<dyn StorageBackend> {
             Arc::new(IoTrackingBackend::new(backend, self.stats.clone()))
         }
     }
@@ -412,16 +518,15 @@ mod tests {
                 Path::parse("dataset/run & 1/empty").unwrap()
             ]
         );
-        let files: Vec<_> = store
-            .inner
-            .list_with_offset(
-                Some(&Path::from("dataset")),
-                &Path::from("dataset/data/empty"),
-            )
-            .map_ok(|meta| meta.location)
-            .try_collect()
-            .await
-            .unwrap();
+        let files: Vec<_> = crate::storage::operations::objects(
+            store.inner.as_ref(),
+            Some(&Path::from("dataset")),
+            Some(&Path::from("dataset/data/empty")),
+        )
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .unwrap();
         assert_eq!(files, [Path::parse("dataset/run & 1/empty").unwrap()]);
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(
@@ -437,9 +542,34 @@ mod tests {
         );
         if wrapped {
             // Both the prefix rewrite and the directory-only tracking must run.
-            assert_eq!(directory_tracker.stats.lock().unwrap().write_iops, 5);
+            assert_eq!(
+                directory_tracker.stats.lock().unwrap().write_iops,
+                bucket.deleted.lock().unwrap().len() as u64
+            );
         }
         store.remove_dir_all("dataset").await.unwrap();
+    }
+
+    #[rstest]
+    #[case::quiet("<DeleteResult/>", true)]
+    #[case::failure(
+        "<DeleteResult><Error><Key>a&amp;b</Key><Code>AccessDenied</Code></Error></DeleteResult>",
+        true
+    )]
+    #[case::unexpected(
+        "<DeleteResult><Deleted><Key>other</Key></Deleted></DeleteResult>",
+        false
+    )]
+    #[case::unknown("<DeleteResult><Other/></DeleteResult>", false)]
+    #[case::partial("<DeleteResult><Deleted><Key>a&amp;b</Key></Deleted>", false)]
+    #[case::extra("<DeleteResult/><DeleteResult/>", false)]
+    #[case::wrong_root("<Error/>", false)]
+    fn quiet_delete_requires_a_complete_response(#[case] response: &str, #[case] valid: bool) {
+        let request = b"<Delete><Object><Key>a&amp;b</Key></Object></Delete>";
+        assert_eq!(
+            validate_delete_result(request, response.as_bytes()).is_ok(),
+            valid
+        );
     }
 
     #[rstest]

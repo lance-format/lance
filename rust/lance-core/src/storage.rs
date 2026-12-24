@@ -7,4 +7,8 @@ pub mod path;
 pub use path::Path;
 
 mod error;
+mod payload;
+mod types;
 pub use error::{Error, Result};
+pub use payload::WritePayload;
+pub use types::*;

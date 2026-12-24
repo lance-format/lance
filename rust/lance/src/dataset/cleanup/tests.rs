@@ -53,9 +53,9 @@ use lance_index::scalar::ScalarIndexParams;
 #[cfg(any(feature = "aws", feature = "azure"))]
 use lance_io::storage::storage_options::StorageOptionsAccessor;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, ReadOptions, ReadResponse,
+    Result as StorageResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+    WritePayload,
 };
 use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_io::utils::testing::{DelayConfig, DelayedBackend};
@@ -223,151 +223,114 @@ struct BulkDeleteStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for BulkDeleteStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        lance_io::storage::Capabilities {
+            max_delete_batch: std::num::NonZeroUsize::new(1000),
+            ..self.inner.capabilities()
+        }
+    }
+    async fn write(
         &self,
         location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.inner.put_opts(location, bytes, opts).await
+        bytes: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(location, bytes, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        self.inner.get_opts(location, options).await
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        self.inner.stat(location, options).await
     }
-
-    async fn get_ranges(
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        self.inner.read(location, options).await
+    }
+    async fn delete(
         &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(location, ranges).await
-    }
-
-    // `StorageBackend::delete` routes a single delete through `delete_stream` with
-    // one path, so this override covers both shapes: one operation per call.
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        let inner = Arc::clone(&self.inner);
-        let observations = Arc::clone(&self.observations);
-        let latency = self.latency;
-        stream::once(async move {
-            let mut paths = Vec::new();
-            let mut outcomes = Vec::new();
-            let mut locations = locations;
-            while let Some(location) = locations.next().await {
-                match location {
-                    Ok(path) => paths.push(path),
-                    // Keep an input error as that path's outcome rather than
-                    // dropping the rest of the batch.
-                    Err(error) => outcomes.push(Err(error)),
-                }
-            }
-            observations.batches.lock().unwrap().push(paths.len());
-            if let Some(request_store) = &observations.request_store {
-                return request_store
-                    .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());
-            }
-            let gate = observations.gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                gate.send((paths.clone(), tx)).unwrap();
-                rx.await.unwrap();
-            }
-            tokio::time::sleep(latency).await;
-            if observations.fail_whole_request.load(Ordering::SeqCst) {
-                return stream::once(async move {
-                    Err(StorageError::Generic {
-                        store: "BulkDeleteStore",
-                        source: "bulk delete request rejected".into(),
-                    })
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        use lance_io::storage::{DeleteReport, DeleteTarget};
+        let observations = &self.observations;
+        let paths = targets
+            .iter()
+            .map(|target| match target {
+                DeleteTarget::Object(path) => path.clone(),
+                _ => panic!("expected file deletion"),
+            })
+            .collect::<Vec<_>>();
+        observations.batches.lock().unwrap().push(paths.len());
+        if let Some(request_store) = &observations.request_store {
+            return request_store.delete(targets).await;
+        }
+        let gate = observations.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            gate.send((paths.clone(), tx)).unwrap();
+            rx.await.unwrap();
+        }
+        tokio::time::sleep(self.latency).await;
+        if observations.fail_whole_request.load(Ordering::SeqCst) {
+            return Err(StorageError::Io {
+                status: None,
+                retryable: false,
+                source: "bulk delete request rejected".into(),
+            });
+        }
+        let inject = observations.inject_outcomes.load(Ordering::SeqCst);
+        let mut outcomes = Vec::new();
+        for (path, target) in paths.into_iter().zip(targets) {
+            let name = path.as_ref();
+            let outcome = if inject && name.contains("-denied-") {
+                Err(StorageError::PermissionDenied {
+                    path: path.to_string(),
+                    source: "access denied".into(),
                 })
-                .boxed();
-            }
-            let inject = observations.inject_outcomes.load(Ordering::SeqCst);
-            for path in paths {
-                if inject && path.as_ref().contains(BULK_OMITTED) {
-                    // A provider may remove a key and still leave it out of the
-                    // response, so the caller sees no outcome for it.
-                    let _ = inner.delete(&path).await;
-                    continue;
-                }
-                if inject && path.as_ref().contains("-denied-") {
-                    outcomes.push(Err(StorageError::PermissionDenied {
+            } else if inject && name.contains(BULK_REJECTED) {
+                Err(StorageError::Io {
+                    status: None,
+                    retryable: false,
+                    source: format!("bulk delete rejected {path}").into(),
+                })
+            } else {
+                let mut report = self.inner.delete(std::slice::from_ref(target)).await?;
+                if inject && name.contains(BULK_OMITTED) {
+                    Err(StorageError::OutcomeUnknown {
                         path: path.to_string(),
-                        source: std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
-                    }));
-                    continue;
-                }
-                if inject && path.as_ref().contains(BULK_REJECTED) {
-                    outcomes.push(Err(StorageError::Generic {
-                        store: "BulkDeleteStore",
-                        source: format!("bulk delete rejected {path}").into(),
-                    }));
-                    continue;
-                }
-                if inject && path.as_ref().contains(BULK_ALREADY_GONE) {
-                    // Another cleanup removed the key after the listing: the
-                    // removal is real and the report is not-found.
-                    let _ = inner.delete(&path).await;
-                    outcomes.push(Err(StorageError::NotFound {
+                        source: "missing outcome".into(),
+                    })
+                } else if inject && name.contains(BULK_ALREADY_GONE) {
+                    Err(StorageError::NotFound {
                         path: path.to_string(),
                         source: "removed after the listing".into(),
-                    }));
-                    continue;
+                    })
+                } else {
+                    report.outcomes.pop().unwrap()
                 }
-                outcomes.push(match inner.delete(&path).await {
-                    Ok(()) => Ok(path),
-                    Err(error) => Err(error),
-                });
-            }
-            stream::iter(outcomes).boxed()
+            };
+            outcomes.push(outcome);
+        }
+        Ok(DeleteReport {
+            outcomes,
+            request_error: None,
         })
-        .flatten()
-        .boxed()
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.inner.copy(from, to, opts).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.inner.rename(from, to, opts).await
     }
 }
 

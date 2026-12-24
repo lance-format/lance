@@ -1007,7 +1007,7 @@ async fn execute_blob_read_plan(
         let scheduler = execution.scheduler_for(&task.source);
         // The plan already bounds physical reads; probing the backing object's
         // size would add a metadata request without validating the blob slice.
-        let reader = task.source.storage.open(&task.source.path).await?;
+        let reader = task.source.open().await?;
         let file_scheduler = scheduler.open_reader(reader.into());
         let priority = first_range.start;
         let physical_range_count = physical_ranges.len();

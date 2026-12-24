@@ -618,7 +618,7 @@ async fn cleanup_thinning_anchors_to_hint(
         }
     }
     let dataset = fixture.open().await.unwrap();
-    assert!(!dataset.table_state.storage.list_is_lexically_ordered);
+    assert!(!dataset.table_state.storage.capabilities().ordered_list);
     write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 7).await;
     let dataset = if pinned_snapshot {
         Box::new(dataset.checkout_version(6).await.unwrap())

@@ -23,113 +23,95 @@
 //! Backend-independent storage error categories.
 
 use super::path;
+use std::time::Duration;
 
 /// A specialized `Result` for storage errors
-pub type Result<T, E = Error> = std::result::Result<T, E>;
+pub type Result<T> = std::result::Result<T, Error>;
 
-/// A specialized `Error` for storage errors
+/// Storage failures distinguish rejected operations from ambiguous publication.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A fallback error type when no variant matches
-    #[error("Generic {} error: {}", store, source)]
-    Generic {
-        /// The store this error originated from
-        store: &'static str,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
-    },
-
-    /// Error when the object is not found at given location
-    #[error("Object at location {} not found: {}", path, source)]
-    NotFound {
-        /// The path to file
-        path: String,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
-    },
-
-    /// Error for invalid path
-    #[error("Encountered object with invalid path: {}", source)]
-    InvalidPath {
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
-    /// Invalid request or provider configuration; retrying unchanged cannot succeed.
     #[error("Invalid storage input: {source}")]
     InvalidInput {
-        /// The rejected value and validation context.
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Error when the attempted operation is not supported
-    #[error("Operation not supported: {}", source)]
-    NotSupported {
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    #[error("Encountered object with invalid path: {source}")]
+    InvalidPath {
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Error when the object already exists
-    #[error("Object at location {} already exists: {}", path, source)]
+    #[error("Invalid range for {path}: {source}")]
+    InvalidRange {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Object at location {path} not found: {source}")]
+    NotFound {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Object at path {path} already exists: {source}")]
     AlreadyExists {
-        /// The path to the
         path: String,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Error when the required conditions failed for the operation
-    #[error("Request precondition failure for path {}: {}", path, source)]
+    #[error("Retryable contention for {path}: {source}")]
+    RetryableContention {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Request precondition failure for path {path}: {source}")]
     Precondition {
-        /// The path to the file
         path: String,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Error when the object at the location isn't modified
-    #[error("Object at location {} not modified: {}", path, source)]
-    NotModified {
-        /// The path to the file
-        path: String,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
-    },
-
-    /// Error when the used credentials don't have enough permission
-    /// to perform the requested operation
-    #[error(
-        "The operation lacked the necessary privileges to complete for path {}: {}",
-        path,
-        source
-    )]
+    #[error("Permission denied for {path}: {source}")]
     PermissionDenied {
-        /// The path to the file
         path: String,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Error when the used credentials lack valid authentication
-    #[error(
-        "The operation lacked valid authentication credentials for path {}: {}",
-        path,
-        source
-    )]
+    #[error("Unauthenticated for {path}: {source}")]
     Unauthenticated {
-        /// The path to the file
         path: String,
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Error originating outside the storage backend (for example, Lance callbacks or readers)
-    #[error("External error: {source}")]
-    External {
-        /// The wrapped error
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    #[error("Operation not supported: {source}")]
+    NotSupported {
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
+    #[error("Rate limited: {source}")]
+    RateLimited {
+        retry_after: Option<Duration>,
+        retryable: bool,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Storage I/O error: {source}")]
+    Io {
+        status: Option<u16>,
+        retryable: bool,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("Unknown outcome for {path}: {source}")]
+    OutcomeUnknown {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+impl Error {
+    /// Whether a failed read or listing request can be tried again.
+    /// Reopening an interrupted body also requires a resume guard.
+    pub fn is_retryable_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Io {
+                retryable: true,
+                ..
+            } | Self::RateLimited {
+                retryable: true,
+                ..
+            }
+        )
+    }
 }
 
 impl From<Error> for std::io::Error {
@@ -157,7 +139,9 @@ impl From<crate::Error> for Error {
                 path: uri.clone(),
                 source: Box::new(source),
             },
-            other => Self::External {
+            other => Self::Io {
+                status: None,
+                retryable: false,
                 source: Box::new(other),
             },
         }
@@ -180,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn other_lance_errors_convert_to_external() {
+    fn other_lance_errors_convert_to_io() {
         for err in [
             crate::Error::not_supported("unsupported"),
             crate::Error::invalid_input("bad input"),
@@ -188,8 +172,8 @@ mod tests {
         ] {
             let storage_err = Error::from(err);
             assert!(
-                matches!(&storage_err, Error::External { .. }),
-                "expected External, got {storage_err:?}"
+                matches!(&storage_err, Error::Io { .. }),
+                "expected Io, got {storage_err:?}"
             );
             let io_err = std::io::Error::from(storage_err);
             assert_eq!(io_err.kind(), std::io::ErrorKind::Other);

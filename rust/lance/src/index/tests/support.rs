@@ -882,8 +882,9 @@ impl RequestIndexStoreWrapper {
                 if path.as_ref().contains(&index_path) {
                     policy_requests.lock().unwrap().push(method.to_owned());
                     if policy_revoked.load(Ordering::Relaxed) {
-                        return Err(lance_io::storage::Error::Generic {
-                            store: "RequestIndexStoreWrapper",
+                        return Err(lance_io::storage::Error::Io {
+                            status: None,
+                            retryable: true,
                             source: "request credentials have been revoked".into(),
                         }
                         .into());

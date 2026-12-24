@@ -7,7 +7,6 @@ use std::{collections::HashMap, str::FromStr, sync::Arc};
 use std::time::Duration;
 
 use crate::storage::directory_markers::MarkerConnector;
-use object_store::list::PaginatedListStore;
 use object_store::{
     ClientOptions, CredentialProvider, ObjectStore as OSObjectStore, Result as ObjectStoreResult,
     client::{HttpClient, HttpConnector, HttpRequestBody, ReqwestConnector},
@@ -256,7 +255,11 @@ impl GcsStoreProvider {
         transport: Transport,
         // Concrete rather than `dyn`, so the caller keeps the handle a paginated listing
         // needs: `PaginatedListStore` is a separate trait from `Storage`.
-    ) -> Result<(Arc<GoogleCloudStorage>, Arc<dyn OSObjectStore>)> {
+    ) -> Result<(
+        Arc<GoogleCloudStorage>,
+        Arc<dyn OSObjectStore>,
+        Arc<GoogleCloudStorage>,
+    )> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
         let retry_config = storage_options.client_retry_config()?;
@@ -304,6 +307,21 @@ impl GcsStoreProvider {
             .build()
             .map_err(crate::storage::backend::object_store::from_error)?;
 
+        let conditional = builder
+            .clone()
+            .with_credentials(files_store.credentials().clone())
+            .with_signing_credentials(files_store.signing_credentials().clone())
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .with_http_connector(MarkerConnector::files(cloud_http_connector(
+                throttle_state,
+                metrics_base.clone(),
+                transport.clone(),
+            )))
+            .build()
+            .map_err(crate::storage::backend::object_store::from_error)?;
         // Keep credential refresh on the files transport. The directory transport
         // only accepts object DELETE requests.
         let directory_store = builder
@@ -318,7 +336,11 @@ impl GcsStoreProvider {
             .build()
             .map_err(crate::storage::backend::object_store::from_error)?;
 
-        Ok((Arc::new(files_store), Arc::new(directory_store)))
+        Ok((
+            Arc::new(files_store),
+            Arc::new(directory_store),
+            Arc::new(conditional),
+        ))
     }
 }
 
@@ -349,22 +371,21 @@ impl StorageProvider for GcsStoreProvider {
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let (backend, directory_backend) = if use_opendal {
+        use crate::storage::{Cas, Pagination, backend::object_store::ObjectStoreBackend};
+        let backend = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
                 .build_opendal_gcs_store(&base_path, &storage_options)
                 .await?;
-            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
-                store.clone(),
+            ObjectStoreBackend::bridge(Arc::new(store)).configured(
+                Cas::Unsupported,
+                true,
+                Pagination::Stream,
+                1,
+                params.use_constant_size_upload_parts,
             )
-                as Arc<dyn OSObjectStore>);
-            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
-                store.directory_view(),
-            )
-                as Arc<dyn OSObjectStore>);
-            (backend, dir)
         } else {
-            let (store, directory_store) = self
+            let (store, directory_store, conditional) = self
                 .build_google_cloud_store(
                     &base_path,
                     &storage_options,
@@ -373,19 +394,17 @@ impl StorageProvider for GcsStoreProvider {
                     Transport::new(params.http_client_wrapper.as_ref()),
                 )
                 .await?;
-            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
-                store.clone() as Arc<dyn OSObjectStore>,
-                store as Arc<dyn PaginatedListStore>,
-            );
-            let dir = crate::storage::backend::object_store::from_object_store(directory_store);
-            (backend, dir)
+            ObjectStoreBackend::paged(store)
+                .with_single_put(conditional)
+                .with_markers(Some(directory_store))
+                .configured(
+                    Cas::GenerationVersion,
+                    true,
+                    Pagination::Fixed,
+                    1000,
+                    params.use_constant_size_upload_parts,
+                )
         };
-
-        let directory_backend = crate::storage::throttle::with_backend_throttling(
-            throttle_state.clone(),
-            !use_opendal,
-            directory_backend,
-        );
         let backend = crate::storage::throttle::with_backend_throttling(
             throttle_state,
             !use_opendal,
@@ -393,17 +412,11 @@ impl StorageProvider for GcsStoreProvider {
         );
 
         let mut backend_config = super::BackendConfig::new(backend, String::from("gs"));
-        backend_config.directory_backend = Some(directory_backend);
         backend_config.store_prefix = Some(store_prefix);
         backend_config.block_size = block_size;
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
-        backend_config.list_is_lexically_ordered = true;
         backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
-        backend_config.mutation_backend = (!use_opendal && params.http_client_wrapper.is_none())
-            .then_some(crate::storage::MutationBackend::SinglePutGeneration {
-                use_version_id: true,
-            });
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Gcp);
         Ok(backend_config)
@@ -856,13 +869,13 @@ mod tests {
             &self,
             request: LanceHttpRequest,
         ) -> std::result::Result<LanceHttpResponse, LanceHttpError> {
-            let (status, body) = match (request.method().as_str(), request.uri().path()) {
+            let (status, body) = match (request.method.as_str(), request.uri.path()) {
                 ("POST", "/o/oauth2/token") => (
                     StatusCode::OK,
                     r#"{"access_token":"fixture-token","expires_in":3600}"#,
                 ),
                 ("DELETE", path) => {
-                    assert_eq!(request.headers()[AUTHORIZATION], "Bearer fixture-token");
+                    assert_eq!(request.headers[AUTHORIZATION], "Bearer fixture-token");
                     let key = path.strip_prefix("/bucket/").unwrap();
                     assert!(
                         self.keys.lock().unwrap().remove(key),
@@ -875,9 +888,12 @@ mod tests {
             let body = http_body_util::Full::new(bytes::Bytes::from(body.to_string()))
                 .map_err(|never| match never {})
                 .boxed();
-            let mut response = http::Response::new(body);
-            *response.status_mut() = status;
-            Ok(response)
+            Ok(LanceHttpResponse {
+                status,
+                version: Default::default(),
+                headers: Default::default(),
+                body,
+            })
         }
     }
 
@@ -912,7 +928,7 @@ mod tests {
             Arc::new(AuthorizedUserGcsMock { keys: keys.clone() });
 
         // Build from explicit options so the fixture always selects the upstream ADC provider.
-        let (_, directory_store) = GcsStoreProvider
+        let (_, directory_store, _) = GcsStoreProvider
             .build_google_cloud_store(
                 &Url::parse("gs://bucket").unwrap(),
                 &storage_options,
@@ -947,12 +963,9 @@ mod tests {
             .new_store(url, &params)
             .await
             .unwrap();
-        assert!(
-            store
-                .read_for_generation_update(&crate::storage::Path::from("path/file"))
-                .await
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            store.capabilities().cas,
+            crate::storage::Cas::GenerationVersion
         );
         let found = store
             .read_object(&crate::storage::Path::from("path/file"))

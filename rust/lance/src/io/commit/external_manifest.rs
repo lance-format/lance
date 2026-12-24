@@ -5,20 +5,17 @@
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
-    use std::ops::Range;
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use bytes::Bytes;
-    use futures::stream::BoxStream;
     use futures::{StreamExt, TryStreamExt, future::join_all};
     use lance_core::{Error, Result};
     use lance_derive::async_trait;
     use lance_io::storage::Storage;
     use lance_io::storage::{
-        CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
-        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
+        Error as StorageError, Metadata, Path, ReadOptions, ReadResponse, Result as OSResult,
+        StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
     };
     use lance_io::utils::testing::TestBackendWrapper;
     use lance_table::io::commit::external_manifest::{
@@ -241,7 +238,7 @@ mod test {
         let body = b"manifest body";
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(body))
+            .put_payload(&final_path, WritePayload::from_static(body))
             .await
             .expect("seed finalized manifest");
         inner_store
@@ -273,7 +270,7 @@ mod test {
         let v1_path = ManifestNamingScheme::V1.manifest_path(&base_path, version);
 
         storage
-            .put_payload(&v1_path, PutPayload::from_static(b"v1 manifest body"))
+            .put_payload(&v1_path, WritePayload::from_static(b"v1 manifest body"))
             .await
             .expect("seed V1 manifest");
         inner_store.lock().await.insert(
@@ -305,7 +302,7 @@ mod test {
         let body = b"manifest body";
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(body))
+            .put_payload(&final_path, WritePayload::from_static(body))
             .await
             .expect("seed finalized manifest");
         let handler = ExternalManifestCommitHandler {
@@ -340,7 +337,7 @@ mod test {
         let body = b"manifest body";
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(body))
+            .put_payload(&final_path, WritePayload::from_static(body))
             .await
             .expect("seed finalized manifest");
         let handler = ExternalManifestCommitHandler {
@@ -375,7 +372,7 @@ mod test {
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         storage
-            .put_payload(&staging_path, PutPayload::from_static(b"manifest body"))
+            .put_payload(&staging_path, WritePayload::from_static(b"manifest body"))
             .await
             .expect("seed staging manifest");
         let staging_meta = storage
@@ -430,7 +427,7 @@ mod test {
         let version = 1;
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         storage
-            .put_payload(&staging_path, PutPayload::from_static(b"manifest body"))
+            .put_payload(&staging_path, WritePayload::from_static(b"manifest body"))
             .await
             .expect("seed staging manifest");
         let staging_meta = storage
@@ -961,81 +958,63 @@ mod test {
 
     #[async_trait]
     impl StorageBackend for CopyCapStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> OSResult<PutResult> {
-            self.inner.put_opts(location, bytes, opts).await
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.inner.capabilities()
         }
-
-        async fn put_multipart_opts(
+        async fn write(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
+            bytes: WritePayload,
+            opts: WriteCondition,
+        ) -> OSResult<Option<String>> {
+            self.inner.write(location, bytes, opts).await
+        }
+        async fn writer(
+            &self,
+            location: &Path,
+            opts: WriteCondition,
+        ) -> OSResult<Box<dyn StorageWriter>> {
             self.put_multipart_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.put_multipart_opts(location, opts).await
+            self.inner.writer(location, opts).await
         }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-            // `head()` is a default method on `Storage` that delegates to
-            // `get_opts(location, GetOptions { head: true, .. })`. To make a
-            // staging file *appear* to be 14 GB without holding 14 GB in
-            // memory, we override the size in the returned ObjectMeta here.
-            let mut res = self.inner.get_opts(location, options).await?;
+        async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
+            // Model an oversized staging file without allocating its contents.
+            let mut res = self.inner.stat(location, options).await?;
+            let overridden = self.effective_size(location, res.size).await;
+            res.size = overridden;
+            Ok(res)
+        }
+        async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
+            let mut res = self.inner.read(location, options).await?;
             let overridden = self.effective_size(location, res.meta.size).await;
             res.meta.size = overridden;
             Ok(res)
         }
-
-        async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        // `head` and `delete` are default methods on `Storage`, derived
-        // from `get_opts`/`delete_stream`. We override `head` indirectly by
-        // overriding `get_opts` below — it returns size based on the
-        // overrides table for the chosen path.
-        fn delete_stream(
+        async fn delete(
             &self,
-            locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
-            self.inner.delete_stream(locations)
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
+        fn list(
             &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.inner.list(req)
         }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> OSResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
             // Mimic S3's CopyObject 5 GB hard cap: read the (possibly-overridden)
             // size of the source via head() and reject if it crosses the cap.
-            let meta = (self as &dyn StorageBackend).head(from).await?;
+            let meta = (self as &dyn StorageBackend)
+                .stat(from, Default::default())
+                .await?;
             if meta.size >= S3_COPY_OBJECT_CAP_BYTES {
-                return Err(StorageError::Generic {
-                    store: "S3",
+                return Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: format!(
                         "EntityTooLarge: ProposedSize {} exceeds CopyObject 5GB cap",
                         meta.size
@@ -1044,11 +1023,10 @@ mod test {
                 });
             }
             self.copy_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.copy_opts(from, to, opts).await
+            self.inner.copy(from, to, opts).await
         }
-
-        async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-            self.inner.rename_opts(from, to, opts).await
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+            self.inner.rename(from, to, opts).await
         }
     }
 
@@ -1086,7 +1064,7 @@ mod test {
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         let body = b"fake manifest body";
         store
-            .put_payload(&staging_path, PutPayload::from_static(body))
+            .put_payload(&staging_path, WritePayload::from_static(body))
             .await
             .expect("seed staging file");
         head_size_overrides
@@ -1176,7 +1154,7 @@ mod test {
         store
             .put_payload(
                 &staging_path,
-                PutPayload::from_static(b"small manifest body"),
+                WritePayload::from_static(b"small manifest body"),
             )
             .await
             .expect("seed staging file");
