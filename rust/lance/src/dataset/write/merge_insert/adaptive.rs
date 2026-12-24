@@ -275,8 +275,26 @@ impl RowCompleter {
     }
 }
 
+/// Bits a value of `data_type` takes in memory, with one validity bit per value
+/// at every level, or `None` for a type whose values vary in size.
+fn fixed_width_bits(data_type: &DataType) -> Option<u64> {
+    let bits = match data_type {
+        DataType::Boolean => 1,
+        DataType::FixedSizeList(item, len) => {
+            fixed_width_bits(item.data_type())?.checked_mul(u64::try_from(*len).ok()?)?
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| fixed_width_bits(field.data_type()))
+            .sum::<Option<u64>>()?,
+        other => fixed_width_bytes(other)?.checked_mul(8)?,
+    };
+    bits.checked_add(1)
+}
+
 /// Joins the sorted source `rows` into the batches a move completes one at a
-/// time, so that the omitted columns of a batch are read together.
+/// time, so that the omitted columns of a batch are read together. The column
+/// `fragment_column` of `rows` holds the number of the fragment a row lies in.
 ///
 /// The bytes of a batch are bounded before its omitted columns are read. If all
 /// of them have a fixed width, a batch takes as many rows as a scan batch while
@@ -286,25 +304,26 @@ impl RowCompleter {
 /// `INDEXED_JOIN_BATCH_ROWS`.
 fn gather_batches(
     rows: SendableRecordBatchStream,
+    fragment_column: &str,
     omitted: &ArrowSchema,
 ) -> impl Stream<Item = DFResult<RecordBatch>> + Send + use<> {
-    let omitted_row_bytes = omitted
+    let omitted_row_bits = omitted
         .fields()
         .iter()
-        .map(|field| fixed_width_bytes(field.data_type()))
+        .map(|field| fixed_width_bits(field.data_type()))
         .sum::<Option<u64>>();
-    let (groups, max_rows) = if omitted_row_bytes.is_some() {
+    let (groups, max_rows) = if omitted_row_bits.is_some() {
         let groups = chunk_concat_stream(rows, INDEXED_JOIN_BATCH_ROWS);
         (groups.boxed(), BATCH_SIZE_FALLBACK)
     } else {
-        let groups = BatchStreamGrouper::new(rows, "_fragment_id".into())
+        let groups = BatchStreamGrouper::new(rows, fragment_column.into())
             .map_ok(|(_, batches)| stream::iter(batches.into_iter().map(Ok)))
             .try_flatten();
         (groups.boxed(), INDEXED_JOIN_BATCH_ROWS)
     };
     let known_bytes = move |group: &RecordBatch| -> Result<u64> {
-        let omitted = omitted_row_bytes.unwrap_or(0);
-        let mut bytes = omitted.saturating_mul(group.num_rows() as u64);
+        let omitted = omitted_row_bits.unwrap_or(0);
+        let mut bytes = omitted.saturating_mul(group.num_rows() as u64).div_ceil(8);
         for column in group.columns() {
             bytes = bytes.saturating_add(array_size(column.as_ref())? as u64);
         }
@@ -341,7 +360,8 @@ fn gather_batches(
 /// Writes the matched rows as whole rows into new fragments and deletes them
 /// from the fragments they came from.
 ///
-/// `rows` yields the source rows in address order. They are completed one batch
+/// `rows` yields the source rows in address order, each with the number of its
+/// fragment in the helper column `fragment_column`. They are completed one batch
 /// of [`gather_batches`] at a time and written through a single stream, so no
 /// more than one gathered batch is held at once, however many rows match. A
 /// batch covers as many fragments as its rows come from, so the number of reads
@@ -360,6 +380,7 @@ pub(super) async fn move_rows(
     source: &ArrowSchema,
     on: &[String],
     rows: SendableRecordBatchStream,
+    fragment_column: &str,
     write_version: ConcreteFileVersion,
     write_params: &WriteParams,
     target_bases_info: &Option<Vec<TargetBaseInfo>>,
@@ -410,7 +431,7 @@ pub(super) async fn move_rows(
         output: output.clone(),
         moved: moved.clone(),
     });
-    let rows = gather_batches(rows, &gathered_schema).and_then(move |batch| {
+    let rows = gather_batches(rows, fragment_column, &gathered_schema).and_then(move |batch| {
         let completer = completer.clone();
         async move { Ok(completer.complete(batch).await?) }
     });
@@ -537,6 +558,8 @@ mod tests {
     // 60 KiB vectors: 426 rows fit the limit, which is three groups of 128.
     #[case::wide_vectors(vec![10; 1000], 50, vec![vector_of(DataType::Float32, 15 * 1024)], vec![384, 384, 232])]
     #[case::vectors_over_the_limit(vec![10; 300], 300, vec![vector_of(DataType::Float32, 1 << 18)], vec![128, 128, 44])]
+    // Two groups hold 24 MiB of values and 3 MiB of validity bits.
+    #[case::validity_of_the_items(vec![10; 256], 50, vec![vector_of(DataType::UInt8, 96 * 1024)], vec![128, 128])]
     // Two groups of 150 KB rows do not fit together, although the average row is far smaller.
     #[case::uneven_source([vec![10; 128], vec![150_000; 256], vec![10; 616]].concat(), 50, vec![DataType::Int64], vec![256, 744])]
     #[case::strings_few_per_fragment(vec![10; 300], 1, vec![DataType::Int64, DataType::Utf8], vec![128, 128, 44])]
@@ -557,10 +580,14 @@ mod tests {
                 .map(|(i, data_type)| ArrowField::new(format!("c{i}"), data_type, true))
                 .collect::<Vec<_>>(),
         );
-        let batches: Vec<_> = gather_batches(source_rows(&lengths, per_fragment), &omitted)
-            .try_collect()
-            .await
-            .unwrap();
+        let batches: Vec<_> = gather_batches(
+            source_rows(&lengths, per_fragment),
+            "_fragment_id",
+            &omitted,
+        )
+        .try_collect()
+        .await
+        .unwrap();
         let sizes: Vec<_> = batches.iter().map(|batch| batch.num_rows()).collect();
         assert_eq!(sizes, expected);
 

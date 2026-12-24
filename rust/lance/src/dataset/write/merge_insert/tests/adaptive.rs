@@ -6,10 +6,20 @@
 
 use super::*;
 use crate::dataset::transaction::UpdateMode;
+use futures::stream::BoxStream;
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_arrow::json::ARROW_JSON_EXT_NAME;
-use lance_io::assert_io_lt;
-use lance_io::utils::tracking_store::IOTracker;
+use lance_core::ROW_ADDR;
+use lance_io::storage::backend::{MultipartUpload, StorageBackend};
+use lance_io::storage::path::Path;
+use lance_io::storage::{
+    CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PaginatedListOptions,
+    PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result as StorageResult,
+};
+use lance_io::utils::testing::TestBackendWrapper;
+use std::ops::Range;
+use std::sync::Mutex;
 
 const ROWS_PER_FRAGMENT: i64 = 200;
 const FRAGMENTS: i64 = 2;
@@ -206,25 +216,138 @@ async fn test_auto_picks_cheaper_strategy(
     assert_rows(&merged, deleted_below, &updated).await;
 }
 
-/// The omitted columns of a batch are read from all of its fragments at once,
-/// so the reads that wait for each other do not grow with the fragments.
+/// Counts the data files being read. A read takes a few milliseconds, so that
+/// reads issued together overlap.
+#[derive(Debug, Default)]
+struct DataFileReads {
+    reading: Mutex<Vec<Path>>,
+    peak: AtomicUsize,
+}
+
+impl DataFileReads {
+    async fn track<T>(&self, location: &Path, read: impl Future<Output = T>) -> T {
+        if !location.as_ref().starts_with("data/") {
+            return read.await;
+        }
+        {
+            let mut reading = self.reading.lock().unwrap();
+            reading.push(location.clone());
+            let files = reading.iter().collect::<HashSet<_>>().len();
+            self.peak.fetch_max(files, Ordering::Relaxed);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let result = read.await;
+        let mut reading = self.reading.lock().unwrap();
+        let index = reading.iter().position(|path| path == location).unwrap();
+        reading.swap_remove(index);
+        result
+    }
+}
+
+#[derive(Debug)]
+struct TrackedReads {
+    inner: Arc<dyn StorageBackend>,
+    reads: Arc<DataFileReads>,
+}
+
+impl std::fmt::Display for TrackedReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TrackedReads({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for TrackedReads {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+        self.reads
+            .track(location, self.inner.get_opts(location, options))
+            .await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.reads
+            .track(location, self.inner.get_ranges(location, ranges))
+            .await
+    }
+
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> StorageResult<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+}
+
+/// The omitted columns of a batch are read from all of its fragments at once.
+/// Calls the move itself, because the join before it reads the fragments too.
 #[tokio::test]
 async fn test_moved_rows_read_fragments_concurrently() {
     let rows_per_file = 16;
     let fragments = ROWS_PER_FRAGMENT * FRAGMENTS / rows_per_file;
-    let io = Arc::new(IOTracker::default());
-    // The delay keeps concurrent reads overlapping, so that they count as one stage.
-    let delay = Arc::new(ThrottledStoreWrapper {
-        config: DelayConfig {
-            wait_get_per_call: Duration::from_millis(5),
-            ..Default::default()
-        },
+    let reads = Arc::new(DataFileReads::default());
+    let tracked = reads.clone();
+    let wrapper = TestBackendWrapper::new(move |inner| {
+        let reads = tracked.clone();
+        Arc::new(TrackedReads { inner, reads })
     });
     let ds = indexed_dataset(
         WriteParams {
             max_rows_per_file: rows_per_file as usize,
             store_params: Some(StorageParams {
-                backend_wrappers: vec![delay, io.clone()],
+                backend_wrappers: vec![Arc::new(wrapper)],
                 ..Default::default()
             }),
             ..Default::default()
@@ -232,16 +355,132 @@ async fn test_moved_rows_read_fragments_concurrently() {
         0,
     )
     .await;
-    assert_eq!(ds.get_fragments().len() as i64, fragments);
 
-    let updated: Vec<i64> = (0..fragments).map(|i| i * rows_per_file + i % 5).collect();
-    io.incremental_stats();
-    let merged = merge(&ds, &updated, MergeInsertWriteMode::Auto).await;
-    let stats = io.incremental_stats();
+    // One row of each fragment as the move receives it: the row address, the
+    // columns the source supplies, and the helper column.
+    let offset = 3;
+    let ids: Vec<i64> = (0..fragments).map(|i| i * rows_per_file + offset).collect();
+    let source = source(&ids, false);
+    let fragment_ids = 0..fragments as u64;
+    let addrs = fragment_ids.clone().map(|id| (id << 32) + offset as u64);
+    let rows = RecordBatch::try_from_iter([
+        (
+            ROW_ADDR,
+            Arc::new(UInt64Array::from_iter_values(addrs)) as ArrayRef,
+        ),
+        ("id", source["id"].clone()),
+        ("payload", source["payload"].clone()),
+        (
+            "_fragment_id",
+            Arc::new(UInt64Array::from_iter_values(fragment_ids)),
+        ),
+    ])
+    .unwrap();
 
-    assert_eq!(update_mode(&merged).await, Some(UpdateMode::RewriteRows));
-    assert_rows(&merged, 0, &updated).await;
-    assert_io_lt!(stats, num_stages, fragments as u64);
+    reads.peak.store(0, Ordering::Relaxed);
+    let schema = rows.schema();
+    super::super::adaptive::move_rows(
+        &ds,
+        &schema,
+        &["id".into()],
+        reader_to_stream(Box::new(RecordBatchIterator::new(
+            [Ok(rows)],
+            schema.clone(),
+        ))),
+        "_fragment_id",
+        ds.manifest.data_storage_format.lance_file_format(),
+        &WriteParams::default(),
+        &None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let peak = reads.peak.load(Ordering::Relaxed);
+    assert!(peak > 1, "read {peak} of {fragments} fragments at a time");
+}
+
+/// The merge numbers the rows by fragment in a helper column. A table column of
+/// the same name must keep its values, or take those the source supplies.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_table_column_named_like_the_fragment_helper(
+    #[values(false, true)] supplied: bool,
+    #[values(
+        MergeInsertWriteMode::Auto,
+        MergeInsertWriteMode::RewriteColumns,
+        MergeInsertWriteMode::RewriteRows
+    )]
+    write_mode: MergeInsertWriteMode,
+) {
+    let rows = |ids: &[i64], tag: &str, scale: u64| {
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef),
+            (
+                "payload",
+                Arc::new(StringArray::from_iter_values(
+                    ids.iter().map(|id| payload(*id, tag)),
+                )),
+            ),
+            (
+                "_fragment_id",
+                Arc::new(UInt64Array::from_iter_values(
+                    ids.iter().map(|id| *id as u64 * scale),
+                )),
+            ),
+            ("extra", Arc::new(Int64Array::from(ids.to_vec()))),
+        ])
+        .unwrap()
+    };
+    let ids: Vec<i64> = (0..ROWS_PER_FRAGMENT * FRAGMENTS).collect();
+    let initial = rows(&ids, "old", 10);
+    let schema = initial.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let columns: &[usize] = if supplied { &[0, 1, 2] } else { &[0, 1] };
+    let batch = rows(&[3, 250], "new", 1000).project(columns).unwrap();
+    let schema = batch.schema();
+    let (merged, _) = merge_job(&Arc::new(ds), false, write_mode)
+        .execute_reader(RecordBatchIterator::new([Ok(batch)], schema))
+        .await
+        .unwrap();
+
+    if write_mode == MergeInsertWriteMode::Auto {
+        assert_eq!(update_mode(&merged).await, Some(UpdateMode::RewriteRows));
+    }
+
+    let updated = merged
+        .scan()
+        .filter("id IN (3, 250)")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let scale = if supplied { 1000 } else { 10 };
+    let mut values: Vec<_> = updated["_fragment_id"]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    values.sort();
+    assert_eq!(values, [3 * scale, 250 * scale]);
 }
 
 #[tokio::test]
