@@ -41,12 +41,11 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::graph::OrderedFloat;
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
-use lance_select::RowAddrMask;
 use roaring::RoaringBitmap;
 
 use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
 use super::{
-    AnnIndexMetrics, LateSearchBudget, UnseenRowSource, restrict_to_segment,
+    AnnIndexMetrics, LateSearchBudget, SegmentFilter, UnseenRowSource, restrict_to_segment,
     retain_rows_with_vectors, segment_owns_rows,
 };
 use crate::index::prefilter::DatasetPreFilter;
@@ -94,10 +93,7 @@ pub(super) struct BatchDelta {
     pub(super) index: Arc<dyn VectorIndex>,
     pub(super) query: Query,
     pub(super) plans: Vec<QueryProbePlan>,
-    /// The shared prefilter restricted to the fragments this segment owns.
-    pub(super) pre_filter: Arc<dyn PreFilter>,
-    /// Rows this segment owns, when a per-segment restriction is in effect.
-    pub(super) seg_mask: Option<Arc<RowAddrMask>>,
+    pub(super) filter: SegmentFilter,
 }
 
 impl BatchDelta {
@@ -131,8 +127,8 @@ impl BatchDelta {
     /// early search has made the prefilter ready).
     fn joins_late_search(&self, query_index: usize) -> bool {
         self.plans[query_index].has_late_range()
-            && !self.pre_filter.selects_nothing()
-            && segment_owns_rows(self.seg_mask.as_deref())
+            && !self.filter.prefilter.selects_nothing()
+            && segment_owns_rows(self.filter.result_mask.as_deref())
     }
 }
 
@@ -295,7 +291,7 @@ pub(super) async fn search_batch(
             query,
             partitions,
             q_c_dists,
-            delta.pre_filter.clone(),
+            delta.filter.prefilter.clone(),
             index_metrics,
         ),
     )
@@ -304,7 +300,7 @@ pub(super) async fn search_batch(
     // probes it, so the union is the honest "partitions searched" count. When
     // the prefilter selects nothing, `search_partitions_batch` short-circuits
     // before loading any partitions.
-    if !delta.pre_filter.selects_nothing() {
+    if !delta.filter.prefilter.selects_nothing() {
         metrics
             .partitions_searched
             .add(distinct_partitions.len() as usize);
@@ -318,7 +314,7 @@ pub(super) async fn search_batch(
     }
     per_query
         .into_iter()
-        .map(|batch| restrict_to_segment(batch, delta.seg_mask.as_deref()))
+        .map(|batch| restrict_to_segment(batch, delta.filter.result_mask.as_deref()))
         .collect()
 }
 
@@ -514,7 +510,9 @@ pub(super) async fn late_search(
                 .iter()
                 .filter(|delta| delta.joins_late_search(query_index))
                 .collect();
-            let is_unrestricted = joining.iter().any(|delta| delta.seg_mask.is_none());
+            let is_unrestricted = joining
+                .iter()
+                .any(|delta| delta.filter.result_mask.is_none());
             let mut seen: HashSet<u64> = candidates[query_index]
                 .iter()
                 .map(|hit| hit.row_id)
@@ -528,7 +526,8 @@ pub(super) async fn late_search(
                         && (is_unrestricted
                             || joining.iter().any(|delta| {
                                 delta
-                                    .seg_mask
+                                    .filter
+                                    .result_mask
                                     .as_ref()
                                     .is_some_and(|mask| mask.selected(addr))
                             }))
@@ -635,7 +634,7 @@ pub(super) async fn late_search(
 mod tests {
     use std::sync::Mutex;
 
-    use lance_select::RowAddrTreeMap;
+    use lance_select::{RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use super::super::tests::{
@@ -671,8 +670,10 @@ mod tests {
                 index,
                 query,
                 plans,
-                pre_filter,
-                seg_mask: None,
+                filter: SegmentFilter {
+                    prefilter: pre_filter,
+                    result_mask: None,
+                },
             },
             searched,
         )
@@ -717,7 +718,7 @@ mod tests {
                 delta.plans[1].late_end = 3;
             }
             if empty_ownership {
-                delta.seg_mask = Some(Arc::new(RowAddrMask::allow_nothing()));
+                delta.filter.result_mask = Some(Arc::new(RowAddrMask::allow_nothing()));
             }
             let index = Arc::downgrade(&delta.index);
             let keys = Arc::downgrade(&delta.query.key);
@@ -1037,7 +1038,7 @@ mod tests {
     async fn test_late_search_does_not_count_unowned_rows() {
         let pre_filter = empty_prefilter().await;
         let (mut first, _) = delta(vec![vec![], vec![10], vec![11]], 1, pre_filter.clone());
-        first.seg_mask = Some(Arc::new(RowAddrMask::from_allowed(
+        first.filter.result_mask = Some(Arc::new(RowAddrMask::from_allowed(
             [12_u64].into_iter().collect::<RowAddrTreeMap>(),
         )));
         let (second, _) = delta(vec![vec![], vec![20], vec![21]], 1, pre_filter.clone());
@@ -1070,12 +1071,12 @@ mod tests {
         .await;
         let (mut first, first_searched) = delta(vec![vec![], vec![10]], 1, pre_filter.clone());
         if !is_unrestricted {
-            first.seg_mask = Some(Arc::new(RowAddrMask::from_allowed(
+            first.filter.result_mask = Some(Arc::new(RowAddrMask::from_allowed(
                 [10_u64].into_iter().collect::<RowAddrTreeMap>(),
             )));
         }
         let (mut second, second_searched) = delta(vec![vec![], vec![20]], 1, pre_filter.clone());
-        second.seg_mask = Some(Arc::new(RowAddrMask::from_allowed(
+        second.filter.result_mask = Some(Arc::new(RowAddrMask::from_allowed(
             [20_u64].into_iter().collect::<RowAddrTreeMap>(),
         )));
         let mut candidates = vec![top_hits(4, &[(0.0, 10)])];
@@ -1102,7 +1103,7 @@ mod tests {
     async fn test_late_search_skips_empty_ownership() {
         let pre_filter = empty_prefilter().await;
         let (mut delta, searched) = delta(vec![vec![], vec![10]], 1, pre_filter.clone());
-        delta.seg_mask = Some(Arc::new(RowAddrMask::allow_nothing()));
+        delta.filter.result_mask = Some(Arc::new(RowAddrMask::allow_nothing()));
         let mut candidates = vec![TopHits::new(1)];
         late_search(
             &[delta],
