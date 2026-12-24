@@ -11,6 +11,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::Path;
 use lance_select::RowAddrTreeMap;
+use lance_table::feature_flags::{Feature, FeatureChange, FeatureSet};
 use lance_table::format::{
     ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
 };
@@ -267,6 +268,25 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_non_reusable_field_ids(mut self, use_non_reusable_field_ids: bool) -> Self {
         self.use_non_reusable_field_ids = use_non_reusable_field_ids;
+        self
+    }
+
+    /// Change the features of the table in this commit.
+    ///
+    /// When the commit creates a table, these are the features it is created with.
+    /// Features that an existing table has to be migrated to cannot be enabled
+    /// here; use `Dataset::update_features`, which migrates it.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::FeatureChange;
+    /// use lance_table_runtime::commit::CommitBuilder;
+    ///
+    /// let change = FeatureChange::parse(Some("16"), &["stable_row_ids"], &[] as &[&str])?;
+    /// let _builder = CommitBuilder::new("memory://dataset").with_feature_change(change);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn with_feature_change(mut self, change: FeatureChange) -> Self {
+        self.manifest_config = self.manifest_config.with_feature_change(change);
         self
     }
 
@@ -1260,6 +1280,15 @@ impl<'a> CommitBuilder<'a> {
             ));
         }
 
+        if self.manifest_config.feature_change().is_some()
+            && matches!(transaction.operation, Operation::Clone { .. })
+        {
+            return Err(Error::invalid_input(
+                "A clone keeps the features of its source. Use update_features on the clone \
+                 to change them",
+            ));
+        }
+
         if dest.table().is_none()
             && !matches!(
                 transaction.operation,
@@ -1285,6 +1314,15 @@ impl<'a> CommitBuilder<'a> {
             ManifestNamingScheme::V1
         };
 
+        // Features that need more than their bit when a table is created with them.
+        let creation_features = match self.manifest_config.feature_change() {
+            Some(change) if dest.table().is_none() => change.apply(FeatureSet::default())?,
+            _ => FeatureSet::default(),
+        };
+        let use_non_reusable_field_ids = self.use_non_reusable_field_ids
+            || creation_features.is_enabled(Feature::NonReusableFieldIds);
+        let enable_table_uuid =
+            self.enable_table_uuid || creation_features.is_enabled(Feature::TableUuid);
         let manifest_config = if self.manifest_config.migration_next_row_id().is_some() {
             // Migration activation always enables stable row IDs regardless of
             // the current dataset state (already implied by `with_migration_next_row_id`).
@@ -1292,12 +1330,15 @@ impl<'a> CommitBuilder<'a> {
         } else {
             let use_stable_row_ids = match dest.table() {
                 Some(ds) => ds.manifest.uses_stable_row_ids(),
-                None => self.use_stable_row_ids.unwrap_or(false),
+                None => {
+                    self.use_stable_row_ids.unwrap_or(false)
+                        || creation_features.is_enabled(Feature::StableRowIds)
+                }
             };
             self.manifest_config
                 .with_use_stable_row_ids(use_stable_row_ids)
         };
-        let manifest_config = if self.use_non_reusable_field_ids && dest.table().is_none() {
+        let manifest_config = if use_non_reusable_field_ids && dest.table().is_none() {
             manifest_config.with_activate_non_reusable_field_ids(true)
         } else {
             manifest_config
@@ -1381,7 +1422,7 @@ impl<'a> CommitBuilder<'a> {
                 metadata_cache.as_ref(),
                 session.clone(),
                 self.inherited_field_ids,
-                self.enable_table_uuid,
+                enable_table_uuid,
                 hooks,
                 Some(publication),
                 source_table,

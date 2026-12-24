@@ -2630,8 +2630,10 @@ mod tests {
         #[case] delete_after_build: bool,
         #[case] missing_population: bool,
     ) {
+        use crate::dataset::FeatureChange;
         use lance_core::utils::tempfile::TempDir;
         use lance_index::IndexType;
+        use lance_table::feature_flags::Feature;
 
         lance_testing::define_stage_event_progress!(
             RecordingProgress,
@@ -2651,6 +2653,10 @@ mod tests {
             &uri,
             Some(WriteParams {
                 enable_stable_row_ids: true,
+                features: FeatureChange::enabling([
+                    Feature::ObjectMetadata,
+                    Feature::IndependentCoveringFields,
+                ]),
                 max_rows_per_file: 2,
                 max_rows_per_group: 2,
                 ..Default::default()

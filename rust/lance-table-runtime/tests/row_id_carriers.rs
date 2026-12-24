@@ -8,7 +8,7 @@ use lance_core::{Error, Result, cache::LanceCache, datatypes::Schema, utils::add
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::object_store::ObjectStore;
 use lance_table::{
-    feature_flags::apply_feature_flags,
+    feature_flags::{Feature, apply_feature_flags},
     format::{
         BasePath, DataFile, DataStorageFormat, Fragment, Manifest, ROW_ID_FIELD_ID, RowIdMeta,
     },
@@ -65,6 +65,7 @@ async fn table_with_spilled_ids(tmp: &tempfile::TempDir) -> Result<Table> {
         .into(),
     );
     manifest.next_row_id = 103;
+    manifest.enable_features(&[Feature::SpilledRowLineage]);
     apply_feature_flags(&mut manifest, false, false)?;
     let path = ManifestNamingScheme::V2.manifest_path(&root, 1);
     write_manifest_file_to_path(&store, &mut manifest, None, &path, None).await?;

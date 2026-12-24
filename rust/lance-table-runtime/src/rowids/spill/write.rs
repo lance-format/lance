@@ -32,6 +32,7 @@ use lance_core::{Error, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERS
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use lance_file::writer::FileWriterOptions;
+use lance_table::feature_flags::Feature;
 use lance_table::format::{
     DataFile, Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowDatasetVersionSequence,
@@ -55,14 +56,7 @@ const SPILL_BATCH_ROWS: usize = 64 * 1024;
 /// single-run version sequence.
 pub const DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES: usize = 200 * 1024;
 
-/// Table config key that turns spilling on: `"true"` lets compaction and
-/// update move the oversized lineage sequences they carry over from existing
-/// rows out of the manifest -- row ids and created-at versions, and at
-/// compaction last-updated-at versions too; an update's last-updated-at
-/// version is the commit's and stays inline. Absent or anything else, every
-/// sequence stays inline however large it grows. This affects new writes only;
-/// readers still load any sequences the table has already spilled.
-pub const SPILL_ROW_LINEAGE_CONFIG_KEY: &str = "lance.row_lineage.spill";
+pub use lance_table::feature_flags::SPILL_ROW_LINEAGE_CONFIG_KEY;
 
 /// Table config key overriding [`DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES`], as a
 /// byte count. Only consulted when [`SPILL_ROW_LINEAGE_CONFIG_KEY`] is on.
@@ -80,6 +74,10 @@ pub fn inline_row_lineage_max_bytes(dataset: &Table) -> Result<Option<usize>> {
         .get(SPILL_ROW_LINEAGE_CONFIG_KEY)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
     if !enabled
+        || !dataset
+            .manifest
+            .feature_set()
+            .is_enabled(Feature::SpilledRowLineage)
         || dataset.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
     {
         return Ok(None);

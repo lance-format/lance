@@ -1,3 +1,4 @@
+use crate::dataset::FeatureChange;
 use std::collections::HashMap;
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
@@ -3545,7 +3546,16 @@ async fn test_create_index_commits_independent_covering_fields(
     )
     .unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-    let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
 
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -5657,7 +5667,7 @@ mod composite {
         let dir = TempStrDir::default();
         let data =
             arrow_array::record_batch!(("a", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
-        let dataset = InsertBuilder::new(dir.as_str())
+        let mut dataset = InsertBuilder::new(dir.as_str())
             .with_params(&WriteParams {
                 max_rows_per_file: 5,
                 ..Default::default()
@@ -5665,6 +5675,14 @@ mod composite {
             .execute(vec![data])
             .await
             .unwrap();
+        if has_metadata {
+            dataset
+                .update_features(&crate::dataset::FeatureChange::enabling([
+                    Feature::ObjectMetadata,
+                ]))
+                .await
+                .unwrap();
+        }
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
         let fragment_metadata = Arc::new(if has_metadata {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use std::collections::HashSet;
 use std::ops::Not;
 use std::sync::Arc;
@@ -2594,6 +2596,10 @@ async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later(
         "memory://",
         Some(WriteParams {
             enable_stable_row_ids: true,
+            features: FeatureChange::enabling([
+                Feature::ObjectMetadata,
+                Feature::IndependentCoveringFields,
+            ]),
             ..Default::default()
         }),
     )

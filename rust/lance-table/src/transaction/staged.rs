@@ -872,6 +872,10 @@ mod tests {
     fn test_staged_step_row_rewrite_preserves_created_at_across_rebase() {
         let read_base = sample_manifest(true, 1);
         let mut concurrent_base = read_base.as_ref().clone();
+        concurrent_base.feature_set = concurrent_base
+            .feature_set
+            .with(&[crate::feature_flags::Feature::InlineDeletions])
+            .unwrap();
         concurrent_base.version = 3;
         concurrent_base.next_row_id = 10;
 

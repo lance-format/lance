@@ -11,6 +11,8 @@
 //! test. A deferred rewrite also leaves coverage alone, since translating the
 //! index's addresses through the history is what fragment reuse is for.
 
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -93,7 +95,13 @@ impl TestDataset {
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
             dir.as_str(),
-            Some(write_params(form)),
+            Some(WriteParams {
+                features: FeatureChange::enabling([
+                    Feature::ObjectMetadata,
+                    Feature::IndependentCoveringFields,
+                ]),
+                ..write_params(form)
+            }),
         )
         .await
         .unwrap();

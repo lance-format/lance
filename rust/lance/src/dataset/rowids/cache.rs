@@ -391,6 +391,9 @@ pub(super) mod tests {
                     enable_stable_row_ids: true,
                     max_rows_per_file: 10,
                     session: Some(Arc::new(Session::new(1 << 20, 0, Default::default()))),
+                    features: crate::dataset::FeatureChange::enabling([
+                        lance_table::feature_flags::Feature::InlineDeletions,
+                    ]),
                     ..Default::default()
                 }),
             )

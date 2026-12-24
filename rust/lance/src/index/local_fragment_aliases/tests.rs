@@ -66,6 +66,7 @@ fn test_alias_translation_rewrites_an_address_column() {
 
 mod integration {
     use super::*;
+    use crate::dataset::FeatureChange;
     use arrow_array::{RecordBatchIterator, StringArray};
     use futures::TryStreamExt;
     use lance_core::Error;
@@ -195,6 +196,7 @@ mod integration {
             uri,
             Some(WriteParams {
                 enable_stable_row_ids,
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
                 ..Default::default()
             }),
         )
@@ -501,14 +503,6 @@ mod integration {
 
         let meta = idx_meta(&dataset, "i_idx").await;
         assert!(meta.local_fragment_aliases.is_empty());
-        assert_eq!(
-            dataset.manifest.reader_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
-        assert_eq!(
-            dataset.manifest.writer_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
 
         let reopened = Dataset::open(uri).await.unwrap();
         assert_eq!(query_i_values(&reopened, Some("i = 2")).await, vec![2]);
@@ -573,14 +567,6 @@ mod integration {
             .unwrap();
         let after = idx_meta(&dataset, "i_idx").await;
         assert!(after.local_fragment_aliases.is_empty());
-        assert_eq!(
-            dataset.manifest.reader_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
-        assert_eq!(
-            dataset.manifest.writer_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
         let final_ds = Dataset::open(uri).await.unwrap();
         assert_indexed_matches_full_scan(&final_ds, "i = 4").await;
         assert_indexed_matches_full_scan(&final_ds, "i >= 5").await;
@@ -653,14 +639,6 @@ mod integration {
         let after = idx_meta(&dataset, "i_idx").await;
         assert_ne!(after.uuid, meta.uuid);
         assert!(after.local_fragment_aliases.is_empty());
-        assert_eq!(
-            dataset.manifest.reader_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
-        assert_eq!(
-            dataset.manifest.writer_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
         let final_ds = Dataset::open(uri).await.unwrap();
         assert_indexed_matches_full_scan(&final_ds, "i = 3").await;
         assert_eq!(
@@ -683,14 +661,6 @@ mod integration {
 
         let meta = idx_meta(&dataset, "i_idx").await;
         assert!(meta.local_fragment_aliases.is_empty());
-        assert_eq!(
-            dataset.manifest.reader_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
-        assert_eq!(
-            dataset.manifest.writer_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
         let reopened = Dataset::open(uri).await.unwrap();
         assert_eq!(query_i_values(&reopened, Some("i = 2")).await, vec![2]);
         assert_eq!(
@@ -833,7 +803,10 @@ mod integration {
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch(0..5))], test_schema()),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -935,7 +908,10 @@ mod integration {
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch(0..5))], test_schema()),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -1146,7 +1122,10 @@ mod integration {
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch(0..5))], test_schema()),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -1212,7 +1191,10 @@ mod integration {
         let mut ds2 = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch_with_prefix(0..5, "f0"))], test_schema()),
             uri2,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap(); // frag 0: i=0..5, s="f0-*"
@@ -1311,10 +1293,6 @@ mod integration {
         )
         .await
         .unwrap();
-        assert_eq!(
-            dataset.manifest.reader_feature_word() & Feature::LocalFragmentAliases.test_mask(),
-            0
-        );
         let mut restored = dataset.checkout_version(aliased_version).await.unwrap();
         restored.restore().await.unwrap();
         assert_ne!(
@@ -1381,7 +1359,10 @@ mod integration {
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch(0..5))], test_schema()),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -1455,7 +1436,10 @@ mod integration {
         let mut ds = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch_with_prefix(0..5, "f0"))], test_schema()),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -1658,7 +1642,10 @@ mod integration {
                 test_schema(),
             ),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -1800,7 +1787,10 @@ mod integration {
         let mut ds = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch_with_prefix(0..5, "doc"))], test_schema()),
             uri,
-            None,
+            Some(WriteParams {
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();

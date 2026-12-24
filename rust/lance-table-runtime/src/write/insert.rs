@@ -15,7 +15,9 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
+use lance_table::feature_flags::Feature;
 use lance_table::format::Fragment;
+use lance_table::format::storage_contract::mixed_versions_error;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use tracing::info;
@@ -480,7 +482,8 @@ impl<'a> InsertBuilder<'a> {
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .with_pending_data_uploads(pending)
-            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
+            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids)
+            .with_feature_change(context.params.features.clone());
 
         if context.dest.table().is_none()
             && context
@@ -844,6 +847,20 @@ impl<'a> InsertBuilder<'a> {
 
             let version = dataset.manifest.data_storage_format.lance_file_format();
             validate_v1_v2_append_compatibility(version, context.storage_version)?;
+            if !context.params.features.is_empty() {
+                return Err(Error::invalid_input(
+                    "An append cannot change the edition or features of a table. Use \
+                     update_features to change them",
+                ));
+            }
+            if context.storage_version != version
+                && !dataset
+                    .manifest
+                    .feature_set()
+                    .is_enabled(Feature::MixedDataFileVersions)
+            {
+                return Err(mixed_versions_error(context.storage_version, version));
+            }
             let mut schema_cmp_opts = schema_compare_options(version);
             schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
             schema_cmp_opts.allow_missing_if_nullable = true;
@@ -975,7 +992,16 @@ struct WriteContext<'a> {
 /// dataset. Rather than create it with reusable field IDs, ask for the opt-in
 /// on the commit, where it applies.
 fn reject_staged_non_reusable_create(context: &WriteContext<'_>) -> Result<()> {
-    if context.params.enable_non_reusable_field_ids && context.dest.table().is_none() {
+    if context.dest.table().is_some() {
+        return Ok(());
+    }
+    if !context.params.features.is_empty() {
+        return Err(Error::invalid_input(
+            "features are not carried by an uncommitted create; set them with \
+             CommitBuilder::with_feature_change when committing the transaction",
+        ));
+    }
+    if context.params.enable_non_reusable_field_ids {
         return Err(Error::invalid_input(
             "enable_non_reusable_field_ids is not carried by an uncommitted create; set it \
              with CommitBuilder::use_non_reusable_field_ids when committing the transaction",

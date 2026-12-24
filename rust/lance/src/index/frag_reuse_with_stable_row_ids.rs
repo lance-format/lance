@@ -705,7 +705,8 @@ mod tests {
         assert!(has_flag(&dataset));
         let mut restored = dataset.checkout_version(without_entry).await.unwrap();
         restored.restore().await.unwrap();
-        assert!(!has_flag(&restored));
+        // Restoring brings back the contents, not the enabled features.
+        assert!(has_flag(&restored));
     }
 
     #[tokio::test]

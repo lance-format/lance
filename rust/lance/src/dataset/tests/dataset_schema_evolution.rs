@@ -4,6 +4,7 @@
 use super::dataset_io::file_object_store_uri;
 use super::dataset_take_deletions::{DelayedDeletionReads, open_dataset, write_dataset};
 use crate::Dataset;
+use crate::dataset::FeatureChange;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::{
     BatchUDF, ColumnAlteration, MergeInsertBuilder, NewColumnTransform, WhenMatched,
@@ -25,6 +26,7 @@ use lance_core::datatypes::{
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::ObjectStoreParams;
+use lance_table::feature_flags::Feature;
 use rstest::rstest;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
@@ -1636,6 +1638,7 @@ async fn add_decimal32_and_decimal64_columns_requires_2_3(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(version),
+            features: FeatureChange::enabling([Feature::Decimal32AndDecimal64]),
             ..Default::default()
         }),
     )
@@ -1723,6 +1726,10 @@ async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
     .await
     .unwrap();
     assert_eq!(has_flag(&dataset), (false, false));
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::Decimal32AndDecimal64]))
+        .await
+        .unwrap();
 
     let added = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "price",

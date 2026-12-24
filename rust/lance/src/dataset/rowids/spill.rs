@@ -908,10 +908,8 @@ mod tests {
             dataset.manifest.reader_feature_word(),
             dataset.manifest.writer_feature_word(),
         ] {
-            assert_eq!(
-                flags & Feature::SpilledRowLineage.test_mask() != 0,
-                expected_spill
-            );
+            // The feature stays enabled when the lineage fits inline again.
+            assert!(flags & Feature::SpilledRowLineage.test_mask() != 0 || !expected_spill);
         }
         assert_eq!(collect_rows(&dataset).await, before);
         dataset.validate().await.unwrap();
@@ -2273,10 +2271,9 @@ mod tests {
             spilled.manifest.reader_feature_word(),
             spilled.manifest.writer_feature_word(),
         ] {
-            assert_eq!(
-                flags & Feature::SpilledRowLineage.test_mask() != 0,
-                spills,
-                "the spilled row lineage flag disagrees with the fragments after {step}"
+            assert!(
+                flags & Feature::SpilledRowLineage.test_mask() != 0 || !spills,
+                "a fragment spills its lineage without the feature after {step}"
             );
         }
         spilled.validate().await.unwrap();

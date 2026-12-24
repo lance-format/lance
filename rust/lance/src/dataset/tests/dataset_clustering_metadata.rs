@@ -5,6 +5,7 @@
 //! dataset lifecycle: same-object operations keep them, new objects do not
 //! inherit them, and restore, branch and clone carry them.
 
+use crate::dataset::FeatureChange;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -63,6 +64,7 @@ async fn write_dataset(uri: &str) -> Dataset {
         uri,
         Some(WriteParams {
             max_rows_per_file: 50,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )
@@ -1819,6 +1821,7 @@ async fn compaction_merging_vector_segments_publishes_an_unlabelled_segment() {
         &dir,
         Some(WriteParams {
             max_rows_per_file: 32,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )

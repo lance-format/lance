@@ -4416,7 +4416,16 @@ mod tests {
         let reader = gen_batch()
             .col("val", array::step::<Int32Type>())
             .into_reader_rows(RowCount::from(100), BatchCount::from(1));
-        let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 
         // Step 2: Create a zone map index with seeds explicitly enabled (Int32 defaults to off).
         let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::ZoneMap)
@@ -4613,9 +4622,16 @@ mod tests {
 
         let tmpdir = lance_core::utils::tempfile::TempStrDir::default();
         let uri = tmpdir.as_str();
-        let mut dataset = Dataset::write(reader(vectors(40)), uri, None)
-            .await
-            .unwrap();
+        let mut dataset = Dataset::write(
+            reader(vectors(40)),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
             .with_params(&serde_json::json!({"use_seeds": use_seeds, "rows_per_zone": 8}));
         dataset

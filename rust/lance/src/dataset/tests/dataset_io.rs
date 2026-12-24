@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -3123,6 +3125,7 @@ async fn test_deep_clone_rejects_path_collisions_before_copying(
             ),
             target_bases: Some(vec![1]),
             data_storage_version: Some(LanceFileVersion::V2_2),
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             ..Default::default()
         }),
     )
@@ -5420,6 +5423,7 @@ async fn overwrite_legacy_dataset_with_decimal32_and_decimal64_files() {
         &test_uri,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
+            features: FeatureChange::enabling([Feature::Decimal32AndDecimal64]),
             ..Default::default()
         }),
     )

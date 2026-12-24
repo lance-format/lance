@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
-use crate::format::{IndexMetadata, Manifest};
+use crate::format::{IndexMetadata, Manifest, WriterVersion};
 use crate::system_index::frag_reuse::metadata::has_frag_reuse_with_stable_row_ids;
 use lance_core::{
     Error, Result,
@@ -14,11 +14,16 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 
+mod edition;
 mod feature;
 
-pub use feature::{Feature, FeatureSet, describe_feature_flags};
+pub use edition::{Edition, FeatureChange};
+pub use feature::{DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags};
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+
+/// Lists every feature, what it does and which releases support it.
+pub const FEATURES_URL: &str = "https://lance.org/format/features";
 
 /// Mask of [`Feature::DeletionFiles`].
 #[deprecated(since = "17.0.0", note = "use Feature::DeletionFiles instead")]
@@ -296,6 +301,24 @@ pub const ZONE_WRITE_SEEDS_CONFIG_PREFIX: &str = "lance.zone_write_seeds.";
 /// Table config key that opts a table into [`FLAG_INDEX_MINOR_VERSIONS`] when
 /// set to `"true"`. Removing it later does not clear the flag.
 pub const INDEX_MINOR_VERSIONS_KEY: &str = "lance.index.track_minor_versions";
+/// Table config key: the largest bitmap encoding, in bytes, of a deletion
+/// vector that writers keep in the manifest rather than in a file under
+/// `_deletions/`. Unset or `0` always writes a file. Setting it to another value
+/// enables [`Feature::InlineDeletions`].
+///
+/// A reader pays one request per deletion file it needs, so a table whose
+/// fragments each lost a few rows pays one request per fragment on its first
+/// take; inline vectors come with the manifest instead.
+pub const INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY: &str = "lance.deletions.inline_max_bytes";
+/// Table config key that turns spilling on: `"true"` lets compaction and
+/// update move the oversized lineage sequences they carry over from existing
+/// rows out of the manifest -- row ids and created-at versions, and at
+/// compaction last-updated-at versions too; an update's last-updated-at
+/// version is the commit's and stays inline. Absent or anything else, every
+/// sequence stays inline however large it grows. This affects new writes only;
+/// readers still load any sequences the table has already spilled. Setting it to
+/// `"true"` enables [`Feature::SpilledRowLineage`].
+pub const SPILL_ROW_LINEAGE_CONFIG_KEY: &str = "lance.row_lineage.spill";
 /// Dataset config key that enables zone map seeds for columns without a
 /// seeded ZoneMap index (`"true"` / `"false"`).
 pub const ZONE_WRITE_SEEDS_ENABLED_KEY: &str = "lance.zone_write_seeds.enabled";
@@ -495,6 +518,28 @@ pub fn apply_zone_write_seeds_version_config(manifest: &mut Manifest, written: b
     Ok(())
 }
 
+/// Enable the features whose settings a commit writes. `is_written` tells whether
+/// the commit itself writes a config key.
+///
+/// A key inherited from an earlier version is not a request: a table can have one
+/// from a release that did not know the feature, and writers then fall back.
+pub(crate) fn apply_config_opt_ins(
+    manifest: &mut Manifest,
+    is_written: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let written = |key| manifest.config.get(key).filter(|_| is_written(key));
+    let mut features = Vec::new();
+    if written(INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY).is_some_and(|value| value.trim() != "0") {
+        features.push(Feature::InlineDeletions);
+    }
+    if written(SPILL_ROW_LINEAGE_CONFIG_KEY).is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        features.push(Feature::SpilledRowLineage);
+    }
+    manifest.feature_set = manifest.feature_set.with(&features)?;
+    apply_zone_write_seeds_version_config(manifest, is_written(ZONE_WRITE_SEEDS_VERSION_KEY))
+}
+
 /// Whether writers targeting `manifest` should emit version 1 zone write seeds
 /// rather than version 0.
 ///
@@ -510,8 +555,50 @@ pub fn write_v1_zone_write_seeds(manifest: &Manifest) -> bool {
             != Some("0")
 }
 
-/// Set the reader and writer feature flags in the manifest based on the contents of the manifest.
+/// Settle the features of a manifest that is about to be written: derive the ones
+/// that follow from its content, then refuse content that needs a feature the table
+/// has not enabled.
+///
+/// Every path that writes a manifest calls this last, because the check covers the
+/// whole table. `indices` is the index section written with the manifest, or `None`
+/// to leave the features that depend on it as they are.
+///
+/// ```
+/// # use lance_table::format::{IndexMetadata, Manifest};
+/// # use lance_table::feature_flags::finalize_feature_flags;
+/// # fn publish(manifest: &mut Manifest, indices: &[IndexMetadata]) -> lance_core::Result<()> {
+/// finalize_feature_flags(manifest, Some(indices), false)?;
+/// // Write the manifest.
+/// # Ok(())
+/// # }
+/// ```
+pub fn finalize_feature_flags(
+    manifest: &mut Manifest,
+    indices: Option<&[IndexMetadata]>,
+    disable_transaction_file: bool,
+) -> Result<()> {
+    let stable_row_ids = manifest.uses_stable_row_ids();
+    derive_feature_flags(manifest, stable_row_ids, disable_transaction_file)?;
+    if let Some(indices) = indices {
+        derive_index_feature_flags(manifest, indices)?;
+    }
+    ensure_features_enabled(manifest, indices.unwrap_or_default())
+}
+
+/// Like [`finalize_feature_flags`] for a manifest without its index section.
+/// `enable_stable_row_id` turns on stable row IDs, which every fragment must have.
 pub fn apply_feature_flags(
+    manifest: &mut Manifest,
+    enable_stable_row_id: bool,
+    disable_transaction_file: bool,
+) -> Result<()> {
+    derive_feature_flags(manifest, enable_stable_row_id, disable_transaction_file)?;
+    ensure_features_enabled(manifest, &[])
+}
+
+/// Record the features that follow from what `manifest` itself holds. Does not check
+/// that the others it uses are enabled, so a commit can still enable them.
+pub(crate) fn derive_feature_flags(
     manifest: &mut Manifest,
     enable_stable_row_id: bool,
     disable_transaction_file: bool,
@@ -524,35 +611,32 @@ pub fn apply_feature_flags(
     }
     validate_non_reusable_field_id_flags(manifest)?;
 
-    // A Manifest only points at its index section, so index-dependent features
-    // cannot be derived here. Keep them, so a second call from
-    // write_manifest_file preserves what was already derived from the index list.
-    let carried = manifest.feature_set.carry_forward(&[
-        Feature::CoveredIndexMetadata,
-        Feature::IndependentCoveringFields,
-        Feature::ObjectMetadata,
-        Feature::RowAddrIndices,
-        Feature::LocalFragmentAliases,
-    ]);
+    // A Manifest only points at its index section, so keep the derived features
+    // that depend on it.
+    let index_features: Vec<_> = [Feature::CoveredIndexMetadata, Feature::RowAddrIndices]
+        .into_iter()
+        .filter(|feature| manifest.feature_set.contains(*feature))
+        .collect();
+    let kept = manifest
+        .feature_set
+        .without_derived()
+        .with(&index_features)?;
 
-    let deletion_files = || {
-        manifest
-            .fragments
-            .iter()
-            .filter_map(|frag| frag.deletion_file.as_ref())
-    };
-    if deletion_files().next().is_some() {
-        // Both readers and writers need to be able to read deletion files
+    if manifest
+        .fragments
+        .iter()
+        .any(|frag| frag.deletion_file.is_some())
+    {
         features.push(Feature::DeletionFiles);
     }
-    if deletion_files().any(|file| file.is_inline()) {
-        features.push(Feature::InlineDeletions);
-    }
-    if deletion_files().any(|file| file.path.is_some()) {
+    // Older releases cleared the reader bit of a table that stopped using paths.
+    let has_deletion_paths = manifest.fragments.iter().any(|frag| {
+        frag.deletion_file
+            .as_ref()
+            .is_some_and(|file| file.path.is_some())
+    });
+    if has_deletion_paths && kept.is_enabled(Feature::DeletionFilePaths) {
         features.push(Feature::DeletionFilePaths);
-    }
-    if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
-        features.push(Feature::Decimal32AndDecimal64);
     }
 
     // If any fragment has row ids, they must all have row ids.
@@ -592,14 +676,6 @@ pub fn apply_feature_flags(
         features.push(Feature::UnstableDataOverlayFiles);
     }
 
-    let has_spilled_row_lineage = manifest
-        .fragments
-        .iter()
-        .any(|frag| frag.has_spilled_row_lineage());
-    if has_spilled_row_lineage {
-        features.push(Feature::SpilledRowLineage);
-    }
-
     if disable_transaction_file {
         features.push(Feature::DisableTransactionFile);
     }
@@ -607,20 +683,229 @@ pub fn apply_feature_flags(
         features.push(Feature::TableUuid);
     }
 
-    // Clustering definitions, the allocation high-water mark, and object
-    // references or generic metadata on fragments all need a writer that
-    // preserves them. Readers may ignore them, so this is a writer-only bit.
-    let has_object_metadata = manifest.max_clustering_id != 0
-        || !manifest.clustering.is_empty()
-        || manifest
-            .fragments
-            .iter()
-            .any(|frag| frag.clustering_id.is_some() || !frag.metadata.is_empty());
-    if has_object_metadata {
-        features.push(Feature::ObjectMetadata);
-    }
+    manifest.feature_set = kept.with(&features)?;
+    Ok(())
+}
 
-    manifest.feature_set = carried.with(&features)?;
+/// Record the features that follow from the index section of `manifest`. Like
+/// [`derive_feature_flags`], does not check the others.
+pub(crate) fn derive_index_feature_flags(
+    manifest: &mut Manifest,
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    // Both words: a reader that selects a vector index by membership of `fields`
+    // would answer a query on a merely carried column with an index keyed on
+    // another one, and a writer that treats every entry of `fields` as keyed would
+    // mismaintain it.
+    let is_covered = manifest
+        .feature_set
+        .contains(Feature::IndependentCoveringFields)
+        || indices
+            .iter()
+            .any(|index| !index.covering_fields.is_empty());
+    set_or_clear(manifest, Feature::CoveredIndexMetadata, is_covered)?;
+    let has_row_addrs =
+        manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs);
+    set_or_clear(manifest, Feature::RowAddrIndices, has_row_addrs)?;
+    apply_frag_reuse_with_stable_row_ids_flag(manifest, indices)
+}
+
+/// The features a table has to enable that `manifest` and its `indices` use, each
+/// with the operation that uses it, for error messages.
+fn features_in_use(
+    manifest: &Manifest,
+    indices: &[IndexMetadata],
+) -> Result<Vec<(Feature, &'static str)>> {
+    let mut in_use = Vec::new();
+    let mut note = |is_used: bool, feature, operation| {
+        if is_used {
+            in_use.push((feature, operation));
+        }
+    };
+    let fragments = || manifest.fragments.iter();
+    let deletion_files = || fragments().filter_map(|frag| frag.deletion_file.as_ref());
+
+    note(
+        deletion_files().any(|file| file.is_inline()),
+        Feature::InlineDeletions,
+        "Storing deletions in the manifest",
+    );
+    note(
+        deletion_files().any(|file| file.path.is_some()),
+        Feature::DeletionFilePaths,
+        "Recording the path of a deletion file",
+    );
+    note(
+        first_decimal32_or_decimal64_field(&manifest.schema).is_some(),
+        Feature::Decimal32AndDecimal64,
+        "Adding a decimal32 or decimal64 column",
+    );
+    note(
+        fragments().any(|frag| frag.has_spilled_row_lineage()),
+        Feature::SpilledRowLineage,
+        "Storing row lineage in data files",
+    );
+    note(
+        manifest.max_clustering_id != 0
+            || !manifest.clustering.is_empty()
+            || fragments().any(|frag| frag.clustering_id.is_some() || !frag.metadata.is_empty())
+            || indices
+                .iter()
+                .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty()),
+        Feature::ObjectMetadata,
+        "Adding clustering or metadata to a fragment or index",
+    );
+    note(
+        indices
+            .iter()
+            .any(IndexMetadata::stores_fts_fragment_membership),
+        Feature::ObjectMetadata,
+        "Creating a full-text index with covering columns",
+    );
+    note(
+        managed_blobs_enabled(&manifest.schema)?,
+        Feature::ManagedBlobs,
+        "Storing managed blobs",
+    );
+    note(
+        indices
+            .iter()
+            .any(IndexMetadata::requires_independent_contract),
+        Feature::IndependentCoveringFields,
+        "Creating an index with these covering columns",
+    );
+    note(
+        indices
+            .iter()
+            .any(|index| !index.local_fragment_aliases.is_empty()),
+        Feature::LocalFragmentAliases,
+        "Adding an index segment that translates fragment IDs",
+    );
+    note(
+        indices
+            .iter()
+            .any(crate::system_index::frag_reuse::metadata::is_tagged),
+        Feature::FragmentReuseIndex,
+        "Deferring index remapping",
+    );
+    note(
+        has_frag_reuse_with_stable_row_ids(manifest, indices),
+        Feature::FragReuseWithStableRowIds,
+        "Deferring index remapping on a table with stable row IDs",
+    );
+    Ok(in_use)
+}
+
+/// Refuse a manifest whose content needs a feature the table has not enabled.
+pub(crate) fn ensure_features_enabled(
+    manifest: &Manifest,
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    let in_use = features_in_use(manifest, indices)?;
+    let is_missing = |(feature, _): &&(Feature, &str)| !manifest.feature_set.is_enabled(*feature);
+    let Some((_, operation)) = in_use.iter().find(is_missing) else {
+        return Ok(());
+    };
+    // One object can need several features, so name everything that is missing.
+    let features: Vec<_> = Feature::KNOWN
+        .iter()
+        .copied()
+        .filter(|feature| in_use.iter().any(|(used, _)| used == feature))
+        .collect();
+    manifest.feature_set.ensure_enabled(&features, operation)
+}
+
+/// Whether `manifest` or its `indices` use `feature`, as far as they record it.
+///
+/// ```
+/// # use lance_table::{feature_flags::{Feature, is_feature_in_use}, format::Manifest};
+/// # fn check(manifest: &Manifest) -> lance_core::Result<()> {
+/// if !is_feature_in_use(manifest, &[], Feature::InlineDeletions)? {
+///     // No deletion vector is stored in this version of the table.
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn is_feature_in_use(
+    manifest: &Manifest,
+    indices: &[IndexMetadata],
+    feature: Feature,
+) -> Result<bool> {
+    // Fragments do not record that a file holds seeds or a blob descriptor, so
+    // anything that might is counted.
+    Ok(match feature {
+        Feature::ManagedBlobs => manifest
+            .schema
+            .fields_pre_order()
+            .any(|field| field.is_blob_v2()),
+        Feature::ZoneWriteSeeds => !manifest.fragments.is_empty(),
+        Feature::MixedDataFileVersions => {
+            let default = manifest.data_storage_format.lance_file_format();
+            let mut files = manifest
+                .fragments
+                .iter()
+                .flat_map(|frag| frag.referenced_lance_files());
+            files.try_fold(false, |mixed, file| {
+                Ok::<_, Error>(mixed || file.file_version()? != default)
+            })?
+        }
+        _ => features_in_use(manifest, indices)?
+            .iter()
+            .any(|(used, _)| *used == feature),
+    })
+}
+
+/// Apply a user's request to `manifest`, the next version of a table whose current
+/// version is `current`, with its indices. `current` is `None` for a new table.
+///
+/// The checks run against the version the commit lands on, so a concurrent write
+/// that starts to use a feature makes disabling it fail.
+pub(crate) fn apply_feature_change(
+    manifest: &mut Manifest,
+    change: &FeatureChange,
+    current: Option<(&Manifest, &[IndexMetadata])>,
+) -> Result<()> {
+    let before = manifest.feature_set;
+    let mut after = change.apply(before)?;
+    if current.is_none() && manifest.table_uuid.is_none() {
+        // The commit records the feature together with the UUID that it assigns.
+        after = after.without(&[Feature::TableUuid])?;
+    }
+    if let Some(feature) = after
+        .known()
+        .find(|f| f.enable_rule() == EnableRule::Migration && !before.is_enabled(*f))
+    {
+        return Err(Error::invalid_input(format!(
+            "Enabling feature '{}' has to migrate the table. Use update_features",
+            feature.name()
+        )));
+    }
+    if let Some((current, indices)) = current {
+        if let Some(feature) = after
+            .known()
+            .find(|f| f.enable_rule() == EnableRule::AtCreation && !before.is_enabled(*f))
+        {
+            return Err(Error::invalid_input(format!(
+                "Feature '{}' can only be enabled when a table is created",
+                feature.name()
+            )));
+        }
+        for feature in before.known().filter(|f| !after.is_enabled(*f)) {
+            let name = feature.name();
+            if feature.disable_rule() == DisableRule::Never {
+                return Err(Error::invalid_input(format!(
+                    "Feature '{name}' cannot be disabled. Copy the data into a new table without it"
+                )));
+            }
+            if is_feature_in_use(current, indices, feature)? {
+                return Err(Error::invalid_input(format!(
+                    "Feature '{name}' cannot be disabled because the table uses it. \
+                     See {FEATURES_URL} for how to stop using it"
+                )));
+            }
+        }
+    }
+    manifest.feature_set = after;
     Ok(())
 }
 
@@ -646,24 +931,9 @@ pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) -> Re
     Ok(())
 }
 
-/// Set or clear the local-fragment-alias bit from the index list.
-///
-/// Call this after [`apply_feature_flags`]. The reset keeps a bit already
-/// present, so a later write without the index list does not drop it. This
-/// call clears the bit when the last aliased segment is gone.
-pub fn apply_local_fragment_alias_flag(
-    manifest: &mut Manifest,
-    indices: &[IndexMetadata],
-) -> Result<()> {
-    let has_aliases = indices
-        .iter()
-        .any(|index| !index.local_fragment_aliases.is_empty());
-    set_or_clear(manifest, Feature::LocalFragmentAliases, has_aliases)
-}
-
-/// Set or clear the feature of a table that uses stable row ids and carries a
-/// fragment reuse index, from the final index list. An empty fragment reuse index
-/// counts.
+/// Enable the feature of a table that uses stable row ids and carries a fragment
+/// reuse index, from the final index list. An empty fragment reuse index counts.
+/// Compacting with deferred remapping is the request for it.
 ///
 /// ```
 /// # use lance_table::format::{IndexMetadata, Manifest};
@@ -677,8 +947,12 @@ pub fn apply_frag_reuse_with_stable_row_ids_flag(
     manifest: &mut Manifest,
     indices: &[IndexMetadata],
 ) -> Result<()> {
-    let present = has_frag_reuse_with_stable_row_ids(manifest, indices);
-    set_or_clear(manifest, Feature::FragReuseWithStableRowIds, present)
+    if has_frag_reuse_with_stable_row_ids(manifest, indices) {
+        manifest.feature_set = manifest
+            .feature_set
+            .with(&[Feature::FragReuseWithStableRowIds])?;
+    }
+    Ok(())
 }
 
 fn set_or_clear(manifest: &mut Manifest, feature: Feature, present: bool) -> Result<()> {
@@ -690,51 +964,6 @@ fn set_or_clear(manifest: &mut Manifest, feature: Feature, present: bool) -> Res
     Ok(())
 }
 
-/// Derive the writer fence from the final index list, including unsupported
-/// index versions. Call after [`apply_feature_flags`] when committing indices;
-/// restore and clone must also derive it for snapshots written before the fence.
-///
-/// ```
-/// # use lance_table::format::{IndexMetadata, Manifest};
-/// # use lance_table::feature_flags::apply_row_addr_index_feature_flag;
-/// # fn prepare(manifest: &mut Manifest, indices: &[IndexMetadata]) -> lance_core::Result<()> {
-/// apply_row_addr_index_feature_flag(manifest, indices)?;
-/// # Ok(())
-/// # }
-/// ```
-pub fn apply_row_addr_index_feature_flag(
-    manifest: &mut Manifest,
-    indices: &[IndexMetadata],
-) -> Result<()> {
-    let present =
-        manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs);
-    set_or_clear(manifest, Feature::RowAddrIndices, present)
-}
-
-/// Set the writer-only object-metadata bit for an index section that carries a
-/// clustering reference or generic metadata on any segment.
-///
-/// `apply_feature_flags` derives the bit from what the manifest itself holds
-/// (definitions, the allocation high-water mark, fragment references and maps),
-/// but a `Manifest` only points at its index section. Every path that publishes
-/// a manifest together with its indices calls this after `apply_feature_flags`:
-/// `build_manifest` for ordinary commits, and `write_manifest_file` for the
-/// clone and restore paths that bypass it. Readers may ignore the metadata, so
-/// the reader word is untouched.
-pub fn apply_index_object_metadata_flag(
-    manifest: &mut Manifest,
-    indices: &[crate::format::IndexMetadata],
-) -> Result<()> {
-    if indices.iter().any(|index| {
-        index.clustering_id.is_some()
-            || !index.metadata.is_empty()
-            || index.stores_fts_fragment_membership()
-    }) {
-        manifest.feature_set = manifest.feature_set.with(&[Feature::ObjectMetadata])?;
-    }
-    Ok(())
-}
-
 /// Whether writers record index minor versions in `manifest`'s table.
 pub fn tracks_index_minor_versions(manifest: &Manifest) -> bool {
     manifest.feature_set().contains(Feature::IndexMinorVersions)
@@ -742,8 +971,8 @@ pub fn tracks_index_minor_versions(manifest: &Manifest) -> bool {
 
 /// Set [`FLAG_INDEX_MINOR_VERSIONS`] when the operation itself (`written`) sets
 /// [`INDEX_MINOR_VERSIONS_KEY`]; an inherited key is not an opt-in. Drops every
-/// minor version from a table that has not opted in. Runs beside
-/// [`apply_index_object_metadata_flag`] on every path that publishes an index section.
+/// minor version from a table that has not opted in. Runs on every path that
+/// publishes an index section.
 pub fn apply_index_minor_versions(
     manifest: &mut Manifest,
     indices: &mut [crate::format::IndexMetadata],
@@ -766,21 +995,11 @@ pub fn apply_index_minor_versions(
     Ok(())
 }
 
-/// Carry sticky capabilities from the manifest a new one is derived from.
-///
-/// [`apply_feature_flags`] carries these bits across its own reset, but it only
-/// ever sees one manifest. Constructors preserve these flags, and this helper
-/// also validates that the source's flags agree with the rest of its manifest
-/// before a derived one is committed.
-///
-/// Non-reusable field IDs are activated explicitly and only require writer support.
-pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifest) -> Result<()> {
-    validate_table_uuid_flag(source)?;
-    validate_non_reusable_field_id_flags(source)?;
-    destination.feature_set = destination
-        .feature_set
-        .union(source.feature_set.carry_forward(&[]));
-    Ok(())
+/// Refuse a manifest whose features disagree with the fields they govern, before
+/// deriving another from it.
+pub(crate) fn validate_feature_state(manifest: &Manifest) -> Result<()> {
+    validate_table_uuid_flag(manifest)?;
+    validate_non_reusable_field_id_flags(manifest)
 }
 
 /// Whether a schema enables Managed blob storage. `"true"` enables Managed
@@ -907,30 +1126,51 @@ pub fn can_write_dataset(writer_flags: u64) -> bool {
     unsupported_flags(writer_flags) == 0
 }
 
-fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
+/// Refuse a table that needs features this build does not have. `last_writer` is the
+/// release that wrote the version, when known.
+fn ensure_supported_flags(
+    flags: u64,
+    access: Access,
+    last_writer: Option<&WriterVersion>,
+) -> Result<()> {
     let unsupported = unsupported_flags(flags);
     if unsupported == 0 {
         return Ok(());
     }
 
-    // Use the same bit notation as the spec, even for flags newer than this build.
-    let mut details = Vec::with_capacity(unsupported.count_ones() as usize);
-    for bit in 0..u64::BITS {
-        let flag = 1_u64 << bit;
-        if unsupported & flag == 0 {
-            continue;
-        }
-        let name = Feature::KNOWN
-            .get(bit as usize)
-            .map(|feature| format!(" (FLAG_{})", feature.name().to_ascii_uppercase()))
-            .unwrap_or_default();
-        details.push(format!("2^{bit}{name}"));
-    }
+    let names: Vec<_> = (0..u64::BITS)
+        .filter(|bit| unsupported & (1 << bit) != 0)
+        .map(|bit| match Feature::KNOWN.get(bit as usize) {
+            Some(feature) => format!("{} (bit {bit})", feature.name()),
+            None => format!("bit {bit}"),
+        })
+        .collect();
+    let last_writer = last_writer
+        .map(|writer| {
+            let prerelease = writer.prerelease.iter().map(|tag| format!("-{tag}"));
+            let version: String = std::iter::once(writer.version.clone())
+                .chain(prerelease)
+                .collect();
+            format!(" Last written by {} {version}.", writer.library)
+        })
+        .unwrap_or_default();
+    let (done, needed, client) = match access {
+        Access::Read => ("read", "read", "reader"),
+        Access::Write => ("written", "write", "writer"),
+    };
     Err(Error::not_supported(format!(
-        "{message} Flags: {flags}. Unsupported flags: {}. \
-         See https://lance.org/format/table/versioning/#current-feature-flags",
-        details.join(", ")
+        "This dataset cannot be {done} by this version of Lance. Please upgrade Lance to \
+         {needed} this dataset. Requires {client} features not supported by Lance {}: {}.\
+         {last_writer} See {FEATURES_URL}",
+        env!("CARGO_PKG_VERSION"),
+        names.join(", ")
     )))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Access {
+    Read,
+    Write,
 }
 
 /// Refuse reads from manifests whose required reader features this build does
@@ -938,7 +1178,11 @@ fn ensure_supported_flags(flags: u64, message: &str) -> Result<()> {
 pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_table_uuid_flag(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
-    manifest.feature_set.ensure_readable()?;
+    ensure_supported_flags(
+        manifest.feature_set.reader,
+        Access::Read,
+        manifest.writer_version.as_ref(),
+    )?;
     validate_decimal32_and_decimal64_manifest(manifest)
 }
 
@@ -957,7 +1201,11 @@ pub fn ensure_supported_writer_flags(writer_flags: u64) -> Result<()> {
 pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
     validate_table_uuid_flag(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
-    manifest.feature_set.ensure_writable()?;
+    ensure_supported_flags(
+        manifest.feature_set.writer,
+        Access::Write,
+        manifest.writer_version.as_ref(),
+    )?;
     validate_decimal32_and_decimal64_manifest(manifest)
 }
 
@@ -1376,15 +1624,8 @@ mod tests {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::NotSupported { .. }), "{error}");
             let message = error.to_string();
-            assert!(
-                message.contains("2^24 (FLAG_INDEX_FEATURE_FLAGS)"),
-                "{error}"
-            );
-            assert!(
-                message
-                    .contains("https://lance.org/format/table/versioning/#current-feature-flags"),
-                "{error}"
-            );
+            assert!(message.contains("index_feature_flags (bit 24)"), "{error}");
+            assert!(message.contains(FEATURES_URL), "{error}");
         }
 
         for (reader, writer) in [
@@ -1395,18 +1636,6 @@ mod tests {
             assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
             assert!(error.to_string().contains("index_feature_flags"), "{error}");
         }
-
-        // Not sticky: the bit follows the retained segments, and a derived
-        // manifest need not retain the ones that required it.
-        let mut source = empty_manifest();
-        *source.reader_feature_word_mut() = Feature::IndexFeatureFlags.mask();
-        *source.writer_feature_word_mut() = Feature::IndexFeatureFlags.mask();
-        let mut destination = empty_manifest();
-        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
-        assert_eq!(
-            destination.reader_feature_word() | destination.writer_feature_word(),
-            0
-        );
     }
 
     #[test]
@@ -1422,89 +1651,50 @@ mod tests {
         assert_eq!(Feature::BtreeKeyLayout.mask(), 1 << 22);
     }
 
-    #[test]
-    fn test_object_metadata_flag_is_supported_and_derived() {
-        assert_eq!(Feature::ObjectMetadata.mask(), 1 << 17);
-        assert!(can_read_dataset(Feature::ObjectMetadata.mask()));
-        assert!(can_write_dataset(Feature::ObjectMetadata.mask()));
-        assert_eq!(Feature::InlineDeletions.mask(), 1 << 19);
-        assert!(can_read_dataset(Feature::InlineDeletions.mask()));
-        assert!(can_write_dataset(Feature::InlineDeletions.mask()));
-        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 27);
-        assert!(!can_read_dataset(UNKNOWN_FEATURE_MASK));
-        assert!(!can_write_dataset(UNKNOWN_FEATURE_MASK));
-
-        // Nothing clustering-related: no bit, and a stale bit is cleared.
-        let mut manifest = empty_manifest();
-        *manifest.writer_feature_word_mut() = 0;
-        apply_feature_flags(&mut manifest, false, false).unwrap();
-        assert_eq!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-        assert_eq!(
-            manifest.reader_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-
-        // Allocation alone (ids handed out, definitions since removed).
-        let mut manifest = empty_manifest();
-        manifest.max_clustering_id = 3;
-        apply_feature_flags(&mut manifest, false, false).unwrap();
-        assert_ne!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-        assert_eq!(
-            manifest.reader_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-
-        // A definition.
-        let mut manifest = empty_manifest();
-        manifest.clustering = vec![crate::format::ClusteringDefinition {
-            id: 1,
-            columns: vec![0],
-            provider: "org.example.cluster".into(),
-            version: 1,
-        }];
-        manifest.max_clustering_id = 1;
-        apply_feature_flags(&mut manifest, false, false).unwrap();
-        assert_ne!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-
-        // Generic metadata on a fragment with no clustering reference at all.
-        let mut manifest = empty_manifest();
+    /// Content that needs a feature is refused until the table enables it, and the
+    /// message names the feature and how to enable it.
+    #[rstest::rstest]
+    #[case::allocated_clustering(Feature::ObjectMetadata, |m: &mut Manifest| m.max_clustering_id = 3)]
+    #[case::fragment_metadata(Feature::ObjectMetadata, |m: &mut Manifest| {
         let mut fragment = crate::format::Fragment::new(0);
-        fragment
-            .metadata
-            .insert("org.example.unknown".into(), "opaque".into());
-        manifest.fragments = std::sync::Arc::new(vec![fragment]);
-        apply_feature_flags(&mut manifest, false, false).unwrap();
-        assert_ne!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-
-        // The bit `build_manifest` derives from the index section is carried
-        // across the reset, like the covering bit.
+        fragment.metadata.insert("org.example.unknown".into(), "opaque".into());
+        m.fragments = std::sync::Arc::new(vec![fragment]);
+    })]
+    #[case::spilled_lineage(Feature::SpilledRowLineage, |m: &mut Manifest| {
+        let mut fragment = crate::format::Fragment::new(0);
+        fragment.row_id_meta = Some(crate::format::RowIdMeta::Column);
+        m.fragments = std::sync::Arc::new(vec![fragment]);
+    })]
+    #[case::deletion_path(Feature::DeletionFilePaths, |m: &mut Manifest| {
+        m.fragments = std::sync::Arc::new(vec![fragment_with_deletion_path(Some("a/b.bin"))]);
+    })]
+    fn test_content_needs_its_feature_enabled(
+        #[case] feature: Feature,
+        #[case] add_content: fn(&mut Manifest),
+    ) {
         let mut manifest = empty_manifest();
-        *manifest.writer_feature_word_mut() = Feature::ObjectMetadata.mask();
-        apply_feature_flags(&mut manifest, false, false).unwrap();
-        assert_ne!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
-        assert_eq!(
-            manifest.reader_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
+        assert!(!is_feature_in_use(&manifest, &[], feature).unwrap());
+        add_content(&mut manifest);
+        assert!(is_feature_in_use(&manifest, &[], feature).unwrap());
+
+        let error = finalize_feature_flags(&mut manifest, None, false).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let fix = format!("update_features(enable=[\"{}\"])", feature.name());
+        assert!(error.to_string().contains(&fix), "{error}");
+
+        manifest.feature_set = manifest.feature_set.with(&[feature]).unwrap();
+        finalize_feature_flags(&mut manifest, None, false).unwrap();
+        assert!(manifest.feature_set.contains(feature));
+
+        // It stays enabled when the content that used it is gone.
+        let mut emptied = empty_manifest();
+        emptied.feature_set = manifest.feature_set;
+        finalize_feature_flags(&mut emptied, Some(&[]), false).unwrap();
+        assert!(emptied.feature_set.contains(feature));
     }
 
     #[test]
-    fn covering_fts_membership_sets_the_object_metadata_flag() {
+    fn covering_fts_membership_needs_object_metadata() {
         let mut index = crate::transaction::test_support::sample_index_metadata("fts");
         index.index_details = Some(std::sync::Arc::new(prost_types::Any {
             type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
@@ -1512,17 +1702,10 @@ mod tests {
         }));
         index.index_version = 4;
         let mut manifest = empty_manifest();
-        apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index)).unwrap();
-        assert_eq!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
+        finalize_feature_flags(&mut manifest, Some(std::slice::from_ref(&index)), false).unwrap();
         index.covering_fields.push(1);
-        apply_index_object_metadata_flag(&mut manifest, &[index]).unwrap();
-        assert_ne!(
-            manifest.writer_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
+        let error = finalize_feature_flags(&mut manifest, Some(&[index]), false).unwrap_err();
+        assert!(error.to_string().contains("object_metadata"), "{error}");
     }
 
     #[test]
@@ -1567,17 +1750,6 @@ mod tests {
 
         ensure_can_read_manifest(&manifest).unwrap();
         ensure_can_write_manifest(&manifest).unwrap();
-
-        let mut destination = empty_manifest();
-        inherit_sticky_feature_flags(&mut destination, &manifest).unwrap();
-        assert_eq!(
-            destination.reader_feature_word(),
-            Feature::ZoneWriteSeeds.mask()
-        );
-        assert_eq!(
-            destination.writer_feature_word(),
-            Feature::ZoneWriteSeeds.mask()
-        );
     }
 
     #[rstest::rstest]
@@ -1712,7 +1884,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(Feature::Decimal32AndDecimal64.mask(), 1 << 23);
-        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 27);
+        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 28);
         assert!(can_read_dataset(Feature::Decimal32AndDecimal64.mask()));
         assert!(can_write_dataset(Feature::Decimal32AndDecimal64.mask()));
 
@@ -1726,16 +1898,6 @@ mod tests {
         );
         assert_eq!(
             manifest.writer_feature_word(),
-            Feature::Decimal32AndDecimal64.mask()
-        );
-        let mut destination = empty_manifest();
-        inherit_sticky_feature_flags(&mut destination, &manifest).unwrap();
-        assert_eq!(
-            destination.reader_feature_word(),
-            Feature::Decimal32AndDecimal64.mask()
-        );
-        assert_eq!(
-            destination.writer_feature_word(),
             Feature::Decimal32AndDecimal64.mask()
         );
 
@@ -1920,7 +2082,7 @@ mod tests {
     }
 
     #[test]
-    fn test_local_fragment_aliases_are_paired_and_not_sticky() {
+    fn test_local_fragment_aliases_are_paired_and_stay_enabled() {
         assert_eq!(Feature::LocalFragmentAliases.mask(), 1 << 20);
         assert!(can_read_dataset(Feature::LocalFragmentAliases.mask()));
         assert!(can_write_dataset(Feature::LocalFragmentAliases.mask()));
@@ -1952,29 +2114,9 @@ mod tests {
             manifest.writer_feature_word() & Feature::LocalFragmentAliases.mask(),
             0
         );
-        apply_local_fragment_alias_flag(&mut manifest, &[]).unwrap();
-        assert_eq!(
-            manifest.reader_feature_word() & Feature::LocalFragmentAliases.mask(),
-            0
-        );
-        assert_eq!(
-            manifest.writer_feature_word() & Feature::LocalFragmentAliases.mask(),
-            0
-        );
-
-        let mut source = empty_manifest();
-        *source.reader_feature_word_mut() = Feature::LocalFragmentAliases.mask();
-        *source.writer_feature_word_mut() = Feature::LocalFragmentAliases.mask();
-        let mut destination = empty_manifest();
-        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
-        assert_eq!(
-            destination.reader_feature_word() & Feature::LocalFragmentAliases.mask(),
-            0
-        );
-        assert_eq!(
-            destination.writer_feature_word() & Feature::LocalFragmentAliases.mask(),
-            0
-        );
+        // Enabled is not the same as used: losing the last aliased segment keeps it.
+        finalize_feature_flags(&mut manifest, Some(&[]), false).unwrap();
+        assert!(manifest.feature_set.contains(Feature::LocalFragmentAliases));
     }
 
     #[test]
@@ -2178,73 +2320,6 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_feature_flags_sets_spilled_row_lineage_flag() {
-        use crate::format::{DataFile, DataStorageFormat, Fragment, ROW_ID_FIELD_ID, RowIdMeta};
-        use crate::rowids::version::RowDatasetVersionMeta;
-        use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
-        use lance_core::datatypes::Schema;
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
-        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
-            "id",
-            arrow_schema::DataType::Int64,
-            false,
-        )]);
-        let schema = Schema::try_from(&arrow_schema).unwrap();
-        let spilled =
-            DataFile::new_legacy_from_fields("lineage.lance", vec![ROW_ID_FIELD_ID], None);
-        // Each of the three sequences on its own is enough to require the flag.
-        let mut spilled_fragments = Vec::new();
-        for kind in 0..3 {
-            let mut fragment = Fragment::new(kind);
-            fragment.files.push(spilled.clone());
-            // Every fragment of a stable-row-id table carries row ids; the
-            // version-only cases keep theirs inline.
-            fragment.row_id_meta = Some(RowIdMeta::Inline(vec![].into()));
-            match kind {
-                0 => fragment.row_id_meta = Some(RowIdMeta::Column),
-                1 => fragment.created_at_version_meta = Some(RowDatasetVersionMeta::Column),
-                _ => fragment.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Column),
-            }
-            spilled_fragments.push(fragment);
-        }
-        for fragment in spilled_fragments {
-            let mut manifest = Manifest::new(
-                schema.clone(),
-                Arc::new(vec![fragment]),
-                DataStorageFormat::default(),
-                HashMap::new(),
-            );
-            apply_feature_flags(&mut manifest, true, false).unwrap();
-            assert_ne!(
-                manifest.reader_feature_word() & Feature::SpilledRowLineage.mask(),
-                0
-            );
-            assert_ne!(
-                manifest.writer_feature_word() & Feature::SpilledRowLineage.mask(),
-                0
-            );
-        }
-
-        // An inline sequence does not, so a table whose sequences all fit in
-        // the manifest stays readable by builds without the flag.
-        let mut fragment = Fragment::new(0);
-        fragment.row_id_meta = Some(RowIdMeta::Inline(vec![].into()));
-        let mut manifest = Manifest::new(
-            schema,
-            Arc::new(vec![fragment]),
-            DataStorageFormat::default(),
-            HashMap::new(),
-        );
-        apply_feature_flags(&mut manifest, true, false).unwrap();
-        assert_eq!(
-            manifest.reader_feature_word() & Feature::SpilledRowLineage.mask(),
-            0
-        );
-    }
-
-    #[test]
     fn test_write_check() {
         assert!(can_write_dataset(0));
         assert!(can_write_dataset(super::Feature::DeletionFiles.mask()));
@@ -2337,43 +2412,117 @@ mod tests {
             0
         );
     }
+
     #[test]
-    fn inheriting_carries_sticky_paired_bits_from_the_source() {
+    fn test_derived_manifests_keep_enabled_features() {
         let mut source = empty_manifest();
-        *source.reader_feature_word_mut() = Feature::MixedDataFileVersions.mask();
-        *source.writer_feature_word_mut() = Feature::MixedDataFileVersions.mask();
-        // A fresh destination models any derived manifest before inheritance.
-        let mut destination = empty_manifest();
-
-        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
-
-        assert_ne!(
-            destination.reader_feature_word() & Feature::MixedDataFileVersions.mask(),
-            0
-        );
-        assert_ne!(
-            destination.writer_feature_word() & Feature::MixedDataFileVersions.mask(),
-            0
+        source.activate_non_reusable_field_ids();
+        let enabled = [
+            Feature::NonReusableFieldIds,
+            Feature::MixedDataFileVersions,
+            Feature::InlineDeletions,
+        ];
+        source.feature_set = source
+            .feature_set
+            .with(&enabled)
+            .and_then(|set| set.with(&[Feature::DeletionFiles]))
+            .unwrap();
+        let mut next =
+            Manifest::new_from_previous(&source, source.schema.clone(), Default::default());
+        finalize_feature_flags(&mut next, Some(&[]), false).unwrap();
+        // Deletion files are part of every table, so their bit follows the content.
+        assert_eq!(
+            next.feature_set,
+            FeatureSet::default().with(&enabled).unwrap()
         );
     }
 
+    #[rstest::rstest]
+    #[case::unused(&[], None)]
+    #[case::used(&["a/b.bin"], Some("because the table uses it"))]
+    fn test_disabling_is_refused_while_in_use(
+        #[case] paths: &[&'static str],
+        #[case] refusal: Option<&str>,
+    ) {
+        let mut current = empty_manifest();
+        current.feature_set = current
+            .feature_set
+            .with(&[Feature::DeletionFilePaths])
+            .unwrap();
+        current.fragments = std::sync::Arc::new(
+            paths
+                .iter()
+                .map(|path| fragment_with_deletion_path(Some(path)))
+                .collect(),
+        );
+        let change = FeatureChange::parse(None, &[] as &[&str], &["deletion_file_paths"]).unwrap();
+        let mut next = Manifest::new_from_previous(
+            &current,
+            current.schema.clone(),
+            current.fragments.clone(),
+        );
+        let result = apply_feature_change(&mut next, &change, Some((&current, &[])));
+        match refusal {
+            None => {
+                result.unwrap();
+                assert!(!next.feature_set.is_enabled(Feature::DeletionFilePaths));
+            }
+            Some(message) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }));
+                assert!(error.to_string().contains(message), "{error}");
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::permanent(&[Feature::StableRowIds], &[], &["stable_row_ids"], "cannot be disabled")]
+    #[case::creation_only(&[], &["table_uuid"], &[], "only be enabled when a table is created")]
+    fn test_changes_that_an_existing_table_refuses(
+        #[case] enabled: &[Feature],
+        #[case] enable: &[&str],
+        #[case] disable: &[&str],
+        #[case] message: &str,
+    ) {
+        let mut current = empty_manifest();
+        current.feature_set = current.feature_set.with(enabled).unwrap();
+        let mut next = current.clone();
+        let change = FeatureChange::parse(None, enable, disable).unwrap();
+        let error = apply_feature_change(&mut next, &change, Some((&current, &[]))).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
     #[test]
-    fn inheriting_preserves_non_reusable_field_id_writer_gate() {
-        let mut source = empty_manifest();
-        source.activate_non_reusable_field_ids();
-        *source.writer_feature_word_mut() |= Feature::NonReusableFieldIds.mask();
-        let mut destination = empty_manifest();
-
-        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
-
-        assert_eq!(
-            destination.reader_feature_word() & Feature::NonReusableFieldIds.mask(),
-            0
+    fn test_refusal_names_features_versions_and_the_docs() {
+        let mut manifest = empty_manifest();
+        manifest.writer_version = Some(WriterVersion {
+            library: "lance".into(),
+            version: "99.2.0".into(),
+            prerelease: Some("beta.1".into()),
+            build_metadata: None,
+        });
+        *manifest.reader_feature_word_mut() = UNKNOWN_FEATURE_MASK | Feature::FragmentTree.mask();
+        let error = ensure_can_read_manifest(&manifest).unwrap_err().to_string();
+        let expected = format!(
+            "Requires reader features not supported by Lance {}: fragment_tree (bit 12), bit 28. \
+             Last written by lance 99.2.0-beta.1. See {FEATURES_URL}",
+            env!("CARGO_PKG_VERSION")
         );
-        assert_ne!(
-            destination.writer_feature_word() & Feature::NonReusableFieldIds.mask(),
-            0
-        );
+        assert!(error.contains(&expected), "{error}");
+    }
+
+    fn fragment_with_deletion_path(path: Option<&str>) -> Fragment {
+        let mut fragment = Fragment::new(1);
+        fragment.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: path.map(str::to_owned),
+            inline: None,
+        });
+        fragment
     }
 
     #[test]
@@ -2510,7 +2659,7 @@ mod tests {
         ensure_can_read_manifest(&source).unwrap();
         ensure_can_write_manifest(&source).unwrap();
         let mut destination = empty_manifest();
-        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
+        destination.feature_set = source.feature_set;
         apply_feature_flags(&mut destination, false, false).unwrap();
         assert!(destination.has_managed_blobs());
         assert_eq!(
@@ -2626,115 +2775,22 @@ mod tests {
         assert_eq!(Feature::DeletionFilePaths.mask(), 1 << 21);
         assert!(can_read_dataset(Feature::DeletionFilePaths.mask()));
         assert!(can_write_dataset(Feature::DeletionFilePaths.mask()));
-        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 27);
+        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 28);
         assert!(!can_read_dataset(UNKNOWN_FEATURE_MASK));
         assert!(!can_write_dataset(UNKNOWN_FEATURE_MASK));
     }
 
+    /// Releases before editions left only the writer bit once no fragment had a path.
     #[test]
-    fn test_deletion_file_paths_reader_is_conditional_and_writer_is_sticky() {
-        let deletion_file = |stored_path| DeletionFile {
-            read_version: 1,
-            id: 1,
-            file_type: DeletionFileType::Bitmap,
-            num_deleted_rows: Some(1),
-            base_id: None,
-            path: stored_path,
-            inline: None,
-        };
-        let manifest_with = |stored_path| {
-            let mut fragment = Fragment::new(1);
-            fragment.deletion_file = Some(deletion_file(stored_path));
-            let mut manifest = empty_manifest();
-            manifest.fragments = std::sync::Arc::new(vec![fragment]);
-            manifest
-        };
+    fn test_deletion_file_paths_reader_bit_returns_with_the_next_path() {
+        let mut manifest = empty_manifest();
+        *manifest.writer_feature_word_mut() = Feature::DeletionFilePaths.mask();
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_eq!(manifest.reader_feature_word(), 0);
 
-        let mut v10 = manifest_with(None);
-        apply_feature_flags(&mut v10, false, false).unwrap();
-        assert_eq!(
-            v10.reader_feature_word() & Feature::DeletionFilePaths.mask(),
-            0
-        );
-        assert_eq!(
-            v10.writer_feature_word() & Feature::DeletionFilePaths.mask(),
-            0
-        );
-
-        let mut v11 = Manifest::new_from_previous(
-            &v10,
-            v10.schema.clone(),
-            manifest_with(Some("_deletions/ab/file.bin".to_string())).fragments,
-        );
-        apply_feature_flags(&mut v11, false, false).unwrap();
-        assert_eq!(
-            v11.reader_feature_word() & Feature::DeletionFilePaths.mask(),
-            Feature::DeletionFilePaths.mask()
-        );
-        assert_eq!(
-            v11.writer_feature_word() & Feature::DeletionFilePaths.mask(),
-            Feature::DeletionFilePaths.mask()
-        );
-        ensure_can_read_manifest(&v11).unwrap();
-        ensure_can_write_manifest(&v11).unwrap();
-
-        let mut v13 =
-            Manifest::new_from_previous(&v11, v11.schema.clone(), manifest_with(None).fragments);
-        apply_feature_flags(&mut v13, false, false).unwrap();
-        assert_eq!(
-            v13.reader_feature_word() & Feature::DeletionFilePaths.mask(),
-            0
-        );
-        assert_eq!(
-            v13.writer_feature_word() & Feature::DeletionFilePaths.mask(),
-            Feature::DeletionFilePaths.mask()
-        );
-        ensure_can_read_manifest(&v13).unwrap();
-        ensure_can_write_manifest(&v13).unwrap();
-
-        let mut v14 =
-            Manifest::new_from_previous(&v13, v13.schema.clone(), std::sync::Arc::new(vec![]));
-        apply_feature_flags(&mut v14, false, false).unwrap();
-        assert_eq!(
-            v14.reader_feature_word() & Feature::DeletionFilePaths.mask(),
-            0
-        );
-        assert_eq!(
-            v14.writer_feature_word() & Feature::DeletionFilePaths.mask(),
-            Feature::DeletionFilePaths.mask()
-        );
-
-        let mut restored = v10.clone();
-        inherit_sticky_feature_flags(&mut restored, &v13).unwrap();
-        apply_feature_flags(&mut restored, false, false).unwrap();
-        assert_eq!(
-            restored.reader_feature_word() & Feature::DeletionFilePaths.mask(),
-            0
-        );
-        assert_eq!(
-            restored.writer_feature_word() & Feature::DeletionFilePaths.mask(),
-            Feature::DeletionFilePaths.mask()
-        );
-
-        let mut cloned = v13.shallow_clone(
-            Some("main".to_string()),
-            "file:///source".to_string(),
-            1,
-            None,
-            "tx.txn".to_string(),
-        );
-        apply_feature_flags(&mut cloned, false, false).unwrap();
-        assert_eq!(
-            cloned.reader_feature_word() & Feature::DeletionFilePaths.mask(),
-            0
-        );
-        assert_eq!(
-            cloned.writer_feature_word() & Feature::DeletionFilePaths.mask(),
-            Feature::DeletionFilePaths.mask()
-        );
-
-        let error = FeatureSet::parse(Feature::DeletionFilePaths.mask(), 0).unwrap_err();
-        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
-        assert!(error.to_string().contains("deletion_file_paths"), "{error}");
+        manifest.fragments =
+            std::sync::Arc::new(vec![fragment_with_deletion_path(Some("a/b.bin"))]);
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert!(manifest.feature_set.contains(Feature::DeletionFilePaths));
     }
 }

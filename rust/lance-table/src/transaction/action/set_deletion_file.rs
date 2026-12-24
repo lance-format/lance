@@ -355,7 +355,13 @@ mod tests {
                     })),
                     Action::SetDeletionFile(set_deletion_file),
                 ];
-                apply(&backed_manifest(), actions)
+                let features = [
+                    crate::feature_flags::Feature::DeletionFilePaths,
+                    crate::feature_flags::Feature::InlineDeletions,
+                ];
+                let manifest =
+                    crate::transaction::test_support::with_features(backed_manifest(), &features);
+                apply(&manifest, actions)
             });
 
         match expected {

@@ -3,6 +3,8 @@
 
 mod reconstruction;
 
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::vec;
@@ -3368,6 +3370,10 @@ async fn covering_match_pages_preserve_tied_rows_across_projections(
         batch.slice(0, first_rows),
         Some(WriteParams {
             enable_stable_row_ids: stable_row_ids,
+            features: FeatureChange::enabling([
+                Feature::ObjectMetadata,
+                Feature::IndependentCoveringFields,
+            ]),
             ..Default::default()
         }),
     )

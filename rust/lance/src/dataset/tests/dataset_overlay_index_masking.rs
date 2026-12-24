@@ -5,6 +5,7 @@
 //! queries stay correct while overlays remain (stale index hits are dropped and new
 //! matches are added by re-evaluating overlay-covered rows on the flat path).
 
+use crate::dataset::FeatureChange;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -2479,6 +2480,10 @@ async fn create_text_dataset(stable_row_ids: bool) -> Dataset {
     let write_params = WriteParams {
         max_rows_per_file: 6,
         enable_stable_row_ids: stable_row_ids,
+        features: FeatureChange::enabling([
+            Feature::ObjectMetadata,
+            Feature::IndependentCoveringFields,
+        ]),
         ..Default::default()
     };
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());

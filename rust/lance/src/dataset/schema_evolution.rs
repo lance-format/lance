@@ -2099,6 +2099,8 @@ pub(super) async fn drop_columns(
 
 #[cfg(test)]
 mod test {
+    use crate::dataset::FeatureChange;
+    use lance_table::feature_flags::Feature;
     use std::{collections::HashMap, fs, num::NonZero, path::Path as StdPath, sync::Mutex};
 
     use crate::dataset::transaction::Transaction;
@@ -3997,6 +3999,7 @@ mod test {
                 data_storage_version: Some(LanceFileVersion::V2_1),
                 max_rows_per_file: 1,
                 max_rows_per_group: 1,
+                features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
                 ..Default::default()
             }),
         )
@@ -6428,7 +6431,10 @@ mod test {
 
     #[tokio::test]
     async fn mixed_exact_versions_reject_ambiguous_nested_drop() -> Result<()> {
-        let dataset = prepare_dataset(LanceFileVersion::V2_0).await?;
+        let mut dataset = prepare_dataset(LanceFileVersion::V2_0).await?;
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+            .await?;
         let batch = dataset.scan().try_into_batch().await?;
         let params = WriteParams {
             mode: WriteMode::Append,
@@ -6459,7 +6465,10 @@ mod test {
         #[case] target: ConcreteFileVersion,
         #[case] preserves_people: bool,
     ) -> Result<()> {
-        let dataset = prepare_dataset(default).await?;
+        let mut dataset = prepare_dataset(default).await?;
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+            .await?;
         let batch = dataset
             .scan()
             .project(&["people"])?
@@ -9066,11 +9075,17 @@ mod test {
     #[tokio::test]
     async fn test_alter_columns_cast_fails_with_covering_index(#[case] fields: &[&str]) {
         for (column, refused) in [("key", true), ("carried", true), ("other", false)] {
-            let dataset = lance_datagen::gen_batch()
+            let mut dataset = lance_datagen::gen_batch()
                 .col("key", lance_datagen::array::step::<Int32Type>())
                 .col("carried", lance_datagen::array::step::<Int32Type>())
                 .col("other", lance_datagen::array::step::<Int32Type>())
                 .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap();
+            dataset
+                .update_features(&FeatureChange::enabling([
+                    Feature::IndependentCoveringFields,
+                ]))
                 .await
                 .unwrap();
             let field_id = |name: &str| dataset.schema().field_id(name).unwrap();

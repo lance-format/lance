@@ -6,6 +6,8 @@
 //! whose coverage may not line up with any single file -- the case a computed
 //! column reaches once compaction folds it into a shared base file.
 
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
@@ -47,6 +49,12 @@ async fn dataset_of(batch: RecordBatch, version: Option<LanceFileVersion>) -> Da
     let schema = batch.schema();
     let params = version.map(|data_storage_version| WriteParams {
         data_storage_version: Some(data_storage_version),
+        // Mixing needs a V2 default.
+        features: if data_storage_version == LanceFileVersion::Legacy {
+            FeatureChange::default()
+        } else {
+            FeatureChange::enabling([Feature::MixedDataFileVersions])
+        },
         ..Default::default()
     });
     Dataset::write(

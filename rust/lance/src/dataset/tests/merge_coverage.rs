@@ -5,6 +5,8 @@
 //! after it: the merged coverage follows rows through the compaction only for
 //! fragments whose indexed data has not changed since the segments were built.
 
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -110,6 +112,10 @@ async fn fts_covering_merge_across_append(
         "memory://",
         Some(WriteParams {
             enable_stable_row_ids: stable_row_ids,
+            features: FeatureChange::enabling([
+                Feature::ObjectMetadata,
+                Feature::IndependentCoveringFields,
+            ]),
             ..Default::default()
         }),
     )

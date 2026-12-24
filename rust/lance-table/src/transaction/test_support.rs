@@ -81,6 +81,12 @@ pub fn make_stable_row_id_manifest(fragments: Vec<Fragment>) -> Manifest {
     manifest
 }
 
+/// `manifest` with `features` enabled as well, so content may use them.
+pub fn with_features(mut manifest: Manifest, features: &[Feature]) -> Manifest {
+    manifest.feature_set = manifest.feature_set.with(features).unwrap();
+    manifest
+}
+
 pub fn update_txn(new_fragments: Vec<Fragment>) -> Transaction {
     Transaction::new(
         4,

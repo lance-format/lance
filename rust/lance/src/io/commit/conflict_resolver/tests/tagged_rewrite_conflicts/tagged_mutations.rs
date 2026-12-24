@@ -17,9 +17,11 @@
 //! still listed and still translating, and that the history is untouched.
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::dataset::{
     MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
 };
+use lance_table::feature_flags::Feature;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
@@ -340,6 +342,12 @@ async fn tagged_table_replays_staged_keys_only_segments_across_another_session(
 ) {
     let dir = TempStrDir::default();
     let mut dataset = tagged_two_column_fixture(dir.as_str()).await;
+    dataset
+        .update_features(&FeatureChange::enabling([
+            Feature::IndependentCoveringFields,
+        ]))
+        .await
+        .unwrap();
     let [v, w, carried] =
         ["v", "w", carried_by_second].map(|name| dataset.schema().field_id(name).unwrap());
     let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree);

@@ -4,7 +4,7 @@
 use std::num::NonZero;
 
 use arrow_schema::{DataType, Field, Schema};
-use lance_file::version::LanceFileVersion;
+use lance_file::version::ConcreteFileVersion;
 use lance_io::assert_io_eq;
 use lance_table::format::{DataFile, InlineRowIds, RowIdMeta};
 use lance_table::io::deletion::read_deletion_file;

@@ -1845,6 +1845,7 @@ fn logical_blobs(
 
 #[cfg(test)]
 mod tests {
+    use crate::dataset::FeatureChange;
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -1947,7 +1948,13 @@ mod tests {
         )]
         target: Option<LanceFileVersion>,
     ) {
-        let (dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, false).await;
+        let (mut dataset, _test_dir) = make_test_dataset(LanceFileVersion::V2_0, false).await;
+        if target.is_some() {
+            Arc::make_mut(&mut dataset)
+                .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+                .await
+                .unwrap();
+        }
 
         let mut builder = UpdateBuilder::new(dataset)
             .update_where("id < 10")

@@ -170,6 +170,7 @@ mod tests {
             .unwrap();
         // Enable spilled row lineage on the table and replace fragment 0 with spilled metadata.
         let mut table_for_spill = table.clone();
+        Arc::make_mut(&mut table_for_spill.manifest).enable_features(&[Feature::SpilledRowLineage]);
         Arc::make_mut(&mut table_for_spill.manifest).config.insert(
             crate::rowids::SPILL_ROW_LINEAGE_CONFIG_KEY.into(),
             "true".into(),

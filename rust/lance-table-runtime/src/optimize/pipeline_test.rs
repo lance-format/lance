@@ -25,6 +25,7 @@ use lance_io::storage::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
     StorageBackend, UploadPart,
 };
+use lance_table::feature_flags::Feature;
 use lance_table::format::{BasePath, Fragment, ROW_ID_FIELD_ID};
 use lance_table::io::deletion::write_deletion_file;
 use rstest::rstest;
@@ -853,6 +854,7 @@ async fn test_row_lineage_carry_over_overlaps_versions_deletions_and_spills_with
     // Enable spilled lineage at inline_max_bytes = 0 before spilling each
     // input fragment's row ids and versions so reads hit `read_spilled_column`.
     let mut manifest = (*table.manifest).clone();
+    manifest.enable_features(&[Feature::SpilledRowLineage]);
     manifest
         .config
         .insert(SPILL_ROW_LINEAGE_CONFIG_KEY.to_string(), "true".to_string());
@@ -1143,6 +1145,7 @@ async fn test_place_row_lineage_partial_failure_cleans_up_orphaned_files(
     let counters = Arc::new(ProbeCounters::default());
     let mut table = open_with_probe(&uri, parallelism, counters.clone()).await;
     let mut manifest = (*table.manifest).clone();
+    manifest.enable_features(&[Feature::SpilledRowLineage]);
     manifest
         .config
         .insert(SPILL_ROW_LINEAGE_CONFIG_KEY.to_string(), "true".to_string());

@@ -4,6 +4,7 @@
 //! Compaction tests for the commit contract area.
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::utils::test::{commit_padding_reuse_history, inline_padding_capacity};
 use lance_table::format::BasePath;
 
@@ -1497,6 +1498,7 @@ async fn test_compaction_managed_blob_payloads_after_commit_failure(#[case] in_p
         Some(WriteParams {
             max_rows_per_file: 1, // Create 2 fragments
             data_storage_version: Some(LanceFileVersion::V2_1),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )

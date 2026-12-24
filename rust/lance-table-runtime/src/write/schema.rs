@@ -263,6 +263,13 @@ pub fn resolve_effective_write_version(
     params: &WriteParams,
 ) -> ConcreteFileVersion {
     match existing {
+        // Overwriting replaces every file, so an edition applies as on creation.
+        Some(_)
+            if matches!(params.mode, WriteMode::Overwrite)
+                && params.features.edition().is_some() =>
+        {
+            params.storage_version_or_default()
+        }
         Some(table) => params
             .data_storage_version
             .map(LanceFileVersion::resolve)

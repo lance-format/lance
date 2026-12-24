@@ -690,7 +690,10 @@ mod tests {
         // Spilling row ids takes a dataset that has them.
         let mut fragment = backed_manifest().fragments[0].clone();
         fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&(0..10).into()).into()));
-        let manifest = make_stable_row_id_manifest(vec![fragment]);
+        let manifest = crate::transaction::test_support::with_features(
+            make_stable_row_id_manifest(vec![fragment]),
+            &[crate::feature_flags::Feature::SpilledRowLineage],
+        );
 
         let result = apply(&manifest, actions);
         match expected_error {

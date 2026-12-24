@@ -106,6 +106,13 @@ pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
         }
         ids.push(field.id);
     }
+    if !ids.is_empty() {
+        // The commit checks this too, but only after the index is built.
+        dataset.features().ensure_enabled(
+            &[Feature::IndependentCoveringFields, Feature::ObjectMetadata],
+            "Creating a full-text index with covering columns",
+        )?;
+    }
     Ok(ids)
 }
 
