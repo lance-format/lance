@@ -2398,6 +2398,188 @@ mod tests {
         assert!(result.is_err(), "{optimized}: {result:?}");
     }
 
+    #[test]
+    fn test_temporal_value_changing_casts_preserve_semantics() {
+        use arrow_array::{Date64Array, TimestampSecondArray};
+
+        // 1. TRY_CAST widening Timestamp(Second) -> Timestamp(Nanosecond) overflows
+        //    3000-01-01 into NULL instead of matching `>=` / `!=` / `IN`.
+        let ts_batch = RecordBatch::try_from_iter_with_nullable([(
+            "ts",
+            Arc::new(TimestampSecondArray::from(vec![
+                Some(1_704_067_200),  // 2024-01-01 00:00:00
+                Some(32_503_680_000), // 3000-01-01 00:00:00 (overflows i64 nanos)
+                None,
+            ])) as ArrayRef,
+            true,
+        )])
+        .unwrap();
+        let ts_planner = Planner::new(ts_batch.schema());
+        for (filter, expected) in [
+            (
+                "TRY_CAST(ts AS TIMESTAMP(9)) >= TIMESTAMP '2024-01-01 00:00:00.5'",
+                vec![Some(false), None, None],
+            ),
+            (
+                "TRY_CAST(ts AS TIMESTAMP(9)) >= TIMESTAMP '2024-01-01 00:00:00'",
+                vec![Some(true), None, None],
+            ),
+            (
+                "TRY_CAST(ts AS TIMESTAMP(9)) != TIMESTAMP '2024-01-01 00:00:00'",
+                vec![Some(false), None, None],
+            ),
+            (
+                "TRY_CAST(ts AS TIMESTAMP(9)) IS NULL",
+                vec![Some(false), Some(true), Some(true)],
+            ),
+            (
+                "arrow_try_cast(ts, 'Timestamp(Nanosecond, None)') >= TIMESTAMP '2024-01-01 00:00:00.5'",
+                vec![Some(false), None, None],
+            ),
+        ] {
+            let expr = ts_planner.parse_filter(filter).unwrap();
+            let optimized = ts_planner.optimize_expr(expr).unwrap();
+            let result = ts_planner
+                .create_physical_expr(&optimized)
+                .unwrap()
+                .evaluate(&ts_batch)
+                .unwrap()
+                .into_array(ts_batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                result.as_ref(),
+                &BooleanArray::from(expected),
+                "{filter} -> {optimized}"
+            );
+            // Fixed point check (scan optimizes twice).
+            assert_eq!(
+                ts_planner.optimize_expr(optimized.clone()).unwrap(),
+                optimized
+            );
+        }
+
+        // 2. Zoneless Timestamp(Second) compared with a non-UTC (+05:00) timestamp
+        //    must keep the timezone-adjusting cast (both same unit and finer unit).
+        let tz_batch = RecordBatch::try_from_iter_with_nullable([(
+            "ts",
+            Arc::new(TimestampSecondArray::from(vec![
+                Some(1_704_067_200), // 2024-01-01 00:00:00 -> 2023-12-31 19:00:00Z in +05:00
+                Some(1_704_049_200), // 2023-12-31 19:00:00 -> 2023-12-31 14:00:00Z in +05:00
+                None,
+            ])) as ArrayRef,
+            true,
+        )])
+        .unwrap();
+        let tz_planner = Planner::new(tz_batch.schema());
+        for (rhs, expected) in [
+            (
+                ScalarValue::TimestampSecond(Some(1_704_049_200), Some("+05:00".into())),
+                vec![Some(true), Some(false), None],
+            ),
+            (
+                ScalarValue::TimestampMicrosecond(
+                    Some(1_704_049_200_500_000),
+                    Some("+05:00".into()),
+                ),
+                vec![Some(false), Some(false), None],
+            ),
+        ] {
+            let expr = col("ts").eq(lit(rhs.clone()));
+            let optimized = tz_planner.optimize_expr(expr).unwrap();
+            let result = tz_planner
+                .create_physical_expr(&optimized)
+                .unwrap()
+                .evaluate(&tz_batch)
+                .unwrap()
+                .into_array(tz_batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                result.as_ref(),
+                &BooleanArray::from(expected),
+                "ts = {rhs:?} -> {optimized}"
+            );
+        }
+
+        // 3. Narrowing temporal <-> numeric casts (Date64 -> INT, Timestamp -> INT,
+        //    Int64 -> Date32) must preserve NULL on overflow for TRY_CAST and fail for CAST.
+        let narrow_batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "d64",
+                Arc::new(Date64Array::from(vec![
+                    Some(5),
+                    Some(1_704_067_200_000), // > i32::MAX
+                    None,
+                ])) as ArrayRef,
+                true,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampSecondArray::from(vec![
+                    Some(5),
+                    Some(2_524_608_000), // 2050-01-01 > i32::MAX
+                    None,
+                ])) as ArrayRef,
+                true,
+            ),
+            (
+                "big",
+                Arc::new(Int64Array::from(vec![
+                    Some(5),
+                    Some(3_000_000_000), // > i32::MAX
+                    None,
+                ])) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap();
+        let narrow_planner = Planner::new(narrow_batch.schema());
+        for (filter, expected) in [
+            ("TRY_CAST(d64 AS INT) != 5", vec![Some(false), None, None]),
+            ("TRY_CAST(ts AS INT) != 5", vec![Some(false), None, None]),
+            (
+                "arrow_try_cast(big, 'Date32') != DATE '1970-01-06'",
+                vec![Some(false), None, None],
+            ),
+        ] {
+            let expr = narrow_planner.parse_filter(filter).unwrap();
+            let optimized = narrow_planner.optimize_expr(expr).unwrap();
+            let result = narrow_planner
+                .create_physical_expr(&optimized)
+                .unwrap()
+                .evaluate(&narrow_batch)
+                .unwrap()
+                .into_array(narrow_batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                result.as_ref(),
+                &BooleanArray::from(expected),
+                "{filter} -> {optimized}"
+            );
+        }
+        for failing_filter in ["CAST(d64 AS INT) != 5", "CAST(ts AS INT) != 5"] {
+            let expr = narrow_planner.parse_filter(failing_filter).unwrap();
+            let optimized = narrow_planner.optimize_expr(expr).unwrap();
+            let res = narrow_planner
+                .create_physical_expr(&optimized)
+                .unwrap()
+                .evaluate(&narrow_batch);
+            assert!(res.is_err(), "{failing_filter} -> {optimized}: {res:?}");
+        }
+
+        // 4. Lossless Timestamp -> Int64 cast is still unwrapped for index pushdown.
+        let lossless = narrow_planner
+            .optimize_expr(
+                narrow_planner
+                    .parse_filter("CAST(ts AS BIGINT) = 5")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            !lossless.to_string().contains("CAST"),
+            "expected lossless CAST(ts AS BIGINT) to unwrap, got {lossless}"
+        );
+    }
+
     #[rstest]
     #[case::equal_casts(false)]
     #[case::equal_try_casts(true)]
