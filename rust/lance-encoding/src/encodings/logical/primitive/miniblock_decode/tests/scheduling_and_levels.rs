@@ -4,23 +4,47 @@
 use super::*;
 
 #[rstest]
-#[case::no_levels_with_def(vec![], Some(vec![]), PreambleAction::Absent, 0..1)]
-#[case::no_levels_without_def(vec![], None, PreambleAction::Absent, 1..2)]
-#[case::skip_without_row_start(vec![0, 0], Some(vec![0, 0]), PreambleAction::Skip, 0..1)]
-#[case::reversed_range(vec![1, 0, 1], None, PreambleAction::Absent, std::ops::Range { start: 2, end: 1 })]
+#[case::no_levels_with_def(vec![], Some(vec![]), 0, PreambleAction::Absent, 0..1)]
+#[case::no_levels_without_def(vec![], None, 0, PreambleAction::Absent, 1..2)]
+#[case::skip_without_row_start(vec![0, 0], Some(vec![0, 0]), 2, PreambleAction::Skip, 0..1)]
+#[case::take_without_row_start(vec![0, 0], Some(vec![0, 0]), 2, PreambleAction::Take, 0..1)]
+#[case::unexpected_preamble(vec![0, 1], None, 2, PreambleAction::Absent, 0..1)]
+#[case::reversed_range(vec![1, 0, 1], None, 3, PreambleAction::Absent, std::ops::Range { start: 2, end: 1 })]
+#[case::start_past_last_row(vec![1, 0], Some(vec![0, 0]), 2, PreambleAction::Absent, 1..2)]
+#[case::start_past_last_row_without_def(vec![1, 0], None, 2, PreambleAction::Absent, 1..2)]
+#[case::end_past_last_row(vec![1, 0], Some(vec![0, 0]), 2, PreambleAction::Absent, 0..2)]
+#[case::end_past_last_row_without_def(vec![1, 0], None, 2, PreambleAction::Absent, 0..2)]
+#[case::end_past_last_row_after_preamble(vec![0, 1, 0], Some(vec![0, 0, 0]), 3, PreambleAction::Skip, 0..2)]
+#[case::start_past_last_invisible_row(vec![1, 1], Some(vec![1, 1]), 0, PreambleAction::Absent, 2..3)]
 fn test_map_range_rejects_inconsistent_levels(
     #[case] rep: Vec<u16>,
     #[case] def: Option<Vec<u16>>,
+    #[case] total_items: u64,
     #[case] preamble_action: PreambleAction,
     #[case] range: std::ops::Range<u64>,
 ) {
-    let error =
-        DecodeMiniBlockTask::map_range(range, Some(&rep), def.as_ref(), 1, 0, 3, preamble_action)
-            .expect_err("levels that cannot hold the requested rows must be rejected");
-    assert!(
-        matches!(error, lance_core::Error::CorruptFile { .. }),
-        "unexpected error: {error:?}"
+    let direct = DecodeMiniBlockTask::map_range(
+        range.clone(),
+        Some(&rep),
+        def.as_ref(),
+        1,
+        0,
+        total_items,
+        preamble_action,
     );
+    let streamed = ChunkRepDefCursor::new(1, 0, total_items).map_range(
+        range,
+        Some(&rep),
+        def.as_deref(),
+        preamble_action,
+    );
+    for result in [direct, streamed] {
+        let error = result.expect_err("levels that cannot hold the requested rows must fail");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -1486,8 +1510,8 @@ fn test_chunk_repdef_cursor_edge_cases() {
                     *action,
                 );
                 assert_eq!(
-                    actual.ok(),
-                    expected.ok(),
+                    actual.unwrap(),
+                    expected.unwrap(),
                     "mismatch at query {idx} ({range:?}, {action:?})"
                 );
             }
@@ -1577,7 +1601,7 @@ fn test_chunk_repdef_cursor_edge_cases() {
         1,
         0,
         2,
-        &[(0..0, PreambleAction::Take), (0..1, PreambleAction::Take)],
+        &[(0..0, PreambleAction::Take)],
     );
 
     // No definition levels (`def == None`), including preamble Skip/Take and `end == total_items`.
@@ -1592,7 +1616,7 @@ fn test_chunk_repdef_cursor_edge_cases() {
             (0..0, PreambleAction::Skip),
             (0..1, PreambleAction::Skip),
             (1..2, PreambleAction::Skip),
-            (2..5, PreambleAction::Skip),
+            (2..3, PreambleAction::Skip),
             (0..3, PreambleAction::Skip),
         ],
     );
@@ -1730,8 +1754,8 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 PreambleAction::Take,
             );
             assert_eq!(
-                actual.ok(),
-                expected.ok(),
+                actual.unwrap(),
+                expected.unwrap(),
                 "case {case} leading Take mismatch"
             );
         }
@@ -1751,8 +1775,8 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                     base_action,
                 );
                 assert_eq!(
-                    actual.ok(),
-                    expected.ok(),
+                    actual.unwrap(),
+                    expected.unwrap(),
                     "case {case} empty range mismatch"
                 );
             }
@@ -1775,8 +1799,8 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 base_action,
             );
             assert_eq!(
-                actual.ok(),
-                expected.ok(),
+                actual.unwrap(),
+                expected.unwrap(),
                 "case {case} monotonic range mismatch"
             );
             row = end;
@@ -1802,6 +1826,12 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 max_visible_def,
                 total_items,
                 action,
+            );
+            // Overshooting ranges are rejected; anything else must map.
+            assert_eq!(
+                actual.is_ok(),
+                range.end <= num_rows as u64,
+                "case {case} step {step} {range:?} of {num_rows} rows: {actual:?}"
             );
             assert_eq!(
                 actual.ok(),
