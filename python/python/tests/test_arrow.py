@@ -58,6 +58,18 @@ def test_bf16_value():
     assert not any(comparison for comparison in should_be_false)
 
 
+def test_bf16_scalar_equality_without_ml_dtypes(monkeypatch):
+    values = bfloat16_array([1.5, None, 1.5])
+    assert values[0] == bfloat16(1.5)
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    assert values[0] == values[2]
+    assert values[0] == BFloat16(1.5)
+    assert values[1] == values[1]
+    assert not (values[0] == values[1])
+    assert not (values[0] == 1.5)
+
+
 def test_bf16_from_bytes_roundtrip():
     assert BFloat16.from_bytes(b"\xc0\x3f") == BFloat16(1.5)
 
