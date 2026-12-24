@@ -13,7 +13,7 @@ use arrow_array::{
     types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
-use datafusion_expr::{Operator as ComparisonOperator, col, expr::BinaryExpr, lit};
+use datafusion_expr::{Expr, Operator as ComparisonOperator, col, expr::BinaryExpr, lit};
 use futures::FutureExt;
 use lance_core::datatypes::OnMissing;
 use lance_core::utils::address::RowAddress;
