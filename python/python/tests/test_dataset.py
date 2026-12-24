@@ -3636,6 +3636,55 @@ def test_count_rows_with_saved_fragment_scope(tmp_path, scope, expected_ids):
 
 
 @pytest.mark.parametrize(
+    ("scope", "expected_ids"),
+    [
+        pytest.param("allowlist", [1, 2, 3], id="allowlist"),
+        pytest.param("blocklist", [4, 5], id="blocklist"),
+        pytest.param("nearest", [1, 2], id="nearest"),
+        pytest.param("full-text", [2, 4], id="full-text"),
+    ],
+)
+def test_count_rows_with_saved_mask_or_search(tmp_path, scope, expected_ids):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(12), pa.float32()), 2)
+    text = ["pear", "apple", "pear", "kiwi", "pear", "fig"]
+    data = pa.table({"id": range(6), "vector": vectors, "text": text})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=3)
+    dataset.create_scalar_index("text", "INVERTED")
+    rows = lance.serialize_row_addrs([0, 1, 2, 1 << 32])
+    defaults = {
+        "allowlist": {"row_addr_allowlist": rows},
+        "blocklist": {"row_addr_blocklist": rows},
+        "nearest": {"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}},
+        "full-text": {"full_text_query": "pear"},
+    }[scope]
+    scoped = lance.dataset(tmp_path, default_scan_options=defaults)
+    sql = "id >= 1"
+    expected = len(expected_ids)
+    scanner = scoped.scanner(filter=sql)
+
+    assert sorted(scanner.to_table()["id"].to_pylist()) == expected_ids
+    assert scanner.count_rows() == expected
+    assert scoped.count_rows(filter=pc.field("id") >= 1) == expected
+    assert scoped.count_rows(filter=sql) == expected
+
+
+def test_count_rows_with_saved_fast_search(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    dataset = lance.dataset(tmp_path)
+    dataset.create_scalar_index("id", "BTREE")
+    lance.write_dataset(pa.table({"id": range(6, 10)}), tmp_path, mode="append")
+    scoped = lance.dataset(tmp_path, default_scan_options={"fast_search": True})
+    sql = "id >= 1"
+    scanner = scoped.scanner(filter=sql)
+
+    # fast_search reads only the indexed rows, so the appended rows are skipped
+    assert sorted(scanner.to_table()["id"].to_pylist()) == [1, 2, 3, 4, 5]
+    assert scanner.count_rows() == 5
+    assert scoped.count_rows(filter=pc.field("id") >= 1) == 5
+    assert scoped.count_rows(filter=sql) == 5
+
+
+@pytest.mark.parametrize(
     "predicate", ["id >= 1", pc.field("id") >= 1], ids=["sql", "arrow"]
 )
 def test_count_rows_pagination_with_fragment_scope(tmp_path, predicate):
