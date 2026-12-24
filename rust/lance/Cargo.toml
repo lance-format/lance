@@ -98,7 +98,6 @@ sha2 = { workspace = true }
 permutation = { version = "0.4.0" }
 aws-sdk-dynamodb = { workspace = true, optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 tracing.workspace = true
-humantime = { workspace = true }
 async_cell = "0.2.2"
 semver.workspace = true
 tokio-stream = { workspace = true }
@@ -110,6 +109,7 @@ pprof.workspace = true
 lzma-sys = { version = "0.1" }
 
 [dev-dependencies]
+humantime = { workspace = true }
 metrics.workspace = true
 metrics-util.workspace = true
 lance-test-macros = { workspace = true }

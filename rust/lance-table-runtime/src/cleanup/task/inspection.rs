@@ -6,6 +6,9 @@
 use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
+use crate::cleanup::blob_protection::MemWalBlobsGuard;
+use crate::frag_reuse::{decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content};
+use crate::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::spawn_cpu;
@@ -24,11 +27,7 @@ use lance_table::io::manifest::{
     read_manifest_indexes_selective,
 };
 use lance_table::paths::TRANSACTIONS_DIR;
-use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
-use lance_table_runtime::frag_reuse::{
-    decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
-};
-use lance_table_runtime::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use std::collections::HashSet;
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -51,9 +50,9 @@ pub(super) fn is_removed_detached_version(
 }
 
 /// Below this a manifest decodes faster than a hop to the CPU pool.
-pub(super) const MIN_MANIFEST_BYTES_ON_CPU: usize = 64 * 1024;
+pub const MIN_MANIFEST_BYTES_ON_CPU: usize = 64 * 1024;
 /// Below this a manifest's references are collected faster than a hop to the CPU pool.
-pub(super) const MIN_FRAGMENTS_ON_CPU: usize = 256;
+pub const MIN_FRAGMENTS_ON_CPU: usize = 256;
 /// Below this a shard's references merge faster than a hop to the CPU pool.
 const MIN_PATHS_ON_CPU: usize = 1024;
 /// Encoded manifest bytes held decoded per compute thread. A decoded manifest
@@ -87,7 +86,7 @@ async fn decode_on_cpu_with_permit<R: Send + 'static>(
 /// as concurrently as the object store allows while only a few large ones are
 /// decoded at a time.
 #[derive(Debug)]
-pub(super) struct ManifestBudget {
+pub struct ManifestBudget {
     permits: Arc<Semaphore>,
     capacity_kib: u32,
 }
@@ -296,8 +295,7 @@ impl RecordedReferences {
 
 /// Tagged FRI entries whose row-map references cleanup resolves.
 pub(super) fn is_tagged_frag_reuse_index(summary: &IndexSummary) -> bool {
-    summary.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-        && summary.index_version != 0
+    summary.name == FRAG_REUSE_INDEX_NAME && summary.index_version != 0
 }
 
 /// Entries whose complete metadata cleanup needs later.
@@ -446,7 +444,7 @@ impl<'a> CleanupTask<'a> {
     /// `verification_threshold` is the run's cutoff for deleting files without
     /// proof that a removed version owned them. `None` reads every expired manifest.
     #[instrument(target = "lance::dataset::cleanup", level = "debug", skip_all)]
-    pub(super) async fn process_manifests(
+    pub async fn process_manifests(
         &'a self,
         expiry: &VersionExpiry,
         verification_threshold: Option<DateTime<Utc>>,
@@ -576,7 +574,7 @@ impl<'a> CleanupTask<'a> {
     }
 
     /// Processes one manifest and folds its files into `inspection` right away.
-    pub(super) async fn process_manifest_file(
+    pub async fn process_manifest_file(
         &self,
         location: ManifestLocation,
         inspection: &Mutex<CleanupInspection>,
@@ -931,10 +929,7 @@ impl<'a> CleanupTask<'a> {
     /// (expiring manifests) sets. Returns false when some entry cannot be
     /// interpreted, in which case `_fri/` garbage collection is skipped for
     /// this run: an uninterpretable entry may reference maps invisibly.
-    pub(super) async fn resolve_frag_reuse_map_ids(
-        &self,
-        inspection: &mut CleanupInspection,
-    ) -> bool {
+    pub async fn resolve_frag_reuse_map_ids(&self, inspection: &mut CleanupInspection) -> bool {
         let mut entries: Vec<_> = std::mem::take(&mut inspection.frag_reuse_entries)
             .into_iter()
             .collect();

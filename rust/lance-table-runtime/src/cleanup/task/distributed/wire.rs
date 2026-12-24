@@ -576,7 +576,7 @@ impl CleanupMergeSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_testing::datagen::some_batch;
+    use crate::test_util::test_commit_table;
 
     fn invalid<T: std::fmt::Debug>(result: Result<T>, message: &str) {
         let error = result.unwrap_err();
@@ -586,9 +586,8 @@ mod tests {
 
     #[tokio::test]
     async fn directory_overflow_disables_pruning_across_workers() -> Result<()> {
-        let dataset = Dataset::write(some_batch(), "memory://", None).await?;
-        let plan = dataset
-            .cleanup(Default::default())
+        let table = test_commit_table(10, 1).await;
+        let plan = CleanupOperation::new(table.view(), CleanupPolicy::default(), None)
             .plan_distributed(NonZeroU32::MIN, None)
             .await?;
         let header = plan.header();
@@ -633,9 +632,8 @@ mod tests {
 
     #[tokio::test]
     async fn checksummed_frames_still_require_valid_bindings_and_limits() -> Result<()> {
-        let dataset = Dataset::write(some_batch(), "memory://", None).await?;
-        let plan = dataset
-            .cleanup(Default::default())
+        let table = test_commit_table(10, 1).await;
+        let plan = CleanupOperation::new(table.view(), CleanupPolicy::default(), None)
             .plan_distributed(NonZeroU32::MIN, None)
             .await?;
         let h = plan.header();

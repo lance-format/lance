@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::super::managed_blobs::BlobDescriptorFiles;
 use super::*;
 use crate::dataset::{InsertBuilder, NewColumnTransform};
 use lance_table::format::{DataFile, DeletionFile, DeletionFileType};

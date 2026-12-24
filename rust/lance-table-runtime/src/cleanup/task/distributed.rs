@@ -14,10 +14,11 @@
 //!
 //! ```
 //! # use std::num::NonZeroU32;
-//! # use lance::{Dataset, Result, dataset::cleanup::{CleanupPolicy, distributed::*}};
+//! # use lance_core::Result;
+//! # use lance_table_runtime::cleanup::{CleanupOperation, distributed::*};
 //! # use futures::TryStreamExt;
-//! # async fn dispatch(dataset: &Dataset, send: impl Fn(Vec<u8>) -> Result<()>) -> Result<()> {
-//! let plan = dataset.cleanup(CleanupPolicy::default())
+//! # async fn dispatch(cleanup: CleanupOperation<'_>, send: impl Fn(Vec<u8>) -> Result<()>) -> Result<()> {
+//! let plan = cleanup
 //!     .plan_distributed(NonZeroU32::new(8).unwrap(), None).await?;
 //! let header = plan.header().encode()?;
 //! let mut work = plan.work();

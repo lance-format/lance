@@ -675,14 +675,11 @@ async fn late_cascade_failure_cancels_barrier_waiters() {
             barrier.wait().await;
             later_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(super::super::CleanupRunResult::default())
+        Ok(CleanupRunResult::default())
     });
-    let result = tokio::time::timeout(
-        Duration::from_secs(1),
-        super::super::run_cascade_children(tasks),
-    )
-    .await
-    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), run_cascade_children(tasks))
+        .await
+        .unwrap();
     assert_contains!(result.unwrap_err().to_string(), "payload failure");
     assert_eq!(later_steps.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

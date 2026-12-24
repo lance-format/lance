@@ -5,9 +5,9 @@
 use super::super::inspection::read_listed_manifest;
 use super::super::locations::remove_prefix;
 use super::*;
+use crate::refs::{BranchContents, MAIN_BRANCH};
+use crate::version_retention::{cleanup_generation, verify_cleanup_snapshot};
 use lance_table::cleanup::expiry::{ThinningSurvivors, Verdict};
-use lance_table_runtime::refs::{BranchContents, MAIN_BRANCH};
-use lance_table_runtime::version_retention::{cleanup_generation, verify_cleanup_snapshot};
 
 fn owner_id(dataset: TableView<'_>) -> Result<Uuid> {
     let state = dataset.state();
@@ -571,19 +571,10 @@ mod tests {
     #[cfg(feature = "azure")]
     #[tokio::test]
     async fn inline_only_cleanup_azure_generation() -> Result<()> {
-        use crate::dataset::WriteParams;
-        use lance_core::utils::tempfile::TempStrDir;
+        use crate::test_util::test_commit_table;
         use lance_io::storage::{Storage, StorageParams, storage_options::StorageOptionsAccessor};
-        use lance_testing::datagen::some_batch;
 
-        let dir = TempStrDir::default();
-        let params = WriteParams {
-            enable_table_uuid: false,
-            disable_transaction_file: true,
-            ..Default::default()
-        };
-        Dataset::write(some_batch(), dir.as_str(), Some(params)).await?;
-        let ds = Dataset::open(dir.as_str()).await?;
+        let mut ds = test_commit_table(2, 1).await;
         let options = StorageParams {
             storage_options_accessor: Some(std::sync::Arc::new(
                 StorageOptionsAccessor::with_static_options(std::collections::HashMap::from([
@@ -595,24 +586,26 @@ mod tests {
         };
         // Compare the two representations without issuing any Azure requests.
         let (store, _) = Storage::from_uri_and_params(
-            ds.session.store_registry(),
+            ds.session().store_registry(),
             "az://container@account-a.dfs.core.windows.net/orders",
             &options,
         )
         .await?;
-        let mut ds = ds.with_storage(store, Some(options));
+        ds.state.set_storage(store, Some(options));
         let mut listed = ds.manifest_location().clone();
         listed.e_tag = Some("0x123".into());
-        let manifest = ds.manifest.clone();
-        ds.table_state
-            .set_manifest(&mut ds.manifest, manifest, listed.clone());
-        let id = owner_id(ds.table_view())?;
-        ds.table_state.manifest_location.e_tag = Some("\"0x123\"".into());
-        assert_eq!(id, owner_id(ds.table_view())?);
-        assert_eq!(ds.table_view().manifest_generation(&listed), Some("0x123"));
-        ds.table_state.manifest_location.e_tag = Some("\"0x456\"".into());
-        assert_ne!(id, owner_id(ds.table_view())?);
-        assert!(ds.table_view().manifest_generation(&listed).is_none());
+        // Neither a table UUID nor a transaction file identifies this snapshot.
+        let mut manifest = ds.manifest.as_ref().clone();
+        manifest.table_uuid = None;
+        manifest.transaction_file = None;
+        ds.set_manifest(Arc::new(manifest), listed.clone());
+        let id = owner_id(ds.view())?;
+        ds.state.manifest_location.e_tag = Some("\"0x123\"".into());
+        assert_eq!(id, owner_id(ds.view())?);
+        assert_eq!(ds.view().manifest_generation(&listed), Some("0x123"));
+        ds.state.manifest_location.e_tag = Some("\"0x456\"".into());
+        assert_ne!(id, owner_id(ds.view())?);
+        assert!(ds.view().manifest_generation(&listed).is_none());
         Ok(())
     }
 }

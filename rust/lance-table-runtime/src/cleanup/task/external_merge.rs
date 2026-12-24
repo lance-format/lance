@@ -25,7 +25,7 @@ use tempfile::TempDir;
 /// Per-dataset limits for the managed payload join.
 ///
 /// ```
-/// use lance::dataset::cleanup::PayloadMergeConfig;
+/// use lance_table_runtime::cleanup::PayloadMergeConfig;
 /// let limits = PayloadMergeConfig { max_open_fds: 8, ..Default::default() };
 /// ```
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -159,7 +159,7 @@ impl Drop for Scratch {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct MergeStats {
+pub struct MergeStats {
     pub spill_bytes_written: u64,
     pub peak_open_fds: usize,
     pub partitions_spilled: usize,
@@ -340,7 +340,7 @@ impl DescriptorQueue {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PayloadMerge {
+pub struct PayloadMerge {
     pub(super) expired: DescriptorQueue,
     pub config: PayloadMergeConfig,
     pub(super) unresolved_local_reference: bool,
@@ -363,7 +363,7 @@ impl PayloadMerge {
         Ok(())
     }
 
-    pub(super) async fn reference(&mut self, key: String, retained: bool) -> Result<()> {
+    pub async fn reference(&mut self, key: String, retained: bool) -> Result<()> {
         self.push(Entry {
             key,
             path: Path::default(),
@@ -375,7 +375,7 @@ impl PayloadMerge {
 
     // Producer retention and local alias checks are resolved by the listing
     // classifier before admission. A veto therefore needs no per-key record.
-    pub(super) async fn list(
+    pub async fn list(
         &mut self,
         key: String,
         file: CleanupFile,
@@ -417,8 +417,8 @@ impl PayloadMerge {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn reference_count(&self, retained: bool) -> usize {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn reference_count(&self, retained: bool) -> usize {
         assert!(self.scratch.is_none());
         let mut keys = std::collections::HashMap::new();
         for (_, entry) in &self.buffer {
@@ -545,8 +545,8 @@ impl PayloadMerge {
         Ok(path)
     }
 
-    #[cfg(test)]
-    pub(super) async fn corrupt_spill(&mut self) -> Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn corrupt_spill(&mut self) -> Result<()> {
         self.reference("live".into(), true).await?;
         self.spill()?;
         let path = &self.runs.values().next().unwrap()[0][0];
@@ -555,9 +555,7 @@ impl PayloadMerge {
     }
 
     /// Read disk runs on the blocking pool with backpressure from deletion.
-    pub(super) async fn candidates(
-        self,
-    ) -> Result<(MergeStats, BoxStream<'static, Result<CleanupFile>>)> {
+    pub async fn candidates(self) -> Result<(MergeStats, BoxStream<'static, Result<CleanupFile>>)> {
         self.merged(Entry::candidate).await
     }
 
@@ -733,6 +731,8 @@ impl Iterator for Merge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::cleanup::task::telemetry;
     use lance_table::cleanup::file_verdict::{ListedFile, ReferencedFiles};
     use std::collections::HashSet;
 
@@ -997,11 +997,19 @@ mod tests {
         let (stats, mut files) = merge.candidates().await?;
         #[cfg(feature = "metrics")]
         {
-            let count = crate::dataset::cleanup::tests::cleanup_counters(&recorder);
-            assert_eq!(
-                count(crate::dataset::cleanup::telemetry::METRIC_SPILL_BYTES, ""),
-                stats.spill_bytes_written
-            );
+            use metrics_util::debugging::DebugValue;
+            let spill_bytes: u64 = recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == telemetry::METRIC_SPILL_BYTES)
+                .map(|(_, _, _, value)| match value {
+                    DebugValue::Counter(n) => n,
+                    value => panic!("expected a counter: {value:?}"),
+                })
+                .sum();
+            assert_eq!(spill_bytes, stats.spill_bytes_written);
         }
         assert!(stats.spill_bytes_written > 0);
         assert_eq!(stats.partitions_spilled, 8);

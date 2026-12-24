@@ -4,6 +4,7 @@
 //! Shared scans of managed blob references.
 
 use super::{CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask};
+use crate::{Table, TableView};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -13,7 +14,6 @@ use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::format::{Fragment, Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
-use lance_table_runtime::{Table, TableView};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt::Debug;
 use std::future;
@@ -45,12 +45,12 @@ struct BoundColumn {
 // Base bindings are part of physical identity. Rebinding an implicit base
 // changes the meaning of the same descriptor bytes.
 #[derive(Debug, Default)]
-pub(super) struct ColumnPlan {
+pub struct ColumnPlan {
     units: HashMap<BoundColumn, Representatives>,
     heap_bytes: usize,
     selections: usize,
-    #[cfg(test)]
-    pub(super) budget: Option<usize>,
+    #[cfg(any(test, feature = "test-util"))]
+    pub budget: Option<usize>,
 }
 
 const MAX_PLAN_BYTES: usize = 64 << 20;
@@ -122,7 +122,7 @@ struct ScanSnapshot {
 struct ResolvedColumn {
     lineage_source: Option<u64>,
     snapshot: Arc<ScanSnapshot>,
-    fragment: Arc<lance_table_runtime::FileFragment>,
+    fragment: Arc<crate::FileFragment>,
     file: lance_table::format::DataFile,
     id: i32,
     key: ManagedScanKey,
@@ -132,7 +132,7 @@ struct ResolvedColumn {
 impl ScanSnapshot {
     async fn resolve(
         self: &Arc<Self>,
-        fragment: Arc<lance_table_runtime::FileFragment>,
+        fragment: Arc<crate::FileFragment>,
         file: lance_table::format::DataFile,
         id: i32,
         column: i32,
@@ -162,7 +162,7 @@ impl ScanSnapshot {
 
 impl ColumnPlan {
     fn limit(&self) -> usize {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if let Some(limit) = self.budget {
             return limit;
         }
@@ -193,7 +193,7 @@ impl ColumnPlan {
         buckets * (size_of::<(BoundColumn, Representatives)>() + 1) + 16
     }
 
-    pub(super) fn add(
+    pub fn add(
         &mut self,
         root: &Path,
         manifest: &Manifest,
@@ -206,7 +206,7 @@ impl ColumnPlan {
         // may be as small as one record.
         let limit = self.limit();
         let exhausted = || Self::exhausted(limit);
-        let ids = lance_table_runtime::blob::blob_leaf_paths(&manifest.schema)
+        let ids = crate::blob::blob_leaf_paths(&manifest.schema)
             .into_iter()
             .map(|(id, _)| id)
             .collect::<HashSet<_>>();
@@ -335,7 +335,7 @@ fn physical_column(file: &lance_table::format::DataFile, slot: usize, id: i32) -
 // A store prefix can identify several endpoints. Keep the opened store alive
 // so its address cannot be reused by another scan in this inspection.
 #[derive(Clone, Debug)]
-pub(super) struct DescriptorStore(Arc<Storage>);
+pub struct DescriptorStore(Arc<Storage>);
 
 type FileSummary = Arc<tokio::sync::OnceCell<lance_file::blob_ref_summary::PhysicalBlobRefSummary>>;
 pub(super) type FileSummaries = HashMap<(DescriptorStore, Path), FileSummary>;
@@ -369,7 +369,7 @@ impl std::hash::Hash for DescriptorStore {
 
 /// Physical descriptors are independent of row visibility and retention.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ManagedScanKey {
+pub struct ManagedScanKey {
     store: DescriptorStore,
     data_dir: Path,
     bases: BaseBindings,
@@ -380,12 +380,12 @@ pub(super) struct ManagedScanKey {
 
 /// The data files of a fragment that hold its blob descriptors: every data file
 /// holding a blob field, `None` for one in another base.
-pub(super) struct BlobDescriptorFiles {
+pub struct BlobDescriptorFiles {
     data: Vec<Option<Path>>,
 }
 
 impl BlobDescriptorFiles {
-    pub(super) fn new(dataset: TableView<'_>, fragment: &Fragment, blob_field_ids: &[i32]) -> Self {
+    pub fn new(dataset: TableView<'_>, fragment: &Fragment, blob_field_ids: &[i32]) -> Self {
         let data = fragment
             .referenced_lance_files()
             .filter(|file| file.fields.iter().any(|id| blob_field_ids.contains(id)))
@@ -401,7 +401,7 @@ impl BlobDescriptorFiles {
     /// Whether the descriptors are gone: every data file holding a blob field is
     /// missing. A file in another base counts as present. A missing deletion file
     /// does not count, since the data files still hold the descriptors.
-    pub(super) async fn removed(&self, store: &Storage) -> Result<bool> {
+    pub async fn removed(&self, store: &Storage) -> Result<bool> {
         if self.data.is_empty() {
             return Ok(false);
         }
@@ -451,10 +451,7 @@ impl<'a> CleanupTask<'a> {
     // A branch may reference the parent only through a payload. Resolve those
     // columns before classifying the source version. If data or indices already
     // protect it, leave the columns for the combined parent and branch scan.
-    pub(super) async fn scan_branch_lineage(
-        &self,
-        inspection: &Mutex<CleanupInspection>,
-    ) -> Result<()> {
+    pub async fn scan_branch_lineage(&self, inspection: &Mutex<CleanupInspection>) -> Result<()> {
         let mut plan = {
             let mut state = inspection.lock().unwrap();
             let CleanupInspection {
@@ -482,10 +479,7 @@ impl<'a> CleanupTask<'a> {
         Ok(())
     }
 
-    pub(super) async fn scan_column_plan(
-        &self,
-        inspection: &Mutex<CleanupInspection>,
-    ) -> Result<()> {
+    pub async fn scan_column_plan(&self, inspection: &Mutex<CleanupInspection>) -> Result<()> {
         let mut plan = std::mem::take(&mut inspection.lock().unwrap().column_plan);
         self.scan_planned_columns(&mut plan, inspection, false, false)
             .await
@@ -605,15 +599,12 @@ impl<'a> CleanupTask<'a> {
                         if handle.is_none() {
                             charge(
                                 fragment.deep_size_of()
-                                    + size_of::<lance_table_runtime::FileFragment>()
+                                    + size_of::<crate::FileFragment>()
                                     + ARC_HEADER,
                             )?;
                         }
                         let fragment = handle.get_or_insert_with(|| {
-                            Arc::new(lance_table_runtime::FileFragment::new(
-                                table.clone(),
-                                fragment.clone(),
-                            ))
+                            Arc::new(crate::FileFragment::new(table.clone(), fragment.clone()))
                         });
                         if tasks.len() == task_count {
                             return Err(Error::invalid_input("More Blob columns than planned"));
@@ -713,8 +704,8 @@ impl<'a> CleanupTask<'a> {
         self.scan_columns(&table, retained, inspection).await
     }
 
-    #[cfg(test)]
-    pub(super) async fn inspect_managed_blobs(
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn inspect_managed_blobs(
         &self,
         table: TableView<'_>,
         retained: bool,
@@ -725,7 +716,7 @@ impl<'a> CleanupTask<'a> {
     }
 
     fn scan_snapshot(&self, table: Table, bases: BaseBindings) -> ScanSnapshot {
-        let field_ids = lance_table_runtime::blob::blob_leaf_paths(table.schema())
+        let field_ids = crate::blob::blob_leaf_paths(table.schema())
             .into_iter()
             .map(|(id, _)| id)
             .collect();
@@ -845,7 +836,7 @@ impl<'a> CleanupTask<'a> {
         // Snapshot bindings can differ even for the same physical column.
         // Only reuse unresolved references, never another snapshot's verdict.
         let resolve = async |references: &ManagedReferences| -> Result<bool> {
-            let paths = lance_table_runtime::blob::managed_paths(
+            let paths = crate::blob::managed_paths(
                 dataset,
                 self.dataset,
                 owner_base_ids,
@@ -952,8 +943,7 @@ impl<'a> CleanupTask<'a> {
                 }
             }
             let mut batches =
-                lance_table_runtime::blob::managed_column_extents(fragment, file, id, summary)
-                    .await?;
+                crate::blob::managed_column_extents(fragment, file, id, summary).await?;
             while let Some(batch) = batches.try_next().await? {
                 if batch.is_empty() {
                     continue;

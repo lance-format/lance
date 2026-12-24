@@ -4,8 +4,8 @@
 //! One finalizer owns the stage barriers across all cleanup owners.
 use super::super::deletion::{BULK_DELETE_BATCH_FILES, DeleteState};
 use super::*;
+use crate::version_retention::ensure_storage_cleanup_supported;
 use lance_table::cleanup::file_verdict::FileReference;
-use lance_table_runtime::version_retention::ensure_storage_cleanup_supported;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
 struct Sweep<'a> {
@@ -120,11 +120,7 @@ pub async fn execute_delete_plan(
             .get(&TableView::from(&ds).state().base)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        lance_table_runtime::version_retention::verify_cleanup_snapshot(
-            TableView::from(&ds),
-            locations,
-        )
-        .await?;
+        crate::version_retention::verify_cleanup_snapshot(TableView::from(&ds), locations).await?;
         datasets.push(ds);
     }
     let mut sweeps = BTreeMap::new();
