@@ -1854,6 +1854,167 @@ def test_dataset_sample_reads_only_saved_scan(
         assert view.sample(20, randomize_order=False).equals(view.to_table())
 
 
+@pytest.mark.parametrize(
+    "stable_ids,coverage,binary_kind",
+    [
+        (False, "none", "binary"),
+        (True, "none", "large_binary"),
+        (False, "full", "fixed_binary"),
+        (True, "full", "binary"),
+        (False, "partial", "large_binary"),
+        (True, "partial", "fixed_binary"),
+    ],
+)
+def test_dataset_ordered_saved_sample_reads_selected_binary(
+    tmp_path, stable_ids, coverage, binary_kind, preserve_numpy_state
+):
+    rows, width = 128, 32 * 1024
+    values = np.random.default_rng(5).integers(
+        0, 256, size=(rows, width), dtype=np.uint8
+    )
+    payload_type = {
+        "binary": pa.binary(),
+        "large_binary": pa.large_binary(),
+        "fixed_binary": pa.binary(width),
+    }[binary_kind]
+    payload = pa.array(
+        [None if i % 11 == 0 else values[i].tobytes() for i in range(rows)],
+        type=payload_type,
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32()),
+            pa.field("label", pa.int32()),
+            pa.field("payload", payload_type, metadata={b"purpose": b"image"}),
+        ],
+        metadata={b"dataset": b"annotations"},
+    )
+    data = pa.Table.from_arrays(
+        [
+            pa.array(range(rows), type=pa.int32()),
+            pa.array(np.arange(rows, dtype=np.int32) % 2),
+            payload,
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(
+        data.slice(0, 64) if coverage == "partial" else data,
+        tmp_path,
+        max_rows_per_file=32,
+        enable_stable_row_ids=stable_ids,
+        data_storage_version="2.2",
+    )
+    if coverage != "none":
+        ds.create_scalar_index("label", "BITMAP")
+    if coverage == "partial":
+        ds = lance.write_dataset(
+            data.slice(64), tmp_path, mode="append", max_rows_per_file=32
+        )
+    ds.delete("id IN (7, 51, 100)")
+
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "filter": "label = 1 AND id >= 5",
+            "columns": ["id", "payload"],
+        },
+    )
+    view.io_stats_incremental()
+    full = view.to_table()
+    full_bytes = view.io_stats_incremental().read_bytes
+    n = 4
+    # Independently choose the smallest seeded random priorities in scan order.
+    np.random.seed(7)
+    priorities = np.random.random(len(full))
+    expected = full.take(np.sort(np.argpartition(priorities, n - 1)[:n]))
+    expected_state = _copy_numpy_state()
+
+    np.random.seed(7)
+    view.io_stats_incremental()
+    sample = view.sample(n, randomize_order=False)
+    sample_bytes = view.io_stats_incremental().read_bytes
+    assert sample.equals(expected, check_metadata=True)
+    _assert_numpy_state(_copy_numpy_state(), expected_state)
+    assert sample_bytes * 4 < full_bytes
+    assert sample["payload"].null_count > 0
+
+    # Explicit physical columns replace the saved projection without changing it.
+    np.random.seed(7)
+    reordered = view.sample(n, columns=["payload", "id"], randomize_order=False)
+    assert reordered.equals(expected.select(["payload", "id"]), check_metadata=True)
+    assert view.to_table().column_names == ["id", "payload"]
+    assert view.sample(0, randomize_order=False).schema.equals(
+        full.schema, check_metadata=True
+    )
+    assert view.sample(len(full), randomize_order=False).equals(
+        full, check_metadata=True
+    )
+
+    # Keep the default shuffled scan and its original batch-dependent ordering.
+    np.random.seed(7)
+    view.io_stats_incremental()
+    shuffled = view.sample(n)
+    shuffled_bytes = view.io_stats_incremental().read_bytes
+    assert shuffled.sort_by("id").equals(expected, check_metadata=True)
+    assert shuffled_bytes > full_bytes // 2
+
+    # A later append must not change the snapshot used to select and fetch rows.
+    if stable_ids and coverage == "partial":
+        version = view.version
+        extra = pa.Table.from_arrays(
+            [
+                pa.array([rows], type=pa.int32()),
+                pa.array([1], type=pa.int32()),
+                payload.slice(0, 1),
+            ],
+            schema=schema,
+        )
+        newer = lance.write_dataset(extra, tmp_path, mode="append")
+        assert newer.version > version
+        np.random.seed(7)
+        assert view.sample(n, randomize_order=False).equals(
+            expected, check_metadata=True
+        )
+
+
+@pytest.mark.parametrize("projection_kind", ["computed", "window", "row_id"])
+def test_dataset_ordered_sample_binary_special_scan_fallback(
+    tmp_path, projection_kind, preserve_numpy_state
+):
+    rows, width = 32, 8 * 1024
+    values = np.random.default_rng(9).integers(
+        0, 256, size=(rows, width), dtype=np.uint8
+    )
+    data = pa.table(
+        {"id": range(rows), "payload": pa.array([v.tobytes() for v in values])}
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=8)
+    defaults = {"filter": "id % 2 = 0"}
+    columns = None
+    if projection_kind == "computed":
+        columns = {"twice": "id * 2", "payload": "payload"}
+    elif projection_kind == "window":
+        defaults["offset"] = 2
+        defaults["limit"] = 8
+    else:
+        defaults["with_row_id"] = True
+    view = lance.dataset(tmp_path, default_scan_options=defaults)
+    view.io_stats_incremental()
+    full = view.to_table(columns=columns)
+    full_bytes = view.io_stats_incremental().read_bytes
+
+    np.random.seed(5)
+    priorities = np.random.random(len(full))
+    expected = full.take(np.sort(np.argpartition(priorities, 1)[:2]))
+    expected_state = _copy_numpy_state()
+    np.random.seed(5)
+    view.io_stats_incremental()
+    actual = view.sample(2, columns=columns, randomize_order=False)
+    assert actual.equals(expected, check_metadata=True)
+    assert view.io_stats_incremental().read_bytes > full_bytes // 2
+    _assert_numpy_state(_copy_numpy_state(), expected_state)
+
+
 def test_dataset_sample_saved_scan_arguments(tmp_path, preserve_numpy_state):
     lance.write_dataset(pa.table({"id": range(80), "x": range(80)}), tmp_path)
     view = lance.dataset(tmp_path, default_scan_options={"filter": "id < 20"})

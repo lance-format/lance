@@ -21,6 +21,7 @@ pub(crate) mod details;
 pub mod hamming;
 pub(super) mod hnsw_statistics;
 pub mod ivf;
+pub(crate) mod merge;
 mod partition_artifact;
 pub mod pq;
 pub mod sq;

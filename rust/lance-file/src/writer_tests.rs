@@ -5830,6 +5830,12 @@ mod tests {
         Nullable,
         /// Like `Nullable`, with the fields in a required struct inside each item.
         Nested,
+        /// Like `Nullable`, with the fields in a fixed-size list inside each item. That
+        /// list has two items, so every child is used twice.
+        NestedList,
+        /// Like `NestedList`, and the items of the inner list are required. The inner
+        /// list in the null item is null, and so are the items it hides.
+        NestedRequiredList,
         /// The items are required, so none is null.
         Required,
     }
@@ -5847,6 +5853,26 @@ mod tests {
                 (
                     vec![ArrowField::new("inner", inner.data_type().clone(), false)],
                     vec![Arc::new(inner) as ArrayRef],
+                )
+            }
+            Items::NestedList | Items::NestedRequiredList => {
+                let children = children
+                    .iter()
+                    .map(|child| {
+                        arrow_select::concat::concat(&[child.as_ref(), child.as_ref()]).unwrap()
+                    })
+                    .collect();
+                let nullable = matches!(items, Items::NestedList);
+                let validity = (!nullable).then(|| {
+                    NullBuffer::from_iter((0..num_items).map(|item| item != num_items - 1))
+                });
+                let hidden = validity.as_ref().map(|validity| validity.expand(2));
+                let inner = StructArray::new(fields.into(), children, hidden);
+                let item = ArrowField::new("item", inner.data_type().clone(), nullable);
+                let lists = FixedSizeListArray::new(Arc::new(item), 2, Arc::new(inner), validity);
+                (
+                    vec![ArrowField::new("inner", lists.data_type().clone(), true)],
+                    vec![Arc::new(lists) as ArrayRef],
                 )
             }
             _ => (fields, children),
@@ -5947,6 +5973,27 @@ mod tests {
         arrow_select::concat::concat_batches(&schema, &output).unwrap()
     }
 
+    /// For each column, whether each of its pages is sparse.
+    async fn sparse_pages(fs: &FsFixture) -> Vec<Vec<bool>> {
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&file_scheduler)
+            .await
+            .unwrap();
+        let is_sparse = |page: &PageInfo| match &page.encoding {
+            PageEncoding::Planar(layout) => layout.sparse().is_some(),
+            _ => false,
+        };
+        metadata
+            .column_infos
+            .iter()
+            .map(|column| column.page_infos.iter().map(is_sparse).collect())
+            .collect()
+    }
+
     /// Sibling pages can disagree about the slots that a null list hides. The page of
     /// the required child marks them null once any item is null. The sparse page that
     /// 2.3 writes for an all-null or constant sibling keeps them valid, and the struct
@@ -5959,7 +6006,7 @@ mod tests {
         #[case] score: ArrayRef,
         #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
         version: ConcreteFileVersion,
-        #[values(Items::Nullable, Items::Nested)] items: Items,
+        #[values(Items::Nullable, Items::Nested, Items::NestedRequiredList)] items: Items,
         #[values(false, true)] null_parent_struct: bool,
     ) {
         let expected = null_list_of_structs(x_and_score(score), items, null_parent_struct);
@@ -5978,7 +6025,7 @@ mod tests {
     async fn test_required_child_under_null_fixed_size_list_with_uneven_pages(
         #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
         version: ConcreteFileVersion,
-        #[values(Items::Nullable, Items::Nested)] items: Items,
+        #[values(Items::Nullable, Items::Nested, Items::NestedRequiredList)] items: Items,
         #[values(false, true)] null_parent_struct: bool,
     ) {
         const ROWS: usize = 20;
@@ -6005,23 +6052,65 @@ mod tests {
         };
         let actual = write_then_read(&fs, batches, version, options).await;
 
-        let file_scheduler = fs
-            .scheduler
-            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
-            .await
-            .unwrap();
-        let metadata = FileReader::read_all_metadata(&file_scheduler)
-            .await
-            .unwrap();
-        let pages: Vec<_> = metadata
-            .column_infos
-            .iter()
-            .map(|column| column.page_infos.len())
-            .collect();
+        let pages = sparse_pages(&fs).await;
         assert!(
-            pages.len() == 2 && pages[0] > 1 && pages[1] == 1,
+            pages.len() == 2 && pages[0].len() > 1 && pages[1].len() == 1,
             "`wide` must have several pages and `x` one page, got {pages:?}"
         );
+        assert_eq!(actual, expected);
+    }
+
+    /// In a 2.3 file `wide` gets a dense page and then a sparse one, because its last
+    /// values are all null, and `empty` gets only sparse pages. The dense page marks the
+    /// slots of the null list null and the sparse pages keep them valid.
+    #[rstest]
+    #[tokio::test]
+    async fn test_siblings_with_dense_and_sparse_pages_under_null_fixed_size_list(
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(
+            Items::Nullable,
+            Items::Nested,
+            Items::NestedList,
+            Items::NestedRequiredList
+        )]
+        items: Items,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        let batch = |wide: StringArray| {
+            let empty = Int32Array::from(vec![None::<i32>; wide.len()]);
+            let children = (
+                vec![
+                    ArrowField::new("wide", DataType::Utf8, true),
+                    ArrowField::new("empty", DataType::Int32, true),
+                ],
+                vec![Arc::new(wide) as ArrayRef, Arc::new(empty) as ArrayRef],
+            );
+            null_list_of_structs(children, items, null_parent_struct)
+        };
+        let wide = (0..8).map(|i| format!("{i:04}{}", "v".repeat(1500)));
+        let batches = vec![
+            batch(StringArray::from_iter_values(wide)),
+            batch(StringArray::from(vec![None::<&str>; 8])),
+        ];
+        let expected =
+            arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+
+        let fs = FsFixture::default();
+        let options = FileWriterOptions {
+            data_cache_bytes: Some(4096),
+            ..Default::default()
+        };
+        let actual = write_then_read(&fs, batches, version, options).await;
+        if version == ConcreteFileVersion::V2_3 {
+            let pages = sparse_pages(&fs).await;
+            assert!(
+                pages[0].contains(&false)
+                    && pages[0].contains(&true)
+                    && pages[1].iter().all(|sparse| *sparse),
+                "`wide` must have both kinds of page and `empty` only sparse ones, got {pages:?}"
+            );
+        }
         assert_eq!(actual, expected);
     }
 

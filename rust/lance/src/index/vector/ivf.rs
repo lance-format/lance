@@ -3,7 +3,9 @@
 
 //! IVF - Inverted File index.
 
-use super::builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
+use super::builder::pipeline::{
+    BuildInput, BuildOptions, VectorInput, build_ivf_index, prepare_ivf_model, refresh_merge_input,
+};
 use super::details::target_partition_size_from_details;
 use super::{
     LogicalIvfView, VectorIndexParams, build_vector_index, derive_hnsw_params,
@@ -690,7 +692,10 @@ pub(crate) fn vector_segment_compatibility(
     })
 }
 
-fn validate_shared_vector_model(indices: &[Arc<dyn VectorIndex>], operation: &str) -> Result<()> {
+pub(super) fn validate_shared_vector_model(
+    indices: &[Arc<dyn VectorIndex>],
+    operation: &str,
+) -> Result<()> {
     validate_vector_query_compatibility(indices, operation)?;
     match vector_model_mismatch(indices) {
         Some(VectorModelMismatch::StorageFormat) => Err(Error::index(format!(
@@ -774,16 +779,30 @@ fn existing_index_sources(
         .collect()
 }
 
+/// One maintenance write, including the snapshot used by an overlay refresh.
+pub(crate) struct VectorIndexOptimizeResult {
+    pub uuid: Uuid,
+    pub indices_merged: usize,
+    pub files: Vec<IndexFile>,
+    /// Present only when all merged coverage was refreshed from the snapshot.
+    pub refreshed_at: Option<u64>,
+}
+
+/// Current input values and the fragments whose coverage they will add.
+pub(crate) struct VectorIndexInput<S> {
+    pub data: S,
+    pub fragments: RoaringBitmap,
+}
+
 // TODO: move to `lance-index` crate.
-///
-/// Returns (new_uuid, num_indices_merged, files)
+/// Optimize vector sources while retaining the builder's append and rebalance policy.
 pub(crate) async fn optimize_vector_indices(
     dataset: Dataset,
-    unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
+    unindexed: Option<VectorIndexInput<impl RecordBatchStream + Unpin + 'static>>,
     vector_column: &str,
     logical_index: &LogicalIvfView<'_>,
     options: &OptimizeOptions,
-) -> Result<(Uuid, usize, Vec<IndexFile>)> {
+) -> Result<VectorIndexOptimizeResult> {
     let existing_indices = logical_index.indices().cloned().collect::<Vec<_>>();
     // Sanity check the indices
     if existing_indices.is_empty() {
@@ -802,11 +821,25 @@ pub(crate) async fn optimize_vector_indices(
             .next()
             .and_then(|(metadata, _)| metadata.index_details.as_deref())
             .and_then(target_partition_size_from_details);
+        let source_metadata = if dataset
+            .manifest
+            .fragments
+            .iter()
+            .any(|fragment| !fragment.overlays.is_empty())
+        {
+            logical_index
+                .segments()
+                .map(|(metadata, _)| metadata.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         return optimize_vector_indices_v2(
             &dataset,
             unindexed,
             vector_column,
             &sources,
+            &source_metadata,
             options,
             target_partition_size,
         )
@@ -878,7 +911,7 @@ pub(crate) async fn optimize_vector_indices(
         first_idx,
         pq_index,
         vector_column,
-        unindexed,
+        unindexed.map(|input| input.data),
         &existing_indices,
         options,
         writer,
@@ -888,7 +921,12 @@ pub(crate) async fn optimize_vector_indices(
 
     // never change the index version,
     // because we won't update the legacy vector index format
-    Ok((new_uuid, merged, vec![file]))
+    Ok(VectorIndexOptimizeResult {
+        uuid: new_uuid,
+        indices_merged: merged,
+        files: vec![file],
+        refreshed_at: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -904,12 +942,13 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     target_partition_size: Option<usize>,
     ivf: IvfModel,
     quantizer: Q,
-    existing_sources: Vec<ExistingIndex>,
-    unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
-) -> Result<super::builder::VectorIndexBuildSummary> {
-    let input = match unindexed {
-        Some(stream) => VectorInput::Stream(stream.boxed()),
-        None => VectorInput::Empty,
+    mut existing_sources: Vec<ExistingIndex>,
+    source_metadata: &[TableIndexMetadata],
+    unindexed: Option<VectorIndexInput<impl RecordBatchStream + Unpin + 'static>>,
+) -> Result<(super::builder::VectorIndexBuildSummary, bool)> {
+    let (vectors, new_coverage) = match unindexed {
+        Some(input) => (VectorInput::Stream(input.data.boxed()), input.fragments),
+        None => (VectorInput::Empty, RoaringBitmap::new()),
     };
     // A segment written here joins the index `existing_sources` belong to
     // and stores what they store, whether it merges them or is appended
@@ -943,27 +982,62 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             frag_reuse_index,
         )
     };
-    build_ivf_index(
-        &build_options,
-        &mut BuildInput {
-            update: None,
-            ivf: Some(ivf),
-            quantizer: Some(quantizer),
-            vectors: input,
-        },
-        existing_sources,
-    )
-    .await
+    let mut input = BuildInput {
+        update: None,
+        ivf: Some(ivf.clone()),
+        quantizer: Some(quantizer),
+        vectors,
+    };
+    prepare_ivf_model(&build_options, &mut input, &existing_sources).await?;
+    let merged_count = input
+        .update
+        .as_ref()
+        .ok_or_else(|| Error::internal("IVF update result missing"))?
+        .num_indices_to_merge(Some(options), existing_sources.len());
+    let mut refreshed = false;
+    if merged_count > 0 && !source_metadata.is_empty() {
+        if source_metadata.len() != existing_sources.len() {
+            return Err(Error::internal(format!(
+                "Vector merge has {} source metadata entries for {} sources",
+                source_metadata.len(),
+                existing_sources.len()
+            )));
+        }
+        let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
+        let coverage = merged_metadata
+            .iter()
+            .filter_map(|metadata| {
+                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            })
+            .fold(RoaringBitmap::new(), |coverage, fragments| {
+                coverage | fragments
+            });
+        let output_coverage = &coverage | &new_coverage;
+        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage) {
+            // Refresh only sources the normal policy actually merges. Resolve
+            // partitions again from current values: an overlay can move a row
+            // between kept and removed partitions of the first join plan.
+            refresh_merge_input(&build_options, &mut input, &coverage).await?;
+            existing_sources.clear();
+            input.ivf = Some(ivf);
+            input.update = None;
+            refreshed = true;
+        }
+    }
+    let mut summary = build_ivf_index(&build_options, &mut input, existing_sources).await?;
+    summary.indices_merged = merged_count;
+    Ok((summary, refreshed))
 }
 
 pub(crate) async fn optimize_vector_indices_v2(
     dataset: &Dataset,
-    unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
+    unindexed: Option<VectorIndexInput<impl RecordBatchStream + Unpin + 'static>>,
     vector_column: &str,
     existing_indices: &[ExistingIndex],
+    source_metadata: &[TableIndexMetadata],
     options: &OptimizeOptions,
     target_partition_size: Option<usize>,
-) -> Result<(Uuid, usize, Vec<IndexFile>)> {
+) -> Result<VectorIndexOptimizeResult> {
     // Sanity check the indices
     if existing_indices.is_empty() {
         return Err(Error::index(
@@ -995,7 +1069,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     };
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
-    let summary = match index_type {
+    let (summary, refreshed) = match index_type {
         // IVF_FLAT
         (SubIndexType::Flat, QuantizationType::Flat) => {
             if element_type == DataType::UInt8 {
@@ -1012,6 +1086,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
+                    source_metadata,
                     unindexed,
                 )
                 .await?
@@ -1029,6 +1104,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
+                    source_metadata,
                     unindexed,
                 )
                 .await?
@@ -1049,6 +1125,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1068,6 +1145,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1087,6 +1165,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1105,6 +1184,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1125,6 +1205,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
+                    source_metadata,
                     unindexed,
                 )
                 .await?
@@ -1142,6 +1223,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                     ivf_model.clone(),
                     quantizer.try_into()?,
                     existing_indices,
+                    source_metadata,
                     unindexed,
                 )
                 .await?
@@ -1162,6 +1244,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1181,6 +1264,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1200,6 +1284,7 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
@@ -1219,13 +1304,19 @@ pub(crate) async fn optimize_vector_indices_v2(
                 ivf_model.clone(),
                 quantizer.try_into()?,
                 existing_indices,
+                source_metadata,
                 unindexed,
             )
             .await?
         }
     };
 
-    Ok((new_uuid, summary.indices_merged, summary.files))
+    Ok(VectorIndexOptimizeResult {
+        uuid: new_uuid,
+        indices_merged: summary.indices_merged,
+        files: summary.files,
+        refreshed_at: refreshed.then_some(dataset.version_id()),
+    })
 }
 
 /// Fails for a legacy IVF_PQ segment whose 4-bit codes search cannot read,

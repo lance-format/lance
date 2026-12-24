@@ -24,7 +24,7 @@ use super::{
     one_shot_provider, resolve_target_bases, source_in_table_representation, target_blob_handling,
 };
 use super::{analysis, row_ids};
-use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE};
+use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE, bound_sort_input};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{CommitArtifacts, CommitBuilder, write_fragments_internal_impl};
@@ -85,9 +85,9 @@ use lance_core::{
 };
 use lance_datafusion::{
     exec::{
-        ExecutionAnalysis, ExecutionOutcome, HardCapBatchSizeExec, LanceExecutionOptions,
-        OneShotExec, analyze_plan_report_with_error, analyze_plan_with_context,
-        new_session_context, new_session_context_with_memory_tracking, provider_to_stream,
+        ExecutionAnalysis, ExecutionOutcome, LanceExecutionOptions, OneShotExec,
+        analyze_plan_report_with_error, analyze_plan_with_context, new_session_context,
+        new_session_context_with_memory_tracking, provider_to_stream,
     },
     membership::protect_memberships,
     spill::materialize_stream,
@@ -595,7 +595,9 @@ impl MergeInsertJob {
 
         // HashJoinExec cannot spill its build side. Sort both inputs instead,
         // capping oversized batches so the sorts and the join can spill within
-        // the configured fair memory pool.
+        // the configured fair memory pool. Small batches are joined first: a sort
+        // that spills merges one run per batch, and goes over all of them for
+        // every batch it returns.
         let sort_options = vec![SortOptions::default(); on_keys.len()];
         let mut source_ordering = on_keys
             .iter()
@@ -632,8 +634,8 @@ impl MergeInsertJob {
                 "indexed merge-insert target must have exactly one partition before sorting, got {target_partition_count}"
             )));
         }
-        let source_input = Arc::new(HardCapBatchSizeExec::new(source_input, budget.batch_bytes));
-        let target = Arc::new(HardCapBatchSizeExec::new(target, budget.batch_bytes));
+        let source_input = bound_sort_input(source_input, budget.batch_bytes);
+        let target = bound_sort_input(target, budget.batch_bytes);
         // A sort spilled to several runs keeps a merge reservation until its output is read,
         // and that reservation grows with the number of runs, up to the whole pool. Finish
         // the source sort first, so that each sort has the pool to itself.
@@ -3074,7 +3076,7 @@ fn hash_join_build_bytes(rows: u64, data_bytes: u64) -> u64 {
 
 /// Bytes per row of a fixed-width Arrow type, or `None` for a type whose
 /// values vary in size. Booleans and validity bitmaps round up to a byte.
-fn fixed_width_bytes(data_type: &DataType) -> Option<u64> {
+pub(super) fn fixed_width_bytes(data_type: &DataType) -> Option<u64> {
     match data_type {
         DataType::Boolean => Some(1),
         DataType::FixedSizeBinary(width) => u64::try_from(*width).ok(),

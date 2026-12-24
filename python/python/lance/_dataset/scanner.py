@@ -39,6 +39,7 @@ from ..lance import (
     _AggregateSplitPlan,
     _format_field_path,
     _parse_field_path,
+    _scan_partial_state,
     _Scanner,
     _serialize_row_addrs,
 )
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
     from ..blob import BlobFile
     from ..dataset import LanceDataset
+    from ..lance import _Session as Session
 
     QueryVectorLike = Union[
         pd.Series,
@@ -766,6 +768,140 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     return _serialize_row_addrs(list(addrs))
 
 
+def scan_partial_state(
+    uri: str,
+    state: bytes,
+    columns: List[str],
+    filter: Optional[str] = None,
+    *,
+    storage_options: Optional[Dict[str, str]] = None,
+    base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+    session: Optional[Session] = None,
+    batch_size: Optional[int] = None,
+    batch_readahead: Optional[int] = None,
+    fragment_readahead: Optional[int] = None,
+    io_buffer_size: Optional[int] = None,
+    late_materialization: Optional[bool | List[str]] = None,
+    scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
+) -> pa.RecordBatchReader:
+    """Read a split encoded by :meth:`LanceDataset.serialize_partial_state`.
+
+    Experimental. The worker reads the encoded snapshot without downloading
+    the full manifest and returns the rows that ``fragment_slices=split``
+    would return from a scanner with the same columns and filter.
+
+    Known limits:
+
+    - The split does not carry a row ID mask.
+    - Filters do not use scalar indices.
+    - Nothing is cached between tasks: the session's caches are neither read
+      nor filled.
+    - The state is valid only for the same Lance version and is not a stable
+      format. The caller must send it to the table it came from.
+    - ``_rowoffset`` counts rows in fragments outside the state, so it is
+      rejected in ``columns`` and ``filter``.
+
+    Parameters
+    ----------
+    uri : str
+        URI of the table the state came from.
+    state : bytes
+        Bytes from :meth:`LanceDataset.serialize_partial_state`.
+    columns : list of str
+        The planning scanner's columns.
+    filter : str, optional
+        The planning scanner's SQL filter.
+    storage_options : dict, optional
+        Options for the object store, as in :func:`lance.dataset`.
+    base_store_params : dict of str to dict, optional
+        Object store parameters for registered bases, as in :func:`lance.dataset`.
+    session : lance.Session, optional
+        Supplies the object store registry. Its caches are not used.
+    batch_size, batch_readahead, fragment_readahead, io_buffer_size : int, optional
+        As in :meth:`LanceDataset.scanner`.
+    late_materialization : bool or list of str, optional
+        As in :meth:`LanceDataset.scanner`. Column names are resolved against
+        the encoded snapshot.
+    scan_stats_callback : callable, optional
+        Called with the :class:`ScanStatistics` of this scan when it completes.
+
+    Returns
+    -------
+    reader : pa.RecordBatchReader
+
+    Raises
+    ------
+    ValueError
+        If ``state`` cannot be decoded or comes from another Lance version.
+    NotImplementedError
+        If ``columns`` or ``filter`` refers to ``_rowoffset``.
+
+    Examples
+    --------
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> from tempfile import TemporaryDirectory
+    >>> with TemporaryDirectory() as uri:
+    ...     data = pa.table({"id": range(6), "label": [0, 1, 2] * 2})
+    ...     ds = lance.write_dataset(data, uri)
+    ...     [split] = ds.scanner(columns=["id"], filter="label = 2").plan_splits()
+    ...     state = ds.serialize_partial_state(split)
+    ...     # On a worker, without opening the dataset:
+    ...     reader = lance.scan_partial_state(
+    ...         uri, state, ["id"], "label = 2", batch_size=1024
+    ...     )
+    ...     reader.read_all()["id"].to_pylist()
+    [2, 5]
+    """
+    return _scan_partial_state(
+        uri,
+        state,
+        columns,
+        filter,
+        storage_options=storage_options,
+        base_store_params=base_store_params,
+        session=session,
+        batch_size=batch_size,
+        batch_readahead=batch_readahead,
+        fragment_readahead=fragment_readahead,
+        io_buffer_size=io_buffer_size,
+        late_materialization=late_materialization,
+        scan_stats_callback=scan_stats_callback,
+    )
+
+
+def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
+    try:
+        return query.cast(target)
+    except pa.ArrowNotImplementedError:
+        # Older Arrow versions lack the Float16 -> Float32 kernel. Keep all
+        # other casts in Arrow, including its checks for integer queries.
+        if isinstance(query, (pa.ListArray, pa.LargeListArray)):
+            if (
+                query.type.value_type != pa.float16()
+                or target.value_type != pa.float32()
+            ):
+                raise
+            offsets = query.offsets
+            start = offsets[0].as_py()
+            values = query.values.slice(start, offsets[-1].as_py() - start)
+            return type(query).from_arrays(
+                pc.subtract(offsets, offsets[0]),
+                _cast_query_array(values, target.value_type),
+                type=target,
+                mask=query.is_null() if query.null_count else None,
+            )
+        if query.type != pa.float16() or target != pa.float32():
+            raise
+
+    # NumPy represents null Float16 values as NaNs. Restore the Arrow mask
+    # rather than treating a valid NaN as a missing coordinate.
+    mask = query.is_null().to_numpy(zero_copy_only=False) if query.null_count else None
+    with np.errstate(invalid="ignore"):
+        values = query.to_numpy(zero_copy_only=False).astype(np.float32)
+    return pa.array(values, mask=mask)
+
+
 def _coerce_query_vector(
     query: QueryVectorLike, *, target_element_type: Optional[pa.DataType] = None
 ) -> tuple[pa.Array, int]:
@@ -807,7 +943,7 @@ def _coerce_query_vector(
                 return query, dim
             # The child array includes values outside the query slice.
             values = query.values.slice(query.offset * dim, len(query) * dim)
-            values = values.cast(value_field.type)
+            values = _cast_query_array(values, value_field.type)
             null_count = query.null_count
             validity = query.is_valid().buffers()[1] if null_count else None
             result = pa.Array.from_buffers(
@@ -824,7 +960,7 @@ def _coerce_query_vector(
             if isinstance(query, pa.LargeListArray)
             else pa.list_(value_field)
         )
-        return query.cast(query_type), dim
+        return _cast_query_array(query, query_type), dim
 
     # Convert nested Python inputs to a ListArray.
     first = None

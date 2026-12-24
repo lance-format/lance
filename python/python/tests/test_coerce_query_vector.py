@@ -184,6 +184,36 @@ def vector_dataset(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "list_type",
+    [pa.list_, pa.large_list, lambda field: pa.list_(field, 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_float16_arrow_batch_on_float32_vectors(vector_dataset, list_type):
+    field = pa.field("coordinate", pa.float16(), metadata={"unit": "pixels"})
+    rows = np.array([[9, 9], *QUERIES, [8, 8]], dtype=np.float16)
+    query = pa.array(list(rows), type=list_type(field)).slice(1, 2)
+    nearest = {"column": "vector", "q": query, "k": 1, "use_index": False}
+    result = vector_dataset.to_table(columns=["id", "_distance"], nearest=nearest)
+    assert result.to_pydict() == {
+        "query_index": [0, 1],
+        "id": [1, 4],
+        "_distance": [0.0, 0.0],
+    }
+
+    nullable = pa.array(
+        [rows[0], [np.float16(np.nan), None], None, rows[-1]], type=list_type(field)
+    ).slice(1, 2)
+    widened, dim = _coerce_query_vector(nullable, target_element_type=pa.float32())
+    assert dim == 2
+    assert widened.type.value_field.equals(
+        field.with_type(pa.float32()), check_metadata=True
+    )
+    assert np.isnan(widened[0].values[0].as_py())
+    assert widened[0].values[1].as_py() is None
+    assert not widened[1].is_valid
+
+
 @pytest.mark.parametrize("values", [QUERIES[0], QUERIES], ids=["single", "batch"])
 def test_nearest_series_with_integer_labels(vector_dataset, values):
     import pandas as pd

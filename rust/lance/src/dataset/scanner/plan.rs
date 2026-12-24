@@ -58,6 +58,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
+use lance_select::MaskDomain;
 use tracing::instrument;
 
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
@@ -1374,14 +1375,26 @@ impl Scanner {
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         let mut prefix_fetch = None;
+        // Exported FTS plans expose their overlay block as row IDs to codecs.
+        // A local scan can keep the physical addresses from overlay coverage.
+        let fts_overlay_domain = match target {
+            PlanTarget::Native => MaskDomain::RowAddress,
+            PlanTarget::External | PlanTarget::AggregateSplit => MaskDomain::RowId,
+        };
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
             &full_text_query,
             &self.minhash_query,
         ) {
-            (Some(_), None, None) => self.vector_search_source(&mut filter_plan).await?,
-            (None, Some(query), None) => self.fts_search_source(&mut filter_plan, query).await?,
+            (Some(_), None, None) => {
+                self.vector_search_source(&mut filter_plan, fts_overlay_domain)
+                    .await?
+            }
+            (None, Some(query), None) => {
+                self.fts_search_source(&mut filter_plan, query, fts_overlay_domain)
+                    .await?
+            }
             (None, None, Some(query)) => {
                 self.minhash_search_source(&mut filter_plan, query).await?
             }

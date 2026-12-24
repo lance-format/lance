@@ -289,13 +289,22 @@ impl ExecutionPlan for SharedPreFilterExec {
 /// The masks a search node was planned with, beside its prefilter source.
 /// Each carries its own domain; [`build_prefilter`] brings them into the
 /// domain the index searches in.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PreFilterMasks {
     pub overlay_block: Option<DomainMask>,
     pub external_mask: Option<DomainMask>,
 }
 
 impl PreFilterMasks {
+    /// The public FTS reconstruction API only accepts row IDs. Native scans
+    /// can hold an address block that must never be reinterpreted as IDs.
+    pub(crate) fn row_id_overlay_block(&self) -> Option<&RowAddrMask> {
+        self.overlay_block
+            .as_ref()
+            .filter(|block| block.domain == MaskDomain::RowId)
+            .map(|block| block.mask.as_ref())
+    }
+
     /// Masks the planner built in the row-id domain: the overlay block from
     /// `IndexVisibility::block_mask` and the mask a caller passed to
     /// `Scanner::with_row_id_prefilter`.

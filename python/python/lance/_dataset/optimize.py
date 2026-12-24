@@ -142,13 +142,17 @@ class DatasetOptimizer:
             uses the manifest config value, or False.
 
             A dataset with stable row IDs can defer remapping only if every index
-            stores row addresses (``results_are_row_addrs`` in the
-            ``segment_formats`` of ``dataset.stats.index_stats(name)``). Otherwise
-            compaction fails with "Cannot compact with defer_index_remap" and lists
-            the indices it cannot confirm. A vector index built on such a dataset
-            stores stable row IDs by default, so compact without
-            ``defer_index_remap`` there. Rebuild a scalar index written by an older
-            release with ``create_scalar_index(..., replace=True)``.
+            stores row addresses and applies the fragment reuse index. The
+            ``results_are_row_addrs`` flag in the ``segment_formats`` of
+            ``dataset.stats.index_stats(name)`` checks only the first requirement.
+            JSON (even over BTree), FM and MinHash LSH indices block deferred
+            remapping even when this flag is True. Rebuilding the same index
+            type does not help. Vector indices store stable row IDs by default
+            on these datasets.
+
+            If either requirement fails, the error lists the blocking indices.
+            Set ``defer_index_remap=False`` for eager compaction only if there
+            are no pending remaps from an earlier compaction.
 
             The first deferred compaction on a dataset with stable row IDs also
             sets a feature flag. Lance releases older than 17 cannot open that

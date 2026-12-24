@@ -3123,13 +3123,25 @@ def test_take_version_system_columns(tmp_path: Path):
     assert created_at == [dataset.version] * 2
 
 
-@pytest.mark.parametrize("indices", [[], [1, 1], [1, 1, 20, 20, 21], [21, 0, 21, 1, 0]])
-def test_take_duplicate_index(tmp_path: Path, indices: List[int]):
+@pytest.mark.parametrize(
+    "indices",
+    [
+        [],
+        [1, 1],
+        [1, 1, 20, 20, 21],
+        [21, 0, 21, 1, 0],
+        pytest.param(pa.array([3, 21, 0, 21], pa.uint64()).slice(1), id="arrow_slice"),
+        pytest.param(
+            pa.chunked_array([[21, 0], [], [21]], pa.int32()), id="arrow_chunks"
+        ),
+    ],
+)
+def test_take_duplicate_index(tmp_path: Path, indices):
     table = pa.table({"x": range(24)})
     dataset = lance.write_dataset(
         table, tmp_path, max_rows_per_group=3, max_rows_per_file=9
     )
-    expected = table.take(pa.array(indices, pa.int64()))
+    expected = table.take(indices) if len(indices) else table.slice(0, 0)
 
     assert dataset.take(indices) == expected
 
@@ -7283,6 +7295,73 @@ def test_plan_splits(tmp_path: Path, filter_options):
     for cap in ("max_rows", "max_bytes"):
         with pytest.raises(ValueError, match=f"{cap}=0"):
             dataset.scanner().plan_splits(**{cap: 0})
+
+
+@pytest.mark.parametrize(
+    ("predicate", "max_rows", "late_materialization"),
+    [(None, None, False), (None, 3, True), ("id >= 5", 3, ["value"])],
+    ids=["whole-fragments", "sliced", "sliced-filtered"],
+)
+def test_scan_partial_state(tmp_path: Path, predicate, max_rows, late_materialization):
+    data = pa.table({"id": range(12), "value": [1, None, 2] * 4})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    dataset.create_scalar_index("id", "ZONEMAP")
+    dataset.delete("id IN (2, 9)")
+    columns = ["id", "value"]
+    scanner = dataset.scanner(columns=columns, filter=predicate)
+    expected = scanner.to_table()
+    states = [
+        dataset.serialize_partial_state(split)
+        for split in scanner.plan_splits(max_rows=max_rows)
+    ]
+
+    # Workers read the planned snapshot, not the latest version.
+    planned_version = dataset.version
+    dataset.delete("id = 11")
+    session = lance.Session()
+    stats = []
+    batches = []
+    for state in states:
+        reader = lance.scan_partial_state(
+            dataset.uri,
+            state,
+            columns,
+            predicate,
+            storage_options={},
+            base_store_params={},
+            session=session,
+            batch_size=1,
+            batch_readahead=2,
+            fragment_readahead=1,
+            io_buffer_size=1 << 20,
+            late_materialization=late_materialization,
+            scan_stats_callback=stats.append,
+        )
+        batches.extend(reader)
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert pa.Table.from_batches(batches, expected.schema) == expected
+    assert len(stats) == len(states)
+    # The partial manifests must not reach the session's caches.
+    full = lance.dataset(tmp_path, version=planned_version, session=session)
+    assert full.count_rows() == 10
+
+
+def test_scan_partial_state_errors(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"id": range(3)}), tmp_path)
+    [split] = dataset.scanner().plan_splits()
+    state = dataset.serialize_partial_state(split)
+    with pytest.raises(ValueError, match="partial table state"):
+        lance.scan_partial_state(dataset.uri, state[:-1], ["id"])
+    # Zero the first tag of the manifest embedded as the state's first field.
+    corrupt = bytearray(state)
+    length_end = 1
+    while corrupt[length_end] & 0x80:
+        length_end += 1
+    corrupt[length_end + 1] = 0
+    with pytest.raises(ValueError, match="failed to decode Protobuf"):
+        lance.scan_partial_state(dataset.uri, bytes(corrupt), ["id"])
+    with pytest.raises(NotImplementedError, match="_rowoffset"):
+        lance.scan_partial_state(dataset.uri, state, ["_rowoffset"])
 
 
 def _substrait_aggregate(table, sql):

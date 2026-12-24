@@ -436,6 +436,57 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
 }
 
 #[rstest]
+#[case::first_value("{}")]
+#[case::already_typed(r#"{"x":1}"#)]
+#[tokio::test]
+async fn test_json_optimize_reads_overlay_for_type_inference(#[case] initial: &str) {
+    let dataset = json_btree_dataset(vec![initial, "{}"], "x").await;
+    let mut dataset = commit_overlay(
+        dataset,
+        "json_value",
+        0,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(
+            JsonArray::try_from_iter([Some(r#"{"x":2}"#)])
+                .unwrap()
+                .into_inner(),
+        )],
+    )
+    .await;
+    // Trigger optimization without providing a type in the appended fragment.
+    let batch = json_batch(vec!["{}"]);
+    let schema = batch.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    let version = dataset.manifest.version;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, version);
+    assert_eq!(segments[0].index_version, JSON_ROW_ID_DOMAIN_VERSION as i32);
+    let details =
+        JsonIndexDetails::decode(segments[0].index_details.as_ref().unwrap().value.as_slice())
+            .unwrap();
+    assert_eq!(details.target_data_type, JsonTargetDataType::Int64 as i32);
+    let mut scan = dataset.scan();
+    scan.filter("json_get_int(json, 'x') = 2").unwrap();
+    assert!(
+        scan.explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ScalarIndex")
+    );
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+}
+
+#[rstest]
 #[case::uncovered_overlay(false, 0)]
 #[case::covered_overlay(true, 1)]
 #[tokio::test]

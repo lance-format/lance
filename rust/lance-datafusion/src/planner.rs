@@ -1701,6 +1701,15 @@ impl Planner {
     pub fn column_names_in_expr(expr: &Expr) -> Vec<String> {
         lance_datafusion_exec::expr::column_names_in_expr(expr)
     }
+
+    /// Collect the physical read dependencies, narrowing list predicates to
+    /// their required element fields when doing so preserves the expression.
+    pub fn read_columns_in_expr(
+        expr: &Expr,
+        base: &dyn lance_core::datatypes::Projectable,
+    ) -> Vec<String> {
+        crate::udf::read_columns_in_expr(expr, base)
+    }
 }
 
 /// The integral and fractional digits of a decimal type.
