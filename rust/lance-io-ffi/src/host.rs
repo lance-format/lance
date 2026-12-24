@@ -3,8 +3,8 @@
 
 //! Host side: use a provider received through the C interface as a lance-io provider.
 //!
-//! [`ForeignProvider::import`] turns an [`FfiProvider`] into an [`ObjectStoreProvider`].
-//! Registered under a URL scheme in an `ObjectStoreRegistry`, it serves Lance exactly like a
+//! [`ForeignProvider::import`] turns an [`FfiProvider`] into a [`StorageProvider`].
+//! Registered under a URL scheme in a `StorageRegistry`, it serves Lance exactly like a
 //! built-in store: block size, I/O parallelism, retries, tracing, metrics and wrappers are all
 //! applied on this side. Interface version 1 is read-only, so writes fail with
 //! `object_store::Error::NotSupported`.
@@ -28,13 +28,11 @@ use chrono::DateTime;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
-use lance_io::object_store::{
-    DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreProvider,
-};
 use lance_io::storage::BackendConfig;
 use lance_io::storage::backend::object_store::{
     from_object_store, from_object_store_with_pagination,
 };
+use lance_io::storage::{DEFAULT_CLOUD_IO_PARALLELISM, StorageParams, StorageProvider};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::path::Path;
 use object_store::{
@@ -61,12 +59,12 @@ const LIST_PAGE_SIZE: u64 = 1000;
 /// The `store` label of the `object_store` errors this side creates.
 const STORE_NAME: &str = "ForeignStore";
 
-/// A provider received through the C interface, usable as a lance-io [`ObjectStoreProvider`].
+/// A provider received through the C interface, usable as a lance-io [`StorageProvider`].
 ///
 /// ```
 /// use std::sync::Arc;
 ///
-/// use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+/// use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 /// use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
 /// use lance_io_ffi::host::ForeignProvider;
 /// use object_store::memory::InMemory;
@@ -93,12 +91,12 @@ const STORE_NAME: &str = "ForeignStore";
 /// // SAFETY: `exported` is a valid provider for the duration of the call.
 /// let provider = unsafe { ForeignProvider::import(exported.as_ffi()) }?;
 ///
-/// let registry = Arc::new(ObjectStoreRegistry::default());
+/// let registry = Arc::new(StorageRegistry::default());
 /// registry.insert("example", Arc::new(provider));
-/// let (store, path) = ObjectStore::from_uri_and_params(
+/// let (store, path) = Storage::from_uri_and_params(
 ///     registry,
 ///     "example://bucket/data/greeting.txt",
-///     &ObjectStoreParams::default(),
+///     &StorageParams::default(),
 /// )
 /// .await?;
 /// assert_eq!(store.read_one_all(&path).await?.as_ref(), b"hello");
@@ -215,12 +213,8 @@ impl fmt::Debug for ForeignProvider {
 }
 
 #[async_trait]
-impl ObjectStoreProvider for ForeignProvider {
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+impl StorageProvider for ForeignProvider {
+    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let storage_options = params.storage_options().cloned().unwrap_or_default();
         let store = self
             .open_store(base_path.as_str(), &storage_options)
@@ -240,8 +234,7 @@ impl ObjectStoreProvider for ForeignProvider {
                 store: store.clone(),
             }) as Arc<dyn PaginatedListStore>
         });
-        let store_prefix =
-            self.calculate_object_store_prefix(&base_path, params.storage_options())?;
+        let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let inner: Arc<dyn OSObjectStore> = Arc::new(ForeignStore { store });
         let backend = match paginated_lister {
             Some(lister) => from_object_store_with_pagination(inner, lister),
@@ -351,7 +344,7 @@ impl ForeignError {
         }
     }
 
-    fn into_object_store(self, path: &str, provider: &str) -> object_store::Error {
+    fn into_storage(self, path: &str, provider: &str) -> object_store::Error {
         use object_store::Error as OSError;
         let path = path.to_string();
         let source = format!("object store provider '{provider}': {}", self.message).into();
@@ -863,7 +856,7 @@ async fn list_page(
         PendingOperation::new(receiver, operation)
     };
     pending.await.map_err(|error| {
-        error.into_object_store(
+        error.into_storage(
             request.prefix.as_deref().unwrap_or_default(),
             &store.provider,
         )
@@ -925,7 +918,7 @@ fn body_stream(
             let chunk = rest
                 .next_chunk()
                 .await
-                .map_err(|error| error.into_object_store(location.as_ref(), &store.provider))?;
+                .map_err(|error| error.into_storage(location.as_ref(), &store.provider))?;
             Ok::<_, object_store::Error>(chunk.map(|chunk| (chunk.into_bytes(), rest)))
         }
     });
@@ -985,7 +978,7 @@ impl OSObjectStore for ForeignStore {
         };
         let result = pending
             .await
-            .map_err(|error| error.into_object_store(path, &self.store.provider))?;
+            .map_err(|error| error.into_storage(path, &self.store.provider))?;
         let payload = if is_head {
             stream::empty().boxed()
         } else {
@@ -1264,7 +1257,7 @@ mod tests {
     #[case::lexically_ordered(true)]
     #[case::unordered(false)]
     #[tokio::test]
-    async fn test_reads_conform_to_object_store(#[case] is_ordered: bool) {
+    async fn test_reads_conform_to_storage(#[case] is_ordered: bool) {
         let (store, lister) = split_store(is_ordered).await;
         put_get_delete_list(&store).await;
         get_opts(&store).await;

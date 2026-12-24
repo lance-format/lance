@@ -18,9 +18,9 @@ use lance_core::utils::tempfile::{TempStdDir, TempStrDir};
 use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::{FtsQuery, Operator};
-use lance_io::object_store::providers::local::FileStoreProvider;
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
-use lance_io::storage::{BackendConfig, Error as ObjectStoreError, PutOptions, StorageBackend};
+use lance_io::storage::providers::local::FileStoreProvider;
+use lance_io::storage::{BackendConfig, Error as StorageError, PutOptions, StorageBackend};
+use lance_io::storage::{StorageParams, StorageRegistry, uri_to_url};
 use lance_io::utils::testing::CountingBackend;
 use lance_linalg::distance::MetricType;
 use lance_namespace::error::{ErrorCode, NamespaceError};
@@ -294,7 +294,7 @@ async fn create_vector_table(namespace: &DirectoryNamespace, table_name: &str) {
 async fn append_unreadable_manifest(namespace: &DirectoryNamespace, dataset: &Dataset) -> i64 {
     let (store, base, _) = namespace
         .configured_builder(dataset.uri())
-        .build_object_store()
+        .build_storage()
         .await
         .unwrap();
     let mut future = dataset.manifest().clone();

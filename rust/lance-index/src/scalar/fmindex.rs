@@ -5063,8 +5063,8 @@ mod tests {
     use futures::stream;
     use lance_core::utils::tokio::with_compute_concurrency;
     use lance_core::{ROW_ADDR, cache::LanceCache};
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use std::{num::NonZeroUsize, sync::Arc};
 
     use crate::scalar::lance_format::LanceIndexStore;
@@ -5292,7 +5292,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5379,7 +5379,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let store = |name: &str| {
             Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 Path::from_filesystem_path(tempdir.path())
                     .unwrap()
                     .join(name),
@@ -5488,7 +5488,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5556,7 +5556,7 @@ mod tests {
     ) {
         let tempdir = tempfile::tempdir().unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5620,10 +5620,10 @@ mod tests {
     async fn test_fmindex_remap_writes_physical_addresses() {
         let dir = tempfile::tempdir().unwrap();
         let root = Path::from_filesystem_path(dir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let make_store = |subdir| {
             LanceIndexStore::new(
-                Arc::clone(&object_store),
+                Arc::clone(&storage),
                 root.clone().join(subdir),
                 Arc::new(LanceCache::with_capacity(1024 * 1024)),
             )
@@ -5660,11 +5660,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let fm = FMIndexScalarIndex::load(source, None, &LanceCache::no_cache())
             .await
             .unwrap();
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
         let alpha = u64::from(RowAddress::new_from_parts(10, 0));
         let gamma = u64::from(RowAddress::new_from_parts(10, 1));
         let mapping = RowAddrRemap::direct(HashMap::from([
@@ -5714,9 +5714,9 @@ mod tests {
 
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            Arc::clone(&object_store),
+            Arc::clone(&storage),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5734,8 +5734,8 @@ mod tests {
         assert!(total_blocks > 0);
         assert_eq!(loaded_wavelet_blocks(index.as_ref()).await, total_blocks);
 
-        // Once prewarmed in cache, search must serve completely from RAM with 0 ObjectStore reads.
-        object_store.io_stats_incremental();
+        // Once prewarmed in cache, search must serve completely from RAM with 0 Storage reads.
+        storage.io_stats_incremental();
         let r = index
             .search(
                 &TextQuery::StringContains("hello world".to_string()),
@@ -5743,7 +5743,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
         match r {
             SearchResult::AtMost(set) => {
                 assert_eq!(set.len(), Some(30));
@@ -5758,7 +5758,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5822,7 +5822,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5883,7 +5883,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5987,7 +5987,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6053,7 +6053,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6151,7 +6151,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6265,7 +6265,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let inner = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;
@@ -6296,7 +6296,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let inner = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;
@@ -6358,7 +6358,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6473,7 +6473,7 @@ mod tests {
                 let tempdir = tempfile::tempdir().unwrap();
                 let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     index_dir,
                     Arc::new(LanceCache::no_cache()),
                 ));
@@ -6535,7 +6535,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6576,9 +6576,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_store_rewrap_hits_shared_index_cache() {
-        // ENT-5259 regression: Sophon PE wraps ObjectStore per ExecutePlan request.
-        // Re-opening via FMIndexPlugin with a distinct Arc<ObjectStore> must reuse
-        // the cached FMIndexState and partition entries with 0 ObjectStore reads.
+        // ENT-5259 regression: Sophon PE wraps Storage per ExecutePlan request.
+        // Re-opening via FMIndexPlugin with a distinct Arc<Storage> must reuse
+        // the cached FMIndexState and partition entries with 0 Storage reads.
         let docs: Vec<(u64, Vec<u8>)> = (0..100)
             .map(|i| {
                 (
@@ -6591,7 +6591,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let writer_store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -6609,7 +6609,7 @@ mod tests {
                 LanceCache::with_capacity(64 * 1024 * 1024)
             };
 
-            let os1 = Arc::new(ObjectStore::local());
+            let os1 = Arc::new(Storage::local());
             let store1: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
                 Arc::clone(&os1),
                 index_dir.clone(),
@@ -6642,8 +6642,8 @@ mod tests {
             };
             assert_eq!(r1.len(), Some(100));
 
-            // Second request uses a brand-new Arc<ObjectStore> (Arc::ptr_eq == false).
-            let os2 = Arc::new(ObjectStore::local());
+            // Second request uses a brand-new Arc<Storage> (Arc::ptr_eq == false).
+            let os2 = Arc::new(Storage::local());
             assert!(!Arc::ptr_eq(&os1, &os2));
             let store2: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
                 Arc::clone(&os2),
@@ -6656,7 +6656,7 @@ mod tests {
                     Arc::clone(&store2),
                     None,
                     &index_cache,
-                    Box::pin(async { panic!("rewrapped ObjectStore must hit FMIndexState cache") }),
+                    Box::pin(async { panic!("rewrapped Storage must hit FMIndexState cache") }),
                 )
                 .await
                 .unwrap();
@@ -6674,7 +6674,7 @@ mod tests {
             let stats = os2.io_stats_incremental();
             assert_eq!(
                 stats.read_iops, 0,
-                "rewrapped hot search (quick_cache={use_quick_cache}) must perform 0 ObjectStore reads, got {stats:?}"
+                "rewrapped hot search (quick_cache={use_quick_cache}) must perform 0 Storage reads, got {stats:?}"
             );
         }
     }
@@ -6692,9 +6692,9 @@ mod tests {
 
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            Arc::clone(&object_store),
+            Arc::clone(&storage),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6797,7 +6797,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6843,14 +6843,14 @@ mod tests {
         // queries, and future cancellation.
         let tempdir = tempfile::tempdir().unwrap();
         let root = Path::from_filesystem_path(tempdir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
 
         let budget_bytes = 16 * 1024 * 1024;
         let budget = Arc::new(FMWorkingSetBudget::new(budget_bytes));
         let mut indices = Vec::new();
         for seg in 0..3u64 {
             let store = Arc::new(LanceIndexStore::new(
-                Arc::clone(&object_store),
+                Arc::clone(&storage),
                 root.clone().join(format!("seg_{seg}")),
                 Arc::new(LanceCache::no_cache()),
             ));
@@ -6971,7 +6971,7 @@ mod tests {
     async fn test_fri_remapping_isolated_with_shared_raw_doc_map_cache() {
         let tempdir = tempfile::tempdir().unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7124,7 +7124,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7177,7 +7177,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7255,7 +7255,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7398,7 +7398,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7615,7 +7615,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7681,7 +7681,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7812,7 +7812,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7889,7 +7889,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -8166,7 +8166,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let make_store = |name: &str| {
             Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 Path::from_filesystem_path(tempdir.path())
                     .unwrap()
                     .join(name),
@@ -8419,7 +8419,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let make_store = |name: &str| {
             Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 Path::from_filesystem_path(tempdir.path())
                     .unwrap()
                     .join(name),
@@ -8584,7 +8584,7 @@ mod tests {
         bad_meta.insert("row_ids".to_string(), "a\u{00e9}0".to_string());
         let bad_schema = Arc::new(arrow_schema::Schema::empty().with_metadata(bad_meta));
         let bad_reader = crate::scalar::lance_format::LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path())
                 .unwrap()
                 .join("bad_utf8"),

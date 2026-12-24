@@ -147,7 +147,7 @@ async fn accepting_rabit_scan_empty_prefilter_skips_all_reads(#[case] strategy: 
 
     let filter = Arc::new(GatedEmptyFilter::pending());
     let metrics = Arc::new(CountingIoMetrics::new());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.io_stats_incremental();
 
     let search = index.clone().search_partitions(
@@ -326,7 +326,7 @@ async fn rabit_scan_prepare_partition_empty_prefilter_skips_reads_and_validates_
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.io_stats_incremental();
 
     let batches = index
@@ -371,7 +371,7 @@ async fn search_partitions_and_batch_empty_prefilter_zero_reads_and_validates_id
     let (partitions, dists) = index.find_partitions(&query).unwrap();
     let nprobes = partitions.len();
     let total_parts = index.total_partitions();
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.io_stats_incremental();
 
     // 1. Valid partition IDs -> zero reads on both single and batch paths.

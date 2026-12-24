@@ -168,11 +168,7 @@ pub(super) async fn plan_vector_index_write(
     // Bound concurrent header-only metadata/footer inspection to match
     // object-store parallelism without accumulating heavy segment
     // handles (legacy fallbacks still open serially one at a time).
-    let io_concurrency = dataset
-        .table_state
-        .object_store
-        .io_parallelism()
-        .clamp(1, 32);
+    let io_concurrency = dataset.table_state.storage.io_parallelism().clamp(1, 32);
     const COMPAT_OP: &str = "optimizing logical vector index";
 
     // Scoped planning branches guarantee every compact model snapshot

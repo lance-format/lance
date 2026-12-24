@@ -24,7 +24,7 @@ use lance_core::datatypes::{
 };
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use rstest::rstest;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
@@ -2394,13 +2394,13 @@ async fn add_columns_bounds_fragment_reads(#[case] registered: bool) -> crate::R
             .shallow_clone(clone_dir.as_str(), source.version_id(), None)
             .await?;
         DatasetBuilder::from_uri(clone_dir.as_str())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(4),
                 ..Default::default()
             })
             .with_base_store_params(
                 &uri,
-                ObjectStoreParams {
+                StorageParams {
                     io_parallelism: Some(2),
                     backend_wrappers: vec![reads.clone()],
                     ..Default::default()
@@ -2519,13 +2519,13 @@ async fn add_columns_bounds_data_file_reads(#[case] registered: bool) -> crate::
         prep.shallow_clone(clone_dir.as_str(), prep.version_id(), None)
             .await?;
         DatasetBuilder::from_uri(clone_dir.as_str())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(4),
                 ..Default::default()
             })
             .with_base_store_params(
                 &uri,
-                ObjectStoreParams {
+                StorageParams {
                     io_parallelism: Some(2),
                     backend_wrappers: vec![reads.clone()],
                     ..Default::default()
@@ -2780,7 +2780,7 @@ async fn add_columns_wide_fixed_width_input_bounds_concurrency_below_io_parallel
         20,
     )));
     let mut dataset = DatasetBuilder::from_uri(&uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(8),
             backend_wrappers: vec![reads.clone()],
             ..Default::default()

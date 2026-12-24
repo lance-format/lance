@@ -248,7 +248,7 @@ pub(super) async fn load_touched_fragment_lineage(
         fragments.push((fragment_id_u32, fragment));
     }
 
-    let io_parallelism = dataset.table_state.object_store.io_parallelism();
+    let io_parallelism = dataset.table_state.storage.io_parallelism();
     // A `for` loop rather than `.map(...)`: a closure returning an async block
     // that borrows `&Fragment` trips the higher-ranked lifetime check on the
     // outer `Send` future.

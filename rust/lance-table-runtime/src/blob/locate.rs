@@ -10,8 +10,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray, UInt64Array};
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::DataFile;
 
 use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
@@ -290,9 +290,9 @@ pub struct BlobLocator<'a> {
     field_id: u32,
     locations: HashMap<(u32, Option<usize>), BlobReadLocation>,
     base_roots: HashMap<u32, Path>,
-    stores: HashMap<u32, Arc<ObjectStore>>,
-    external_stores: HashMap<u32, Arc<ObjectStore>>,
-    unregistered_targets: HashMap<String, (Arc<ObjectStore>, Path)>,
+    stores: HashMap<u32, Arc<Storage>>,
+    external_stores: HashMap<u32, Arc<Storage>>,
+    unregistered_targets: HashMap<String, (Arc<Storage>, Path)>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
     external_sizes: ExternalBlobSizes,
 }
@@ -354,10 +354,10 @@ impl<'a> BlobLocator<'a> {
         }
         let sizes: Vec<_> = stream::iter(pending)
             .map(|(key, source)| async move {
-                let size = source.object_store.size(&source.path).await?;
+                let size = source.storage.size(&source.path).await?;
                 Ok::<_, Error>((key, size))
             })
-            .buffer_unordered(self.view.state.object_store.io_parallelism())
+            .buffer_unordered(self.view.state.storage.io_parallelism())
             .try_collect()
             .await?;
         self.external_sizes.extend(sizes);
@@ -384,11 +384,7 @@ impl<'a> BlobLocator<'a> {
         Ok(())
     }
 
-    async fn external_target(
-        &mut self,
-        base_id: u32,
-        uri: &str,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
+    async fn external_target(&mut self, base_id: u32, uri: &str) -> Result<(Arc<Storage>, Path)> {
         if base_id == 0 {
             self.ensure_unregistered_external_allowed(uri)?;
             if let Some(target) = self.unregistered_targets.get(uri) {
@@ -519,7 +515,7 @@ impl<'a> BlobLocator<'a> {
 
     fn file(
         &mut self,
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         path: &Path,
         position: u64,
         size: u64,
@@ -590,7 +586,7 @@ impl<'a> BlobLocator<'a> {
         Ok(root)
     }
 
-    async fn external_store(&mut self, base_id: u32) -> Result<Arc<ObjectStore>> {
+    async fn external_store(&mut self, base_id: u32) -> Result<Arc<Storage>> {
         if let Some(store) = self.external_stores.get(&base_id) {
             return Ok(store.clone());
         }
@@ -601,14 +597,14 @@ impl<'a> BlobLocator<'a> {
         Ok(store)
     }
 
-    async fn store(&mut self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
+    async fn store(&mut self, base_id: Option<u32>) -> Result<Arc<Storage>> {
         let Some(base_id) = base_id else {
-            return Ok(self.view.state.object_store.clone());
+            return Ok(self.view.state.storage.clone());
         };
         if let Some(store) = self.stores.get(&base_id) {
             return Ok(store.clone());
         }
-        let store = self.view.object_store(Some(base_id)).await?;
+        let store = self.view.storage(Some(base_id)).await?;
         self.stores.insert(base_id, store.clone());
         Ok(store)
     }

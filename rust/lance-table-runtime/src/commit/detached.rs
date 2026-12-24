@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use lance_core::utils::backoff::Backoff;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::format::{DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
@@ -39,7 +39,7 @@ struct DetachedAttemptState {
 
 async fn do_commit_detached_transaction(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
@@ -110,7 +110,7 @@ async fn do_commit_detached_transaction(
     // We don't strictly need a transaction file but we go ahead and create one for
     // record-keeping if nothing else.
     let transaction_file = if !build_config.disable_transaction_file() {
-        write_transaction_file(object_store, &dataset.state.base, &pb_transaction).await?
+        write_transaction_file(storage, &dataset.state.base, &pb_transaction).await?
     } else {
         String::new()
     };
@@ -132,7 +132,7 @@ async fn do_commit_detached_transaction(
     let mut may_still_land = false;
     let cleanup_if_unpublished = async |may_still_land: bool| {
         if !may_still_land {
-            cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+            cleanup_transaction_file(storage, &dataset.state.base, &transaction_file).await;
         }
     };
     let num_attempts = commit_attempt_budget(commit_config);
@@ -145,7 +145,7 @@ async fn do_commit_detached_transaction(
             let (mut manifest, mut indices) = match transaction.operation {
                 Operation::Restore { version } => {
                     Transaction::restore_old_manifest(
-                        object_store,
+                        storage,
                         commit_handler,
                         &dataset.state.base,
                         version,
@@ -214,7 +214,7 @@ async fn do_commit_detached_transaction(
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
             || dataset.state.to_storage(),
-            object_store,
+            storage,
             commit_handler,
             &dataset.state.base,
             &mut manifest,
@@ -254,7 +254,7 @@ async fn do_commit_detached_transaction(
                 // our own write landed but returned an ambiguous error.
                 // Verify before retrying with a new random version.
                 match verify_commit_outcome(
-                    object_store,
+                    storage,
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
@@ -314,7 +314,7 @@ async fn do_commit_detached_transaction(
             }
             Err(CommitError::OtherError(err)) => {
                 match verify_commit_outcome(
-                    object_store,
+                    storage,
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
@@ -374,7 +374,7 @@ async fn do_commit_detached_transaction(
 
 pub(super) async fn commit_detached_transaction(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     mut options: CommitTransactionOptions<'_>,
@@ -386,7 +386,7 @@ pub(super) async fn commit_detached_transaction(
     let mut attempt = DetachedAttemptState::default();
     let result = do_commit_detached_transaction(
         dataset,
-        object_store,
+        storage,
         commit_handler,
         transaction,
         options,

@@ -369,7 +369,7 @@ impl<'a> IndexSegmentBuilder<'a> {
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -469,7 +469,7 @@ fn execute_segment<'a>(
             artifacts.push_minted_index_dir(index_dir);
         } else if dataset
             .table_state
-            .object_store
+            .storage
             .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
             .await?
         {
@@ -693,8 +693,7 @@ fn execute_segment<'a>(
                 }
                 let index_dir = dataset.indices_dir().join(index_id.to_string());
                 let files =
-                    list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir)
-                        .await?;
+                    list_index_files_with_sizes(&dataset.table_state.storage, &index_dir).await?;
                 (
                     vector_index_details_default(),
                     // An extension writes its own files and this build cannot
@@ -884,7 +883,7 @@ impl<'a> CreateIndexBuilder<'a> {
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -1001,7 +1000,7 @@ impl<'a> CreateIndexBuilder<'a> {
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -1588,7 +1587,7 @@ mod tests {
     async fn index_dir_names(dataset: &Dataset) -> HashSet<String> {
         dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(dataset.indices_dir())
             .await
             .unwrap()
@@ -1763,7 +1762,7 @@ mod tests {
         let sentinel = directory.clone().join("other-worker");
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&sentinel, b"keep")
             .await
             .unwrap();
@@ -1789,19 +1788,12 @@ mod tests {
         let staged = builder.execute_uncommitted().await.unwrap();
         assert_eq!(staged.uuid, uuid);
         assert_eq!(staged.name, "retry_idx");
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .exists(&sentinel)
-                .await
-                .unwrap()
-        );
+        assert!(dataset.table_state.storage.exists(&sentinel).await.unwrap());
         for file in staged.files.as_ref().unwrap() {
             assert!(
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .exists(&directory.clone().join(file.path.as_str()))
                     .await
                     .unwrap()
@@ -1841,8 +1833,7 @@ mod tests {
         } else {
             faults.fail_after_n("put", "_indices/", 1, "injected index write failure");
         }
-        let mut dataset =
-            dataset.with_object_store_wrappers(vec![faults as Arc<dyn BackendWrapper>]);
+        let mut dataset = dataset.with_backend_wrappers(vec![faults as Arc<dyn BackendWrapper>]);
         let params = ScalarIndexParams::default();
         let mut builder = dataset.create_index_builder(&["id"], IndexType::BTree, &params);
         if delete_error {
@@ -3050,7 +3041,7 @@ mod tests {
             .indices_dir()
             .join(live.uuid.to_string())
             .join(lance_index::scalar::inverted::METADATA_FILE);
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let before = store.read_one_all(&root_metadata).await.unwrap();
 
         let scalar_params = ScalarIndexParams::new("fts".into());
@@ -3072,7 +3063,7 @@ mod tests {
         );
         let after = dataset
             .table_state
-            .object_store
+            .storage
             .read_one_all(&root_metadata)
             .await
             .unwrap();
@@ -3083,7 +3074,7 @@ mod tests {
     /// object store has done by then.
     #[derive(Debug)]
     struct IoRecordingProgress {
-        store: Arc<lance_io::object_store::ObjectStore>,
+        store: Arc<lance_io::storage::Storage>,
         events: std::sync::Mutex<Vec<(String, String, u64, u64)>>,
     }
 
@@ -3139,7 +3130,7 @@ mod tests {
         expected: &[(&str, StageIo)],
     ) {
         let progress = Arc::new(IoRecordingProgress {
-            store: dataset.table_state.object_store.clone(),
+            store: dataset.table_state.storage.clone(),
             events: Default::default(),
         });
         let mut builder = CreateIndexBuilder::new(&mut dataset, &[column], index_type, params)
@@ -3422,7 +3413,7 @@ mod tests {
     /// shard files. Locks the "every segment has exactly one lookup" invariant.
     async fn assert_canonical_btree_segment(dataset: &Dataset, uuid: &Uuid) {
         let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let files = list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir)
+        let files = list_index_files_with_sizes(&dataset.table_state.storage, &index_dir)
             .await
             .unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
@@ -3612,7 +3603,7 @@ mod tests {
             .join(BITMAP_LOOKUP_NAME);
         let artifact_before = dataset
             .table_state
-            .object_store
+            .storage
             .read_one_all(&artifact_path)
             .await
             .unwrap();
@@ -3642,7 +3633,7 @@ mod tests {
         assert_eq!(dataset.version().version, version_before);
         let artifact_after = dataset
             .table_state
-            .object_store
+            .storage
             .read_one_all(&artifact_path)
             .await
             .unwrap();
@@ -4388,7 +4379,7 @@ mod tests {
             assert!(
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .as_ref()
                     .exists(&segment_index)
                     .await

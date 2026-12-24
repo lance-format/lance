@@ -32,7 +32,7 @@ use lance_encoding::{
     repdef::RepDefBuilder,
 };
 use lance_io::storage::Path;
-use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
+use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
 use log::{debug, warn};
 use prost::Message;
 use prost_types::Any;
@@ -178,7 +178,7 @@ impl<'a> SpillChunkPrefetcher<'a> {
 
 struct PageMetadataSpill {
     writer: Box<dyn ObjectWriter>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     path: Path,
     position: u64,
     column_buffers: Vec<Vec<u8>>,
@@ -188,11 +188,11 @@ struct PageMetadataSpill {
 }
 
 impl PageMetadataSpill {
-    async fn new(object_store: Arc<ObjectStore>, path: Path, num_columns: usize) -> Result<Self> {
-        let writer = object_store.create(&path).await?;
+    async fn new(storage: Arc<Storage>, path: Path, num_columns: usize) -> Result<Self> {
+        let writer = storage.create(&path).await?;
         Ok(Self {
             writer,
-            object_store,
+            storage,
             path,
             position: 0,
             column_buffers: vec![Vec::new(); num_columns],
@@ -274,7 +274,7 @@ fn decode_spilled_chunk(data: &Bytes) -> Result<Vec<pbfile::column_metadata::Pag
 }
 
 enum PageSpillState {
-    Pending(Arc<ObjectStore>, Path),
+    Pending(Arc<Storage>, Path),
     Active(PageMetadataSpill),
 }
 
@@ -413,8 +413,8 @@ impl StructuralFileSink {
         self
     }
 
-    pub fn with_page_metadata_spill(&mut self, object_store: Arc<ObjectStore>, path: Path) {
-        self.page_spill = Some(PageSpillState::Pending(object_store, path));
+    pub fn with_page_metadata_spill(&mut self, storage: Arc<Storage>, path: Path) {
+        self.page_spill = Some(PageSpillState::Pending(storage, path));
     }
 
     pub fn initialize_columns(&mut self, num_columns: u32) {
@@ -729,8 +729,8 @@ impl StructuralFileSink {
         let (spill_chunks, spill_reader, spill_io_parallelism) =
             if let Some(PageSpillState::Active(mut spill)) = spill_state {
                 spill.shutdown_writer().await?;
-                let reader = spill.object_store.open(&spill.path).await?;
-                let io_parallelism = spill.object_store.io_parallelism();
+                let reader = spill.storage.open(&spill.path).await?;
+                let io_parallelism = spill.storage.io_parallelism();
                 let chunks = std::mem::take(&mut spill.column_chunks);
                 (chunks, Some(reader), io_parallelism)
             } else {
@@ -1491,7 +1491,7 @@ mod tests {
 
     #[tokio::test]
     async fn flushed_page_buffers_are_no_longer_pending() {
-        let store = lance_io::object_store::ObjectStore::memory();
+        let store = lance_io::storage::Storage::memory();
         let path = lance_io::storage::Path::from("page-buffer-tail.lance");
         let mut writer = store.create(&path).await.unwrap();
         let mut tail = PageBufferTail::new(1024);
@@ -1515,7 +1515,7 @@ mod tests {
 
     #[tokio::test]
     async fn page_encoder_failure_drains_remaining_work() {
-        let store = lance_io::object_store::ObjectStore::memory();
+        let store = lance_io::storage::Storage::memory();
         let writer = store
             .create(&lance_io::storage::Path::from("failure.lance"))
             .await
@@ -1551,7 +1551,7 @@ mod tests {
 
     #[tokio::test]
     async fn sparse_columns_share_the_metadata_spill_budget() {
-        let store = Arc::new(lance_io::object_store::ObjectStore::memory());
+        let store = Arc::new(lance_io::storage::Storage::memory());
         let path = lance_io::storage::Path::from("columns.spill");
         let mut spill = super::PageMetadataSpill::new(store.clone(), path.clone(), 4096)
             .await
@@ -1895,7 +1895,7 @@ mod eager_tests {
         use crate::reader::{FileReader, FileReaderOptions};
         use crate::writer::{FileWriter, FileWriterOptions};
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("prefixed.lance");
         let mut raw_writer = store.create(&path).await.unwrap();
         // Write a 64-byte prefix before handing the writer to FileWriter.
@@ -1935,10 +1935,8 @@ mod eager_tests {
         writer.write_batch(&batch).await.unwrap();
         writer.finish().await.unwrap();
 
-        let scheduler = ScanScheduler::new(
-            store,
-            SchedulerConfig::max_bandwidth(&ObjectStore::memory()),
-        );
+        let scheduler =
+            ScanScheduler::new(store, SchedulerConfig::max_bandwidth(&Storage::memory()));
         let file_scheduler = scheduler
             .open_file(&path, &CachedFileSize::unknown())
             .await
@@ -2036,7 +2034,7 @@ mod eager_tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("tail_fail.lance");
         let inner = store.create(&path).await.unwrap();
         let fail_next_write = Arc::new(AtomicBool::new(false));
@@ -2097,14 +2095,14 @@ mod eager_tests {
         use std::task::{Context, Poll};
 
         use lance_derive::async_trait;
-        use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
         use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::Writer as ObjectWriterTrait;
 
         // 1) Dropping/cancelling `write_pages` while awaiting a pending encode task
         // must poison the sink so subsequent metadata writes / finish fail.
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let writer = store
             .create(&Path::from("cancel_pages.lance"))
             .await
@@ -2193,10 +2191,10 @@ mod eager_tests {
     #[tokio::test]
     async fn test_metadata_spill_failure_poisons_sink_against_retry() {
         use lance_encoding::buffer::LanceBuffer;
-        use lance_io::object_store::ObjectStore;
         use lance_io::storage::Path;
+        use lance_io::storage::Storage;
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let file_path = Path::from("spill_fail.lance");
         let spill_path = Path::from("spill_sidecar.tmp");
         let writer = store.create(&file_path).await.unwrap();
@@ -2242,9 +2240,9 @@ mod eager_tests {
         use arrow_array::Int32Array;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance_derive::async_trait;
-        use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
         use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::Writer as ObjectWriterTrait;
 
         struct PendingFlushWriter {
@@ -2290,7 +2288,7 @@ mod eager_tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let inner = store
             .create(&Path::from("cancel_write_pending.lance"))
             .await

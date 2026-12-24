@@ -1957,8 +1957,8 @@ mod tests {
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::ROW_ADDR;
     use lance_core::cache::LanceCache;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
 
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
@@ -2476,7 +2476,7 @@ mod tests {
     async fn build_memory_segment(docs: &[&str], row_addrs: &[u64]) -> Arc<InvertedIndex> {
         let cache = Arc::new(LanceCache::with_capacity(16 * 1024 * 1024));
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("cross_column_test_idx"),
             cache.clone(),
         ));

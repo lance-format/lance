@@ -23,9 +23,9 @@ use lance::memory::{
     refresh_metrics, set_observation,
 };
 use lance_datafusion::exec::{LanceExecutionOptions, get_session_context, new_session_context};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 use metrics::Unit;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
@@ -144,7 +144,7 @@ async fn check_components(snapshotter: &Snapshotter) {
 
     // I/O schedulers: the reads they admitted and their callers have not
     // received yet.
-    let store = Arc::new(ObjectStore::memory());
+    let store = Arc::new(Storage::memory());
     let path = Path::from("data");
     store.put(&path, &[0_u8; 1000]).await.unwrap();
     let config = |use_lite_scheduler| SchedulerConfig {
@@ -211,7 +211,7 @@ async fn check_components(snapshotter: &Snapshotter) {
     // MemWAL writers: a memtable, and the pending batches of a WAL-only
     // writer that has no reason to append them yet.
     let uri = "memory://mem_wal";
-    let (store, base_path) = ObjectStore::from_uri(uri).await.unwrap();
+    let (store, base_path) = Storage::from_uri(uri).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
     let batch = RecordBatch::try_new(
         schema.clone(),

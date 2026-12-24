@@ -1008,7 +1008,7 @@ async fn test_delete_over_data_replacement(
     )
     .unwrap();
     let replacement = crate::test_util::write_file(
-        &table.state.object_store,
+        &table.state.storage,
         &table.state.base,
         "replacement.lance",
         &batch,
@@ -1053,7 +1053,7 @@ async fn test_delete_over_data_replacement(
         fragment.id,
         fragment.deletion_file.as_ref().unwrap(),
         &committed.state.base,
-        committed.state.object_store.as_ref(),
+        committed.state.storage.as_ref(),
     )
     .await
     .unwrap();
@@ -1084,7 +1084,7 @@ async fn test_delete_over_data_replacement(
         fragment.id,
         fragment.deletion_file.as_ref().unwrap(),
         &merged.state.base,
-        merged.state.object_store.as_ref(),
+        merged.state.storage.as_ref(),
     )
     .await
     .unwrap();

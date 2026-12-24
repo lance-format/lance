@@ -381,11 +381,11 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
         .map(|(_, length)| *length)
         .sum::<u64>();
     assert!(
-        total_metadata_bytes > 8 * fs.object_store.block_size() as u64,
+        total_metadata_bytes > 8 * fs.storage.block_size() as u64,
         "test file metadata is too small to prove lazy loading: {total_metadata_bytes} bytes"
     );
 
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let tasks = lazy_reader
         .read_tasks(
             lance_io::ReadBatchParams::Range(0..0),
@@ -398,7 +398,7 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
     let batches = collect_read_tasks(tasks, 1).await;
     assert!(batches.is_empty());
 
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert!(
         stats.read_bytes < total_metadata_bytes / 2,
         "lazy read fetched too much metadata: read {} bytes, requested column metadata is {} bytes, total column metadata is {} bytes",
@@ -417,7 +417,7 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
         cached.size_bytes
     );
 
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let tasks = lazy_reader
         .read_tasks(
             lance_io::ReadBatchParams::Range(0..0),
@@ -430,7 +430,7 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
     let batches = collect_read_tasks(tasks, 1).await;
     assert!(batches.is_empty());
 
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert_eq!(
         stats.read_iops, 0,
         "cached column metadata should avoid repeat metadata I/O"
@@ -474,7 +474,7 @@ async fn test_lazy_reader_serves_column_metadata_from_tail() {
     .await
     .unwrap();
 
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let tasks = lazy_reader
         .read_tasks(
             lance_io::ReadBatchParams::Range(0..0),
@@ -487,7 +487,7 @@ async fn test_lazy_reader_serves_column_metadata_from_tail() {
     let batches = collect_read_tasks(tasks, 1).await;
     assert!(batches.is_empty());
 
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert_eq!(
         stats.read_iops, 0,
         "column metadata already captured by the tail read must not be fetched again"
@@ -565,7 +565,7 @@ async fn test_lazy_reader_fetches_only_columns_outside_the_tail() {
     )
     .await
     .unwrap();
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let tasks = lazy_reader
         .read_tasks(
             lance_io::ReadBatchParams::Range(0..0),
@@ -576,7 +576,7 @@ async fn test_lazy_reader_fetches_only_columns_outside_the_tail() {
         .await
         .unwrap();
     assert!(collect_read_tasks(tasks, 1).await.is_empty());
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert_eq!(
         stats.read_iops, 1,
         "only the column outside the tail window needs a request"
@@ -661,14 +661,14 @@ async fn test_lazy_reader_loads_only_selected_opaque_column_metadata(
     .await;
 
     // Read only the footer initially so the tail cannot satisfy a column read.
-    let file = fs.object_store.open(&fs.tmp_path).await.unwrap();
+    let file = fs.storage.open(&fs.tmp_path).await.unwrap();
     let scheduler = fs
         .scheduler
         .open_reader(file.into())
         .with_block_size(0)
         .with_metadata_read_size(super::FOOTER_LEN)
         .unwrap();
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let index = Arc::new(FileReader::read_metadata_index(&scheduler).await.unwrap());
     let mut projection =
         versions::reader_projection_from_column_names(version, &index.file_schema, &["target"])
@@ -712,7 +712,7 @@ async fn test_lazy_reader_loads_only_selected_opaque_column_metadata(
     let (offset, length) = index.column_metadata_offsets[TARGET_INDEX];
     let metadata_start = index.column_metadata_offsets[0].0;
     let (last_offset, last_length) = index.column_metadata_offsets[NUM_COLUMNS - 1];
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     let ranges = stats
         .requests
         .into_iter()
@@ -807,7 +807,7 @@ async fn assert_lazy_projection_matches_eager_and_reads_metadata_subset(
         .sum::<u64>();
     assert!(total_metadata_bytes > requested_metadata_bytes * 8);
 
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let tasks = lazy_reader
         .read_tasks(
             lance_io::ReadBatchParams::Range(0..0),
@@ -818,7 +818,7 @@ async fn assert_lazy_projection_matches_eager_and_reads_metadata_subset(
         .await
         .unwrap();
     assert!(collect_read_tasks(tasks, 1).await.is_empty());
-    let metadata_stats = fs.object_store.io_stats_incremental();
+    let metadata_stats = fs.storage.io_stats_incremental();
     assert!(
         metadata_stats.read_bytes < total_metadata_bytes / 2,
         "lazy {shape} read fetched too much metadata: read {} bytes, requested column metadata is {} bytes, total column metadata is {} bytes",
@@ -1037,7 +1037,7 @@ async fn test_lazy_reader_validates_unequal_length_projection() {
 
     let fs = FsFixture::default();
     let mut writer = versions::v2_1::create_writer(
-        fs.object_store.create(&fs.tmp_path).await.unwrap(),
+        fs.storage.create(&fs.tmp_path).await.unwrap(),
         lance_schema.clone(),
         FileWriterOptions::default(),
     )
@@ -1850,7 +1850,7 @@ async fn test_reusable_scheduler_rich_types_and_rotating_projections(
     .unwrap();
 
     let fs = FsFixture::default();
-    let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+    let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
     let mut writer = versions::create_writer(
         version,
         writer,
@@ -2116,7 +2116,7 @@ async fn test_projection_cache_distinguishes_schema_metadata() {
     .unwrap();
 
     let fs = FsFixture::default();
-    let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+    let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
     let mut writer = versions::create_writer(
         ConcreteFileVersion::V2_2,
         writer,

@@ -722,7 +722,7 @@ async fn write_sq_storage(
     let mut writer = file_versions::create_writer(
         generation.storage_version,
         generation
-            .object_store
+            .storage
             .create(&dir.clone().join(INDEX_AUXILIARY_FILE_NAME))
             .await?,
         (&schema).try_into()?,
@@ -786,7 +786,7 @@ async fn write_graph(
     let mut writer = file_versions::create_writer(
         generation.storage_version,
         generation
-            .object_store
+            .storage
             .create(&dir.clone().join(INDEX_FILE_NAME))
             .await?,
         (&schema).try_into()?,
@@ -1656,19 +1656,16 @@ mod tests {
         use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
         use crate::index::DatasetIndexExt;
         use futures::TryStreamExt;
-        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use lance_io::storage::{Storage, StorageParams};
         use uuid::Uuid;
 
         let dim = 4;
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("file://{}", temp_dir.path().display());
-        let (store, base_path) = ObjectStore::from_uri_and_params(
-            Default::default(),
-            &base_uri,
-            &ObjectStoreParams::default(),
-        )
-        .await
-        .unwrap();
+        let (store, base_path) =
+            Storage::from_uri_and_params(Default::default(), &base_uri, &StorageParams::default())
+                .await
+                .unwrap();
 
         let shard_id = Uuid::new_v4();
         let manifest_store = Arc::new(ShardManifestStore::new(
@@ -1859,17 +1856,17 @@ mod tests {
         use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
         use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions};
         use futures::TryStreamExt;
-        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use lance_io::storage::{Storage, StorageParams};
         use uuid::Uuid;
 
         for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
             let dim = 4usize;
             let temp_dir = tempfile::tempdir().unwrap();
             let base_uri = format!("file://{}", temp_dir.path().display());
-            let (store, base_path) = ObjectStore::from_uri_and_params(
+            let (store, base_path) = Storage::from_uri_and_params(
                 Default::default(),
                 &base_uri,
-                &ObjectStoreParams::default(),
+                &StorageParams::default(),
             )
             .await
             .unwrap();

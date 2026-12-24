@@ -37,7 +37,7 @@ use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
 use crate::dataset::utils::to_logical_stream;
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 /// Vector (KNN) search state, set by [`LsmScanner::nearest`] and friends. Mirrors
 /// the subset of `lance::dataset::scanner::Query` the LSM vector planner honors.
@@ -244,7 +244,7 @@ pub struct LsmScanner {
     bounded_count_caller: Option<watch::Receiver<()>>,
     /// Store params for opening SSTables, reusing the base dataset's
     /// store. Defaults to the base table's params.
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
     /// Cache of opened SSTable datasets. When set, repeated
     /// queries against the same generation skip the manifest read entirely.
     sstable_cache: Option<Arc<dyn DatasetCache>>,
@@ -276,9 +276,6 @@ impl LsmScanner {
         // the shared index / metadata caches without extra wiring. An
         // explicit `with_session` still overrides this.
         let session = Some(base_table.session());
-        // The scanner only ever opens SSTables with these — the base
-        // table is already open and handed in — so they must not carry a
-        // path-bound store binding.
         let store_params = base_table.store_params().map(derived_store_params);
         Self {
             identity_schema: Arc::new(crate::dataset::mem_wal::arrow_schema_with_field_ids(
@@ -470,11 +467,8 @@ impl LsmScanner {
     /// Set the store params used to open SSTables. Defaults to the
     /// base table's; set explicitly on a fresh-tier-only scanner (no base table).
     ///
-    /// Pass the params the *base* was opened with. As in [`Self::new`], they are
-    /// adapted for generation URIs: a path-bound `object_store` binding would
-    /// redirect every generation open at the base table itself, so it is dropped
-    /// while storage options, wrapper, and credentials carry over.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    /// Generation URIs inherit storage options, wrappers, and credentials.
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(derived_store_params(&store_params));
         self
     }
@@ -1533,9 +1527,9 @@ mod tests {
         let scanner = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
             .project(&["vector"])
             .unwrap();
-        let _ = base.table_state.object_store.io_stats_incremental(); // reset
+        let _ = base.table_state.storage.io_stats_incremental(); // reset
         let count = scanner.count_rows().await.unwrap();
-        let stats = base.table_state.object_store.io_stats_incremental();
+        let stats = base.table_state.storage.io_stats_incremental();
 
         assert_eq!(count, ROWS as u64, "count must match the base row count");
         assert!(

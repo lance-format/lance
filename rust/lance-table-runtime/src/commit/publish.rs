@@ -9,8 +9,8 @@ use lance_core::utils::backoff::Backoff;
 
 use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRACE_FILE_AUDIT};
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::feature_flags::{
     apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
     validate_non_reusable_field_id_flags, validate_paired_feature_flags,
@@ -40,7 +40,7 @@ use super::conflict_resolver::AppendIdempotencyKey;
 
 /// Read the raw protobuf transaction from a transaction file.
 async fn read_transaction_file_pb(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_path: &Path,
     transaction_file: &str,
 ) -> Result<pb::Transaction> {
@@ -48,18 +48,18 @@ async fn read_transaction_file_pb(
         .clone()
         .join(TRANSACTIONS_DIR)
         .join(transaction_file);
-    let result = object_store.read_object(&path).await?;
+    let result = storage.read_object(&path).await?;
     let data = result.bytes().await?;
     Ok(pb::Transaction::decode(data)?)
 }
 
 /// Read the transaction data from a transaction file.
 pub async fn read_transaction_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_path: &Path,
     transaction_file: &str,
 ) -> Result<Transaction> {
-    read_transaction_file_pb(object_store, base_path, transaction_file)
+    read_transaction_file_pb(storage, base_path, transaction_file)
         .await?
         .try_into()
 }
@@ -75,7 +75,7 @@ pub async fn read_transaction_file(
 /// references its transaction file by path, so deleting it would corrupt the
 /// version.
 pub(super) async fn cleanup_transaction_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_path: &Path,
     transaction_file: &str,
 ) {
@@ -86,7 +86,7 @@ pub(super) async fn cleanup_transaction_file(
         .clone()
         .join(TRANSACTIONS_DIR)
         .join(transaction_file);
-    match object_store.delete(&path).await {
+    match storage.delete(&path).await {
         Ok(()) => {
             tracing::info!(
                 target: TRACE_FILE_AUDIT,
@@ -109,12 +109,9 @@ pub(super) async fn cleanup_transaction_file(
 /// its commit conclusively failed (the relocated FRI entry's spilled
 /// `details.binpb`). Never called when the commit outcome is unknown: the
 /// clone may have landed and still need them.
-pub(super) async fn cleanup_spilled_clone_files(
-    object_store: &ObjectStore,
-    spilled_files: &[Path],
-) {
+pub(super) async fn cleanup_spilled_clone_files(storage: &Storage, spilled_files: &[Path]) {
     for path in spilled_files {
-        if let Err(e) = object_store.delete(path).await {
+        if let Err(e) = storage.delete(path).await {
             log::warn!("Failed to clean up staged clone file '{}': {}", path, e);
         }
     }
@@ -158,7 +155,7 @@ const COMMIT_VERIFICATION_ATTEMPTS: u32 = 3;
 /// Never returns an error. Read failures and non-definitive not-found results
 /// are retried briefly, then collapse to [`CommitOutcome::Unknown`].
 pub(super) async fn verify_commit_outcome(
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     version: u64,
@@ -180,8 +177,7 @@ pub(super) async fn verify_commit_outcome(
 
     let mut backoff = Backoff::default();
     let failure = loop {
-        let failure = match try_read_manifest_at(object_store, commit_handler, base_path, version)
-            .await
+        let failure = match try_read_manifest_at(storage, commit_handler, base_path, version).await
         {
             Ok(Some((manifest, location))) => {
                 // Only a guarded first publication can rule out a pending write
@@ -199,8 +195,7 @@ pub(super) async fn verify_commit_outcome(
                         location,
                     };
                 }
-                match read_manifest_transaction(object_store, base_path, &manifest, &location).await
-                {
+                match read_manifest_transaction(storage, base_path, &manifest, &location).await {
                     Ok(Some(committed_transaction)) => {
                         return if keyed_append.is_none() && committed_transaction == transaction_pb
                         {
@@ -266,24 +261,22 @@ pub(super) async fn verify_commit_outcome(
 }
 
 async fn read_manifest_transaction(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_path: &Path,
     manifest: &Manifest,
     location: &ManifestLocation,
 ) -> Result<Option<pb::Transaction>> {
     if let Some(position) = manifest.transaction_section {
         let reader = if let Some(size) = location.size {
-            object_store
-                .open_with_size_u64(&location.path, size)
-                .await?
+            storage.open_with_size_u64(&location.path, size).await?
         } else {
-            object_store.open(&location.path).await?
+            storage.open(&location.path).await?
         };
         let transaction: pb::Transaction =
             lance_io::utils::read_message(reader.as_ref(), position).await?;
         Ok(Some(transaction))
     } else if let Some(transaction_file) = manifest.transaction_file.as_deref() {
-        read_transaction_file_pb(object_store, base_path, transaction_file)
+        read_transaction_file_pb(storage, base_path, transaction_file)
             .await
             .map(Some)
     } else {
@@ -294,20 +287,20 @@ async fn read_manifest_transaction(
 /// Read the manifest at `version`, distinguishing "no such version"
 /// (`Ok(None)`) from transient read failures (`Err`).
 async fn try_read_manifest_at(
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     version: u64,
 ) -> Result<Option<(Manifest, ManifestLocation)>> {
     let location = match commit_handler
-        .resolve_version_location(base_path, version, object_store)
+        .resolve_version_location(base_path, version, storage)
         .await
     {
         Ok(location) => location,
         Err(Error::NotFound { .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
-    match read_manifest(object_store, &location.path, location.size).await {
+    match read_manifest(storage, &location.path, location.size).await {
         Ok(manifest) => Ok(Some((manifest, location))),
         Err(Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -320,12 +313,12 @@ async fn try_read_manifest_at(
 /// than once, and a failed attempt deletes its file, so sharing a name would
 /// let it delete a committed version's transaction record.
 pub async fn write_transaction_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_path: &Path,
     transaction: &pb::Transaction,
 ) -> Result<String> {
     let file_name = new_transaction_file_name(transaction);
-    put_transaction_file(object_store, base_path, &file_name, transaction).await?;
+    put_transaction_file(storage, base_path, &file_name, transaction).await?;
     Ok(file_name)
 }
 
@@ -336,15 +329,13 @@ pub(super) fn new_transaction_file_name(transaction: &pb::Transaction) -> String
 }
 
 pub(super) async fn put_transaction_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_path: &Path,
     file_name: &str,
     transaction: &pb::Transaction,
 ) -> Result<()> {
     let path = base_path.clone().join(TRANSACTIONS_DIR).join(file_name);
-    object_store
-        .put(&path, &transaction.encode_to_vec())
-        .await?;
+    storage.put(&path, &transaction.encode_to_vec()).await?;
     Ok(())
 }
 
@@ -363,7 +354,7 @@ pub const MAX_INLINE_TRANSACTION_BYTES: usize = 64 * 1024;
 /// [`CommitHandler::commit_with_transaction_id`] instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_manifest_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
@@ -375,7 +366,7 @@ pub async fn write_manifest_file(
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     publish_manifest(
-        object_store,
+        storage,
         commit_handler,
         base_path,
         manifest,
@@ -386,7 +377,7 @@ pub async fn write_manifest_file(
         None,
         || {
             crate::TableStorage::simple(
-                std::sync::Arc::new(object_store.clone()),
+                std::sync::Arc::new(storage.clone()),
                 base_path.clone(),
                 base_path.to_string(),
             )
@@ -406,8 +397,8 @@ pub async fn write_manifest_file(
 /// Sets `submitted` only after the manifest has passed local validation.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_manifest_file_for_transaction(
-    storage: impl FnOnce() -> crate::TableStorage,
-    object_store: &ObjectStore,
+    table_storage: impl FnOnce() -> crate::TableStorage,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
@@ -423,7 +414,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     publish_manifest(
-        object_store,
+        storage,
         commit_handler,
         base_path,
         manifest,
@@ -432,7 +423,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         naming_scheme,
         transaction,
         prev_manifest,
-        storage,
+        table_storage,
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
@@ -443,8 +434,8 @@ pub(super) async fn write_manifest_file_for_transaction(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_manifest_file_for_transaction_with_barrier(
-    storage: impl FnOnce() -> crate::TableStorage,
-    object_store: &ObjectStore,
+    table_storage: impl FnOnce() -> crate::TableStorage,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
@@ -461,7 +452,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
     durability_barrier: Option<BoxFuture<'static, Result<()>>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     publish_manifest(
-        object_store,
+        storage,
         commit_handler,
         base_path,
         manifest,
@@ -470,7 +461,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
         naming_scheme,
         transaction,
         prev_manifest,
-        storage,
+        table_storage,
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
@@ -481,7 +472,7 @@ pub(super) async fn write_manifest_file_for_transaction_with_barrier(
 
 #[allow(clippy::too_many_arguments)]
 async fn publish_manifest(
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
@@ -490,7 +481,7 @@ async fn publish_manifest(
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
     prev_manifest: Option<&Manifest>,
-    storage: impl FnOnce() -> crate::TableStorage,
+    table_storage: impl FnOnce() -> crate::TableStorage,
     attempted: Option<(
         &Transaction,
         &mut bool,
@@ -589,7 +580,7 @@ async fn publish_manifest(
             .any(|field| field.is_blob_v2())
     {
         Box::pin(crate::blob::managed::validate_commit_bases(
-            storage(),
+            table_storage(),
             manifest,
             prev_manifest,
         ))
@@ -632,7 +623,7 @@ async fn publish_manifest(
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     write_manifest_file_to_path,
                     naming_scheme,
                     transaction,
@@ -659,7 +650,7 @@ async fn publish_manifest(
                         manifest,
                         indices,
                         base_path,
-                        object_store,
+                        storage,
                         write_manifest_file_to_path,
                         naming_scheme,
                         transaction,
@@ -679,7 +670,7 @@ async fn publish_manifest(
                         manifest,
                         indices,
                         base_path,
-                        object_store,
+                        storage,
                         write_manifest_file_to_path,
                         naming_scheme,
                         transaction,
@@ -698,7 +689,7 @@ async fn publish_manifest(
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     write_manifest_file_to_path,
                     naming_scheme,
                     transaction,

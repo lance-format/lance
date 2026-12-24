@@ -940,7 +940,7 @@ pub(super) async fn cleanup_new_column_data_files(
 
     let dataset = first_fragment.dataset();
     cleanup_data_fragments(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         None,
         &fragments_to_cleanup,
@@ -1039,7 +1039,7 @@ async fn add_columns_parallelism(
     };
     let dataset = first.dataset();
     // The updater writes to the primary store and may read from registered bases.
-    let mut limit = dataset.table_state.object_store.io_parallelism();
+    let mut limit = dataset.table_state.storage.io_parallelism();
     if limit == 1 || dataset.manifest.base_paths.is_empty() {
         return Ok(limit);
     }
@@ -1076,7 +1076,7 @@ async fn add_columns_parallelism(
     for base in bases {
         // Some candidate files, such as sibling leaves, may never be opened.
         // Let the reader report errors only for bases it actually needs.
-        let Ok(store) = dataset.object_store(Some(base)).await else {
+        let Ok(store) = dataset.storage(Some(base)).await else {
             return Ok(1);
         };
         limit = limit.min(store.io_parallelism());
@@ -1369,7 +1369,7 @@ async fn add_columns_impl(
 
     // Share one primary scheduler and one per-base scheduler cache across all
     // fragments so concurrent updaters stay within store I/O and read-ahead budgets.
-    let store = &first.dataset().table_state.object_store;
+    let store = &first.dataset().table_state.storage;
     let scan_scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
     let base_read_config = FragReadConfig::default()
         .with_scan_scheduler(scan_scheduler)
@@ -9121,7 +9121,7 @@ mod test {
             };
             let metadata_key = IndexMetadataKey {
                 version: dataset.manifest.version,
-                store_identity: &dataset.table_state.object_store.store_prefix,
+                store_identity: &dataset.table_state.storage.store_prefix,
                 e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
             };
             dataset

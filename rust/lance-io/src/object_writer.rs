@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Instant;
 
-use crate::object_store::ObjectStore as LanceObjectStore;
-use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
+use crate::storage::Storage;
+use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
 use crate::storage::{Error as StorageError, MultipartUpload, Path, PutMode, StorageBackend};
 use bytes::Bytes;
 use futures::FutureExt;
@@ -525,18 +525,18 @@ fn effective_upload_parallelism(
 impl ObjectWriter {
     /// Creates a writer, rejecting `LANCE_UPLOAD_CONCURRENCY=0` before allocating
     /// an upload buffer or issuing any requests.
-    pub async fn new(object_store: &LanceObjectStore, path: &Path) -> Result<Self> {
+    pub async fn new(storage: &Storage, path: &Path) -> Result<Self> {
         let parallelism = effective_upload_parallelism(
             max_upload_parallelism(),
             std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
             lance_core::memory::cgroup_memory_limit_bytes(),
             initial_upload_size(),
         );
-        Self::with_upload_parallelism(object_store, path, parallelism)
+        Self::with_upload_parallelism(storage, path, parallelism)
     }
 
     fn with_upload_parallelism(
-        object_store: &LanceObjectStore,
+        storage: &Storage,
         path: &Path,
         upload_parallelism: usize,
     ) -> Result<Self> {
@@ -546,7 +546,7 @@ impl ObjectWriter {
             ))
         })?;
         Ok(Self {
-            state: UploadState::Started(object_store.backend()),
+            state: UploadState::Started(storage.backend()),
             diagnostics: CopyDiagnostics::default(),
             cursor: 0,
             upload_parallelism,
@@ -557,7 +557,7 @@ impl ObjectWriter {
             buffer: Vec::new(),
             single_put_mode: PutMode::Overwrite,
             pending_single_puts: None,
-            use_constant_size_upload_parts: object_store.use_constant_size_upload_parts,
+            use_constant_size_upload_parts: storage.use_constant_size_upload_parts,
         })
     }
 
@@ -1686,8 +1686,7 @@ mod tests {
     /// error. The failure can surface either from a write or from shutdown
     /// depending on when the rejected request is reaped, so both are checked.
     async fn failing_upload(fail_at: FailAt, num_bytes: usize) -> io::Error {
-        let store = LanceObjectStore::memory()
-            .with_test_backend(Arc::new(FailingUploadStore::new(fail_at)));
+        let store = Storage::memory().with_test_backend(Arc::new(FailingUploadStore::new(fail_at)));
 
         let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -1819,8 +1818,8 @@ mod tests {
     /// error has to remain reachable through it, not be flattened into a
     /// message.
     #[tokio::test]
-    async fn test_writer_shutdown_preserves_object_store_source() {
-        let store = LanceObjectStore::memory()
+    async fn test_writer_shutdown_preserves_storage_source() {
+        let store = Storage::memory()
             .with_test_backend(Arc::new(FailingUploadStore::new(FailAt::SinglePut)));
         let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -1829,15 +1828,15 @@ mod tests {
         let err = Writer::shutdown(&mut writer).await.unwrap_err();
 
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
-        let mut found_object_store = false;
+        let mut found_storage = false;
         while let Some(source) = current {
             if source.downcast_ref::<StorageError>().is_some() {
-                found_object_store = true;
+                found_storage = true;
                 break;
             }
             current = source.source();
         }
-        assert!(found_object_store, "source chain was flattened: {err:?}");
+        assert!(found_storage, "source chain was flattened: {err:?}");
 
         assert!(
             err.to_string().contains(FAILING_UPLOAD_PATH),
@@ -1931,7 +1930,7 @@ mod tests {
     async fn test_flush_does_not_wait_for_in_flight_parts() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
-        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
 
         let mut writer = ObjectWriter::new(&lance_store, &Path::from("gated.lance"))
             .await
@@ -1971,7 +1970,7 @@ mod tests {
     async fn test_part_failure_after_flush_surfaces_at_shutdown() {
         let (store, gate) = FailingUploadStore::gated(FailAt::PutPart);
         let observations = store.observations.clone();
-        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
 
         let mut writer = ObjectWriter::new(&lance_store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -1999,7 +1998,7 @@ mod tests {
 
     #[test]
     fn test_zero_upload_parallelism_rejected() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("zero-concurrency.lance");
         let error = ObjectWriter::with_upload_parallelism(&store, &path, 0)
             .err()
@@ -2022,7 +2021,7 @@ mod tests {
         #[case] tail: isize,
         #[values(Some(1), None)] upload_parallelism: Option<usize>,
     ) {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("round-trip.lance");
         let mut writer = match upload_parallelism {
             Some(upload_parallelism) => {
@@ -2052,7 +2051,7 @@ mod tests {
     #[case::multipart_exact_multiple(initial_upload_size())]
     #[tokio::test]
     async fn test_write_after_shutdown(#[case] size: usize) {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("closed.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
         let payload = vec![0x5a; size];
@@ -2081,7 +2080,7 @@ mod tests {
     async fn test_shutdown_waits_for_tail_at_concurrency_one() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
-        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
         let mut writer =
             ObjectWriter::with_upload_parallelism(&lance_store, &Path::from("gated-tail.lance"), 1)
                 .unwrap();
@@ -2110,7 +2109,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_write() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
 
         let mut object_writer = ObjectWriter::new(&store, &Path::from("/foo"))
             .await
@@ -2150,7 +2149,7 @@ mod tests {
     async fn test_poll_write_progresses_after_uploads_drain() {
         let store = FailingUploadStore::new(FailAt::Nothing);
         let observations = store.observations.clone();
-        let lance_store = LanceObjectStore::memory().with_test_backend(Arc::new(store));
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
         let path = Path::from("drained.lance");
         let mut writer = ObjectWriter::new(&lance_store, &path).await.unwrap();
         let upload = lance_store
@@ -2194,7 +2193,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_write_empty_input() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("empty.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
         let waker = futures::task::noop_waker();
@@ -2229,7 +2228,7 @@ mod tests {
 
     #[tokio::test]
     async fn writer_rejects_unrepresentable_destination_before_accepting_bytes() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let mut writer = ObjectWriter::new(&store, &Path::from("too-large"))
             .await
             .unwrap();
@@ -2259,7 +2258,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_abort_write() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
 
         let mut object_writer = ObjectWriter::new(&store, &Path::from("/foo"))
             .await
@@ -2454,7 +2453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_etag_matches_local_object_store_if_match() {
+    async fn get_etag_matches_local_storage_if_match() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("manifest.bin");
         std::fs::write(&file_path, b"hello lance").unwrap();
@@ -2581,7 +2580,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_object_writer_grows_initial_buffer_lazily() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("small-object.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
 
@@ -2607,7 +2606,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_object_writer_lazy_buffer_caps_at_initial_upload_size_for_multipart() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("multipart-lazy.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
 
@@ -2640,7 +2639,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_deferred_upload_respects_aggregate_memory_budget() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let pending = PendingSinglePutCollector::new();
         let bytes = vec![0xab_u8; 1024 * 1024];
 
@@ -2690,7 +2689,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_deferred_upload_falls_back_to_awaited_put_when_budget_exhausted() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let pending = PendingSinglePutCollector::with_budget(2048);
         let payload = vec![0xcd_u8; 1024];
 

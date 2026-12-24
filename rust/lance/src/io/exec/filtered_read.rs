@@ -74,11 +74,11 @@ use lance_datafusion::utils::{
 };
 use lance_file::reader::{FileReaderOptions, ReadEstimates};
 use lance_index::scalar::expression::FilterPlan;
-use lance_io::object_store::{
-    METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,
-};
 use lance_io::read_budget::BudgetReader;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{
+    METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, Storage, StoreCounter,
+};
 use lance_select::{
     IndexExprResult, RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps, bitmap_to_ranges,
     ranges_to_bitmap, result::IndexExprResultWireFormat,
@@ -369,7 +369,7 @@ pub struct FilteredReadPartitionMetrics {
 }
 
 impl FilteredReadPartitionMetrics {
-    pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize, store: &ObjectStore) -> Self {
+    pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize, store: &Storage) -> Self {
         Self {
             task_wait_time: metrics.new_time(TASK_WAIT_TIME_METRIC, partition),
             decode_time: metrics.new_time(DECODE_TIME_METRIC, partition),
@@ -532,7 +532,7 @@ struct FilteredReadStream {
     touched_fragments: usize,
     planned_rows: u64,
     /// The dataset's primary store, whose labels the scan's `metrics` counters carry
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
 }
 
 /// Below this many fragments there are too few handoffs to be worth
@@ -735,8 +735,8 @@ impl FilteredReadStream {
             base_schedulers.unwrap_or_else(|| Self::make_base_schedulers(&dataset, &options));
         let threading_mode = options.threading_mode;
 
-        let io_parallelism = dataset.table_state.object_store.io_parallelism();
-        let object_store = dataset.table_state.object_store.clone();
+        let io_parallelism = dataset.table_state.storage.io_parallelism();
+        let storage = dataset.table_state.storage.clone();
         let fragment_descriptors = options
             .fragments
             .clone()
@@ -860,7 +860,7 @@ impl FilteredReadStream {
             scan_range_after_filter,
             touched_fragments,
             planned_rows,
-            object_store,
+            storage,
         })
     }
 
@@ -878,7 +878,7 @@ impl FilteredReadStream {
         dataset: &Arc<Dataset>,
         options: &FilteredReadOptions,
     ) -> Result<Vec<LoadedFragment>> {
-        let io_parallelism = dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = dataset.table_state.storage.io_parallelism();
         let fragments = options.selected_fragments(dataset.as_ref());
         let table = Arc::new(dataset.table_view().to_table());
         // Ideally we don't need to collect here but if we don't we get "implementation of FnOnce is
@@ -908,7 +908,7 @@ impl FilteredReadStream {
     /// Create the I/O scheduler for a read, with the I/O buffer of
     /// [`io_buffer_size`]
     fn make_scan_scheduler(dataset: &Dataset, options: &FilteredReadOptions) -> Arc<ScanScheduler> {
-        let obj_store = dataset.table_state.object_store.clone();
+        let obj_store = dataset.table_state.storage.clone();
         let scheduler_config = match io_buffer_size(dataset, options) {
             Some(io_buffer_size_bytes) => SchedulerConfig::new(io_buffer_size_bytes),
             None => SchedulerConfig::max_bandwidth(obj_store.as_ref()),
@@ -1535,7 +1535,7 @@ impl FilteredReadStream {
         let partition_metrics = Arc::new(FilteredReadPartitionMetrics::new(
             metrics,
             partition,
-            &self.object_store,
+            &self.storage,
         ));
 
         match self.threading_mode {
@@ -2866,7 +2866,7 @@ impl FilteredReadExec {
                 }
 
                 // Load fragments to compute the plan
-                let io_parallelism = dataset.table_state.object_store.io_parallelism();
+                let io_parallelism = dataset.table_state.storage.io_parallelism();
                 let fragments = options.selected_fragments(dataset.as_ref());
                 let table = Arc::new(dataset.table_view().to_table());
 
@@ -3369,7 +3369,7 @@ impl RowStreamRead {
             })
             .collect::<Vec<_>>();
         let mut matched_fragments = futures::stream::iter(fragment_futures)
-            .buffered(self.dataset.table_state.object_store.io_parallelism())
+            .buffered(self.dataset.table_state.storage.io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
         matched_fragments.sort_unstable_by_key(|(position, _, _, _)| *position);
@@ -7784,14 +7784,14 @@ mod tests {
             let input = rows_input(vec![input]);
             let options = FilteredReadOptions::basic_full_read(&dataset);
             let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
-            dataset.table_state.object_store.io_stats_incremental();
+            dataset.table_state.storage.io_stats_incremental();
             let batches = run(&plan).await;
             let batch = concat_batches(&plan.schema(), &batches).unwrap();
             assert_eq!(
                 batch["i"].as_primitive::<Int32Type>().values().as_ref(),
                 [14, 2, 2]
             );
-            let stats = dataset.table_state.object_store.io_stats_incremental();
+            let stats = dataset.table_state.storage.io_stats_incremental();
             for fragment in fragments {
                 assert_eq!(
                     lineage_reads(&stats, &fragment) > 0,
@@ -9468,7 +9468,7 @@ mod tests {
                     let partition_metrics = Arc::new(FilteredReadPartitionMetrics::new(
                         &timer_metrics,
                         0,
-                        &dataset.table_state.object_store,
+                        &dataset.table_state.storage,
                     ));
                     let mut cancelled = Box::pin({
                         let partition_metrics = partition_metrics.clone();

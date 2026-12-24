@@ -29,7 +29,7 @@ use lance_datagen::{BatchCount, Dimension, RowCount};
 use lance_index::IndexType;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_linalg::distance::DistanceType;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -140,7 +140,7 @@ async fn build_dataset_with_segments(
             let mut seg = tmpl.clone();
             seg.uuid = Uuid::new_v4();
             seg.fragment_bitmap = Some(RoaringBitmap::from_iter([idx as u32]));
-            let store = dataset.object_store(None).await.unwrap();
+            let store = dataset.storage(None).await.unwrap();
             for file in tmpl.files.as_ref().unwrap() {
                 store
                     .copy(
@@ -170,14 +170,14 @@ async fn build_dataset_with_segments(
 async fn run_planning_case(num_segments: usize, distinct_models: bool, is_sq: bool) -> isize {
     let (_dir, uri) = build_dataset_with_segments(num_segments, distinct_models, is_sq).await;
     let session = Arc::new(Session::new(0, 0, Default::default()));
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         io_parallelism: Some(1),
         ..Default::default()
     };
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
         .with_read_params(ReadParams {
-            store_options: Some(store_params),
+            store_params: Some(store_params),
             ..Default::default()
         })
         .load()

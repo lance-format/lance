@@ -937,8 +937,8 @@ mod tests {
     use futures::stream;
     use lance_core::ROW_ADDR;
     use lance_core::cache::LanceCache;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_select::{RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
     use tempfile::TempDir;
@@ -992,7 +992,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             cache.clone(),
         ));
@@ -1800,7 +1800,7 @@ mod tests {
         let merged_dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let merged_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(merged_dir.path()).unwrap(),
             cache.clone(),
         ));

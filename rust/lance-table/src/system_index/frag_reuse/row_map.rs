@@ -29,9 +29,9 @@ use lance_derive::async_trait;
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, FilterExpression};
 use lance_io::ReadBatchParams;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 
 /// The single column of a row map file.
@@ -233,7 +233,7 @@ impl CacheKey for RowMapFileMetadataKey<'_> {
 }
 
 pub(super) async fn open_file(
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     path: &Path,
     file_size: &CachedFileSize,
     metadata_cache: &LanceCache,

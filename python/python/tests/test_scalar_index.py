@@ -6396,6 +6396,46 @@ def test_zonemap_index_remapping(tmp_path: Path):
     assert result.num_rows == 501  # 1000..1500 inclusive
 
 
+def test_exact_index_preferred_over_earlier_inexact_index(tmp_path: Path):
+    """A btree answers a filter even when a zone map was created first."""
+    values = pa.array([i % 50 for i in range(400)], pa.int64())
+    table = pa.table({"same": values, "stale": values})
+    dataset = lance.write_dataset(table, tmp_path / "dataset", max_rows_per_file=100)
+    fragment_ids = [fragment.fragment_id for fragment in dataset.get_fragments()]
+    assert len(fragment_ids) == 4
+
+    # On `same` both indices cover every fragment.
+    dataset.create_scalar_index("same", index_type="ZONEMAP", name="same_zonemap")
+    dataset.create_scalar_index("same", index_type="BTREE", name="same_btree")
+    # On `stale` the btree covers one fragment and the zone map covers them all.
+    dataset.create_scalar_index("stale", index_type="ZONEMAP", name="stale_zonemap")
+    segment = dataset.create_index_uncommitted(
+        column="stale",
+        index_type="BTREE",
+        name="stale_btree",
+        fragment_ids=fragment_ids[:1],
+    )
+    dataset = dataset.commit_existing_index_segments("stale_btree", "stale", [segment])
+
+    def indices_used(filter: str) -> list[str]:
+        return re.findall(r"@(\w+)\(", dataset.scanner(filter=filter).explain_plan())
+
+    def row_ids(filter: str, use_scalar_index: bool) -> list[int]:
+        rows = dataset.to_table(
+            filter=filter, with_row_id=True, use_scalar_index=use_scalar_index
+        )
+        return sorted(rows["_rowid"].to_pylist())
+
+    assert indices_used("same = 7") == ["same_btree"]
+    # Only an exact index can answer a negated filter.
+    assert indices_used("same != 7") == ["same_btree"]
+    # An exact index that covers fewer fragments would scan the rest.
+    assert indices_used("stale = 7") == ["stale_zonemap"]
+    for filter in ["same = 7", "same != 7", "stale = 7"]:
+        assert row_ids(filter, True) == row_ids(filter, False)
+        assert len(row_ids(filter, True)) == (392 if "!=" in filter else 8)
+
+
 def test_zonemap_fsl_column(tmp_path: Path):
     """Zone map can be created on a FixedSizeList column and accelerates IS NULL."""
     dim = 8

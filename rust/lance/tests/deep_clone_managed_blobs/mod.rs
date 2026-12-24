@@ -20,7 +20,7 @@ use lance::{
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -276,8 +276,10 @@ async fn deep_clone_empty_managed_ranges(
         .any(|(id, size)| id != present && size > 0)
     {
         let error = result.unwrap_err();
-        assert!(matches!(error, Error::IO { .. }), "{error}");
-        assert!(error.to_string().contains(uri), "{error}");
+        assert!(
+            matches!(&error, Error::NotFound { uri: path, .. } if path.ends_with(uri)),
+            "{error}"
+        );
         assert!(matches!(
             Dataset::open(&target).await,
             Err(Error::DatasetNotFound { .. })
@@ -315,7 +317,7 @@ async fn deep_clone_copies_managed_blobs_concurrently() {
 
     let probe = Arc::new(BlobReadProbe::new(2));
     let mut source = DatasetBuilder::from_uri(source_uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![probe.clone()],
             ..Default::default()
         })
@@ -355,7 +357,7 @@ async fn deep_clone_bounds_managed_blobs_on_remote_base() {
     let mut source = DatasetBuilder::from_uri(source_uri)
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 backend_wrappers: vec![probe.clone()],
                 ..Default::default()
             },

@@ -3,39 +3,40 @@
 
 """Smoke test for the runtime object-store scheme registration hook.
 
-Exercises the pyo3 additions in ``python/src/object_store.rs`` and the new
+Exercises the pyo3 additions in ``python/src/storage.rs`` and the new
 ``store_registry=`` parameter on ``Session(...)``. Registers the built-in
 ``MemoryStoreProvider`` under a made-up scheme (``test-mem``) and proves that
 ``lance.write_dataset(...)`` and ``lance.dataset(...)`` route reads and writes
 through the registry-selected store rather than the default built-in scheme
 resolver.
 
-The full Python-to-Rust ``ObjectStoreProvider`` callable bridge is not exercised
+The full Python-to-Rust ``StorageProvider`` callable bridge is not exercised
 here — that is a follow-up. See the module docstring in
-``python/src/object_store.rs``.
+``python/src/storage.rs``.
 
 Providers that implement the versioned C interface through
 ``__lance_object_store_provider__()`` are covered at the end of this file.
 """
 
+import ctypes
 import gc
 
 import lance
 import pyarrow as pa
 import pytest
 from lance.lance import (
-    _ObjectStoreProvider,
-    _ObjectStoreRegistry,
     _Session,
+    _StorageProvider,
+    _StorageRegistry,
 )
 
 
-def _make_registry_and_session(scheme: str) -> tuple[_ObjectStoreRegistry, _Session]:
+def _make_registry_and_session(scheme: str) -> tuple[_StorageRegistry, _Session]:
     """Return a fresh registry with ``scheme`` bound to an in-memory provider,
     plus a Session that consults it.
     """
-    registry = _ObjectStoreRegistry()
-    provider = _ObjectStoreProvider.memory()
+    registry = _StorageRegistry()
+    provider = _StorageProvider.memory()
     registry.register_provider(scheme, provider)
     session = _Session(store_registry=registry)
     return registry, session
@@ -44,8 +45,8 @@ def _make_registry_and_session(scheme: str) -> tuple[_ObjectStoreRegistry, _Sess
 def test_custom_scheme_registration_roundtrip():
     """Register ``test-mem`` and round-trip a small table through it.
 
-    Note on lifetimes: ``ObjectStoreRegistry`` caches active stores under
-    ``Weak<ObjectStore>``. Every call to ``MemoryStoreProvider::new_store``
+    Note on lifetimes: ``StorageRegistry`` caches active stores under
+    ``Weak<Storage>``. Every call to ``MemoryStoreProvider::new_store``
     allocates a fresh ``InMemory`` backend, so the writer's dataset handle
     must stay alive across the read to keep the same in-memory store visible
     from the reader.
@@ -61,7 +62,7 @@ def test_custom_scheme_registration_roundtrip():
     uri = "test-mem://cache/dataset.lance"
 
     # Keep the write-side dataset alive across the read so the shared
-    # ObjectStore held by the registry's Weak cache remains upgradeable.
+    # Storage held by the registry's Weak cache remains upgradeable.
     written = lance.write_dataset(table, uri, session=session)
     assert written.count_rows() == 5
 
@@ -108,7 +109,7 @@ def test_missing_scheme_raises_helpful_error():
     the error message must name the missing scheme.
     """
     # Fresh registry with nothing custom registered.
-    session = _Session(store_registry=_ObjectStoreRegistry())
+    session = _Session(store_registry=_StorageRegistry())
 
     with pytest.raises(Exception) as excinfo:  # OSError or lance.LanceError
         lance.dataset("no-such-scheme://foo/bar.lance", session=session)
@@ -120,24 +121,28 @@ def test_missing_scheme_raises_helpful_error():
 
 def test_register_provider_rejects_empty_scheme():
     """Empty schemes are rejected at registration time."""
-    registry = _ObjectStoreRegistry()
+    registry = _StorageRegistry()
     with pytest.raises(ValueError):
-        registry.register_provider("", _ObjectStoreProvider.memory())
+        registry.register_provider("", _StorageProvider.memory())
 
 
 def test_from_capsule_roundtrip():
     """Exercise the ``PyCapsule`` handoff end to end with an in-process producer.
 
     ``_memory_capsule()`` mirrors what an external, ABI-compatible wheel emits:
-    a ``PyCapsule`` named ``lance_object_store_provider`` holding an
-    ``Arc<dyn ObjectStoreProvider>``. ``from_capsule`` must accept it (name
+    a ``PyCapsule`` named ``lance_storage_provider.v<version>`` holding an
+    ``Arc<dyn StorageProvider>``. ``from_capsule`` must accept it (name
     check passes), adopt the provider, and the result must be registrable and
     usable for a read/write round-trip — covering the clone-on-adopt and the
     capsule's own drop when it is garbage-collected.
     """
-    registry = _ObjectStoreRegistry()
-    capsule = _ObjectStoreProvider._memory_capsule()
-    provider = _ObjectStoreProvider.from_capsule(capsule)
+    registry = _StorageRegistry()
+    capsule = _StorageProvider._memory_capsule()
+    get_name = ctypes.pythonapi.PyCapsule_GetName
+    get_name.argtypes = [ctypes.py_object]
+    get_name.restype = ctypes.c_char_p
+    assert get_name(capsule) == f"lance_storage_provider.v{lance.__version__}".encode()
+    provider = _StorageProvider.from_capsule(capsule)
     # Drop our reference to the capsule; the adopted Arc must keep the provider
     # alive independently of the capsule.
     del capsule
@@ -153,23 +158,31 @@ def test_from_capsule_roundtrip():
     assert read_ds.to_table().equals(table)
 
 
-def test_from_capsule_rejects_wrong_name():
+@pytest.mark.parametrize(
+    "name",
+    [
+        b"not-a-lance-provider",
+        b"lance_object_store_provider",
+        b"lance_storage_provider.v0.0.0",
+    ],
+)
+def test_from_capsule_rejects_wrong_name(name):
     """A capsule whose name does not match is rejected before its pointer is
     ever dereferenced (regression for the ``pointer_checked(None)`` bug, which
     rejected *every* correctly-named capsule).
     """
-    import ctypes
-
     make = ctypes.pythonapi.PyCapsule_New
     make.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
     make.restype = ctypes.py_object
     # A capsule with the wrong name and a dummy pointer. The name check must
     # fail first, so the bogus pointer is never read.
     storage = (ctypes.c_void_p * 2)()
-    capsule = make(ctypes.addressof(storage), b"not-a-lance-provider", None)
+    capsule = make(ctypes.addressof(storage), name, None)
 
-    with pytest.raises(ValueError):
-        _ObjectStoreProvider.from_capsule(capsule)
+    with pytest.raises(
+        ValueError, match=r"expected a PyCapsule named .*lance_storage_provider\.v"
+    ):
+        _StorageProvider.from_capsule(capsule)
 
 
 class _LocalDirectoryProvider:
@@ -182,7 +195,7 @@ class _LocalDirectoryProvider:
         self.root = str(root)
 
     def __lance_object_store_provider__(self):
-        return _ObjectStoreProvider._local_directory_capsule(self.root)
+        return _StorageProvider._local_directory_capsule(self.root)
 
 
 class _CapsuleProvider:
@@ -198,14 +211,14 @@ class _CapsuleProvider:
 
 
 def _versioned_session(root) -> lance.Session:
-    registry = lance.ObjectStoreRegistry()
+    registry = lance.StorageRegistry()
     registry.register_provider("test-ffi", _LocalDirectoryProvider(root))
     return lance.Session(store_registry=registry)
 
 
 def test_registry_is_public():
-    assert lance.ObjectStoreRegistry is _ObjectStoreRegistry
-    assert "ObjectStoreRegistry" in lance.__all__
+    assert lance.StorageRegistry is _StorageRegistry
+    assert "StorageRegistry" in lance.__all__
 
 
 def test_versioned_provider_reads_a_dataset(tmp_path):
@@ -233,10 +246,10 @@ def test_versioned_provider_capsule_on_two_registries(tmp_path):
     lance.write_dataset(table, tmp_path / "table.lance")
     uri = "test-ffi://bucket/table.lance"
 
-    capsule = _ObjectStoreProvider._local_directory_capsule(str(tmp_path))
+    capsule = _StorageProvider._local_directory_capsule(str(tmp_path))
     provider = _CapsuleProvider(capsule)
-    first = lance.ObjectStoreRegistry()
-    second = lance.ObjectStoreRegistry()
+    first = lance.StorageRegistry()
+    second = lance.StorageRegistry()
     first.register_provider("test-ffi", provider)
     second.register_provider("test-ffi", provider)
 
@@ -262,7 +275,7 @@ def test_versioned_provider_is_read_only(tmp_path):
 
 
 def test_register_provider_rejects_objects_without_the_protocol():
-    registry = _ObjectStoreRegistry()
+    registry = _StorageRegistry()
     with pytest.raises(TypeError, match="__lance_object_store_provider__"):
         registry.register_provider("test-ffi", object())
 
@@ -274,13 +287,13 @@ def test_register_provider_rejects_capsules_it_cannot_read():
 
     class LockstepCapsule:
         def __lance_object_store_provider__(self):
-            return _ObjectStoreProvider._memory_capsule()
+            return _StorageProvider._memory_capsule()
 
     class NotACapsule:
         def __lance_object_store_provider__(self):
             return "not a capsule"
 
-    registry = _ObjectStoreRegistry()
+    registry = _StorageRegistry()
     with pytest.raises(ValueError, match="lance_object_store_provider_abi_v1"):
         registry.register_provider("test-ffi", LockstepCapsule())
     with pytest.raises(TypeError, match="PyCapsule"):

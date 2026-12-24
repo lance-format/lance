@@ -16,9 +16,9 @@ use lance_index::{
         inverted::{InvertedIndex, InvertedIndexPlugin},
     },
 };
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::storage::BackendConfig;
-use lance_io::utils::testing::{DelayedBackend, TestObjectStoreProvider, memory_backend};
+use lance_io::storage::StorageParams;
+use lance_io::utils::testing::{DelayedBackend, TestStorageProvider, memory_backend};
 use std::time::Duration;
 
 use crate::io::exec::fts::{FTS_DOC_LOCATION, MatchQueryExec};
@@ -40,8 +40,8 @@ async fn fixture_with_columns(
     let config = BackendConfig::new(backing.clone(), "s3").with_block_size(64);
     session
         .store_registry()
-        .insert("s3", Arc::new(TestObjectStoreProvider(config)));
-    let store = ObjectStoreParams {
+        .insert("s3", Arc::new(TestStorageProvider(config)));
+    let store = StorageParams {
         block_size: Some(64),
         ..Default::default()
     };

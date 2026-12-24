@@ -302,7 +302,7 @@ async fn hybrid_payload_lifecycle(#[case] stable: bool, #[case] outcome: &str) {
         fail: AtomicBool::new(outcome == "error"),
     });
     let ctx = context(
-        Arc::new(data.with_object_store_wrappers([
+        Arc::new(data.with_backend_wrappers([
             Arc::new(PayloadWrapper(reads.clone())) as Arc<dyn BackendWrapper>
         ])),
         4,

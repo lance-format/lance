@@ -11,13 +11,13 @@ use arrow_array::{RecordBatch, record_batch};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use lance_core::Error;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
     StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::{IndexMetadata, Manifest, Transaction as InlineTransaction, pb};
 use lance_table::io::commit::{
@@ -209,7 +209,7 @@ async fn overlap_commit_with_barrier_never_publishes_on_data_failure(
     };
     let session = Arc::new(TableSession::default());
     let (store, base) =
-        ObjectStore::from_uri_and_params(session.store_registry(), &uri, &Default::default())
+        Storage::from_uri_and_params(session.store_registry(), &uri, &Default::default())
             .await
             .unwrap();
 
@@ -327,7 +327,7 @@ async fn overlap_append_after_pruned_next_version(#[values(false, true)] use_ren
     assert_eq!(v3.version_id(), 3);
 
     // Simulate cleanup pruning v2 while keeping v1 and latest v3.
-    v3.object_store(None)
+    v3.storage(None)
         .await
         .unwrap()
         .delete(&v2_path)
@@ -403,13 +403,7 @@ async fn overlap_data_manifest_happy_path_and_concurrent_conflicts(
                 .clone()
                 .join("data")
                 .join(df.path.as_str());
-            let meta = table
-                .object_store(None)
-                .await
-                .unwrap()
-                .stat(&p)
-                .await
-                .unwrap();
+            let meta = table.storage(None).await.unwrap().stat(&p).await.unwrap();
             assert_eq!(df.file_size_bytes.get().map(u64::from), Some(meta.size));
         }
     }
@@ -466,7 +460,7 @@ async fn overlap_data_manifest_happy_path_and_concurrent_conflicts(
     assert_eq!(total_rows, 43);
 
     // Confirm every committed data file is durable and matches recorded file_size_bytes.
-    let store = reopened.object_store(None).await.unwrap();
+    let store = reopened.storage(None).await.unwrap();
     for frag in reopened.manifest().fragments.iter() {
         for df in &frag.files {
             let p = reopened
@@ -494,7 +488,7 @@ async fn overlap_reduces_latency_under_simulated_remote_io(
         list_delay: Duration::from_millis(25),
         copy_delay: Duration::from_millis(5),
     });
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![delay_wrapper],
         ..Default::default()
     };
@@ -697,7 +691,7 @@ impl CommitHandler for ConflictOnceWithoutPollingBarrierHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<InlineTransaction>,
@@ -707,7 +701,7 @@ impl CommitHandler for ConflictOnceWithoutPollingBarrierHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -721,7 +715,7 @@ impl CommitHandler for ConflictOnceWithoutPollingBarrierHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<InlineTransaction>,
@@ -745,7 +739,7 @@ impl CommitHandler for ConflictOnceWithoutPollingBarrierHandler {
                         &mut competing,
                         None,
                         base_path,
-                        object_store,
+                        storage,
                         manifest_writer,
                         naming_scheme,
                         Some(pb_txn.into()),
@@ -760,7 +754,7 @@ impl CommitHandler for ConflictOnceWithoutPollingBarrierHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -783,7 +777,7 @@ async fn overlap_retry_preserves_durability_barrier_when_first_attempt_conflicts
     );
     let session = Arc::new(TableSession::default());
     let fail_flag = Arc::new(AtomicBool::new(false));
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(ControlledDataPutWrapper {
             data_put_delay: Duration::from_millis(30),
             fail_data_put: fail_flag.clone(),
@@ -881,7 +875,7 @@ async fn overlap_retry_preserves_durability_barrier_when_first_attempt_conflicts
     } else {
         let committed = res.expect("retry attempt must succeed once delayed data PUT completes");
         assert_eq!(committed.version_id(), 3);
-        let store = committed.object_store(None).await.unwrap();
+        let store = committed.storage(None).await.unwrap();
         for frag in committed.manifest().fragments.iter() {
             for df in &frag.files {
                 let p = committed
@@ -907,7 +901,7 @@ async fn overlap_input_stream_unrelated_write_is_not_captured() {
     // Give table_b a noticeable PUT delay so any accidental deferral into
     // table_a's collector would leave table_b's data file absent right after
     // execute_uncommitted returns.
-    let delay_b = ObjectStoreParams {
+    let delay_b = StorageParams {
         backend_wrappers: vec![Arc::new(DelayWrapper {
             put_delay: Duration::from_millis(60),
             list_delay: Duration::ZERO,
@@ -974,7 +968,7 @@ async fn overlap_input_stream_unrelated_write_is_not_captured() {
             let Operation::Append { fragments } = &inner_txn.operation else {
                 panic!("expected Append operation");
             };
-            let store_b = table_b_for_stream.object_store(None).await.unwrap();
+            let store_b = table_b_for_stream.storage(None).await.unwrap();
             for frag in fragments {
                 for df in &frag.files {
                     let p = table_b_for_stream
@@ -1134,7 +1128,7 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
     use tokio::io::AsyncWriteExt;
 
     let session = Arc::new(TableSession::default());
-    let fail_store_params = ObjectStoreParams {
+    let fail_store_params = StorageParams {
         backend_wrappers: vec![Arc::new(FailDataPutWrapper)],
         ..Default::default()
     };
@@ -1145,7 +1139,7 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
         uuid::Uuid::new_v4().simple()
     );
     let (fail_store, create_base) =
-        ObjectStore::from_uri_and_params(session.store_registry(), &create_uri, &fail_store_params)
+        Storage::from_uri_and_params(session.store_registry(), &create_uri, &fail_store_params)
             .await
             .unwrap();
     let collector = PendingSinglePutCollector::new();
@@ -1209,7 +1203,7 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
         .execute(vec![row_batch(0)])
         .await
         .unwrap();
-    let table_store = table.object_store(None).await.unwrap();
+    let table_store = table.storage(None).await.unwrap();
     let detached_versions = table.refs.base().clone().join("_versions");
     let mut pre_entries: Vec<Path> = table_store
         .list(Some(detached_versions.clone()))
@@ -1221,13 +1215,10 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
         .collect();
     pre_entries.sort();
 
-    let (detached_fail_store, detached_base) = ObjectStore::from_uri_and_params(
-        session.store_registry(),
-        &detached_uri,
-        &fail_store_params,
-    )
-    .await
-    .unwrap();
+    let (detached_fail_store, detached_base) =
+        Storage::from_uri_and_params(session.store_registry(), &detached_uri, &fail_store_params)
+            .await
+            .unwrap();
     let collector = PendingSinglePutCollector::new();
     let mut writer = ObjectWriter::new(
         &detached_fail_store,
@@ -1296,7 +1287,7 @@ async fn overlap_write_fragments_drains_pending_put_before_cleanup_on_progress_e
         list_delay: Duration::ZERO,
         copy_delay: Duration::ZERO,
     });
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![wrapper],
         ..Default::default()
     };
@@ -1315,7 +1306,7 @@ async fn overlap_write_fragments_drains_pending_put_before_cleanup_on_progress_e
         .await
         .unwrap();
 
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     let data_prefix = table.refs.base().clone().join("data");
     let mut pre_data_files: Vec<Path> = store
         .list(Some(data_prefix.clone()))

@@ -227,7 +227,7 @@ async fn mixed_fts_page_keeps_winners_reserved_during_blob_hydration() {
         fts_bytes: AtomicUsize::new(0),
     });
     let observations = Arc::new(Mutex::new(Vec::new()));
-    let observed_dataset = dataset.with_object_store_wrappers([Arc::new(ObserveBlobReads {
+    let observed_dataset = dataset.with_backend_wrappers([Arc::new(ObserveBlobReads {
         pool: pool.clone(),
         observations: observations.clone(),
     }) as Arc<dyn BackendWrapper>]);

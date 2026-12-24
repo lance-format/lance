@@ -17,8 +17,8 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
     utils::deletion::DeletionVector,
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_select::RowAddrMask;
 use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
@@ -151,7 +151,7 @@ pub struct ManifestTransactionKey<'a> {
 }
 
 impl<'a> ManifestTransactionKey<'a> {
-    pub fn new(store: &'a ObjectStore, location: &'a ManifestLocation) -> Option<Self> {
+    pub fn new(store: &'a Storage, location: &'a ManifestLocation) -> Option<Self> {
         // A version number can be reused at the same path. Without an ETag,
         // there is no evidence that two callers observed the same publication.
         Some(Self {

@@ -45,7 +45,7 @@ use crate::dataset::mem_wal::index::encode_pk_tuple;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
 use crate::session::Session;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, uri_to_url};
+use lance_io::storage::{Storage, StorageParams, uri_to_url};
 
 /// Use the dataset registry when opening the standalone primary-key BTree.
 static PK_BTREE_REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
@@ -281,7 +281,7 @@ type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
 pub async fn compute_source_block_lists(
     sources: &[LsmDataSource],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
 ) -> Result<SourceBlockLists> {
     // Membership per non-base source, grouped by shard (generations are
@@ -381,7 +381,7 @@ pub async fn compute_source_block_lists(
 pub async fn fresh_tier_block_list(
     sources: &[LsmDataSource],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
     watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
 ) -> Result<Vec<GenMembership>> {
@@ -505,13 +505,13 @@ fn path_cache_uuid(path: &str) -> Uuid {
 async fn sstable_open_parallelism(
     paths: &[&str],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
 ) -> Result<usize> {
     if paths.len() <= 1 {
         return Ok(1);
     }
     let registry = session.map(|s| s.store_registry()).unwrap_or_default();
-    let default_params = ObjectStoreParams::default();
+    let default_params = StorageParams::default();
     let params = store_params.unwrap_or(&default_params);
     let mut seen_roots = HashSet::new();
     let mut cap = usize::MAX;
@@ -523,8 +523,7 @@ async fn sstable_open_parallelism(
             url.port(),
         );
         if seen_roots.insert(root) {
-            let (store, _) =
-                ObjectStore::from_uri_and_params(registry.clone(), path, params).await?;
+            let (store, _) = Storage::from_uri_and_params(registry.clone(), path, params).await?;
             cap = cap.min(store.io_parallelism().max(1));
         }
     }
@@ -534,11 +533,11 @@ async fn sstable_open_parallelism(
 async fn open_pk_index(
     path: &str,
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
 ) -> Result<GenMembership> {
     let dataset = open_sstable(path, session, store_params, sstable_cache, None).await?;
-    let io_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+    let io_parallelism = dataset.table_state.storage.io_parallelism().max(1);
     let index = load_pk_index(&dataset).await?;
     Ok(GenMembership::OnDisk {
         index,
@@ -556,7 +555,7 @@ pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn Sc
         .for_index(&path_cache_uuid(dataset.uri()), None);
     let index_dir = dataset.table_state.base.clone().join(PK_INDEX_DIR);
     let store: Arc<dyn ScalarIndexStore> = Arc::new(LanceIndexStore::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         index_dir,
         Arc::new(index_cache.clone()),
     ));
@@ -602,7 +601,7 @@ pub async fn write_pk_sidecar(
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::cache::LanceCache;
     use lance_index::scalar::btree::train_btree_index;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
 
     use crate::dataset::mem_wal::util::pk_index_path;
 
@@ -624,9 +623,9 @@ pub async fn write_pk_sidecar(
         return Ok(());
     }
     let schema = training[0].schema();
-    let (object_store, base_path) = ObjectStore::from_uri(uri).await?;
+    let (storage, base_path) = Storage::from_uri(uri).await?;
     let store = LanceIndexStore::new(
-        object_store,
+        storage,
         pk_index_path(&base_path),
         Arc::new(LanceCache::no_cache()),
     );
@@ -955,7 +954,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_index::scalar::btree::train_btree_index;
         use lance_index::scalar::lance_format::LanceIndexStore;
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
         let batch = RecordBatch::try_new(
@@ -977,9 +976,9 @@ mod tests {
         index.insert(&batch, 0).unwrap();
         index.insert(&batch, 0).unwrap();
         let training = index.pk_training_batches(8192).unwrap();
-        let (object_store, base_path) = ObjectStore::from_uri(&path).await.unwrap();
+        let (storage, base_path) = Storage::from_uri(&path).await.unwrap();
         let store = LanceIndexStore::new(
-            object_store,
+            storage,
             pk_index_path(&base_path),
             Arc::new(LanceCache::no_cache()),
         );

@@ -3226,7 +3226,7 @@ async fn test_covering_bits_follow_the_committed_declarations(
     assert_eq!(covering_bits(&dataset), (expected, expected));
     assert_eq!(row_addr_fence(&dataset), stable_row_ids);
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -3290,7 +3290,7 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     }
     committed.unwrap();
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -3357,7 +3357,7 @@ async fn test_commit_existing_index_segments_accepts_one_index_in_both_layouts()
         .unwrap();
 
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -3411,7 +3411,7 @@ async fn test_commit_existing_index_segments_retains_a_sibling_in_the_other_layo
     }
     committed.unwrap();
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -3461,7 +3461,7 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
 
     let reader = dataset
         .table_state
-        .object_store
+        .storage
         .open(&dataset.table_state.manifest_location.path)
         .await
         .unwrap();
@@ -3484,7 +3484,7 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     );
 
     let decoded = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -3578,7 +3578,7 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
     let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
     assert_eq!(covering_bits(&cloned), (covering, covering));
     let stored = read_manifest_indexes(
-        &cloned.table_state.object_store,
+        &cloned.table_state.storage,
         &cloned.table_state.manifest_location,
         &cloned.manifest,
     )
