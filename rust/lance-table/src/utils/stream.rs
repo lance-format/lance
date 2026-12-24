@@ -144,13 +144,18 @@ impl DeletedRows {
 /// Rewriting one child of a `list<struct>` stores no items for rows that were already
 /// deleted, while the file with the other children still has them. The parts of such a
 /// list cannot be merged. Lists whose parts agree keep their items.
+///
+/// `blank` is for parts that failed to merge. A required child can have no value in a
+/// deleted row that another file still holds. The lists of all deleted rows are then
+/// emptied, and a struct that is null in one part is made null in all of them.
 fn empty_mismatched_lists(
     batches: &mut [RecordBatch],
     deleted: &DeletedRows,
     batch_offset: usize,
+    blank: bool,
 ) -> Result<()> {
     let fields = batches.iter().map(|batch| batch.schema_ref().fields());
-    if split_list_names(&fields.collect::<Vec<_>>()).is_empty() {
+    if split_names(&fields.collect::<Vec<_>>(), blank).is_empty() {
         return Ok(());
     }
     let rows = deleted.in_batch(batch_offset, batches[0].num_rows())?;
@@ -161,7 +166,7 @@ fn empty_mismatched_lists(
         .iter()
         .map(|batch| StructArray::from(batch.clone()))
         .collect::<Vec<_>>();
-    empty_mismatched_children(&mut parts, &rows)?;
+    empty_mismatched_children(&mut parts, &rows, blank)?;
     for (batch, part) in batches.iter_mut().zip(parts) {
         *batch = RecordBatch::try_new_with_options(
             batch.schema(),
@@ -172,8 +177,9 @@ fn empty_mismatched_lists(
     Ok(())
 }
 
-/// The names of the fields with a list that more than one of `parts` has.
-fn split_list_names(parts: &[&Fields]) -> BTreeSet<String> {
+/// The names of the fields with a list, or with `structs` also those with a struct, that
+/// more than one of `parts` has.
+fn split_names(parts: &[&Fields], structs: bool) -> BTreeSet<String> {
     let holders = |name: &str| {
         let holds = |fields: &&&Fields| fields.find(name).is_some();
         parts.iter().filter(holds).count()
@@ -181,7 +187,10 @@ fn split_list_names(parts: &[&Fields]) -> BTreeSet<String> {
     parts
         .iter()
         .flat_map(|fields| fields.iter())
-        .filter(|field| holds_list(field.data_type()) && holders(field.name()) > 1)
+        .filter(|field| {
+            let is_struct = matches!(field.data_type(), DataType::Struct(_));
+            (holds_list(field.data_type()) || structs && is_struct) && holders(field.name()) > 1
+        })
         .map(|field| field.name().clone())
         .collect()
 }
@@ -241,6 +250,7 @@ fn align_deleted_fixed_size_lists(
     columns: &mut [ArrayRef],
     nullable: bool,
     rows: &[usize],
+    blank: bool,
 ) -> Result<()> {
     let Some(DataType::FixedSizeList(_, size)) = columns.first().map(|c| c.data_type()) else {
         return Ok(());
@@ -277,10 +287,12 @@ fn align_deleted_fixed_size_lists(
         .copied()
         .flat_map(|row| row * list_len..(row + 1) * list_len)
         .collect::<Vec<_>>();
+    // A part that is null in the whole batch has no items to compare. `blank` aligns
+    // those of the other parts anyway.
     let remaining = rows
         .iter()
         .copied()
-        .filter(|&row| columns.iter().all(|c| c.is_valid(row)))
+        .filter(|&row| blank || columns.iter().all(|c| c.is_valid(row)))
         .collect::<Vec<_>>();
     let item_rows = remaining
         .into_iter()
@@ -318,7 +330,7 @@ fn align_deleted_fixed_size_lists(
                 }
             }
         }
-        empty_mismatched_children(&mut child_structs, &all_item_rows)?;
+        empty_mismatched_children(&mut child_structs, &all_item_rows, blank)?;
         for (column, child) in columns.iter_mut().zip(child_structs) {
             let list = column.as_fixed_size_list();
             let DataType::FixedSizeList(item, _) = column.data_type() else {
@@ -345,7 +357,7 @@ fn align_deleted_fixed_size_lists(
             .iter()
             .map(|c| c.as_fixed_size_list().values().clone())
             .collect::<Vec<_>>();
-        align_deleted_fixed_size_lists(&mut child_values, items_nullable, &all_item_rows)?;
+        align_deleted_fixed_size_lists(&mut child_values, items_nullable, &all_item_rows, blank)?;
         for (column, child) in columns.iter_mut().zip(child_values) {
             let list = column.as_fixed_size_list();
             let DataType::FixedSizeList(item, _) = column.data_type() else {
@@ -363,9 +375,9 @@ fn align_deleted_fixed_size_lists(
     Ok(())
 }
 
-fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Result<()> {
+fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize], blank: bool) -> Result<()> {
     let fields = parts.iter().map(|part| part.fields()).collect::<Vec<_>>();
-    for name in split_list_names(&fields) {
+    for name in split_names(&fields, blank) {
         let (holders, mut columns): (Vec<_>, Vec<_>) = parts
             .iter()
             .enumerate()
@@ -396,7 +408,7 @@ fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Resul
                 .iter()
                 .map(|column| column.as_struct().clone())
                 .collect::<Vec<_>>();
-            empty_mismatched_children(&mut children, rows)?;
+            empty_mismatched_children(&mut children, rows, blank)?;
             columns = children
                 .into_iter()
                 .map(|child| Arc::new(child) as ArrayRef)
@@ -411,7 +423,7 @@ fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Resul
                     .find(&name)
                     .is_some_and(|(_, f)| f.is_nullable())
             });
-            align_deleted_fixed_size_lists(&mut columns, nullable, rows)?;
+            align_deleted_fixed_size_lists(&mut columns, nullable, rows, blank)?;
         } else {
             // An all-null part stands in for children its fragment lacks and takes the
             // lengths of the other parts.
@@ -424,7 +436,8 @@ fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Resul
                     .windows(2)
                     .any(|pair| !same_lengths(pair[0], *row, pair[1], *row))
             };
-            let rows = rows.iter().copied().filter(differs).collect::<Vec<_>>();
+            let rows = rows.iter().copied().filter(|row| blank || differs(row));
+            let rows = rows.collect::<Vec<_>>();
             if rows.is_empty() {
                 continue;
             }
@@ -541,6 +554,19 @@ fn empty_lists(array: &ArrayRef, rows: &[usize]) -> Result<ArrayRef> {
     }
 }
 
+fn merge_batches(batches: &[RecordBatch]) -> Result<RecordBatch> {
+    let Some((first, rest)) = batches.split_first() else {
+        return Err(Error::internal(
+            "cannot merge an empty set of read batches".to_string(),
+        ));
+    };
+    let mut merged = first.clone();
+    for next in rest {
+        merged = merged.merge(next)?;
+    }
+    Ok(merged)
+}
+
 struct MergeStream {
     streams: Vec<ReadBatchTaskStream>,
     pending: Vec<Option<PendingReadBatch>>,
@@ -572,19 +598,18 @@ impl MergeStream {
         }
         let task = async move {
             let mut batches = batches.try_collect::<Vec<_>>().await?;
-            if let Some(deleted) = deleted {
-                empty_mismatched_lists(&mut batches, &deleted, row_offset)?;
-            }
-            let mut batches = batches.into_iter();
-            let Some(mut batch) = batches.next() else {
-                return Err(Error::internal(
-                    "cannot merge an empty set of read batches".to_string(),
-                ));
+            let Some(deleted) = deleted else {
+                return merge_batches(&batches);
             };
-            for next in batches {
-                batch = batch.merge(&next)?;
+            empty_mismatched_lists(&mut batches, &deleted, row_offset, false)?;
+            // Parts that merge keep the stored values of their deleted rows.
+            let merged = merge_batches(&batches);
+            let num_rows = batches[0].num_rows();
+            if merged.is_ok() || batches.iter().any(|batch| batch.num_rows() != num_rows) {
+                return merged;
             }
-            Ok(batch)
+            empty_mismatched_lists(&mut batches, &deleted, row_offset, true)?;
+            merge_batches(&batches)
         }
         .boxed();
         ReadBatchTask { task, num_rows }
@@ -659,7 +684,9 @@ pub fn merge_streams(streams: Vec<ReadBatchTaskStream>) -> ReadBatchTaskStream {
 /// Like [`merge_streams`], for the files of a fragment with deleted rows.
 ///
 /// `params` selects the rows the streams read. In a deleted row, a list that several
-/// files hold parts of is empty if those parts have different lengths.
+/// files hold parts of is empty if those parts have different lengths. If a batch still
+/// cannot be merged, such lists are empty in all of its deleted rows, and a struct that
+/// is null in one of the files is null.
 pub fn merge_streams_with_deletions(
     streams: Vec<ReadBatchTaskStream>,
     params: ReadBatchParams,
@@ -1391,7 +1418,7 @@ mod tests {
         StructArray, UInt32Array, types::Int32Type,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
-    use arrow_schema::{ArrowError, DataType, Field};
+    use arrow_schema::{ArrowError, DataType, Field, Schema};
     use futures::{
         FutureExt, StreamExt, TryStreamExt,
         stream::{self, BoxStream},
@@ -2005,6 +2032,180 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("different offsets"), "{error}");
+    }
+
+    /// Six rows of `l: list<struct<name>>`, where row `i` holds `lengths[i]` items or is
+    /// null.
+    fn split_nullable_list(
+        name: &str,
+        nullable: bool,
+        lengths: [Option<usize>; 6],
+        large: bool,
+    ) -> RecordBatch {
+        let valid = NullBuffer::from_iter(lengths.iter().map(Option::is_some));
+        let lengths = lengths.map(Option::unwrap_or_default);
+        let values = Int32Array::from_iter_values(0..lengths.iter().sum::<usize>() as i32);
+        let items = StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, nullable)),
+            Arc::new(values) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        let items = Arc::new(items);
+        let list: ArrayRef = if large {
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            Arc::new(LargeListArray::new(item, offsets, items, Some(valid)))
+        } else {
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            Arc::new(ListArray::new(item, offsets, items, Some(valid)))
+        };
+        RecordBatch::try_from_iter_with_nullable([("l", list, true)]).unwrap()
+    }
+
+    // The rows are merged in batches of one, three and two rows. The lists of the
+    // rewritten part are null in the deleted rows.
+    #[rstest]
+    #[case::null_in_every_row([None, None, None, None, None, None])]
+    #[case::null_in_one_batch([Some(0), None, None, None, Some(0), Some(2)])]
+    #[tokio::test]
+    async fn test_merge_split_lists_of_deleted_rows_beside_required_child(
+        #[case] rewritten: [Option<usize>; 6],
+        #[values(false, true)] nullable: bool,
+        #[values(false, true)] rewritten_first: bool,
+        #[values(false, true)] large: bool,
+    ) {
+        let last = rewritten[5].unwrap_or(0);
+        let stored = |deleted: [usize; 2]| {
+            let lengths = [0, deleted[0], 0, deleted[1], 0, last].map(Some);
+            split_nullable_list("a", true, lengths, large)
+        };
+        let rewritten = split_nullable_list("b", nullable, rewritten, large);
+        let order = |stored: RecordBatch| {
+            if rewritten_first {
+                (rewritten.clone(), stored)
+            } else {
+                (stored, rewritten.clone())
+            }
+        };
+        let (left, right) = order(stored([3, 1]));
+        let params = ReadBatchParams::RangeFull;
+        let merged = merge_split_lists(left.clone(), right.clone(), params.clone(), &[1, 2, 3])
+            .await
+            .unwrap();
+        let lengths = arrow::compute::kernels::length::length(&merged["l"]).unwrap();
+        let lengths = arrow::compute::cast(&lengths, &DataType::Int32).unwrap();
+        // A nullable child is null in the items of a deleted row, which are kept.
+        let kept = if nullable { [3, 1] } else { [0, 0] };
+        let expected = Int32Array::from(vec![0, kept[0], 0, kept[1], 0, last as i32]);
+        assert_eq!(lengths.as_primitive::<Int32Type>(), &expected);
+
+        // The items of a live row still need a value.
+        let error = merge_split_lists(left, right, params, &[2, 3]).await.err();
+        let error = error.map(|error| error.to_string());
+        assert_eq!(error.is_none(), nullable);
+        assert!(error.is_none_or(|error| error.contains("non-nullable field 'b'")));
+    }
+
+    /// Six rows of `l: struct<name>`, where row `i` is null if `nulls[i]`.
+    fn split_struct(name: &str, nullable: bool, nulls: [bool; 6], nested: bool) -> RecordBatch {
+        let field = Arc::new(Field::new(name, DataType::Int32, nullable));
+        let values = Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef;
+        let valid = NullBuffer::from_iter(nulls.map(|null| !null));
+        let mut column: ArrayRef = Arc::new(StructArray::new(
+            vec![field].into(),
+            vec![values],
+            Some(valid),
+        ));
+        if nested {
+            let field = Arc::new(Field::new("inner", column.data_type().clone(), true));
+            column = Arc::new(StructArray::from(vec![(field, column)]));
+        }
+        RecordBatch::try_from_iter_with_nullable([("l", column, true)]).unwrap()
+    }
+
+    // The second and fifth row are deleted. The rewritten part is null in both.
+    #[rstest]
+    #[case::no_required_child(true, true)]
+    #[case::required_in_rewritten(true, false)]
+    #[case::required_in_stored(false, true)]
+    #[tokio::test]
+    async fn test_merge_split_structs_of_deleted_rows_beside_required_child(
+        #[case] stored_nullable: bool,
+        #[case] nullable: bool,
+        #[values(false, true)] rewritten_first: bool,
+        #[values(false, true)] nested: bool,
+    ) {
+        let stored = [true, false, false, true, false, false];
+        let stored = split_struct("a", stored_nullable, stored, nested);
+        let rewritten = [true, true, false, true, true, false];
+        let rewritten = split_struct("b", nullable, rewritten, nested);
+        let (left, right) = if rewritten_first {
+            (rewritten, stored)
+        } else {
+            (stored, rewritten)
+        };
+        let params = ReadBatchParams::RangeFull;
+        let merged = merge_split_lists(left.clone(), right.clone(), params.clone(), &[1, 4])
+            .await
+            .unwrap();
+        let mut column = merged["l"].clone();
+        if nested {
+            column = column.as_struct().column(0).clone();
+        }
+        // Parts that merge keep the stored values of their deleted rows.
+        let expected = [true, !nullable, false, true, !nullable, false];
+        let nulls: [bool; 6] = std::array::from_fn(|row| column.is_null(row));
+        assert_eq!(nulls, expected);
+
+        // A live row still needs a value.
+        let error = merge_split_lists(left, right, params, &[4]).await.err();
+        let error = error.map(|error| error.to_string());
+        assert_eq!(error.is_none(), nullable);
+        assert!(error.is_none_or(|error| error.contains("non-nullable field 'b'")));
+    }
+
+    // The deleted row has a null item in one file, and a third file has no list at all.
+    #[tokio::test]
+    async fn test_merge_split_items_of_deleted_rows_beside_missing_list() {
+        let part = |name: &str, nullable, items: [bool; 3], lists: Option<NullBuffer>| {
+            let child = Arc::new(Field::new(name, DataType::Int32, nullable));
+            let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..3));
+            let items = NullBuffer::from(items.to_vec());
+            let items = StructArray::new(vec![child].into(), vec![values], Some(items));
+            let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+            let missing = lists.is_some();
+            let list = FixedSizeListArray::new(item, 1, Arc::new(items), lists);
+            let field = Field::new("l", list.data_type().clone(), missing);
+            let schema = Arc::new(Schema::new(vec![field]));
+            RecordBatch::try_new(schema, vec![Arc::new(list)]).unwrap()
+        };
+        let merge = async |deleted: u32| {
+            let parts = [
+                part("a", true, [true, true, false], None),
+                part("b", false, [true, false, false], None),
+                part("c", true, [false; 3], Some(NullBuffer::new_null(3))),
+            ];
+            let streams = parts.map(|part| batch_task_stream(stream::iter([Ok(part)]).boxed()));
+            let deleted = Arc::new(DeletionVector::from_iter([deleted]));
+            super::merge_streams_with_deletions(
+                streams.into(),
+                ReadBatchParams::RangeFull,
+                Some(deleted),
+            )
+            .next()
+            .await
+            .unwrap()
+            .task
+            .await
+        };
+
+        let merged = merge(1).await.unwrap();
+        let items = merged["l"].as_fixed_size_list().values().clone();
+        let nulls: [bool; 3] = std::array::from_fn(|row| items.is_null(row));
+        assert_eq!(nulls, [false, true, true]);
+
+        // A live row still needs a value.
+        let error = merge(0).await.unwrap_err().to_string();
+        assert!(error.contains("non-nullable field 'b'"), "{error}");
     }
 
     fn split_fsl(name: &str, nulls: [bool; 6], in_struct: bool) -> RecordBatch {
