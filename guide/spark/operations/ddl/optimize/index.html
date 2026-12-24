@@ -383,7 +383,7 @@ Explicit <code>WITH (...)</code> arguments override the corresponding table defa
 <tr>
 <td><code>defer_index_remap</code></td>
 <td>Boolean</td>
-<td>Whether to defer index remapping</td>
+<td>Whether to defer index remapping. Not supported on tables with stable row IDs (<code>enable_stable_row_ids = true</code>)</td>
 </tr>
 <tr>
 <td><code>compaction_mode</code></td>
@@ -422,6 +422,10 @@ Explicit <code>WITH (...)</code> arguments override the corresponding table defa
 </tr>
 </tbody>
 </table>
+<div class="admonition note">
+<p class="admonition-title">Stable Row IDs and <code>defer_index_remap</code></p>
+<p><code>defer_index_remap = true</code> (including via the <code>lance.compaction.defer_index_remap</code> table property) is not supported on tables with stable row IDs (<code>enable_stable_row_ids = true</code>). Run <code>OPTIMIZE</code> without <code>defer_index_remap</code> (or with <code>defer_index_remap = false</code>) to remap indexes eagerly during compaction.</p>
+</div>
 <h3 id="incremental-compaction">Incremental Compaction<a class="headerlink" href="#incremental-compaction" title="Permanent link">&para;</a></h3>
 <p><code>max_source_fragments</code>, <code>max_source_rows</code> and <code>max_source_bytes</code> bound how much data one <code>OPTIMIZE</code> run rewrites, so a large table can be compacted incrementally over several runs. Compaction tasks are included oldest first until adding the next task would exceed any configured limit; the remaining fragments are left for a later run. Each limit must be greater than 0 and is unlimited when unset.</p>
 <h3 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h3>
