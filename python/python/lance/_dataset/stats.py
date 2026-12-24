@@ -117,12 +117,11 @@ class LanceStats:
             ``results_are_row_addrs``
                 True if the segment stores row addresses,
                 ``(fragment_id << 32) | offset``, rather than stable row IDs.
-                It is only meaningful on a dataset with stable row IDs. Without
-                stable row IDs a row ID is a row address, yet the value is
-                False for the segments of scalar and vector indices alike, so
-                do not read False there as "stores stable row IDs". On a
-                dataset with stable row IDs, check it on every segment before
-                compacting with ``defer_index_remap=True``.
+                Without stable row IDs, row IDs and addresses coincide, so
+                ignore this flag. With stable row IDs, deferred compaction
+                requires True for every segment. Each index must also apply
+                the fragment reuse index. JSON, FM and MinHash LSH indices
+                block deferred compaction even when the flag is True.
             ``minor_version``, ``current_minor_version``, ``behind``
                 The minor version of the layout the segment was written in,
                 the minor version the index type writes now, and whether the
