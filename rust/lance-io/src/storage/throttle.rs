@@ -3956,11 +3956,8 @@ mod tests {
         assert!(part_uris[0].contains("partNumber=1"));
     }
 
-    /// `StorageWriter::complete` consumes the recorded part ids before
-    /// sending, so it must be called exactly once. A failed complete is retried
-    /// at the HTTP layer instead, by re-sending the same request with its
-    /// serialized part list. S3 can report a failed complete as a throttling
-    /// status or as HTTP 200 carrying an `InternalError` document.
+    /// Never replay completion at the HTTP layer, including when S3 reports
+    /// an `InternalError` document under HTTP 200.
     #[cfg(feature = "aws")]
     #[tokio::test(start_paused = true)]
     #[rstest]

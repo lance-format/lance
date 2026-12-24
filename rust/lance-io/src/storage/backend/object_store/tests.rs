@@ -189,8 +189,8 @@ async fn duplicate_deletes_keep_independent_outcomes() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let server = MockServer::start().await;
     for (index, body) in [
-        "<DeleteResult><Error><Key>x</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>",
-        "<DeleteResult/>",
+        "<DeleteResult><Error><Key>x</Key><Code>AccessDenied</Code><Message>denied</Message></Error><Deleted><Key>y</Key></Deleted></DeleteResult>",
+        "<DeleteResult><Deleted><Key>x</Key></Deleted></DeleteResult>",
     ]
     .into_iter()
     .enumerate()
@@ -212,6 +212,30 @@ async fn duplicate_deletes_keep_independent_outcomes() {
     assert!(report.request_error.is_none(), "{report:?}");
     assert!(
         matches!(report.outcomes.as_slice(), [Err(Error::PermissionDenied{path,..}),Ok(()),Ok(())] if path=="x"),
+        "{report:?}"
+    );
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn non_quiet_delete_requires_each_acknowledgement() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<DeleteResult><Deleted><Key>x</Key></Deleted></DeleteResult>"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store = from_object_store(Arc::new(s3(&server)));
+    let report = store
+        .delete(&["x", "y"].map(|key| DeleteTarget::Object(Path::from(key))))
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.outcomes.as_slice(), [Ok(()), Err(Error::OutcomeUnknown { path, .. })] if path == "y"),
         "{report:?}"
     );
 }

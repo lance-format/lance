@@ -34,6 +34,7 @@ impl From<ListPage> for PaginatedListResult {
     }
 }
 
+#[cfg(test)]
 pub fn objects(
     store: &(impl StorageBackend + ?Sized),
     prefix: Option<&Path>,

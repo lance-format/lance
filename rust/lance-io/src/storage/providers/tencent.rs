@@ -198,7 +198,10 @@ impl StorageProvider for TencentStoreProvider {
 mod tests {
     use super::*;
     use crate::storage::providers::StorageRegistry;
-    use crate::storage::{StorageOptionsAccessor, StorageOptionsProvider};
+    use crate::storage::{
+        Error as StorageError, Path, StorageOptionsAccessor, StorageOptionsProvider,
+        WriteCondition, WritePayload,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn vended_options() -> HashMap<String, String> {
@@ -307,6 +310,56 @@ mod tests {
         fn provider_id(&self) -> String {
             "rotating-cos-test".to_string()
         }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn cos_rejects_conditional_create_before_io(#[values(false, true)] dynamic: bool) {
+        let server = wiremock::MockServer::start().await;
+        let mut options = vended_options();
+        options.insert("cos_endpoint".into(), server.uri());
+        let accessor = if dynamic {
+            StorageOptionsAccessor::with_initial_and_provider(
+                options,
+                Arc::new(RotatingCosCredentials::default()),
+            )
+        } else {
+            StorageOptionsAccessor::with_static_options(options)
+        };
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(accessor)),
+            ..Default::default()
+        };
+        let store = StorageRegistry::default()
+            .new_store("cos://bucket-123456789/dataset".parse().unwrap(), &params)
+            .await
+            .unwrap();
+        let backend = store.backend();
+        let from = Path::from("source");
+        let to = Path::from("target");
+        let payload = || WritePayload::from_static(b"new");
+        let create = WriteCondition::Create;
+        for result in [
+            store.put_if_absent(&to, payload()).await,
+            store
+                .put_payload_opts(&to, payload(), create.clone())
+                .await
+                .map(drop),
+            store.copy_if_not_exists(&from, &to).await,
+            backend
+                .write(&to, payload(), create.clone())
+                .await
+                .map(drop),
+            backend.copy(&from, &to, create.clone()).await,
+            backend.writer(&to, create.clone()).await.map(drop),
+            backend.rename(&from, &to, create).await,
+        ] {
+            assert!(
+                matches!(result, Err(StorageError::NotSupported { .. })),
+                "{result:?}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

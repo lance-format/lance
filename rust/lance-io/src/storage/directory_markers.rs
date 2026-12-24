@@ -187,7 +187,7 @@ fn validate_delete_result(
     request: &[u8],
     body: &[u8],
 ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     struct Key {
         #[serde(rename = "Key")]
         key: String,
@@ -196,20 +196,25 @@ fn validate_delete_result(
     struct Delete {
         #[serde(rename = "Object")]
         objects: Vec<Key>,
+        #[serde(rename = "Quiet", default)]
+        quiet: bool,
     }
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     struct Failed {
         #[serde(rename = "Key")]
         key: String,
         #[serde(rename = "Code")]
         code: String,
+        #[serde(rename = "Message", default)]
+        message: String,
     }
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     enum Outcome {
         Deleted(Key),
         Error(Failed),
     }
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(rename = "DeleteResult")]
     struct Response {
         #[serde(rename = "$value", default)]
         outcomes: Vec<Outcome>,
@@ -244,10 +249,10 @@ fn validate_delete_result(
             _ => {}
         }
     }
-    let response: Response = quick_xml::de::from_reader(body)?;
+    let mut response: Response = quick_xml::de::from_reader(body)?;
     // Arrow requires at least one child in DeleteResult. A validated empty
     // quiet response acknowledges every requested key.
-    if response.outcomes.is_empty() {
+    if request.quiet && response.outcomes.is_empty() {
         let mut xml = String::from("<DeleteResult>");
         for key in remaining.keys() {
             xml.push_str("<Deleted><Key>");
@@ -257,18 +262,32 @@ fn validate_delete_result(
         xml.push_str("</DeleteResult>");
         return Ok(Some(xml));
     }
-    for outcome in response.outcomes {
+    for outcome in &response.outcomes {
         let key = match outcome {
-            Outcome::Deleted(object) => object.key,
-            Outcome::Error(error) if !error.code.is_empty() => error.key,
+            Outcome::Deleted(object) => &object.key,
+            Outcome::Error(error) if !error.code.is_empty() => &error.key,
             Outcome::Error(_) => return Err("missing DeleteObjects error code".into()),
         };
         let count = remaining
-            .get_mut(&key)
+            .get_mut(key)
             .ok_or("unrequested DeleteObjects key")?;
         *count = count
             .checked_sub(1)
             .ok_or("duplicate DeleteObjects outcome")?;
+    }
+    // Arrow assumes omitted keys succeeded. Preserve confirmed outcomes and
+    // carry every missing acknowledgement through its per-key error channel.
+    if !request.quiet && remaining.values().any(|count| *count != 0) {
+        for (key, count) in remaining {
+            for _ in 0..count {
+                response.outcomes.push(Outcome::Error(Failed {
+                    key: key.clone(),
+                    code: "LanceMissingDeleteOutcome".into(),
+                    message: "Missing DeleteObjects acknowledgement".into(),
+                }));
+            }
+        }
+        return Ok(Some(quick_xml::se::to_string(&response)?));
     }
     Ok(None)
 }
@@ -565,7 +584,7 @@ mod tests {
     #[case::extra("<DeleteResult/><DeleteResult/>", false)]
     #[case::wrong_root("<Error/>", false)]
     fn quiet_delete_requires_a_complete_response(#[case] response: &str, #[case] valid: bool) {
-        let request = b"<Delete><Object><Key>a&amp;b</Key></Object></Delete>";
+        let request = b"<Delete><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>";
         assert_eq!(
             validate_delete_result(request, response.as_bytes()).is_ok(),
             valid

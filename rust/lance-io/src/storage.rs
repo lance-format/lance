@@ -2329,14 +2329,6 @@ impl Storage {
     /// Returns [`Error::NotSupported`] without writing when the
     /// backend cannot reliably provide put-if-absent semantics.
     pub async fn put_if_absent(&self, path: &Path, content: WritePayload) -> Result<()> {
-        if self.scheme == "cos" {
-            return Err(Error::NotSupported {
-                source: "Tencent COS does not reliably enforce put-if-absent after bucket \
-                         versioning has ever been enabled"
-                    .into(),
-            });
-        }
-
         self.inner
             .write(path, content, WriteCondition::Create)
             .await
@@ -4331,21 +4323,6 @@ mod tests {
         assert!(error.to_string().contains(
             "Invalid scheduler_error_mode value 'invalid'. Valid values are: best_effort, fail_fast"
         ));
-    }
-
-    #[tokio::test]
-    async fn test_put_if_absent_rejects_cos() {
-        let mut store = Storage::memory();
-        store.scheme = "cos".to_string();
-        let path = Path::from("atomic-create");
-
-        let error = store
-            .put_if_absent(&path, Bytes::from_static(b"value").into())
-            .await
-            .unwrap_err();
-
-        assert!(matches!(error, StorageError::NotSupported { .. }));
-        assert!(!store.exists(&path).await.unwrap());
     }
 
     #[rstest]

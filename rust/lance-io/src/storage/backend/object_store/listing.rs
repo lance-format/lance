@@ -160,6 +160,8 @@ impl ObjectStoreBackend {
                 feature = "tos",
                 feature = "tencent"
             ))]
+            // The offset is already a physical key. Encode it once for the
+            // bridge's Path interface, which decodes even literal '%' escapes.
             Some(offset) if bridge => self
                 .store()
                 .list_with_offset(prefix.as_ref(), &sdk::path::Path::from(offset)),

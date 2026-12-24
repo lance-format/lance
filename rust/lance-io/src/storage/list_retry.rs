@@ -410,7 +410,7 @@ mod tests {
     #[case::punctuation("prefix/#x", "prefix/$")]
     #[case::unicode("prefix/z", "prefix/é")]
     #[tokio::test]
-    async fn opendal_partial_listing_propagates_error(
+    async fn opendal_partial_listing_uses_raw_key_or_propagates_error(
         #[case] first: &str,
         #[case] unseen: &str,
         #[values(false, true)] recursive_delete: bool,
@@ -430,10 +430,25 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let mut files = storage.list(Some(&prefix));
-        let emitted = files.try_next().await.unwrap().unwrap();
+        let mut files =
+            super::super::operations::keyed_objects(storage.inner.as_ref(), Some(&prefix), None);
+        let (emitted, raw_key) = files.try_next().await.unwrap().unwrap();
         assert_eq!(emitted.location, first);
-        assert_eq!(files.try_next().await.unwrap().unwrap().location, unseen);
+        assert_eq!(files.try_next().await.unwrap().unwrap().0.location, unseen);
+        let interrupted =
+            stream::iter([Ok((emitted.clone(), raw_key)), Err(retryable_error())]).boxed();
+        let resumed = ListRetryStream::with_initial_stream(
+            &storage,
+            Some(prefix.clone()),
+            None,
+            1,
+            interrupted,
+        )
+        .map_ok(|meta| meta.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert_eq!(resumed, [first.clone(), unseen.clone()]);
         assert!(unseen < first, "escaping reverses the backend order");
 
         let mut backend =

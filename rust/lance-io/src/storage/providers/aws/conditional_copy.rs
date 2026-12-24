@@ -17,7 +17,7 @@ use http::{
 use lance_derive::async_trait;
 use object_store::ClientOptions;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
-use object_store::multipart::MultipartStore;
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
     CopyMode, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -25,8 +25,6 @@ use object_store::{
     RenameOptions, Result,
 };
 
-/// S3's whole-object copy and UploadPart size limit.
-const MAX_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 /// Bound client memory while leaving room for S3's 10,000-part limit.
 const MIN_PART_SIZE: u64 = 8 * 1024 * 1024;
 
@@ -36,7 +34,56 @@ pub(super) struct ConditionalS3Store {
     client_options: ClientOptions,
     multipart_copy: bool,
     copy_completion: tokio::sync::OnceCell<AmazonS3>,
-    single_update: tokio::sync::OnceCell<AmazonS3>,
+    publication: tokio::sync::OnceCell<AmazonS3>,
+}
+
+/// Use the ordinary client's retries for staging, but never replay completion.
+/// Each slot belongs to one part even if the upload futures finish out of order.
+#[derive(Debug)]
+struct S3Upload {
+    staging: Arc<AmazonS3>,
+    publication: AmazonS3,
+    path: Path,
+    id: String,
+    parts: Vec<tokio::sync::oneshot::Receiver<PartId>>,
+}
+
+#[async_trait]
+impl MultipartUpload for S3Upload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let index = self.parts.len();
+        self.parts.push(receiver);
+        let store = self.staging.clone();
+        let path = self.path.clone();
+        let id = self.id.clone();
+        Box::pin(async move {
+            let part = store.put_part(&path, &id, index, data).await?;
+            let _ = sender.send(part);
+            Ok(())
+        })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        let parts = self
+            .parts
+            .iter_mut()
+            .map(|part| {
+                part.try_recv()
+                    .map_err(|error| object_store::Error::Generic {
+                        store: "S3 multipart upload",
+                        source: Box::new(error),
+                    })
+            })
+            .collect::<Result<_>>()?;
+        self.publication
+            .complete_multipart(&self.path, &self.id, parts)
+            .await
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.staging.abort_multipart(&self.path, &self.id).await
+    }
 }
 
 impl fmt::Debug for ConditionalS3Store {
@@ -67,13 +114,13 @@ impl ConditionalS3Store {
             client_options,
             multipart_copy,
             copy_completion: Default::default(),
-            single_update: Default::default(),
+            publication: Default::default(),
         })
     }
 
     // A replay after a lost acknowledgement would look like a conflict.
     async fn publication_client(&self) -> Result<&AmazonS3> {
-        self.single_update
+        self.publication
             .get_or_try_init(|| async {
                 self.builder
                     .clone()
@@ -113,14 +160,15 @@ impl ConditionalS3Store {
             })
     }
 
-    async fn copy_large(
+    async fn copy_multipart(
         &self,
         completion: &AmazonS3,
-        from: &Path,
+        source: &ObjectMeta,
         to: &Path,
-        size: u64,
         part_size: u64,
     ) -> Result<()> {
+        let from = &source.location;
+        let size = source.size;
         let upload_id = self.inner.create_multipart(to).await?;
         let pending = super::multipart_update::PendingUpload::new(
             (self.inner.clone(), to.clone(), upload_id.clone()),
@@ -136,7 +184,28 @@ impl ConditionalS3Store {
             let mut parts = Vec::with_capacity(size.div_ceil(part_size) as usize);
             for (index, start) in (0..size).step_by(part_size as usize).enumerate() {
                 let end = start.saturating_add(part_size).min(size);
-                let bytes = self.inner.get_range(from, start..end).await?;
+                // Every range must belong to the object we sized. A source
+                // precondition failure is not a destination-create conflict.
+                let response = self
+                    .inner
+                    .get_opts(
+                        from,
+                        GetOptions {
+                            range: Some(object_store::GetRange::Bounded(start..end)),
+                            if_match: source.e_tag.clone(),
+                            version: source.version.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        object_store::Error::Precondition { .. } => object_store::Error::Generic {
+                            store: "S3 conditional copy source",
+                            source: Box::new(error),
+                        },
+                        other => other,
+                    })?;
+                let bytes = response.bytes().await?;
                 if bytes.len() as u64 != end - start {
                     return Err(object_store::Error::Generic {
                         store: "S3 conditional copy",
@@ -292,7 +361,15 @@ impl ObjectStore for ConditionalS3Store {
         path: &Path,
         options: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        let publication = self.publication_client().await?.clone();
+        let id = self.inner.create_multipart_opts(path, options).await?;
+        Ok(Box::new(S3Upload {
+            staging: self.inner.clone(),
+            publication,
+            path: path.clone(),
+            id,
+            parts: Vec::new(),
+        }))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
@@ -324,7 +401,8 @@ impl ObjectStore for ConditionalS3Store {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         if options.mode == CopyMode::Create && self.multipart_copy {
-            let size = self.inner.head(from).await?.size;
+            let source = self.inner.head(from).await?;
+            let size = source.size;
             if size == 0 {
                 self.publication_client()
                     .await?
@@ -339,11 +417,13 @@ impl ObjectStore for ConditionalS3Store {
                     .await?;
                 return Ok(());
             }
-            if size > MAX_COPY_SIZE {
-                let completion = self.copy_completion_client().await?;
-                let part_size = MIN_PART_SIZE.max(size.div_ceil(10_000));
-                return self.copy_large(completion, from, to, size, part_size).await;
-            }
+            // The SDK's multipart copy aborts even after an ambiguous completion.
+            // Own staging and disarm the abort guard before sending completion.
+            let completion = self.copy_completion_client().await?;
+            let part_size = MIN_PART_SIZE.max(size.div_ceil(10_000));
+            return self
+                .copy_multipart(completion, &source, to, part_size)
+                .await;
         }
         if options.mode == CopyMode::Create {
             self.publication_client()
@@ -738,28 +818,56 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default(None)]
-    #[case::multipart(Some("multipart"))]
+    #[case::default(None, "ok")]
+    #[case::multipart(Some("multipart"), "ok")]
+    #[case::unavailable(None, "503")]
+    #[case::lost_response(None, "reset")]
+    #[case::embedded(None, "embedded")]
     #[tokio::test]
-    async fn default_s3_conditional_promotion(#[case] mode: Option<&str>) {
+    async fn default_s3_conditional_promotion(#[case] mode: Option<&str>, #[case] outcome: &str) {
         let server = MockServer::start().await;
         source_metadata(&server, 3).await;
         initiate(&server).await;
-        Mock::given(method("PUT"))
-            .and(query_param("partNumber", "1"))
-            .and(header("x-amz-copy-source", "bucket/source"))
+        Mock::given(method("GET"))
+            .and(path("/bucket/source"))
+            .and(header("range", "bytes=0-2"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>"),
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-2/3")
+                    .insert_header("last-modified", "Tue, 27 Oct 2026 00:00:00 GMT")
+                    .insert_header("etag", "\"source\"")
+                    .set_body_bytes(b"abc"),
             )
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(method("POST"))
-            .and(query_param("uploadId", "upload-1"))
-            .and(header("if-none-match", "*"))
-            .respond_with(completed())
+        Mock::given(method("PUT"))
+            .and(query_param("partNumber", "1"))
+            .and(wiremock::matchers::body_bytes(b"abc"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"part\""))
             .expect(1)
+            .mount(&server)
+            .await;
+        let complete = Mock::given(method("POST"))
+            .and(query_param("uploadId", "upload-1"))
+            .and(header("if-none-match", "*"));
+        match outcome {
+            "ok" => complete.respond_with(completed()),
+            "503" => complete.respond_with(ResponseTemplate::new(503)),
+            "reset" => complete.respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            }),
+            "embedded" => complete.respond_with(ResponseTemplate::new(200).set_body_string(
+                "<Error><Code>InternalError</Code><Message>failed</Message></Error>",
+            )),
+            _ => unreachable!(),
+        }
+        .expect(1)
+        .mount(&server)
+        .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
             .mount(&server)
             .await;
         let store = provider_store(&server, mode, false).await;
@@ -768,9 +876,15 @@ mod tests {
                 &StoragePath::from("source"),
                 &StoragePath::from("destination"),
             )
-            .await
-            .unwrap();
-        assert_eq!(result.size, 3);
+            .await;
+        if outcome == "ok" {
+            assert_eq!(result.unwrap().size, 3);
+        } else {
+            assert!(
+                matches!(result, Err(StorageError::OutcomeUnknown { .. })),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -866,6 +980,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_upload_retries_parts_but_never_replays_completion() {
+        let server = MockServer::start().await;
+        initiate(&server).await;
+        Mock::given(method("PUT"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"part\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param("uploadId", "upload-1"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let store = provider_store(&server, None, false).await;
+        let mut writer = store
+            .backend()
+            .writer(&StoragePath::from("destination"), WriteCondition::Overwrite)
+            .await
+            .unwrap();
+        writer
+            .write(bytes::Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        let error = writer.finish().await.unwrap_err();
+        assert!(
+            matches!(error, StorageError::OutcomeUnknown { .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn ordinary_s3_writes_remain_unconditional() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -898,7 +1058,7 @@ mod tests {
         let server = MockServer::start().await;
         initiate(&server).await;
         // Scale part sizes down while exercising the same upload loop and real
-        // S3 client. The provider-level test above checks the 5 GiB dispatch.
+        // S3 client. The provider-level tests check the default part size.
         for (range, content_range, body) in [
             ("bytes=0-4", "bytes 0-4/8", b"first".as_slice()),
             ("bytes=5-7", "bytes 5-7/8", b"end".as_slice()),
@@ -906,6 +1066,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path("/bucket/source"))
                 .and(header("range", range))
+                .and(header("if-match", "\"source\""))
                 .respond_with(
                     ResponseTemplate::new(206)
                         .insert_header("content-range", content_range)
@@ -970,14 +1131,10 @@ mod tests {
         );
         let completion = store.copy_completion_client().await.unwrap();
         assert!(store.copy_completion.initialized());
+        source_metadata(&server, 8).await;
+        let source = store.head(&Path::from("source")).await.unwrap();
         let result = store
-            .copy_large(
-                completion,
-                &Path::from("source"),
-                &Path::from("destination"),
-                8,
-                5,
-            )
+            .copy_multipart(completion, &source, &Path::from("destination"), 5)
             .await;
         if outcome == 200 && !is_embedded_error {
             result.unwrap();

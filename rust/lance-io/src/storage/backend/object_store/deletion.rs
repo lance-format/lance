@@ -94,6 +94,9 @@ impl ObjectStoreBackend {
                             let path = key.to_owned();
                             let source = Box::new(e);
                             let error = match code.as_str() {
+                                "LanceMissingDeleteOutcome" => {
+                                    Error::OutcomeUnknown { path, source }
+                                }
                                 "AccessDenied" | "403" => Error::PermissionDenied {
                                     path: path.clone(),
                                     source,

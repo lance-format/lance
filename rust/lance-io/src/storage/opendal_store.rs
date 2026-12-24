@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
     operator: Operator,
-    snapshot_reads: Option<InnerOpendalStore>,
+    snapshot_reads: Option<Operator>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
     is_huggingface: bool,
@@ -50,7 +50,12 @@ impl OpendalStore {
         }
     }
 
-    fn require_atomic_publication(&self) -> object_store::Result<()> {
+    fn require_atomic_publication(&self, create: bool) -> object_store::Result<()> {
+        if create && self.operator.info().scheme() == "cos" {
+            return Err(object_store::Error::NotSupported {
+                source: "Tencent COS can ignore conditional create after bucket versioning has been enabled".into(),
+            });
+        }
         if self.operator.info().scheme() == "azdls" {
             return Err(object_store::Error::NotSupported {
                 source: "AzDLS does not yet support privately staged atomic publication".into(),
@@ -96,22 +101,7 @@ impl OpendalStore {
                                 None
                             };
                             let metadata = stat.as_ref().unwrap_or(metadata);
-                            Ok(Some(ObjectMeta {
-                                location: Path::from(entry.path()),
-                                last_modified: metadata
-                                    .last_modified()
-                                    .and_then(|timestamp| {
-                                        let timestamp = timestamp.into_inner();
-                                        DateTime::<Utc>::from_timestamp(
-                                            timestamp.as_second(),
-                                            timestamp.subsec_nanosecond() as u32,
-                                        )
-                                    })
-                                    .unwrap_or_default(),
-                                size: metadata.content_length(),
-                                e_tag: metadata.etag().map(str::to_owned),
-                                version: metadata.version().map(str::to_owned),
-                            }))
+                            Ok(Some(object_meta(Path::from(entry.path()), metadata)))
                         }
                     })
                     .map_err(|error| opendal_error(error, "")),
@@ -134,7 +124,7 @@ impl OpendalStore {
     }
 
     pub(super) fn with_snapshot_reads(mut self, operator: Operator) -> Self {
-        self.snapshot_reads = Some(InnerOpendalStore::new(operator));
+        self.snapshot_reads = Some(operator);
         self
     }
 
@@ -151,9 +141,32 @@ impl OpendalStore {
     }
 }
 
+fn object_meta(location: Path, metadata: &opendal::Metadata) -> ObjectMeta {
+    ObjectMeta {
+        location,
+        last_modified: metadata
+            .last_modified()
+            .and_then(|timestamp| {
+                let timestamp = timestamp.into_inner();
+                DateTime::<Utc>::from_timestamp(
+                    timestamp.as_second(),
+                    timestamp.subsec_nanosecond() as u32,
+                )
+            })
+            .unwrap_or_default(),
+        size: metadata.content_length(),
+        e_tag: metadata.etag().map(str::to_owned),
+        version: metadata.version().map(str::to_owned),
+    }
+}
+
 fn opendal_error(error: opendal::Error, path: &str) -> object_store::Error {
     match error.kind() {
         ErrorKind::NotFound => object_store::Error::NotFound {
+            path: path.to_owned(),
+            source: Box::new(error),
+        },
+        ErrorKind::ConditionNotMatch => object_store::Error::Precondition {
             path: path.to_owned(),
             source: Box::new(error),
         },
@@ -275,12 +288,12 @@ impl Bridge for OpendalStore {
         snapshot: bool,
     ) -> object_store::Result<(GetResult, bool, bool)> {
         // RetryLayer can reopen a response without disclosing its identity.
-        let inner = if snapshot {
-            self.snapshot_reads.as_ref().unwrap_or(&self.inner)
+        let operator = if snapshot {
+            self.snapshot_reads.as_ref().unwrap_or(&self.operator)
         } else {
-            &self.inner
+            &self.operator
         };
-        let capability = inner.info().capability();
+        let capability = operator.info().capability();
         let etag = capability.read_with_if_match && capability.stat_with_if_match;
         let version = capability.read_with_version && capability.stat_with_version;
         if (options.if_match.is_some() && !etag) || (options.version.is_some() && !version) {
@@ -288,7 +301,75 @@ impl Bridge for OpendalStore {
                 source: "unsupported read guard".into(),
             });
         }
-        let mut result = inner.get_opts(location, options).await?;
+        let mut result = if snapshot
+            && let Some(object_store::GetRange::Bounded(range)) = &options.range
+        {
+            // object_store_opendal reopens a shorter range on EOF without
+            // binding the second GET to the first response's metadata.
+            let raw = opendal::raw::percent_decode_path(location.as_ref());
+            let read_error = |e| opendal_error(e, location.as_ref());
+            let reader = operator
+                .reader_options(
+                    &raw,
+                    opendal::options::ReaderOptions {
+                        if_match: options.if_match,
+                        version: options.version,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(read_error)?;
+            let mut stream = reader
+                .into_bytes_stream(range.clone())
+                .await
+                .map_err(read_error)?;
+            let metadata = stream.metadata().await.map_err(read_error)?;
+            let meta = object_meta(location.clone(), &metadata);
+            let served = range.start..range.end.min(meta.size);
+            // OpenDAL checks the requested length on the final poll, even
+            // when Content-Range proves the object ended sooner. Stop at
+            // the advertised EOF, never by swallowing a body error.
+            let remaining = served.end.saturating_sub(served.start);
+            let body = futures::stream::try_unfold(
+                (stream, remaining),
+                |(mut stream, remaining)| async move {
+                    if remaining == 0 {
+                        return Ok(None);
+                    }
+                    let bytes = stream
+                        .try_next()
+                        .await
+                        .map_err(|error| object_store::Error::Generic {
+                            store: "OpendalStore",
+                            source: Box::new(error),
+                        })?
+                        .ok_or_else(|| object_store::Error::Generic {
+                            store: "OpendalStore",
+                            source: format!("snapshot body ended {remaining} bytes early").into(),
+                        })?;
+                    let remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                        object_store::Error::Generic {
+                            store: "OpendalStore",
+                            source: "snapshot body exceeded its advertised range".into(),
+                        }
+                    })?;
+                    Ok::<_, object_store::Error>(Some((bytes, (stream, remaining))))
+                },
+            );
+            GetResult {
+                payload: object_store::GetResultPayload::Stream(body.boxed()),
+                meta,
+                range: served,
+                attributes: Default::default(),
+                extensions: Default::default(),
+            }
+        } else if snapshot {
+            InnerOpendalStore::new(operator.clone())
+                .get_opts(location, options)
+                .await?
+        } else {
+            self.inner.get_opts(location, options).await?
+        };
         if self.is_huggingface {
             normalize_huggingface_etag(&mut result.meta);
         }
@@ -304,7 +385,7 @@ impl OSObjectStore for OpendalStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.require_atomic_publication()?;
+        self.require_atomic_publication(options.mode == object_store::PutMode::Create)?;
         #[cfg(feature = "aws")]
         if let Some(operator) = &self.s3
             && options.mode == object_store::PutMode::Create
@@ -335,7 +416,7 @@ impl OSObjectStore for OpendalStore {
         location: &Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.require_atomic_publication()?;
+        self.require_atomic_publication(false)?;
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -414,7 +495,7 @@ impl OSObjectStore for OpendalStore {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.require_atomic_publication()?;
+        self.require_atomic_publication(options.mode == object_store::CopyMode::Create)?;
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -492,6 +573,90 @@ mod tests {
 
     use super::*;
     use crate::storage::Storage;
+
+    #[rstest]
+    #[case::escaped("db%23x", "db#x")]
+    #[case::literal_percent("db%2523x", "db%23x")]
+    #[tokio::test]
+    async fn explicit_offset_uses_the_physical_key(#[case] prefix: &str, #[case] raw: &str) {
+        let storage = Storage::opendal_memory_for_test();
+        let dir = crate::storage::Path::parse(prefix)
+            .unwrap()
+            .join("_versions");
+        let offset = dir.clone().join("d");
+        let manifest = dir.clone().join("d1.manifest");
+        for key in [&offset, &manifest] {
+            storage
+                .put_payload(key, Bytes::from_static(b"x").into())
+                .await
+                .unwrap();
+        }
+        assert_eq!(storage.object_key(&offset), format!("{raw}/_versions/d"));
+        let files = storage
+            .list_with_options(
+                Some(&dir),
+                crate::storage::ListOptions::default().with_offset(offset),
+            )
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(files, [manifest]);
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn bounded_snapshot_crossing_eof_uses_one_response() {
+        let server = wiremock::MockServer::start().await;
+        for (index, &value) in b"AB".iter().enumerate() {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(206)
+                        .insert_header("content-range", "bytes 0-99/100")
+                        .insert_header("etag", format!("\"{}\"", value as char))
+                        .set_body_bytes(vec![value; 100]),
+                )
+                .with_priority(index as u8 + 1)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let service = opendal::services::S3::default()
+            .bucket("test-bucket")
+            .region("us-east-1")
+            .endpoint(&server.uri())
+            .disable_config_load()
+            .disable_ec2_metadata()
+            .skip_signature();
+        let store = crate::storage::providers::opendal::finish_opendal_store(
+            Operator::new(service).unwrap(),
+            3,
+        );
+        let backend =
+            crate::storage::backend::object_store::ObjectStoreBackend::bridge(Arc::new(store))
+                .configured(
+                    Default::default(),
+                    true,
+                    crate::storage::Pagination::Stream,
+                    1,
+                    false,
+                );
+        let response = backend
+            .read(
+                &crate::storage::Path::from("key"),
+                crate::storage::ReadOptions {
+                    span: crate::storage::ReadSpan::Range(0..1024),
+                    snapshot: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.range, 0..100);
+        assert_eq!(response.meta.e_tag.as_deref(), Some("\"A\""));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), &[b'A'; 100]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
 
     #[cfg(feature = "aws")]
     #[rstest]

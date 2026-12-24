@@ -97,6 +97,7 @@ pub enum ListMode {
 pub struct ListRequest {
     pub prefix: Option<String>,
     pub mode: ListMode,
+    /// Exclusive physical key, in the same spelling as [`ListEntry`]'s raw key.
     pub offset: Option<String>,
     pub page_token: Option<String>,
     pub limit: Option<NonZeroU64>,
