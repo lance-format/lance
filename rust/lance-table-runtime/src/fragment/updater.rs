@@ -1226,7 +1226,8 @@ impl Updater {
     /// one leaf of each new field from the new file, and one stored leaf of each
     /// list they sit in from the stored files. A leaf carries the offsets of every
     /// list above it, and the reader takes them from each file that has a part of
-    /// the list.
+    /// the list. The two readers can cut the rows into different batches, so the
+    /// rows are paired by position; see [`ReadBack`].
     ///
     /// An error of the read-back is returned as it is. The lists were then not all
     /// compared, so the new file cannot be kept.
@@ -1296,26 +1297,25 @@ impl Updater {
             FragmentReader::open(stored_context, &stored, &stored_projection, config.clone())
                 .await?;
         let added = FragmentReader::open(&added_context, &added, &added_projection, config).await?;
-        let mut stored = stored.read_all_tasks(batch_size).await?;
-        let mut added = added.read_all_tasks(batch_size).await?;
+        let mut stored = ReadBack::new(stored.read_all_tasks(batch_size).await?);
+        let mut added = ReadBack::new(added.read_all_tasks(batch_size).await?);
 
         let fragment_id = self.fragment.id();
         let uneven = || {
             Error::internal(format!(
                 "Fragment Updater: the new data file of fragment {fragment_id} and the stored \
-                 files were not read back in the same batches"
+                 files were not read back with the same rows"
             ))
         };
         let mut check = ListMergeCheck::default();
         loop {
-            let (stored, added) = match (stored.next().await, added.next().await) {
-                (Some(stored), Some(added)) => (stored.task.await?, added.task.await?),
-                (None, None) => break,
-                _ => return Err(uneven()),
+            // A read that fails on either side is returned before the rows are counted.
+            let rows = match (stored.rows_in_hand().await?, added.rows_in_hand().await?) {
+                (0, 0) => break,
+                (0, _) | (_, 0) => return Err(uneven()),
+                (stored, added) => stored.min(added),
             };
-            if stored.num_rows() != added.num_rows() {
-                return Err(uneven());
-            }
+            let (stored, added) = (stored.take(rows), added.take(rows));
             let deleted = stored.column_by_name(ROW_ADDR).ok_or_else(uneven)?.nulls();
             let deleted = deleted.filter(|rows| rows.null_count() > 0).cloned();
             let (stored, added) = (stored.drop_column(ROW_ADDR)?, added.drop_column(ROW_ADDR)?);
@@ -1405,6 +1405,46 @@ impl Updater {
     /// processed.
     pub fn schema(&self) -> Option<&Schema> {
         self.final_schema.as_ref()
+    }
+}
+
+/// One side of the read-back in [`Updater::check_new_list_children`]: its batches,
+/// and the rows of the batch in hand that are not compared yet.
+///
+/// The two sides come from two readers, and each cuts the rows into batches by
+/// its own columns: a byte target or a dictionary with more values than its keys
+/// can count ends a batch early. So the rows are paired by position, not by batch.
+struct ReadBack {
+    tasks: ReadBatchTaskStream,
+    in_hand: RecordBatch,
+}
+
+impl ReadBack {
+    fn new(tasks: ReadBatchTaskStream) -> Self {
+        Self {
+            tasks,
+            in_hand: RecordBatch::new_empty(Arc::new(ArrowSchema::empty())),
+        }
+    }
+
+    /// The number of rows in hand, after reading on when none are left. Zero at
+    /// the end of this side.
+    async fn rows_in_hand(&mut self) -> Result<usize> {
+        while self.in_hand.num_rows() == 0 {
+            let Some(task) = self.tasks.next().await else {
+                return Ok(0);
+            };
+            self.in_hand = task.task.await?;
+        }
+        Ok(self.in_hand.num_rows())
+    }
+
+    /// Hands out the first `rows` of the rows in hand.
+    fn take(&mut self, rows: usize) -> RecordBatch {
+        let rows = rows.min(self.in_hand.num_rows());
+        let taken = self.in_hand.slice(0, rows);
+        self.in_hand = self.in_hand.slice(rows, self.in_hand.num_rows() - rows);
+        taken
     }
 }
 
@@ -4406,6 +4446,58 @@ mod tests {
         let updater = list_updater_with_schemas(&table, batch_size, schemas).await;
         let new_values = lists_of_required(&["p"], new_lengths);
         let (_, result) = finish_updater(updater, new_values).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+        } else {
+            assert_lists_do_not_line_up(result);
+        }
+    }
+
+    // The two sides are read back by two readers, which need not cut the rows into
+    // the same batches. A reader hands out a dictionary with more values than its
+    // keys can count a row at a time, and a byte target cuts wide values short.
+    #[rstest]
+    #[case::same_lengths(1, true)]
+    #[case::other_lengths(2, false)]
+    #[tokio::test]
+    async fn test_finish_checks_sides_read_back_in_other_batches(
+        #[case] last_length: usize,
+        #[case] lines_up: bool,
+        #[values(false, true)] byte_target: bool,
+    ) {
+        const ROWS: usize = 150;
+        // Every stored list has one item, and two rows are deleted.
+        let stored = list_of_struct_batch("p", &[Some(1); ROWS]);
+        let mut table = table_with_deletions(stored, &[3, 140], LanceFileVersion::V2_2, 1024).await;
+        if byte_target {
+            let options = lance_file::reader::FileReaderOptions {
+                batch_size_bytes: Some(4096),
+                ..Default::default()
+            };
+            table.state.file_reader_options = Some(Arc::new(options));
+        }
+
+        let mut lengths = vec![1; ROWS - 2];
+        *lengths.last_mut().unwrap() = last_length;
+        let items = lengths.iter().sum::<usize>();
+        let values: ArrayRef = if byte_target {
+            // About 1 KiB an item, beside 4 bytes an item on the stored side.
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                (0..items).map(|item| format!("{item:04}").repeat(256)),
+            ))
+        } else {
+            // 130 values under keys that count to 127.
+            let keys =
+                arrow_array::Int8Array::from_iter_values((0..items).map(|i| (i % 100) as i8));
+            let words =
+                arrow_array::StringArray::from_iter_values((0..130).map(|i| format!("v{i}")));
+            Arc::new(arrow_array::DictionaryArray::new(keys, Arc::new(words)))
+        };
+        let fields = Fields::from(vec![Field::new("z", values.data_type().clone(), true)]);
+        let items = StructArray::new(fields, vec![values], None);
+        let new_values = list_batch(Arc::new(items), &lengths, &vec![true; lengths.len()]);
+
+        let (_, result) = finish_update_in_batches(&table, new_values, 1024).await;
         if lines_up {
             assert_eq!(result.unwrap().files.len(), 2);
         } else {
