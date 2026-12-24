@@ -10,6 +10,22 @@ increments the shared major version number.
 - **Shared package versions (`1.0.0` and later)**: Following `0.39`, Lance adopted strict [semantic versioning](../community/release.md#release-versioning) starting at `1.0.0`. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the [GitHub Releases](https://github.com/lance-format/lance/releases) for full changelogs).
 - **On-disk format versions (`2.0`, `2.1`, `2.2`, `2.3`)**: Package release versions are independent of the dataset `data_storage_version`. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See [Choosing a data file version](read_and_write.md#choosing-a-data-file-version) for format compatibility details.
 
+### Upgrade Writers Before Using Newer Indices
+
+Before you create, rebuild, or optimize an index with a newer release, upgrade every process that writes to the table to Lance 12.0.0 or later, including compaction jobs. Lance 11 and older can commit to a table that has an index they cannot read, and that commit removes the index without an error. Lance 12.0.0 and later [keep the index](https://github.com/lance-format/lance/pull/8427).
+
+Indices that older writers remove include:
+
+- **Full-text indices in format v3**, such as code indices: removed by Lance 8 and older.
+- **`ZONEMAP` indices built by Lance 15 or later**: removed by Lance 11 and older.
+- **Indices that store row addresses on tables with [stable row IDs](row_ids.md)**, such as `BTREE` built by Lance 14 or later, and `BITMAP`, `LABEL_LIST`, and `NGRAM` built by Lance 15 or later: removed by Lance 11 and older. Once Lance 15 or later has committed to a table that holds such an index, these writers refuse to insert, but a delete, update, or compaction still removes the index.
+
+The 12.0.0 minimum only prevents removal. On tables with stable row IDs, Lance 12 and 13 can compact a table whose `BTREE` index was built by Lance 14. The index stays, but filters that use it then miss rows until it is rebuilt. Keep every writer at least as new as the release that built the index, and read [Maintenance Across Lance Versions](scalar_indexing.md#maintenance-across-lance-versions) before you mix writer releases.
+
+After a scalar index is removed, filters return the same rows by default, but scan the data. After a full-text index is removed, a search that names no column skips that column. It can return fewer rows if another `INVERTED` index is left, and fails with `Cannot perform full text search unless an INVERTED index has been created on at least one column` if none is left. A search that names the column scans it with the default tokenizer, which can match fewer rows than the removed index's analyzer did.
+
+To recover, upgrade the writers, then rebuild the index with its original options. In Python, call `create_scalar_index(column, index_type, name=index_name, replace=True, ...)`.
+
 ## Unreleased
 
 * The `simple` and `code` full-text tokenizers now keep Unicode combining marks
@@ -230,13 +246,16 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
 ## 11.0.0
 
 * `document_granularity="list_element"` requires v3 reader capability,
-  independently of the posting format.
+  independently of the posting format. See
+  [Upgrade Writers Before Using Newer Indices](#upgrade-writers-before-using-newer-indices).
 
 ## 9.0.0
 
 * Unless overridden, newly created FTS indexes use format v2. The code analyzer
   and `block_size=256` require format v3, so readers must support v3 before an
-  index using either option is created.
+  index using either option is created. Lance 9.0.0 and later support format
+  v3. Writers on 12.0.0 or later never remove an index they cannot read. See
+  [Upgrade Writers Before Using Newer Indices](#upgrade-writers-before-using-newer-indices).
 
 * To keep new indexes readable by nodes that support at most format v1 or v2,
   set `format_version` in the index creation parameters, or set
