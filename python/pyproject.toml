@@ -78,7 +78,7 @@ tests = [
     "duckdb>=1.5.0,<1.6.0",
     "ml_dtypes==0.5.3",
     "numpy>=1.22",
-    "pillow==11.3.0",
+    "pillow==13.0.0",
     "pandas==2.3.3",
     "polars[pyarrow,pandas]==1.34.0",
     "psutil==7.1.0",
