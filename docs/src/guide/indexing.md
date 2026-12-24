@@ -115,10 +115,10 @@ print(stats["num_indexed_rows"], stats["num_unindexed_rows"])
 | Key                                                | Meaning                                                                                                                                                                                                                                                                                                                                 |
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `uuid`                                             | The UUID of the segment.                                                                                                                                                                                                                                                                                                                |
-| `results_are_row_addrs`                            | `True` if the segment stores row addresses (`(fragment_id << 32) \| offset`) rather than stable row IDs. It is only meaningful on a dataset with stable row IDs. Without stable row IDs a row ID is a row address, yet the value is `False` for every segment, so do not read `False` there as "stores stable row IDs".                 |
+| `results_are_row_addrs`                            | On datasets with stable row IDs, `True` means the segment stores row addresses (`(fragment_id << 32) \| offset`). This flag does not indicate FRI support. Without stable row IDs, row IDs and addresses coincide, so ignore this flag.                                                                                                 |
 | `minor_version`, `current_minor_version`, `behind` | The minor version of the layout the segment was written in, the minor version its index type writes now, and whether the segment is behind. Only a dataset that tracks minor versions (see `start_tracking_index_minor_versions()`) has segments behind; `optimize_indices(max_rows_to_upgrade=...)` rebuilds them within a row budget. |
 
-On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses. Before running `compact_files(defer_index_remap=True)`, check that every segment of every index does:
+On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses and apply the fragment reuse index (FRI). This check covers the first requirement:
 
 ```python
 for index in dataset.describe_indices():
@@ -126,6 +126,8 @@ for index in dataset.describe_indices():
     if not all(s["results_are_row_addrs"] for s in stats["segment_formats"]):
         print(f"{index.name} does not store row addresses")
 ```
+
+Even if every segment passes, JSON, FM and MinHash LSH indices still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
 
 To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as `ScalarIndexQuery` or `MaterializeIndex`:
 
