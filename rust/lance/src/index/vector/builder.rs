@@ -1645,10 +1645,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// the raw values so a later `build()` can assign them under split centroids.
     /// Input rows must contain `_rowid` and the vector column; `None` selects no
     /// new rows. Fresh and fixed-model builds also accept prepared codes.
+    ///
+    /// With a process-wide index build policy installed, supplying a stream
+    /// returns [`Error::NotSupported`] before polling it or creating scratch.
+    /// [`Self::shuffle_data_input`] defers admission to [`Self::build`].
     pub async fn shuffle_data(
         &mut self,
         data: Option<impl Stream<Item = Result<RecordBatch>> + Unpin + Send + 'static>,
     ) -> Result<&mut Self> {
+        if data.is_some() {
+            lance_index::resources::admission::check_unscoped_index_build("IVF eager shuffle")?;
+        }
         if self.ivf.is_none() {
             return Err(Error::invalid_input("IVF not set before shuffle data"));
         }

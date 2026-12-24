@@ -16,15 +16,27 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::Field;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance::index::vector::PartitionArtifactBuilder;
+use lance::index::vector::{PartitionArtifactBuilder, builder::IvfIndexBuilder};
 use lance_core::{ROW_ID, utils::address::RowAddress};
+use lance_encoding::decoder::DecoderPlugins;
+use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::{
+    INDEX_AUXILIARY_FILE_NAME,
     progress::noop_progress,
     registry::IndexPluginRegistry,
     scalar::{
         BatchRowIdRemapper, inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION, json::JsonIndexParameters,
     },
-    vector::{PART_ID_COLUMN, PQ_CODE_COLUMN},
+    vector::{
+        PART_ID_COLUMN, PQ_CODE_COLUMN,
+        flat::index::{FlatIndex, FlatQuantizer},
+        ivf::storage::IvfModel,
+        v3::shuffler::TwoFileShuffler,
+    },
+};
+use lance_io::{
+    scheduler::{ScanScheduler, SchedulerConfig},
+    stream::RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter,
 };
 use serde_json::json;
 
@@ -224,6 +236,8 @@ async fn fts_work_admission(#[case] operation: &str) {
 #[case::artifact_uri("artifact-uri")]
 #[case::artifact_store("artifact-store")]
 #[case::versioned_fts("fts-train")]
+#[case::ivf_eager_shuffle("ivf-eager-shuffle")]
+#[case::ivf_deferred_shuffle("ivf-deferred-shuffle")]
 fn build_entry_admission(#[case] operation: &str) {
     child_cases(operation, "");
 }
@@ -343,6 +357,10 @@ async fn direct_maintenance_child() {
         }
         "fts-train" => {
             check_versioned_fts_training(bounded).await;
+            return;
+        }
+        "ivf-eager-shuffle" | "ivf-deferred-shuffle" => {
+            check_ivf_shuffle(case == "ivf-eager-shuffle", bounded).await;
             return;
         }
         _ => {}
@@ -529,6 +547,126 @@ async fn check_fts_work(operation: &str, index: Arc<InvertedIndex>, bounded: boo
             0
         );
     }
+}
+
+async fn check_ivf_shuffle(eager: bool, bounded: bool) {
+    let scratch = TempDir::default();
+    let spill = Arc::new(
+        LocalSpillStore::new()
+            .unwrap()
+            .with_parent_dir(scratch.std_path()),
+    );
+    let directory = TempStrDir::default();
+    write_dataset(directory.as_ref()).await;
+    let dataset = DatasetBuilder::from_uri(directory.as_ref())
+        .with_session(Arc::new(Session::default().with_spill_store(spill)))
+        .load()
+        .await
+        .unwrap();
+    let batch = dataset
+        .scan()
+        .project(&["vector"])
+        .unwrap()
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let scratch_path = StorePath::from_absolute_path(scratch.std_path()).unwrap();
+    let index_dir = dataset.indices_dir().join("ivf-shuffle-test");
+    let mut builder = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new(
+        dataset.clone(),
+        "vector".into(),
+        index_dir.clone(),
+        DistanceType::L2,
+        Box::new(TwoFileShuffler::new(scratch_path, 1)),
+        None,
+        None,
+        (),
+        None,
+    )
+    .unwrap();
+    let vectors = batch["vector"]
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    builder
+        .with_ivf(IvfModel::new(vectors.slice(0, 1), None))
+        .with_quantizer(FlatQuantizer::new(2, DistanceType::L2));
+
+    if bounded {
+        builder
+            .shuffle_data(None::<stream::Empty<lance::Result<RecordBatch>>>)
+            .await
+            .unwrap();
+        install_policy();
+        let held = IndexBuildResources::acquire(
+            IndexBuildOptions::default(),
+            dataset.session().shared_spill_store(),
+        )
+        .await
+        .unwrap();
+        let before = lance::index_build_process_stats().unwrap();
+        assert_eq!(before.admission.active_builds, 1);
+        assert_eq!(before.admission.queued_builds, 0);
+        assert_eq!(
+            before.admission.granted_memory_bytes + before.admission.coordinator_overhead_bytes,
+            policy().total_memory_limit_bytes
+        );
+        let input = stream::poll_fn(|_| panic!("polled IVF shuffle input before admission"));
+        if eager {
+            let Err(error) = builder.shuffle_data(Some(input)).await else {
+                panic!("eager IVF shuffle bypassed admission");
+            };
+            assert_unsupported(error, "IVF eager shuffle");
+        } else {
+            builder.shuffle_data_input(Some(LanceRecordBatchStreamAdapter::new(
+                batch.schema(),
+                input,
+            )));
+            let Err(error) = builder.build().await else {
+                panic!("deferred IVF build bypassed admission");
+            };
+            assert_unsupported(error, "IVF builder");
+        }
+        assert!(scratch.std_path().read_dir().unwrap().next().is_none());
+        assert_eq!(lance::index_build_process_stats().unwrap(), before);
+        drop(held);
+        return;
+    }
+
+    let expected_rows = batch.num_rows();
+    let schema = batch.schema();
+    let input = stream::iter([Ok(batch)]);
+    if eager {
+        builder.shuffle_data(Some(input)).await.unwrap();
+        let error = configure_index_build_coordinator(policy()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("before the first index-build operation")
+        );
+    } else {
+        builder.shuffle_data_input(Some(LanceRecordBatchStreamAdapter::new(schema, input)));
+    }
+    let summary = builder.build().await.unwrap();
+    assert_eq!(summary.num_vectors_shuffled, expected_rows);
+    let storage = dataset.storage(None).await.unwrap();
+    let scheduler = ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
+    let file = scheduler
+        .open_file_for_ranges(&index_dir.join(INDEX_AUXILIARY_FILE_NAME))
+        .await
+        .unwrap();
+    let reader = FileReader::try_open(
+        file,
+        None,
+        Arc::<DecoderPlugins>::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reader.num_rows(), expected_rows as u64);
 }
 
 async fn check_partition_artifact(from_uri: bool, bounded: bool) {
