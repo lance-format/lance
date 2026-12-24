@@ -557,12 +557,11 @@ impl AzureCredentialVendor {
         loop {
             match reader.read_event() {
                 Ok(Event::Start(e)) => {
-                    current_tag =
-                        Some(String::from_utf8_lossy(e.local_name().as_ref()).to_string());
+                    current_tag = Some(e.local_name().as_ref().to_string());
                 }
                 Ok(Event::Text(e)) => {
                     if let Some(ref tag) = current_tag {
-                        let text = String::from_utf8_lossy(&e).trim().to_string();
+                        let text = e.trim().to_string();
                         fields.insert(tag.clone(), text);
                     }
                 }

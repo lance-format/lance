@@ -157,7 +157,7 @@ impl Display for TimestampTz {
         let ts = jiff::Timestamp::new(secs, nanos as i32).unwrap();
         let tz_offset = Offset::from_seconds(self.offset).expect("invalid timezone offset seconds");
         let tz = tz_offset.to_time_zone();
-        let zoned = ts.to_zoned(tz);
+        let zoned = ts.to_zoned_datetime(tz);
 
         write!(
             f,

@@ -1002,7 +1002,7 @@ pub(super) fn error_document_code(body: &str) -> Option<String> {
             _ => return None,
         }
     };
-    if !root.local_name().as_ref().eq_ignore_ascii_case(b"Error") {
+    if !root.local_name().as_ref().eq_ignore_ascii_case("Error") {
         return None;
     }
 
@@ -1011,7 +1011,7 @@ pub(super) fn error_document_code(body: &str) -> Option<String> {
     loop {
         match reader.read_event().ok()? {
             Event::Start(child)
-                if depth == 0 && child.local_name().as_ref().eq_ignore_ascii_case(b"Code") =>
+                if depth == 0 && child.local_name().as_ref().eq_ignore_ascii_case("Code") =>
             {
                 break;
             }
@@ -1026,13 +1026,11 @@ pub(super) fn error_document_code(body: &str) -> Option<String> {
     let mut code = String::new();
     loop {
         match reader.read_event().ok()? {
-            Event::Text(text) => code.push_str(&text.decode().ok()?),
-            Event::CData(data) => code.push_str(&data.decode().ok()?),
+            Event::Text(text) => code.push_str(&text),
+            Event::CData(data) => code.push_str(&data),
             Event::GeneralRef(entity) => match entity.resolve_char_ref().ok()? {
                 Some(ch) => code.push(ch),
-                None => code.push_str(quick_xml::escape::resolve_predefined_entity(
-                    &entity.decode().ok()?,
-                )?),
+                None => code.push_str(quick_xml::escape::resolve_predefined_entity(&entity)?),
             },
             Event::End(_) => break,
             Event::Eof => return None,

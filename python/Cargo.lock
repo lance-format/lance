@@ -3034,7 +3034,7 @@ dependencies = [
  "rstar",
  "serde",
  "spade",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3219,7 +3219,7 @@ dependencies = [
  "prost",
  "rand 0.9.5",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3360,7 +3360,7 @@ dependencies = [
  "more-asserts",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tokio_with_wasm",
@@ -4032,7 +4032,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "windows-link 0.100.0",
 ]
 
@@ -4152,7 +4152,7 @@ dependencies = [
  "futures",
  "hex",
  "humantime",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "lance-arrow",
  "lance-bitpacking",
  "lance-core",
@@ -4260,7 +4260,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4375,7 +4375,7 @@ dependencies = [
  "futures",
  "hex",
  "hyperloglogplus",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "lance-arrow",
  "lance-bitpacking",
  "lance-core",
@@ -4484,9 +4484,9 @@ dependencies = [
  "fst",
  "futures",
  "half",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
  "hex",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "jieba-rs",
  "lance-arrow",
  "lance-bitpacking",
@@ -4586,7 +4586,7 @@ dependencies = [
  "log",
  "metrics",
  "moka",
- "nix 0.31.4",
+ "nix",
  "object_store 0.14.3",
  "object_store_opendal",
  "opendal",
@@ -4594,7 +4594,7 @@ dependencies = [
  "path_abs",
  "pin-project",
  "prost",
- "quick-xml 0.41.0",
+ "quick-xml 0.42.0",
  "rand 0.9.5",
  "reqsign-core",
  "reqsign-file-read-tokio",
@@ -4602,12 +4602,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4634,7 +4634,7 @@ dependencies = [
  "ethnum",
  "fast-float2",
  "itoa",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "nom 8.0.0",
  "num-traits",
  "ordered-float 5.5.1",
@@ -4731,7 +4731,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "byteorder",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "lance-core",
  "roaring",
  "tracing",
@@ -4799,7 +4799,7 @@ dependencies = [
  "chrono",
  "futures",
  "humantime",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "lance-arrow",
  "lance-core",
  "lance-derive",
@@ -5019,7 +5019,7 @@ dependencies = [
  "serde_json",
  "strum",
  "strum_macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5367,18 +5367,6 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags 2.13.0",
- "cfg-if 1.0.4",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
-name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
@@ -5633,7 +5621,7 @@ dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
  "percent-encoding",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -5664,7 +5652,7 @@ dependencies = [
  "hyper",
  "itertools 0.15.0",
  "md-5",
- "nix 0.32.0",
+ "nix",
  "parking_lot 0.13.0",
  "percent-encoding",
  "quick-xml 0.42.0",
@@ -5674,7 +5662,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
@@ -6685,7 +6673,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "web-time",
@@ -6708,7 +6696,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
@@ -6971,7 +6959,7 @@ checksum = "a4e608c6638b9c18977b00b475ac1f28d14e84b27d8d42f70e0bf1e3dec127ac"
 dependencies = [
  "getrandom 0.2.17",
  "libredox",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7303,7 +7291,7 @@ dependencies = [
  "async-trait",
  "http 1.6.0",
  "reqwest 0.13.5",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tower-service",
 ]
 
@@ -8361,11 +8349,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -8381,9 +8369,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8730,7 +8718,7 @@ checksum = "050686193eb999b4bb3bc2acfa891a13da00f79734704c4b8b4ef1a10b368a3c"
 dependencies = [
  "crossbeam-channel",
  "symlink",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "time",
  "tracing-subscriber",
 ]
@@ -8862,7 +8850,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.119",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "unicode-ident",
 ]
 
@@ -9534,7 +9522,7 @@ dependencies = [
  "serde_with",
  "statrs",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-retry",
  "tokio_with_wasm",
@@ -9571,7 +9559,7 @@ dependencies = [
  "safe-transmute",
  "serde",
  "static_assertions",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -9598,7 +9586,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tokio_with_wasm",
@@ -9637,7 +9625,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "sysinfo",
- "thiserror 2.0.24",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tokio_with_wasm",

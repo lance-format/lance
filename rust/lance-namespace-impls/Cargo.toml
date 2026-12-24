@@ -75,7 +75,7 @@ uuid.workspace = true
 
 # Shared credential vending dependencies
 sha2 = { workspace = true, optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 
 # AWS credential vending dependencies (optional, enabled by "credential-vendor-aws" feature)
 aws-sdk-sts = { version = "1.38.0", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -88,7 +88,7 @@ rustls-pki-types = { version = "1", optional = true }
 # Azure credential vending dependencies (optional, enabled by "credential-vendor-azure" feature)
 chrono = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
-quick-xml = { version = "0.40", optional = true }
+quick-xml = { workspace = true, optional = true }
 
 [dev-dependencies]
 lance-io = { workspace = true, features = ["test-util"] }

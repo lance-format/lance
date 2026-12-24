@@ -16,7 +16,7 @@ byteorder = { workspace = true }
 ethnum = "1.5.2"
 fast-float2 = "0.2.3"
 itoa = "1.0"
-jiff = "0.2.10"
+jiff = "1.0"
 nom = "8.0.0"
 num-traits = { workspace = true }
 ordered-float = { version = "5.1.0", default-features = false }
