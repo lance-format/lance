@@ -27,6 +27,7 @@ use super::{
     PhraseQueryExec,
 };
 use crate::Dataset;
+use crate::index::plugin::PluginRankExec;
 
 /// The two branches sharing statistics within one [`SharedFtsScorerExec`].
 ///
@@ -184,6 +185,13 @@ impl SharedFtsCorpus {
                 {
                     return Some(ScorerRole::Consumer);
                 }
+                if let Some(node) = plan.downcast_ref::<PluginRankExec>()
+                    && node
+                        .shared_scorer()
+                        .is_some_and(|scorer| Arc::ptr_eq(scorer, template))
+                {
+                    return Some(ScorerRole::Consumer);
+                }
                 if let Some(node) = plan.downcast_ref::<FlatMatchQueryExec>()
                     && node.uses_shared_scorer(template)
                 {
@@ -221,6 +229,8 @@ impl SharedFtsCorpus {
             (Self::Match(scorer), ScorerRole::Consumer) => {
                 if let Some(node) = plan.downcast_ref::<MatchQueryExec>() {
                     node.rebuilt_with_shared_scorer(scorer.clone())
+                } else if let Some(node) = plan.downcast_ref::<PluginRankExec>() {
+                    Arc::new(node.clone().with_shared_scorer(Some(scorer.clone())))
                 } else {
                     plan.downcast_ref::<PhraseQueryExec>()
                         .ok_or_else(wrong_role)?
@@ -343,6 +353,9 @@ fn require_same_snapshot(producer: &Dataset, consumer: &Dataset) -> DataFusionRe
 fn has_shared_scorer(plan: &dyn ExecutionPlan) -> bool {
     plan.downcast_ref::<MatchQueryExec>()
         .is_some_and(|node| node.has_shared_scorer())
+        || plan
+            .downcast_ref::<PluginRankExec>()
+            .is_some_and(|node| node.shared_scorer().is_some())
         || plan
             .downcast_ref::<FlatMatchQueryExec>()
             .is_some_and(|node| node.has_shared_scorer())

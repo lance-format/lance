@@ -400,6 +400,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56aa009563c7100bafca7f0c4259b9ae83a439d676a6314b3a8c96f12a92f51"
 dependencies = [
  "bitflags 2.13.0",
+ "serde",
  "serde_core",
  "serde_json",
 ]
@@ -1399,6 +1400,9 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bytes-utils"
@@ -4726,6 +4730,7 @@ dependencies = [
  "lance-file",
  "lance-geo",
  "lance-index",
+ "lance-index-api",
  "lance-io",
  "lance-linalg",
  "lance-namespace",
@@ -5198,6 +5203,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lance-index-api"
+version = "17.0.0-beta.5"
+dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
+ "async-trait",
+ "bytes",
+ "futures",
+ "roaring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lance-index-core"
 version = "17.0.0-beta.5"
 dependencies = [
@@ -5221,6 +5241,41 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "lance-index-plugins"
+version = "17.0.0-beta.5"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "datafusion-common",
+ "datafusion-execution",
+ "datafusion-physical-plan",
+ "futures",
+ "geo-types",
+ "geoarrow-array",
+ "geoarrow-schema",
+ "lance",
+ "lance-core",
+ "lance-geo",
+ "lance-index",
+ "lance-index-api",
+ "lance-io",
+ "lance-linalg",
+ "lance-select",
+ "prost",
+ "prost-types",
+ "rand 0.9.5",
+ "roaring",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

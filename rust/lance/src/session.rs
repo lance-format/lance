@@ -27,6 +27,7 @@ use crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory;
 
 use crate::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
 use crate::index::optimize::ZoneMapMaintenance;
+use crate::index::plugin::IndexPluginRegistry;
 use crate::session::caches::GlobalMetadataCache;
 use crate::session::index_caches::GlobalIndexCache;
 use lance_table_runtime::TableSession;
@@ -101,6 +102,9 @@ pub struct Session {
 
     pub(crate) index_extensions: HashMap<(IndexType, String), Arc<dyn IndexExtension>>,
 
+    /// See [`Self::with_index_plugins`].
+    index_plugins: Option<Arc<IndexPluginRegistry>>,
+
     /// The origin latency class the process declares for the IVF_RQ indexes
     /// this session opens; see [`Self::with_index_origin_latency`]. `None`
     /// leaves each index the class of its object store.
@@ -169,6 +173,7 @@ impl std::fmt::Debug for Session {
                 "unregistered_external_blob_policy",
                 &self.unregistered_external_blob_policy(),
             )
+            .field("index_plugins", &self.index_plugins)
             .field("index_origin_latency", &self.index_origin_latency)
             .field("index_resident_columns", &self.index_resident_columns)
             .field("ivf_request_planner", &self.ivf_request_planner)
@@ -289,6 +294,20 @@ impl Session {
     pub fn with_spill_store(mut self, store: Arc<dyn SpillStore>) -> Self {
         Arc::make_mut(&mut self.table_session).set_spill_store(store);
         self
+    }
+
+    /// Answer queries through `plugins` where they can read a dataset's indices.
+    ///
+    /// Prototype. Indices no plugin reads keep using Lance's own readers. Use a
+    /// session without plugins to optimize, remap or merge indices.
+    pub fn with_index_plugins(mut self, plugins: Arc<IndexPluginRegistry>) -> Self {
+        self.index_plugins = Some(plugins);
+        self
+    }
+
+    /// The plugins set by [`Self::with_index_plugins`].
+    pub fn index_plugins(&self) -> Option<&Arc<IndexPluginRegistry>> {
+        self.index_plugins.as_ref()
     }
 
     /// Declare the origin latency class of the IVF_RQ indexes this session
@@ -604,6 +623,7 @@ impl Session {
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
+            index_plugins: None,
             index_origin_latency: None,
             index_resident_columns: ResidentColumnsSetting::Auto,
             ivf_request_planner: None,

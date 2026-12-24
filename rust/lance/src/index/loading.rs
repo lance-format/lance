@@ -69,6 +69,7 @@ use crate::index::api::DatasetIndexExt;
 use crate::index::frag_reuse::{self, load_frag_reuse_index_details, open_frag_reuse_index};
 use crate::index::frag_reuse_with_stable_row_ids::warn_about_indices_hidden_by_frag_reuse;
 use crate::index::mem_wal::open_mem_wal_index;
+use crate::index::plugin::{PluginIndex, PluginQueryParser};
 use crate::index::scalar::{self, IndexDetails, fetch_index_details, list_element};
 use crate::index::scalar_logical::segment_intersects_scope;
 use crate::index::segment::{
@@ -1317,6 +1318,23 @@ impl Dataset {
                         continue;
                     }
                 }
+            }
+
+            if keys.len() == 1
+                && let Some(resolved) = PluginIndex::resolve(self, &field_path, &index.name).await?
+            {
+                let column_type = keys[0].data_type().clone();
+                let parser =
+                    PluginQueryParser::new(index.name.clone(), resolved, column_type.clone());
+                pending_parsers.push(PendingQueryParser {
+                    field_path,
+                    column_type,
+                    index,
+                    index_details,
+                    parser: Some(Box::new(parser)),
+                    domain: None,
+                });
+                continue;
             }
 
             let plugin = match plugin_for(&index_details) {

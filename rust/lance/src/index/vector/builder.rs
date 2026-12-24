@@ -957,6 +957,53 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         })
     }
 
+    /// Build one segment from supplied models and rows, without a dataset.
+    ///
+    /// `index_dir` is relative to `store`. The caller attaches the rows with
+    /// [`Self::shuffle_data_input`] before calling [`Self::build`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_models(
+        store: Storage,
+        column: String,
+        index_dir: Path,
+        distance_type: DistanceType,
+        ivf: IvfModel,
+        quantizer: Q,
+        sub_index_params: S::BuildParams,
+        format_version: ConcreteFileVersion,
+    ) -> Result<Self> {
+        let shuffler = lance_index::vector::v3::shuffler::create_owned_ivf_shuffler(
+            ivf.num_partitions(),
+            format_version,
+            None,
+        )?;
+        Ok(Self {
+            store,
+            column,
+            index_dir,
+            distance_type,
+            dataset: None,
+            shuffler: Some(shuffler.into()),
+            ivf_params: None,
+            quantizer_params: None,
+            sub_index_params: Some(sub_index_params),
+            ivf: Some(ivf),
+            quantizer: Some(quantizer),
+            shuffle_reader: None,
+            shuffle_data_input: Mutex::new(None),
+            ivf_update: None,
+            existing_indices: Vec::new(),
+            frag_reuse_index: None,
+            fragment_filter: None,
+            optimize_options: None,
+            target_partition_size: None,
+            transpose_codes: true,
+            format_version,
+            progress: Arc::new(NoopIndexBuildProgress),
+            merge_write_pipeline_depth: 0,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_incremental(
         dataset: Dataset,

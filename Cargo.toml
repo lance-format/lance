@@ -11,7 +11,9 @@ members = [
     "rust/lance-file",
     "rust/lance-geo",
     "rust/lance-index",
+    "rust/lance-index-api",
     "rust/lance-index-core",
+    "rust/lance-index-plugins",
     "rust/lance-index-utils",
     "rust/lance-io",
     "rust/lance-io-ffi",
@@ -75,6 +77,7 @@ lance-encoding = { version = "=17.0.0-beta.5", path = "./rust/lance-encoding" }
 lance-file = { version = "=17.0.0-beta.5", path = "./rust/lance-file" }
 lance-geo = { version = "=17.0.0-beta.5", path = "./rust/lance-geo" }
 lance-index = { version = "=17.0.0-beta.5", path = "./rust/lance-index" }
+lance-index-api = { version = "=17.0.0-beta.5", path = "./rust/lance-index-api" }
 lance-index-core = { version = "=17.0.0-beta.5", path = "./rust/lance-index-core" }
 lance-index-utils = { version = "=17.0.0-beta.5", path = "./rust/lance-index-utils" }
 lance-io = { version = "=17.0.0-beta.5", path = "./rust/lance-io", default-features = false }

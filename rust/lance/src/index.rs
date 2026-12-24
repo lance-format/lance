@@ -28,6 +28,7 @@ pub(crate) mod local_fragment_aliases;
 pub mod mem_wal;
 pub(crate) mod memory_progress;
 pub mod optimize;
+pub mod plugin;
 pub mod prefilter;
 mod prewarm;
 pub(crate) mod provenance;

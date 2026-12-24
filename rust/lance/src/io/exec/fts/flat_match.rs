@@ -28,6 +28,7 @@ use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
+use crate::index::plugin::PluginRankExec;
 use crate::index::scalar::inverted::{
     ResolvedFtsField, load_fts_tokenizer_params, load_segment_details,
     load_segments_with_index_name, resolve_fts_field,
@@ -1117,6 +1118,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let document_granularity = self.document_granularity;
         let document_column = self.document_column.clone();
         let phrase_slop = self.params.phrase_slop;
+        let (plugin_query, params) = (self.query.clone(), self.params.clone());
 
         // Lets `flat_bm25_search_stream_with_metrics` attribute the spawn_cpu
         // tokenize work and synchronous scoring back onto this node's
@@ -1159,6 +1161,18 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     }
                 };
                 let segments = segments.filter(|segments| !segments.is_empty());
+                // A plugin's segments are not Lance's to open, so ask it to count.
+                let plugin = match &segments {
+                    Some(segments) => {
+                        PluginRankExec::try_match(&ds, segments, &plugin_query, &params).await?
+                    }
+                    None => None,
+                };
+                let (preset_base_scorer, segments) = match (plugin, preset_base_scorer) {
+                    (Some(_), Some(scorer)) => (Some(scorer), None),
+                    (Some(plugin), None) => (Some(Arc::new(plugin.indexed_scorer().await?)), None),
+                    (None, scorer) => (scorer, segments),
+                };
                 let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
                     None => {
                         // A residual-only distributed scope must not implicitly

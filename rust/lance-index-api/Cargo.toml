@@ -1,0 +1,29 @@
+[package]
+name = "lance-index-api"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Prototype of the contract between Lance and pluggable indices"
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+publish = false
+
+# This crate must stay free of DataFusion and of every other Lance crate, so
+# that it can follow its own release schedule and be mirrored by a C ABI.
+[dependencies]
+arrow-array.workspace = true
+arrow-ipc.workspace = true
+arrow-schema = { workspace = true, features = ["serde"] }
+async-trait.workspace = true
+bytes = { workspace = true, features = ["serde"] }
+futures.workspace = true
+roaring.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

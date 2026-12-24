@@ -1,0 +1,49 @@
+[package]
+name = "lance-index-plugins"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Prototype: Lance's own indices behind the pluggable index contract"
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+datafusion-common.workspace = true
+datafusion-execution.workspace = true
+datafusion-physical-plan.workspace = true
+futures.workspace = true
+lance = { workspace = true, features = ["geo"] }
+lance-core.workspace = true
+lance-geo.workspace = true
+lance-index.workspace = true
+lance-index-api.workspace = true
+lance-io.workspace = true
+lance-linalg.workspace = true
+lance-select.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+roaring.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+geo-types.workspace = true
+geoarrow-array.workspace = true
+geoarrow-schema.workspace = true
+rand.workspace = true
+rstest.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

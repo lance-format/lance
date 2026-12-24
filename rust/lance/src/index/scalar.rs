@@ -36,6 +36,7 @@ use uuid::Uuid;
 use crate::index::DatasetIndexExt;
 use crate::index::create::CreateIndexBuilder;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::plugin::PluginScalarIndex;
 use crate::index::vector::details::is_vector_details_type;
 use crate::session::index_caches::ProstAny;
 use crate::{
@@ -1242,6 +1243,12 @@ pub(crate) async fn open_scalar_index_with_plan(
         dataset, index, staged, purpose, metrics,
     )
     .await?;
+    if resolved.is_none()
+        && purpose == super::frag_reuse::OpenPurpose::Query
+        && let Some(opened) = PluginScalarIndex::open(dataset, column, index).await?
+    {
+        return Ok(opened);
+    }
     open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
 }
 

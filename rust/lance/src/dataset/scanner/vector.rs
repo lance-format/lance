@@ -51,6 +51,7 @@ use roaring::RoaringBitmap;
 use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::plugin::PluginRankExec;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{
@@ -66,7 +67,7 @@ use crate::io::exec::knn::{
     new_knn_exec_with_refinement_cache, scale_distance,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
-use crate::io::exec::utils::{ScopedFilteredRowsExec, shared_prefilter_source};
+use crate::io::exec::utils::{PreFilterMasks, ScopedFilteredRowsExec, shared_prefilter_source};
 use crate::io::exec::{
     FilterPlan as ExprFilterPlan, KNNVectorDistanceExec, LanceFilterExec, Planner, PreFilterSource,
     RowAddrMaskFilterExec, project,
@@ -1911,16 +1912,33 @@ impl Scanner {
         score_scale: f32,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let prefilter_source = self.ann_prefilter_source(filter_plan, index).await?;
-        let inner_fanout_search = new_knn_exec_with_refinement_cache(
-            self.dataset.clone(),
-            index,
-            q,
-            prefilter_source,
-            overlay_block,
-            self.external_row_mask.clone(),
-            self.quantized_refine_factor,
-            self.quantized_refinement_cache_options(index, filter_plan.expr),
-        )?;
+        let plugin = match self.quantized_refine_factor {
+            Some(_) => None,
+            None => PluginRankExec::try_vector(&self.dataset, index, q).await?,
+        };
+        let (inner_fanout_search, score_scale): (Arc<dyn ExecutionPlan>, f32) = match plugin {
+            Some(plugin) => {
+                let masks = PreFilterMasks::row_ids(overlay_block, self.external_row_mask.clone());
+                // Plugins return the metric's own values, so nothing to rescale.
+                (
+                    Arc::new(plugin.with_prefilter(prefilter_source, masks)),
+                    1.0,
+                )
+            }
+            None => {
+                let search = new_knn_exec_with_refinement_cache(
+                    self.dataset.clone(),
+                    index,
+                    q,
+                    prefilter_source,
+                    overlay_block,
+                    self.external_row_mask.clone(),
+                    self.quantized_refine_factor,
+                    self.quantized_refinement_cache_options(index, filter_plan.expr),
+                )?;
+                (search, score_scale)
+            }
+        };
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, inner_fanout_search.schema().as_ref())?,
             options: SortOptions {

@@ -56,6 +56,7 @@ use uuid::Uuid;
 use crate::dataset::Dataset;
 use crate::dataset::index::IndexReadSchedulers;
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
+use crate::index::plugin::PluginRankExec;
 use crate::index::scalar::fetch_index_details;
 use crate::index::scalar::inverted::{
     load_segment_details, normalize_inverted_details, resolve_fts_field,
@@ -2361,8 +2362,23 @@ impl Scanner {
         let (indexed_plan, shared_scorer) = match segments {
             Some(segments) => {
                 let shared_scorer = Arc::new(SharedFtsScorer::new());
-                let indexed_plan: Arc<dyn ExecutionPlan> = match phrase {
-                    Some(phrase) => {
+                let plugin = match phrase {
+                    Some(_) => None,
+                    None => {
+                        PluginRankExec::try_match(&self.dataset, &segments, &match_query, params)
+                            .await?
+                    }
+                };
+                let indexed_plan: Arc<dyn ExecutionPlan> = match (phrase, plugin) {
+                    (_, Some(plugin)) => {
+                        let masks = PreFilterMasks::row_ids(None, self.external_row_mask.clone());
+                        Arc::new(
+                            plugin
+                                .with_prefilter(prefilter_source.clone(), masks)
+                                .with_shared_scorer(Some(shared_scorer.clone())),
+                        )
+                    }
+                    (Some(phrase), None) => {
                         let mut exec = PhraseQueryExec::new_with_segments_and_document_granularity(
                             self.dataset.clone(),
                             phrase.clone(),
@@ -2378,7 +2394,7 @@ impl Scanner {
                         }
                         Arc::new(exec)
                     }
-                    None => {
+                    (None, None) => {
                         let mut exec = MatchQueryExec::new_with_segments_and_document_granularity(
                             self.dataset.clone(),
                             match_query.clone(),
@@ -2554,9 +2570,12 @@ impl Scanner {
                 };
                 let has_flat_path =
                     !self.fast_search && (!flat_fragments.is_empty() || !stale_rows.is_empty());
+                let plugin = self
+                    .plugin_match_query(query, params, document_granularity, &preset_segments)
+                    .await?;
                 let shared_scorer = (has_flat_path
-                    && (document_granularity.is_list_element() || is_fuzzy))
-                    .then(|| Arc::new(SharedFtsScorer::new()));
+                    && (document_granularity.is_list_element() || is_fuzzy || plugin.is_some()))
+                .then(|| Arc::new(SharedFtsScorer::new()));
                 let mut match_exec = match preset_segments {
                     Some(segments) => MatchQueryExec::new_with_segments_and_document_granularity(
                         self.dataset.clone(),
@@ -2580,8 +2599,15 @@ impl Scanner {
                 if let Some(shared_scorer) = &shared_scorer {
                     match_exec = match_exec.with_shared_scorer(shared_scorer.clone());
                 }
-                match_exec = match_exec.with_masks(context.masks(&stale_rows).await?);
-                let match_plan = Some(Arc::new(match_exec) as Arc<dyn ExecutionPlan>);
+                let masks = context.masks(&stale_rows).await?;
+                let match_plan: Option<Arc<dyn ExecutionPlan>> = Some(match plugin {
+                    Some(plugin) => Arc::new(
+                        plugin
+                            .with_prefilter(prefilter_source.clone(), masks)
+                            .with_shared_scorer(shared_scorer.clone()),
+                    ),
+                    None => Arc::new(match_exec.with_masks(masks)),
+                });
                 let flat_match_plan = if has_flat_path {
                     let flat_filter = if is_fuzzy {
                         let candidate_filter = self
@@ -2661,6 +2687,32 @@ impl Scanner {
             Some(shared_scorer) => Arc::new(SharedFtsScorerExec::new(plan, shared_scorer)),
             None => plan,
         })
+    }
+
+    /// Offer a match query to the index plugin that reads the column's segments.
+    async fn plugin_match_query(
+        &self,
+        query: &MatchQuery,
+        params: &FtsSearchParams,
+        document_granularity: DocumentGranularity,
+        preset_segments: &Option<Vec<IndexMetadata>>,
+    ) -> Result<Option<PluginRankExec>> {
+        let Some(column) = query.column.as_deref() else {
+            return Ok(None);
+        };
+        if self.dataset.session().index_plugins().is_none() {
+            return Ok(None);
+        }
+        let segments = match preset_segments {
+            Some(segments) => Some(segments.clone()),
+            None => self.fts_segments(column, document_granularity).await?,
+        };
+        match segments {
+            Some(segments) => {
+                PluginRankExec::try_match(&self.dataset, &segments, query, params).await
+            }
+            None => Ok(None),
+        }
     }
 
     fn combine_fts_leaf_plans(
