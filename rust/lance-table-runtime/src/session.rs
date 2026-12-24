@@ -12,7 +12,7 @@ use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
 use crate::manifest::loads::ManifestLoads;
-use crate::rowids::cache::RowIdFragmentRegistry;
+use crate::rowids::RowIdFragmentRegistry;
 
 /// Access policy for external blob descriptors that do not name a registered base.
 ///

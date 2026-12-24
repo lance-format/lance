@@ -27,7 +27,9 @@ struct RowIdTelemetry;
 
 impl tracing::Subscriber for RowIdTelemetry {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target().starts_with("lance::dataset::rowids")
+        ["lance::dataset::rowids", "lance_table_runtime::rowids"]
+            .iter()
+            .any(|module| metadata.target().starts_with(module))
             && metadata.fields().field("event").is_some()
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {

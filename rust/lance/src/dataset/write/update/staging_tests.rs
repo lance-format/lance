@@ -2292,7 +2292,7 @@ async fn test_update_staging_duplicate_live_row_ids_rejected_and_deleted_old_cop
     }
 
     // Reproduce the accepted `Operation::Merge` overlapping-lineage fixture from
-    // `dataset::rowids::resolve::tests::all_fragment_candidates_validate_live_copies`:
+    // `lance_table_runtime::rowids::resolve::tests::all_fragment_candidates_validate_live_copies`:
     // fragment 0 holds row IDs 0..10; overwrite fragment 1's row IDs with 0..10 too.
     let mut fragments = ds.manifest.fragments.as_ref().clone();
     // Strip the previous spilled lineage carrier file(s) from fragment 1 before placing the

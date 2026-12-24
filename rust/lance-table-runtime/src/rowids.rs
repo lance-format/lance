@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Read and validate stable row IDs and per-row dataset versions.
+//! Read, validate and resolve stable row IDs, and read per-row dataset versions.
 
-#[doc(hidden)]
-pub mod cache;
+mod cache;
 mod capture;
+mod group;
+#[doc(hidden)]
+pub mod resolve;
 mod spill;
 mod take;
+#[cfg(test)]
+mod test_tables;
 mod validate;
 
 use std::sync::Arc;
@@ -33,6 +37,7 @@ use crate::caches::{
 use crate::fragment::FragmentReadContext;
 use crate::io::deletion::read_table_deletion_file;
 
+pub(crate) use cache::RowIdFragmentRegistry;
 #[doc(hidden)]
 pub use capture::{CapturedRowIds, capture_unordered_rowids, make_rowid_capture_stream};
 #[doc(hidden)]
