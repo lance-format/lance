@@ -235,22 +235,15 @@ impl AwsStoreProvider {
                     .map_err(crate::storage::backend::object_store::from_error)?,
             ) as Arc<dyn OSObjectStore>)
         };
-        builder = builder.with_http_connector(MarkerConnector::files(cloud_http_connector(
+        let connector = MarkerConnector::files(cloud_http_connector(
             throttle_state,
             metrics_base,
             Transport::new(params.http_client_wrapper.as_ref()),
-        )));
-
-        let use_multipart_copy = builder
-            .get_config_value(&AmazonS3ConfigKey::CopyIfNotExists)
-            .is_some_and(|mode| mode.trim() == "multipart");
-        let store = Arc::new(
-            builder
-                .clone()
-                .build()
-                .map_err(crate::storage::backend::object_store::from_error)?,
-        );
-        let client = ConditionalS3Store::new(store, builder, client_options, use_multipart_copy)
+        ));
+        let bucket = base_path
+            .host_str()
+            .ok_or_else(|| Error::invalid_input("S3 URL must contain bucket name"))?;
+        let client = ConditionalS3Store::new(builder, client_options, bucket, connector)
             .map_err(crate::storage::backend::object_store::from_error)?;
         Ok((Arc::new(client), directory_store))
     }
@@ -415,7 +408,7 @@ impl StorageProvider for AwsStoreProvider {
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         backend_config.use_constant_size_upload_parts = use_constant_size_upload_parts;
-        backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
+        backend_config.max_single_copy_size = Some(conditional_copy::MAX_COPY_PART_SIZE);
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Aws);
         Ok(backend_config)
