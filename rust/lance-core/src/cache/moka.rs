@@ -761,6 +761,9 @@ mod tests {
 /// Registry identifier for the built-in Moka backend.
 pub const MOKA_BACKEND_KIND: &str = "moka";
 
+/// Upper bound enforced by Moka 0.12 for `time_to_live` and `time_to_idle` (1,000 years).
+const MAX_EXPIRATION_SECS: u64 = 31_536_000_000;
+
 fn parse_positive_secs(option: &str, value: &str) -> Result<Duration> {
     if value.is_empty() {
         return Err(crate::Error::invalid_input(format!(
@@ -776,6 +779,11 @@ fn parse_positive_secs(option: &str, value: &str) -> Result<Duration> {
     if secs == 0 {
         return Err(crate::Error::invalid_input(format!(
             "moka cache backend: {option} must be positive"
+        )));
+    }
+    if secs > MAX_EXPIRATION_SECS {
+        return Err(crate::Error::invalid_input(format!(
+            "moka cache backend: {option} must be at most {MAX_EXPIRATION_SECS} seconds"
         )));
     }
     Ok(Duration::from_secs(secs))
@@ -966,16 +974,33 @@ mod moka_registry_tests {
         let _backend =
             build_from_uri("moka://?capacity=1048576&time_to_live_secs=3600&time_to_idle_secs=600")
                 .unwrap();
+
+        let max_cfg = parse_backend_uri(&format!(
+            "moka://?capacity=256&time_to_live_secs={MAX_EXPIRATION_SECS}&time_to_idle_secs={MAX_EXPIRATION_SECS}"
+        ))
+        .unwrap();
+        let max_backend = build_moka_backend(&max_cfg).unwrap();
+        assert_eq!(
+            max_backend.time_to_live(),
+            Some(Duration::from_secs(MAX_EXPIRATION_SECS))
+        );
+        assert_eq!(
+            max_backend.time_to_idle(),
+            Some(Duration::from_secs(MAX_EXPIRATION_SECS))
+        );
     }
 
     #[test]
     fn test_moka_rejects_invalid_ttl_and_tti_options() {
         let _lock = registry_test_lock();
+        let over_max = (MAX_EXPIRATION_SECS + 1).to_string();
         for (opt, val, expected) in [
             ("time_to_idle_secs", "0", "must be positive"),
             ("time_to_live_secs", "0", "must be positive"),
             ("time_to_idle_secs", "", "must not be empty"),
             ("time_to_live_secs", "abc", "cannot parse time_to_live_secs"),
+            ("time_to_live_secs", over_max.as_str(), "must be at most"),
+            ("time_to_idle_secs", over_max.as_str(), "must be at most"),
         ] {
             let cfg = BackendConfig::new("moka")
                 .unwrap()
