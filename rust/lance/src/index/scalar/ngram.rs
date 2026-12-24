@@ -44,6 +44,7 @@ pub(in crate::index) async fn merge_segments(
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
 ) -> Result<(IndexMetadata, bool)> {
+    lance_index::resources::admission::check_unscoped_index_build("n-gram segment merge")?;
     let merge = SegmentMerge::new(dataset, "NGram", &segments)?;
     let field_path = merge.field_path();
     let json_details = segments[0].index_details.as_deref().filter(|details| {

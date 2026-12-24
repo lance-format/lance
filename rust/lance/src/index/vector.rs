@@ -1291,6 +1291,7 @@ pub(crate) async fn build_distributed_vector_index(
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<(Uuid, Vec<IndexFile>)> {
+    lance_index::resources::admission::check_unscoped_index_build("distributed vector build")?;
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
         column,
@@ -3099,6 +3100,7 @@ pub async fn initialize_vector_index(
     source_index: &IndexMetadata,
     field_names: &[&str],
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("initialize vector index")?;
     if field_names.is_empty() || field_names.len() > 1 {
         return Err(Error::index(format!(
             "Unsupported fields for vector index: {:?}",

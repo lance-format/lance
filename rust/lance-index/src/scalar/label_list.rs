@@ -457,6 +457,7 @@ impl LabelListIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("LabelList remap")?;
         let mut mapping = PostingRemap::new(mapping);
         let remapped_nulls = mapping.apply(&self.list_nulls).await?;
         let mut writer = new_bounded_bitmap_batch_writer(
@@ -531,6 +532,7 @@ impl LabelListIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: &dyn IndexBuildProgress,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("label list segment merge")?;
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "LabelList segment merge requires at least one source segment".to_string(),
@@ -723,6 +725,7 @@ impl ScalarIndex for LabelListIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("label list update")?;
         Self::merge_segments(
             &[self],
             Some(new_data),
@@ -1359,6 +1362,7 @@ pub async fn merge_label_list_indices(
     old_data_filter: Option<OldIndexDataFilter>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("label list segment merge")?;
     let segments = source_indices.iter().map(Arc::as_ref).collect::<Vec<_>>();
     let old_data_filters = vec![old_data_filter; segments.len()];
     LabelListIndex::merge_segments(
@@ -1547,6 +1551,7 @@ impl BasicTrainer for LabelListIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("label_list trainer")?;
         let schema = data.schema();
         let field = schema
             .column_with_name(VALUE_COLUMN_NAME)

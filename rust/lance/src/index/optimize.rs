@@ -624,6 +624,16 @@ fn validate_partition_rebalancing_options(options: &OptimizeOptions) -> Result<(
     Ok(())
 }
 
+pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
+    options.index_build_options.validate()?;
+    let coordinator = lance_index::resources::admission::process_index_build_coordinator();
+    lance_index::resources::admission::resolve_index_build_options(
+        options.index_build_options.clone(),
+        coordinator.as_deref(),
+    )?
+    .require_unbounded("optimize indices")
+}
+
 /// Plan the optimization of the dataset's indices.
 ///
 /// See the module documentation for what the plan contains and which indices
@@ -634,6 +644,7 @@ pub async fn plan_optimize_indices(
     dataset: &Dataset,
     options: &OptimizeOptions,
 ) -> Result<OptimizeIndicesPlan> {
+    check_build_resources(options)?;
     let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
     let stages = scope.stages();
     // A split rebuild, and a `consolidate_selected` over segments with
@@ -1581,6 +1592,7 @@ impl OptimizeIndexTask {
         dataset: &Dataset,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Option<IndexSegmentResult>> {
+        lance_index::resources::admission::check_unscoped_index_build("optimize build task")?;
         let mut options = OptimizeOptions::default().progress(progress);
         options.num_indices_to_merge = self.num_indices_to_merge;
         options.enable_partition_rebalancing = self.enable_partition_rebalancing;
@@ -1756,6 +1768,7 @@ impl OptimizeIndexMerge {
         task_results: &[IndexSegmentResult],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Option<IndexSegmentResult>> {
+        lance_index::resources::admission::check_unscoped_index_build("optimize merge task")?;
         let mut inputs = self.old_segments.clone();
         let mut from_tasks = 0;
         let mut replaces: Vec<Uuid> = self
@@ -1935,6 +1948,10 @@ async fn commit_optimize_indices_with_config(
     options: &OptimizeOptions,
     commit_config: &CommitConfig,
 ) -> Result<()> {
+    options.index_build_options.validate()?;
+    options
+        .index_build_options
+        .require_unbounded("commit optimize indices")?;
     if results.is_empty() {
         let indices = load_all_indices(dataset).await?;
         if !dataset.mem_wal_catch_up_would_advance(&indices)?

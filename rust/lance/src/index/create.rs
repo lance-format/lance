@@ -32,6 +32,10 @@ use futures::{FutureExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+use lance_index::resources::{
+    FtsMemoryLimit, IndexBuildOptions,
+    admission::{process_index_build_coordinator, resolve_index_build_options},
+};
 use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
     metrics::NoOpMetricsCollector,
@@ -86,7 +90,7 @@ struct ResolvedSegmentTarget {
 }
 
 /// Shared build configuration for [`CreateIndexBuilder`] and [`IndexSegmentBuilder`].
-struct IndexBuildOptions<'a> {
+struct IndexBuildRequest<'a> {
     columns: Vec<String>,
     index_type: IndexType,
     params: &'a dyn IndexParams,
@@ -95,13 +99,14 @@ struct IndexBuildOptions<'a> {
     index_uuid: Option<Uuid>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
+    resource_options: IndexBuildOptions,
     /// `None` when the build is part of an operation it would misreport.
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
     is_copy_of_existing: bool,
 }
 
-impl<'a> IndexBuildOptions<'a> {
+impl<'a> IndexBuildRequest<'a> {
     fn new(columns: &[&str], index_type: IndexType, params: &'a dyn IndexParams) -> Self {
         lance_index::registry::ensure_table_details_capabilities_registered();
         Self {
@@ -113,9 +118,47 @@ impl<'a> IndexBuildOptions<'a> {
             index_uuid: None,
             preprocessed_data: None,
             progress: Arc::new(NoopIndexBuildProgress),
+            resource_options: IndexBuildOptions::default(),
             memory_operation: Some(ObservedOperation::CreateIndex),
             is_copy_of_existing: false,
         }
+    }
+
+    fn check_build_resources(&self) -> Result<()> {
+        self.resource_options.validate()?;
+        let coordinator = process_index_build_coordinator();
+        if !self.resource_options.is_bounded() && coordinator.is_none() {
+            return Ok(());
+        }
+        let params = self.params.as_any();
+        let memory_limit_mb = if self.index_type == IndexType::Inverted
+            && let Some(params) = params.downcast_ref::<InvertedIndexParams>()
+        {
+            params
+                .explicit_memory_limit_mb()
+                .map(|limit| {
+                    usize::try_from(limit).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "FTS memory_limit_mb={limit} does not fit usize"
+                        ))
+                    })
+                })
+                .transpose()?
+        } else if let Some(params) = params.downcast_ref::<ScalarIndexParams>()
+            && (self.index_type == IndexType::Inverted
+                || (self.index_type == IndexType::Scalar
+                    && scalar_plugin_name(&params.index_type).eq_ignore_ascii_case("inverted")))
+        {
+            FtsMemoryLimit::parse(params.params.as_deref().unwrap_or("{}"))?.memory_limit_mb
+        } else {
+            None
+        };
+        let options = self
+            .resource_options
+            .clone()
+            .with_fts_memory_limit_mb(memory_limit_mb)?;
+        resolve_index_build_options(options, coordinator.as_deref())?
+            .require_unbounded(&format!("{} create", self.index_type))
     }
 
     fn with_preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
@@ -284,7 +327,7 @@ fn resolve_segment_target(
 /// not open the fragment reuse index for scalar builds.
 pub struct IndexSegmentBuilder<'a> {
     dataset: &'a Dataset,
-    options: IndexBuildOptions<'a>,
+    options: IndexBuildRequest<'a>,
     name_hint: Option<String>,
 }
 
@@ -297,7 +340,7 @@ impl<'a> IndexSegmentBuilder<'a> {
     ) -> Self {
         Self {
             dataset,
-            options: IndexBuildOptions::new(columns, index_type, params),
+            options: IndexBuildRequest::new(columns, index_type, params),
             name_hint: None,
         }
     }
@@ -345,10 +388,33 @@ impl<'a> IndexSegmentBuilder<'a> {
         self
     }
 
+    /// Set operation limits in bytes. Staged segment builds currently refuse
+    /// configured limits before beginning training.
+    ///
+    /// ```
+    /// # use lance::{Dataset, IndexBuildOptions};
+    /// # use lance::index::DatasetIndexExt;
+    /// # use lance_index::{IndexType, scalar::ScalarIndexParams};
+    /// # fn example(dataset: &Dataset) {
+    /// let params = ScalarIndexParams::default();
+    /// let segment = dataset
+    ///     .index_segment_builder(&["id"], IndexType::BTree, &params)
+    ///     .with_index_build_options(IndexBuildOptions {
+    ///         memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///         ..Default::default()
+    ///     });
+    /// # }
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.options.resource_options = options;
+        self
+    }
+
     /// Build the uncommitted physical [`IndexSegment`] without mutating or
     /// committing to the dataset.
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<IndexSegment> {
+        self.options.check_build_resources()?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
@@ -381,7 +447,7 @@ impl<'a> IndexSegmentBuilder<'a> {
 }
 
 fn execute_segment<'a>(
-    options: &'a mut IndexBuildOptions<'_>,
+    options: &'a mut IndexBuildRequest<'_>,
     dataset: &'a Dataset,
     name_hint: Option<&'a str>,
     artifacts: &'a mut CommitArtifacts,
@@ -764,7 +830,7 @@ impl<'a> IntoFuture for IndexSegmentBuilder<'a> {
 
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
-    options: IndexBuildOptions<'a>,
+    options: IndexBuildRequest<'a>,
     name: Option<String>,
     replace: bool,
     /// Transaction properties to store with this commit.
@@ -780,11 +846,36 @@ impl<'a> CreateIndexBuilder<'a> {
     ) -> Self {
         Self {
             dataset,
-            options: IndexBuildOptions::new(columns, index_type, params),
+            options: IndexBuildRequest::new(columns, index_type, params),
             name: None,
             replace: false,
             transaction_properties: None,
         }
+    }
+
+    /// Set execution limits in bytes for the entire build.
+    ///
+    /// Dataset build routes currently refuse these limits before starting work.
+    /// The FTS worker memory setting in MiB conflicts with an explicit operation
+    /// memory limit. With no operation limits or process policy, that setting
+    /// continues to tune the existing FTS worker.
+    ///
+    /// ```
+    /// # use lance::{Dataset, IndexBuildOptions};
+    /// # use lance::index::CreateIndexBuilder;
+    /// # use lance_index::{IndexType, scalar::ScalarIndexParams};
+    /// # fn example(dataset: &mut Dataset) {
+    /// let params = ScalarIndexParams::default();
+    /// let builder = CreateIndexBuilder::new(dataset, &["value"], IndexType::BTree, &params)
+    ///     .with_index_build_options(IndexBuildOptions {
+    ///         memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///         ..Default::default()
+    ///     });
+    /// # }
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.options.resource_options = options;
+        self
     }
 
     /// Mark the parameters as copied from an existing index, skipping the checks
@@ -870,6 +961,7 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
+        self.options.check_build_resources()?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
@@ -994,6 +1086,7 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
+        self.options.check_build_resources()?;
         self.dataset.ensure_published()?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;

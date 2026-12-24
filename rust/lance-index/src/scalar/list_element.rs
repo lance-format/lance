@@ -1000,6 +1000,7 @@ impl ListElementIndex {
         dest_store: &dyn IndexStore,
         filters: &[Option<OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element segment merge")?;
         let first = segments.first().ok_or_else(|| {
             Error::invalid_input("cannot merge a list-element index without source segments")
         })?;
@@ -1188,6 +1189,7 @@ impl ScalarIndex for ListElementIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap(mapping, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1197,6 +1199,7 @@ impl ScalarIndex for ListElementIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap_streaming(translator, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1211,6 +1214,7 @@ impl ScalarIndex for ListElementIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element index update")?;
         let new_data = sort_by_key(new_data, self.codec.clone()).await?;
         let target = self
             .target
@@ -1325,6 +1329,7 @@ impl BasicTrainer for ListElementIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ListElementTrainingRequest>()
             .map_err(|_| Error::internal("list-element training got a foreign request"))?;

@@ -1749,6 +1749,7 @@ pub async fn build_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF training")?;
     build_ivf_model_with_options(
         dataset,
         column,
@@ -1915,6 +1916,7 @@ pub async fn train_ivf_model_from_sample(
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF sample training")?;
     train_ivf_model_from_sample_with_options(
         training_data,
         metric_type,
@@ -2135,6 +2137,7 @@ pub async fn build_ivf_pq_index(
     pq_params: &PQBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF PQ build")?;
     let (ivf_model, pq) = build_ivf_model_and_pq(
         dataset,
         column,
@@ -2207,6 +2210,7 @@ pub async fn build_ivf_hnsw_pq_index(
     hnsw_params: &HnswBuildParams,
     pq_params: &PQBuildParams,
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF HNSW PQ build")?;
     let params = VectorIndexParams::with_ivf_hnsw_pq_params(
         metric_type,
         ivf_params.clone(),
@@ -2614,6 +2618,10 @@ async fn write_ivf_pq_file(
     })
 }
 
+/// Assemble an IVF-PQ index file from precomputed partitions and codes.
+///
+/// Returns [`Error::NotSupported`] when a process-wide index build policy is
+/// installed, before opening the destination or polling the input streams.
 pub async fn write_ivf_pq_file_from_existing_index(
     dataset: &Dataset,
     column: &str,
@@ -2623,6 +2631,7 @@ pub async fn write_ivf_pq_file_from_existing_index(
     pq: ProductQuantizer,
     streams: Vec<impl Stream<Item = Result<RecordBatch>>>,
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF PQ shuffled write")?;
     super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
 
     let obj_store = dataset.table_state.storage.as_ref();

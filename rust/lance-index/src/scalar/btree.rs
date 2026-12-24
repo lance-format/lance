@@ -2973,6 +2973,7 @@ impl ScalarIndex for BTreeIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree remap")?;
         // The page streams are `'static`, so the map is shared through an
         // owned translator (the same clone this method always made).
         self.remap_with(RowAddrTranslator::sync(mapping.clone()), dest_store)
@@ -2984,6 +2985,7 @@ impl ScalarIndex for BTreeIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree remap")?;
         self.remap_with(translator.clone(), dest_store).await
     }
 
@@ -2993,6 +2995,7 @@ impl ScalarIndex for BTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree update")?;
         // Updating is the single-segment case of a segment merge: union this
         // index's data with `new_data`, re-sort on value, and retrain.
         Self::merge_segments(
@@ -3178,6 +3181,7 @@ async fn write_btree_index(
     fragment_ids: Option<Vec<u32>>,
     range_id: Option<u32>,
 ) -> Result<Vec<IndexFile>> {
+    crate::resources::admission::check_unscoped_index_build("btree build")?;
     let batch_size_usize = checked_batch_size(batch_size).map_err(Error::invalid_input)?;
     // Create `partition_id` for distributed index building.
     // This ID serves as a high-level mask (first 32 bits of a u64) to ensure
@@ -4031,6 +4035,7 @@ impl BasicTrainer for BTreeIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("btree trainer")?;
         let request = request
             .as_any()
             .downcast_ref::<BTreeTrainingRequest>()
