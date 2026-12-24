@@ -971,6 +971,13 @@ async fn check_commit_window<'a>(
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
     rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    // After the pairwise checks, so that a conflict with a transaction that
+    // can still be read keeps its own error.
+    rebase.check_missing_config_changes(
+        &missing,
+        &read_version_dataset.manifest,
+        &dataset.manifest,
+    )?;
     Ok(CommitWindow {
         dataset,
         rebase,
