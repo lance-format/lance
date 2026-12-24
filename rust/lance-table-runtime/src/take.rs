@@ -33,7 +33,7 @@ use lance_table::rowids::compute_row_offset_array;
 use roaring::RoaringBitmap;
 
 use crate::fragment::{BaseSchedulers, FragmentReadContext};
-use crate::rowids::resolve_take_row_ids;
+use crate::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
@@ -432,9 +432,14 @@ impl<'a> TableView<'a> {
         if !self.manifest.uses_stable_row_ids() {
             return Ok(Cow::Borrowed(row_ids));
         }
-        let table = self.to_table();
-        let Some(resolved) =
-            resolve_take_row_ids(&table, row_ids, !options.ignore_deletions).await?
+        let Some(resolved) = resolve_take_row_ids(
+            *self,
+            row_ids,
+            !options.ignore_deletions,
+            // Repeated takes of one snapshot can be many times slower with `Fragments`.
+            RowIdLookup::CompleteIndex,
+        )
+        .await?
         else {
             return Ok(Cow::Borrowed(row_ids));
         };

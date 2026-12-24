@@ -23,6 +23,7 @@ use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
+use lance_table_runtime::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
 use lance_table_runtime::{
     MissingRowPolicy, TableView, TakeOptions, TakeProjection, TakeSelection,
 };
@@ -514,10 +515,11 @@ async fn execute_rows_take(
     let selection = match rows {
         TakeRowsRef::Ids([]) => TakeSelection::RowAddresses(&[]),
         TakeRowsRef::Ids(ids) => {
-            if let Some(resolved) = lance_table_runtime::rowids::resolve::resolve_take_row_ids(
+            if let Some(resolved) = resolve_take_row_ids(
                 dataset.table_view(),
                 ids,
                 !options.ignore_deletions,
+                RowIdLookup::Fragments,
             )
             .await?
             {
