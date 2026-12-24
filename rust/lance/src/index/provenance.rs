@@ -24,6 +24,9 @@ use lance_table::format::{
     DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ROW_ID_FIELD_ID, RowIdMeta,
     is_detached_version,
 };
+use lance_table::transaction::coverage_repair::Tracer;
+use lance_table_runtime::commit::conflict_resolver as runtime_resolver;
+use lance_table_runtime::commit::load_and_trace_transactions_until;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -2586,6 +2589,10 @@ async fn replay_staged_segments_from(
         },
         None,
     );
+    let snapshot = dataset.manifest.version;
+    // Traced as a commit traces its catch-up.
+    let mut tracer = runtime_resolver::adds_index_coverage(&transaction)
+        .then(|| Tracer::new(read_dataset.manifest.clone()));
     let mut rebase = crate::io::commit::conflict_resolver::TransactionRebase::try_new(
         &read_dataset,
         transaction,
@@ -2594,17 +2601,14 @@ async fn replay_staged_segments_from(
     .await?
     .for_staged_replay();
     rebase.load_current_lineage(dataset).await?;
-    let (_, transactions) = crate::io::commit::load_and_sort_new_transactions(
-        &read_dataset,
+    let window = load_and_trace_transactions_until(
+        &read_dataset.table_view().to_table(),
+        snapshot,
         crate::io::commit::TransactionReadSource::SessionCache,
+        tracer.as_mut(),
     )
     .await
     .map_err(|error| rebuild(read_version, &error))?;
-    let snapshot = dataset.manifest.version;
-    let window: Vec<_> = transactions
-        .into_iter()
-        .filter(|(version, _)| *version <= snapshot)
-        .collect();
     // The listing only knows the manifests that still exist. A version
     // cleaned up between the build and the snapshot leaves no trace in it,
     // and whatever that commit did to the indexed columns cannot be
@@ -2624,16 +2628,17 @@ async fn replay_staged_segments_from(
     if expected != snapshot + 1 {
         return Err(rebuild(expected, &gone()));
     }
-    for (version, transaction) in &window {
-        rebase
-            .check_txn(transaction, *version)
-            .map_err(|error| match error {
-                Error::RetryableCommitConflict { .. } | Error::CommitConflict { .. } => {
-                    rebuild(*version, &error)
-                }
-                other => other,
-            })?;
-    }
+    let committed: Vec<_> = window
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    rebase
+        .check_txns(&read_dataset, dataset, &committed, tracer)
+        .map_err(|error| match error {
+            Error::RetryableCommitConflict { version, .. }
+            | Error::CommitConflict { version, .. } => rebuild(version, &error),
+            other => other,
+        })?;
     match rebase.finish(dataset).await?.operation {
         Operation::CreateIndex { new_indices, .. } => Ok(new_indices),
         _ => unreachable!("a CreateIndex rebase yields a CreateIndex"),

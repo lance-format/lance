@@ -642,6 +642,7 @@ async fn tracing_a_catch_up_reads_each_evicted_manifest() {
         None,
         read_version,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -678,6 +679,7 @@ async fn tracing_a_catch_up_reads_each_evicted_manifest() {
         None,
         read_version,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -688,6 +690,7 @@ async fn tracing_a_catch_up_reads_each_evicted_manifest() {
         source,
         None,
         read_version,
+        None,
         Some(&mut tracer),
     )
     .await
@@ -699,6 +702,40 @@ async fn tracing_a_catch_up_reads_each_evicted_manifest() {
     assert_eq!(manifest_gets.load(Ordering::Relaxed), untraced_gets + 3);
     // Each append created one fragment, all seen by the trace.
     assert_eq!(tracer.finish().traced_fragments(), 4);
+}
+
+/// A window that ends before the latest version neither returns nor traces
+/// the versions after it.
+#[tokio::test]
+async fn a_bounded_catch_up_ends_at_its_last_version() {
+    let read = test_commit_table(4, 2).await;
+    let read_version = read.version_id();
+    let mut table = read.clone();
+    for version in 0..3 {
+        let transaction = append_transaction(&table, &format!("{version}.lance"), &[1]).await;
+        table = CommitBuilder::new(Arc::new(table))
+            .execute(transaction)
+            .await
+            .unwrap();
+    }
+
+    let mut tracer = Tracer::new(read.manifest.clone());
+    let (until, transactions, _) =
+        super::transactions::load_and_sort_new_transactions_with_location(
+            &read,
+            super::TransactionReadSource::SessionCache,
+            None,
+            read_version,
+            Some(read_version + 2),
+            Some(&mut tracer),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(until.version_id(), read_version + 2);
+    let versions: Vec<u64> = transactions.iter().map(|(version, _)| *version).collect();
+    assert_eq!(versions, [read_version + 1, read_version + 2]);
+    assert_eq!(tracer.finish().traced_fragments(), 2);
 }
 
 #[rstest::rstest]

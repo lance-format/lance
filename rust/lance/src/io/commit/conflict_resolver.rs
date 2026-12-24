@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use lance_select::RowAddrTreeMap;
+use lance_table::transaction::coverage_repair::Tracer;
 use lance_table::transaction::{TaggedRewriteAssembly, Transaction};
 use lance_table_runtime::commit::conflict_resolver as runtime;
 
@@ -71,6 +72,22 @@ impl<'a> TransactionRebase<'a> {
     /// Check a committed transaction and record its effect on this rebase.
     pub fn check_txn(&mut self, transaction: &Transaction, version: u64) -> Result<()> {
         self.0.check_txn(transaction, version)
+    }
+
+    /// Check `committed`, every transaction from the one after `since` up to
+    /// `latest` in version order, as a commit does, with the history `tracer`
+    /// traced while loading them. Unlike [`Self::check_txn`], this can carry
+    /// the rebase across an action set.
+    pub(crate) fn check_txns(
+        &mut self,
+        since: &Dataset,
+        latest: &Dataset,
+        committed: &[(u64, &Transaction)],
+        tracer: Option<Tracer>,
+    ) -> Result<()> {
+        self.0.record_traced_history(tracer, committed);
+        self.0
+            .check_txns(&since.manifest, &latest.manifest, committed)
     }
 
     /// Finish the rebase, writing merged deletion vectors when required.

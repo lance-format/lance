@@ -601,6 +601,7 @@ fn load_new_transactions(
     source: TransactionReadSource,
     registered: Option<Vec<ManifestLocation>>,
     since_version: u64,
+    until_version: Option<u64>,
     keeps_manifests: bool,
 ) -> NewTransactionResult<'_> {
     let io_parallelism = dataset.state.storage.as_ref().io_parallelism();
@@ -616,6 +617,9 @@ fn load_new_transactions(
             since_version,
         ),
     }
+    .try_filter(move |location| {
+        futures::future::ready(until_version.is_none_or(|until| location.version <= until))
+    })
     .inspect_ok(move |location| {
         if let Some(tx) = location_tx.take() {
             let _ = tx.send(location.clone());
@@ -685,6 +689,29 @@ pub async fn load_and_sort_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
 ) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
+    load_transactions(dataset, None, source, None).await
+}
+
+/// The transactions committed after `dataset` up to and including
+/// `until_version`, in version order, folding each version's manifest into
+/// `tracer` as a commit does for its coverage repair. Nothing committed after
+/// `until_version` is read.
+pub async fn load_and_trace_transactions_until(
+    dataset: &Table,
+    until_version: u64,
+    source: TransactionReadSource,
+    tracer: Option<&mut Tracer>,
+) -> Result<Vec<(u64, Arc<Transaction>)>> {
+    let (_, transactions) = load_transactions(dataset, Some(until_version), source, tracer).await?;
+    Ok(transactions)
+}
+
+async fn load_transactions(
+    dataset: &Table,
+    until_version: Option<u64>,
+    source: TransactionReadSource,
+    tracer: Option<&mut Tracer>,
+) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
     let mut dataset = dataset.clone();
     let history = prepare_managed_history(&mut dataset).await?;
     let (dataset, transactions, _) = load_and_sort_new_transactions_with_location(
@@ -692,7 +719,8 @@ pub async fn load_and_sort_new_transactions(
         source,
         history,
         dataset.version_id(),
-        None,
+        until_version,
+        tracer,
     )
     .await?;
     Ok((dataset, transactions))
@@ -709,6 +737,9 @@ type CaughtUp = (
 /// Also return the first authoritative location observed by the listing.
 /// For an unmanaged listing it is absent if no version exceeds the listing bound.
 ///
+/// With `until_version`, later versions are neither read nor returned, and the
+/// table returned is at that version.
+///
 /// With `tracer`, also fold every new version's manifest into it, reading
 /// the ones the session no longer holds.
 pub(super) async fn load_and_sort_new_transactions_with_location(
@@ -716,12 +747,20 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     source: TransactionReadSource,
     registered: Option<Vec<ManifestLocation>>,
     since_version: u64,
+    until_version: Option<u64>,
     mut tracer: Option<&mut Tracer>,
 ) -> Result<CaughtUp> {
     let NewTransactionResult {
         dataset: new_ds,
         mut new_transactions,
-    } = load_new_transactions(dataset, source, registered, since_version, tracer.is_some());
+    } = load_new_transactions(
+        dataset,
+        source,
+        registered,
+        since_version,
+        until_version,
+        tracer.is_some(),
+    );
     // Owns the stream so its end drops the stage holding the latest
     // manifest's sender, which `new_ds` waits on when no version is new.
     let collect = async move {
