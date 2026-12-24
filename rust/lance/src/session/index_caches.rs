@@ -426,7 +426,7 @@ pub(crate) struct RowIdFragmentSpanKey {
 }
 
 impl CacheKey for RowIdFragmentSpanKey {
-    type ValueType = crate::dataset::rowids::resolve::FragmentSpan;
+    type ValueType = lance_table::rowids::prepared::FragmentSpan;
 
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed("row_id_fragment_span")
@@ -453,7 +453,7 @@ pub(crate) struct PreparedRowIdFragmentKey {
 }
 
 impl CacheKey for PreparedRowIdFragmentKey {
-    type ValueType = crate::dataset::rowids::resolve::PreparedFragment;
+    type ValueType = lance_table::rowids::prepared::PreparedFragment;
 
     fn key(&self) -> Cow<'_, str> {
         Cow::Borrowed("row_id_fragment")
