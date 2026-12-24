@@ -1278,6 +1278,37 @@ def test_add_columns_list_child_counts_deleted_rows(tmp_path, batch_size):
 
 
 @pytest.mark.parametrize(
+    "rows, deleted",
+    [
+        pytest.param(150, "id in (3, 140)", id="two_rows"),
+        pytest.param(1000, "id % 2 = 1", id="every_other_row"),
+    ],
+)
+def test_add_columns_list_child_of_a_full_dictionary_beside_deleted_rows(
+    tmp_path, rows, deleted
+):
+    # Below a list, Arrow cannot filter a dictionary that has more values than
+    # its keys can count. The check has to leave the deleted rows where they are.
+    stored = pa.array([[{"p": row}] for row in range(rows)])
+    table = pa.table({"id": list(range(rows)), "s": stored})
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.delete(deleted)
+    live = dataset.to_table(columns=["id"])["id"].to_pylist()
+
+    keys = pa.array([row % 100 for row in live], pa.int8())
+    words = pa.array([f"v{word}" for word in range(130)])
+    values = pa.DictionaryArray.from_arrays(keys, words)
+    items = pa.StructArray.from_arrays([values], ["z"])
+    offsets = pa.array(range(len(live) + 1), pa.int32())
+    _add_list_child(dataset, "reader", pa.ListArray.from_arrays(offsets, items))
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 3
+    expected = [[{"p": row, "z": f"v{row % 100}"}] for row in live]
+    assert dataset.to_table()["s"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
     "new_lists",
     [
         pytest.param([[[{"z": 1}, {"z": 9}], [{"z": 2}]], [[{"z": 3}]]], id="inner"),

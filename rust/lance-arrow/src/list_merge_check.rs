@@ -30,16 +30,6 @@ pub struct ListMismatch {
     pub right_len: usize,
 }
 
-/// How the rows of a pair of batches reach the merge.
-#[derive(Clone, Copy, PartialEq)]
-enum Rows {
-    /// The rows are merged as they are.
-    Merged,
-    /// The reader empties the lists of these rows where the sides differ, so
-    /// only their validity counts.
-    Emptied,
-}
-
 /// What the batches seen so far say about one list that both sides hold.
 #[derive(Default)]
 struct ListLevel {
@@ -75,7 +65,10 @@ impl ListLevel {
 /// still come from another file.
 ///
 /// Pass every pair of batches to [`Self::observe`], then read
-/// [`Self::mismatch`]. Memory use does not grow with the number of rows.
+/// [`Self::mismatch`]. Memory use does not grow with the number of rows. The
+/// lists of a column are compared in one pass over the batch, however its
+/// deleted rows are spread. A list inside the items of a list is walked once
+/// for each run of live rows.
 ///
 /// Internal to Lance, see the [module documentation](self).
 #[derive(Default)]
@@ -83,29 +76,33 @@ pub struct ListMergeCheck {
     levels: BTreeMap<Vec<String>, ListLevel>,
 }
 
+/// Whether `data_type` has a variable-size list somewhere below it.
+fn holds_list(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(_) | DataType::LargeList(_) => true,
+        DataType::Struct(fields) => fields.iter().any(|field| holds_list(field.data_type())),
+        DataType::FixedSizeList(item, _) => holds_list(item.data_type()),
+        _ => false,
+    }
+}
+
 impl ListMergeCheck {
     /// Take in the same rows of the left and the right table.
-    pub fn observe(&mut self, left: &RecordBatch, right: &RecordBatch) {
-        self.walk_struct(
-            &mut Vec::new(),
-            &StructArray::from(left.clone()),
-            &StructArray::from(right.clone()),
-            Rows::Merged,
-        );
-    }
-
-    /// Take in rows whose lists never reach the merge with different lengths.
     ///
-    /// A fragment reader empties the lists of a deleted row where its files
-    /// disagree, and nulls a struct or a fixed size list that only some of them
-    /// have. Such a row cannot fail the merge, but a valid list in it still
-    /// keeps its side from standing in as all null.
-    pub fn observe_emptied(&mut self, left: &RecordBatch, right: &RecordBatch) {
+    /// A row that is null in `live` is a deleted row, whose lists never reach
+    /// the merge with different lengths: a fragment reader empties the lists of
+    /// a deleted row where its files disagree, and nulls a struct or a fixed
+    /// size list that only some of them have. Such a row cannot fail the merge,
+    /// but a valid list in it still keeps its side from standing in as all
+    /// null. Without `live` every row is merged as it is.
+    pub fn observe(&mut self, left: &RecordBatch, right: &RecordBatch, live: Option<&NullBuffer>) {
+        debug_assert_eq!(left.num_rows(), right.num_rows());
+        debug_assert!(live.is_none_or(|live| live.len() == left.num_rows()));
         self.walk_struct(
             &mut Vec::new(),
             &StructArray::from(left.clone()),
             &StructArray::from(right.clone()),
-            Rows::Emptied,
+            live,
         );
     }
 
@@ -132,7 +129,7 @@ impl ListMergeCheck {
         path: &mut Vec<String>,
         left: &StructArray,
         right: &StructArray,
-        rows: Rows,
+        live: Option<&NullBuffer>,
     ) {
         for (left_field, left_column) in left.fields().iter().zip(left.columns()) {
             let Some((index, right_field)) = right.fields().find(left_field.name()) else {
@@ -144,20 +141,21 @@ impl ListMergeCheck {
                 (left_column, left.nulls()),
                 (right.column(index), right.nulls()),
                 left_field.is_nullable() && right_field.is_nullable(),
-                rows,
+                live,
             );
             path.pop();
         }
     }
 
     /// Visit a field that both sides have, each with the validity of its parent.
+    /// The rows that are null in `live` are deleted rows.
     fn walk_field(
         &mut self,
         path: &mut Vec<String>,
         (left, left_parent): (&ArrayRef, Option<&NullBuffer>),
         (right, right_parent): (&ArrayRef, Option<&NullBuffer>),
         nullable: bool,
-        rows: Rows,
+        live: Option<&NullBuffer>,
     ) {
         let is_list = match (left.data_type(), right.data_type()) {
             (DataType::Struct(_), DataType::Struct(_)) => false,
@@ -181,24 +179,28 @@ impl ListMergeCheck {
         };
         let mut left = adjust_child_validity(left, left_parent);
         let mut right = adjust_child_validity(right, right_parent);
-        if rows == Rows::Emptied && nullable && !is_list {
-            let either = NullBuffer::union(left.nulls(), right.nulls());
-            left = adjust_child_validity(&left, either.as_ref());
-            right = adjust_child_validity(&right, either.as_ref());
+        if let Some(live) = live.filter(|_| nullable && !is_list)
+            && let Some(either) = NullBuffer::union(left.nulls(), right.nulls())
+        {
+            // In a deleted row the reader nulls what either side lacks. A live
+            // row keeps the validity of its own side.
+            let either = NullBuffer::new(either.inner() | live.inner());
+            left = adjust_child_validity(&left, Some(&either));
+            right = adjust_child_validity(&right, Some(&either));
         }
         match left.data_type() {
             DataType::Struct(_) => {
-                self.walk_struct(path, left.as_struct(), right.as_struct(), rows)
+                self.walk_struct(path, left.as_struct(), right.as_struct(), live)
             }
-            DataType::List(_) => self.walk_list::<i32>(path, left.as_list(), right.as_list(), rows),
+            DataType::List(_) => self.walk_list::<i32>(path, left.as_list(), right.as_list(), live),
             DataType::LargeList(_) => {
-                self.walk_list::<i64>(path, left.as_list(), right.as_list(), rows)
+                self.walk_list::<i64>(path, left.as_list(), right.as_list(), live)
             }
             DataType::FixedSizeList(_, _) => self.walk_fixed_size_list(
                 path,
                 left.as_fixed_size_list(),
                 right.as_fixed_size_list(),
-                rows,
+                live,
             ),
             _ => unreachable!(),
         }
@@ -209,24 +211,40 @@ impl ListMergeCheck {
         path: &mut Vec<String>,
         left: &GenericListArray<T>,
         right: &GenericListArray<T>,
-        rows: Rows,
+        live: Option<&NullBuffer>,
     ) {
         let level = self.levels.entry(path.clone()).or_default();
         level.left_valid |= left.null_count() < left.len();
         level.right_valid |= right.null_count() < right.len();
-        if rows == Rows::Emptied {
-            return;
-        }
-        let (left, right) = (trim_list(left), trim_list(right));
-        if left.offsets().inner() != right.offsets().inner() {
+        // The live rows, as runs. The lists of a deleted row are not compared.
+        let rows = left.len().min(right.len());
+        let runs = match live {
+            Some(live) => {
+                let runs = live.valid_slices();
+                runs.map(|(start, end)| (start.min(rows), end.min(rows)))
+                    .collect()
+            }
+            None => vec![(0, rows)],
+        };
+        // The lengths are read from the offsets where they are, so a batch
+        // costs the same however many runs its deleted rows cut it into.
+        let length = |offsets: &[T], row: usize| (offsets[row + 1] - offsets[row]).as_usize();
+        let (left_offsets, right_offsets) = (left.value_offsets(), right.value_offsets());
+        let mismatch = runs.iter().find_map(|&(start, end)| {
+            (start..end)
+                .map(|row| (length(left_offsets, row), length(right_offsets, row)))
+                .find(|(left, right)| left != right)
+        });
+        let mismatch = mismatch.or_else(|| {
+            (left.len() != right.len()).then(|| {
+                let (left, right) = (trim_list(left), trim_list(right));
+                (left.values().len(), right.values().len())
+            })
+        });
+        if let Some(mismatch) = mismatch {
             // Whatever the lists hold below is not merged: either this list is
             // refused, or one side of it is a placeholder.
-            level.mismatch.get_or_insert_with(|| {
-                let mut lengths = left.offsets().lengths().zip(right.offsets().lengths());
-                lengths
-                    .find(|(left, right)| left != right)
-                    .unwrap_or((left.values().len(), right.values().len()))
-            });
+            level.mismatch.get_or_insert(mismatch);
             return;
         }
         let (DataType::List(left_item) | DataType::LargeList(left_item)) = left.data_type() else {
@@ -236,14 +254,23 @@ impl ListMergeCheck {
         else {
             unreachable!()
         };
-        self.walk_items(
-            path,
-            left_item.name(),
-            &hide_items_revealed_by(&left, right.nulls()),
-            &hide_items_revealed_by(&right, left.nulls()),
-            left_item.is_nullable() && right_item.is_nullable(),
-            Rows::Merged,
-        );
+        // Only a list further down has anything to record. The items of the
+        // deleted rows differ between the sides, so each run is walked on its own.
+        if !holds_list(left_item.data_type()) || !holds_list(right_item.data_type()) {
+            return;
+        }
+        for (start, end) in runs {
+            let left = trim_list(&left.slice(start, end - start));
+            let right = trim_list(&right.slice(start, end - start));
+            self.walk_items(
+                path,
+                left_item.name(),
+                &hide_items_revealed_by(&left, right.nulls()),
+                &hide_items_revealed_by(&right, left.nulls()),
+                left_item.is_nullable() && right_item.is_nullable(),
+                None,
+            );
+        }
     }
 
     /// A null row of a fixed size list keeps its item slots, so the two sides
@@ -253,7 +280,7 @@ impl ListMergeCheck {
         path: &mut Vec<String>,
         left: &FixedSizeListArray,
         right: &FixedSizeListArray,
-        rows: Rows,
+        live: Option<&NullBuffer>,
     ) {
         let (DataType::FixedSizeList(left_item, size), DataType::FixedSizeList(right_item, _)) =
             (left.data_type(), right.data_type())
@@ -267,13 +294,15 @@ impl ListMergeCheck {
             let nulls = list.nulls().map(|nulls| nulls.expand(*size as usize));
             adjust_child_validity(list.values(), nulls.as_ref())
         };
+        // Every item of a row is live or deleted with its row.
+        let live = live.map(|live| live.expand(*size as usize));
         self.walk_items(
             path,
             left_item.name(),
             &hidden_items(left),
             &hidden_items(right),
             left_item.is_nullable() && right_item.is_nullable(),
-            rows,
+            live.as_ref(),
         );
     }
 
@@ -286,13 +315,13 @@ impl ListMergeCheck {
         left: &ArrayRef,
         right: &ArrayRef,
         nullable: bool,
-        rows: Rows,
+        live: Option<&NullBuffer>,
     ) {
         let nested = !matches!(left.data_type(), DataType::Struct(_));
         if nested {
             path.push(item_name.to_string());
         }
-        self.walk_field(path, (left, None), (right, None), nullable, rows);
+        self.walk_field(path, (left, None), (right, None), nullable, live);
         if nested {
             path.pop();
         }
@@ -456,9 +485,29 @@ mod tests {
             check.observe(
                 &RecordBatch::from(left.slice(start, length)),
                 &RecordBatch::from(right.slice(start, length)),
+                None,
             );
         }
         check.mismatch()
+    }
+
+    /// Two random tables with the same rows, in one of four containers.
+    fn random_tables(seed: u64) -> (StructArray, StructArray) {
+        let pick = |what: u64, of: u64| mix(&[seed, 99, what]) % of;
+        let side = |side: u64| Side {
+            seed,
+            side,
+            nulls: [0, 0, 2, 8][pick(side, 4) as usize],
+            noise: [0, 0, 1][pick(2 + side, 3) as usize],
+            null_lists_keep_items: pick(4, 2) == 0,
+            nested: pick(5 + side, 3) > 0,
+            large: pick(9, 2) == 0,
+        };
+        let (rows, container) = (1 + pick(7, 7), pick(8, 4));
+        (
+            side(0).table(rows, container),
+            side(1).table(rows, container),
+        )
     }
 
     /// The check is a second reading of the rule in `merge`, so hold it to what
@@ -467,19 +516,7 @@ mod tests {
     fn test_list_merge_check_agrees_with_merging_the_whole() {
         let mut refused = 0;
         for seed in 0..4000 {
-            let pick = |what: u64, of: u64| mix(&[seed, 99, what]) % of;
-            let side = |side: u64| Side {
-                seed,
-                side,
-                nulls: [0, 0, 2, 8][pick(side, 4) as usize],
-                noise: [0, 0, 1][pick(2 + side, 3) as usize],
-                null_lists_keep_items: pick(4, 2) == 0,
-                nested: pick(5 + side, 3) > 0,
-                large: pick(9, 2) == 0,
-            };
-            let (rows, container) = (1 + pick(7, 7), pick(8, 4));
-            let left = side(0).table(rows, container);
-            let right = side(1).table(rows, container);
+            let (left, right) = random_tables(seed);
 
             let whole = merge(&left, &right);
             if let Err(error) = &whole {
@@ -504,8 +541,49 @@ mod tests {
         assert!((400..3600).contains(&refused), "{refused} refused");
     }
 
+    /// Deleted rows marked in a batch count as they do when every row is
+    /// observed on its own, wherever they sit in the batch.
     #[test]
-    fn test_list_merge_check_counts_emptied_rows_for_validity_only() {
+    fn test_list_merge_check_takes_deleted_rows_anywhere_in_a_batch() {
+        let mut refused = 0;
+        for seed in 0..4000 {
+            let (left, right) = random_tables(seed);
+            let live = (0..left.len()).map(|row| mix(&[seed, 77, row as u64]) % 3 > 0);
+            let live = NullBuffer::from(live.collect::<Vec<_>>());
+            let deleted = NullBuffer::new_null(1);
+
+            let mut row_by_row = ListMergeCheck::default();
+            for row in 0..left.len() {
+                row_by_row.observe(
+                    &RecordBatch::from(left.slice(row, 1)),
+                    &RecordBatch::from(right.slice(row, 1)),
+                    live.is_null(row).then_some(&deleted),
+                );
+            }
+            refused += usize::from(row_by_row.mismatch().is_some());
+            for slice in [left.len(), 2] {
+                let mut check = ListMergeCheck::default();
+                for start in (0..left.len()).step_by(slice) {
+                    let length = slice.min(left.len() - start);
+                    check.observe(
+                        &RecordBatch::from(left.slice(start, length)),
+                        &RecordBatch::from(right.slice(start, length)),
+                        Some(&live.slice(start, length)),
+                    );
+                }
+                assert_eq!(
+                    check.mismatch(),
+                    row_by_row.mismatch(),
+                    "seed {seed}, slices of {slice}"
+                );
+            }
+        }
+        // Both answers have to be common, or the test says little.
+        assert!((100..3900).contains(&refused), "{refused} refused");
+    }
+
+    #[test]
+    fn test_list_merge_check_counts_deleted_rows_for_validity_only() {
         let list = |lengths: [usize; 2], valid: [bool; 2], leaf: &str| {
             let items = Int32Array::from_iter_values(0..lengths.iter().sum::<usize>() as i32);
             let structs = StructArray::new(
@@ -532,13 +610,15 @@ mod tests {
         check.observe(
             &list([0, 0], [false, false], "a"),
             &list([1, 2], [true, true], "b"),
+            None,
         );
         assert_eq!(check.mismatch(), None);
         // A deleted row with other lengths does not fail the merge, but its
         // valid left list ends the stand-in.
-        check.observe_emptied(
+        check.observe(
             &list([3, 0], [true, false], "a"),
             &list([0, 0], [false, false], "b"),
+            Some(&NullBuffer::new_null(2)),
         );
         assert_eq!(
             check.mismatch(),

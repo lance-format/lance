@@ -1315,32 +1315,14 @@ impl Updater {
                 (stored, added) => stored.min(added),
             };
             let (stored, added) = (stored.take(rows), added.take(rows));
-            let deleted = stored.column_by_name(ROW_ADDR).ok_or_else(uneven)?.nulls();
-            let deleted = deleted.filter(|rows| rows.null_count() > 0).cloned();
+            // A deleted row has a null row address. Its lists stay in the batch,
+            // where the check counts only whether they are null: a filter would
+            // build the arrays again, which arrow cannot do for every array a
+            // file can hold.
+            let live = stored.column_by_name(ROW_ADDR).ok_or_else(uneven)?.nulls();
+            let live = live.filter(|rows| rows.null_count() > 0).cloned();
             let (stored, added) = (stored.drop_column(ROW_ADDR)?, added.drop_column(ROW_ADDR)?);
-            let Some(deleted) = deleted else {
-                check.observe(&stored, &added);
-                continue;
-            };
-            // Take the live and the deleted rows a run at a time. A slice leaves the
-            // arrays as they are, where a filter would build them again, which
-            // arrow cannot do for every array a file can hold.
-            let mut start = 0;
-            while start < rows {
-                let live = deleted.is_valid(start);
-                let run = (start..rows)
-                    .take_while(|row| deleted.is_valid(*row) == live)
-                    .count();
-                let (stored, added) = (stored.slice(start, run), added.slice(start, run));
-                if live {
-                    check.observe(&stored, &added);
-                } else {
-                    // The reader empties the lists of a deleted row where the files
-                    // disagree, so only whether they are null is left to count.
-                    check.observe_emptied(&stored, &added);
-                }
-                start += run;
-            }
+            check.observe(&stored, &added, live.as_ref());
         }
         match check.mismatch() {
             None => Ok(()),
