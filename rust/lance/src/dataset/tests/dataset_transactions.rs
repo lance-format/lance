@@ -1893,6 +1893,87 @@ async fn restore_fence_dataset() -> (TempStrDir, Dataset) {
     (dir, dataset)
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn restore_rejects_a_replaced_source(
+    #[values(false, true)] strict: bool,
+    #[values(false, true)] disable_transaction_file: bool,
+) -> Result<()> {
+    let dir = TempStrDir::default();
+    let batch = |id: i32| {
+        let rows = record_batch!(("id", Int32, [id, id + 1])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let params = || {
+        Some(WriteParams {
+            enable_table_uuid: false,
+            disable_transaction_file,
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+    };
+    let mut old = Dataset::write(batch(10), &dir, params()).await?;
+    old.append(batch(12), params()).await?;
+    let mut target = old.checkout_version(1).await?;
+    old.table_state
+        .storage
+        .remove_dir_all(old.table_state.base.clone())
+        .await?;
+
+    let mut current = Dataset::write(batch(90), &dir, params()).await?;
+    current.append(batch(92), params()).await?;
+    let err = if strict {
+        target.restore_from(2).await
+    } else {
+        target.restore().await
+    }
+    .unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert_eq!(target.version_id(), 1);
+
+    let latest = reopen(&dir).await;
+    assert_eq!(latest.version_id(), 2);
+    let rows = latest.scan().try_into_batch().await?;
+    assert_eq!(
+        rows["id"].as_primitive::<Int32Type>().values(),
+        &[90, 91, 92, 93]
+    );
+    let mut valid = latest.checkout_version(1).await?;
+    valid.restore_from(2).await?;
+    assert_eq!(valid.version_id(), 3);
+    assert_eq!(valid.count_rows(None).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_checks_the_supplied_manifest_even_with_a_transaction_file() -> Result<()> {
+    let (dir, current) = restore_fence_dataset().await;
+    let mut supplied = current.manifest().clone();
+    assert!(supplied.transaction_file.is_some());
+    assert_eq!(supplied.fragments.len(), 2);
+    Arc::make_mut(&mut supplied.fragments).truncate(1);
+    let mut target = DatasetBuilder::from_uri(dir.as_str())
+        .with_serialized_manifest(&supplied.serialized())?
+        .load()
+        .await?;
+    assert_eq!(target.count_rows(None).await?, 1);
+    assert!(matches!(
+        target.restore_from(2).await,
+        Err(Error::RefConflict { .. })
+    ));
+    let latest = reopen(&dir).await;
+    assert_eq!(latest.version_id(), 2);
+    assert_eq!(latest.count_rows(None).await?, 2);
+    let mut original = DatasetBuilder::from_uri(dir.as_str())
+        .with_serialized_manifest(&current.manifest().serialized())?
+        .load()
+        .await?;
+    original.restore_from(2).await?;
+    assert_eq!(original.version_id(), 3);
+    assert_eq!(original.count_rows(None).await?, 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_restore_from_requires_the_expected_latest_version() {
     let (dir, _) = restore_fence_dataset().await;

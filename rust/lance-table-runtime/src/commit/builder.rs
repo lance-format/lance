@@ -1344,6 +1344,11 @@ impl<'a> CommitBuilder<'a> {
                 .with_append_idempotency_key(append_idempotency_key)
                 .with_read_snapshot(self.read_snapshot.as_ref());
                 options.publication = Some(publication);
+                // Catalog binding and read-snapshot checkout can replace the
+                // caller's handle with the predecessor of the new commit.
+                if matches!(transaction.operation, Operation::Restore { .. }) {
+                    options.restore_source = self.dest.table();
+                }
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }

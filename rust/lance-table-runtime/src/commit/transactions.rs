@@ -12,12 +12,12 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_file::datatypes::Fields;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::storage::strong_etag;
+use lance_io::storage::{Storage, strong_etag};
 use lance_io::traits::Reader;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
-use lance_table::io::commit::ManifestLocation;
+use lance_table::format::{Fragment, IndexMetadata, Manifest, ManifestBuildConfig, pb};
+use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
@@ -333,6 +333,92 @@ async fn read_bound_indices(
         section,
         &sections.manifest,
     )?)))
+}
+
+// The predecessor can move on retry. The version the caller chose to
+// restore must still denote the same commit on every attempt.
+pub(super) async fn restore_manifest(
+    held: &Table,
+    current: &Table,
+    storage: &Storage,
+    handler: &dyn CommitHandler,
+    version: u64,
+    config: &ManifestBuildConfig,
+    tx_path: &str,
+) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    let base = &current.state.base;
+    if held.version_id() != version {
+        // A standalone Restore can name a version the caller never opened.
+        return Transaction::restore_old_manifest(
+            storage,
+            handler,
+            base,
+            version,
+            config,
+            tx_path,
+            &current.manifest,
+        )
+        .await;
+    }
+
+    let location = handler
+        .resolve_version_location(base, version, storage)
+        .await?;
+    if location.version != version {
+        return Err(Error::corrupt_file(
+            location.path,
+            format!(
+                "expected restore version {version}, found {}",
+                location.version
+            ),
+        ));
+    }
+    // Use the publication store even when a writer overrides the read store.
+    // A cache hit by version could return the very snapshot we are checking.
+    let mut source = held.clone();
+    source.state.storage = Arc::new(storage.clone());
+    let input =
+        load_transaction_input(&source, &location, TransactionReadSource::Storage, true).await?;
+    let (location, mut sections, reader) = match input {
+        TransactionInput::Verified { sections, reader } => (location, *sections, reader),
+        TransactionInput::GenerationFallback => {
+            let (location, reader) =
+                Table::open_catch_up_snapshot(storage, &location, &source.state.session).await?;
+            let sections =
+                read_catch_up_manifest(&source, &location, reader.as_ref(), true).await?;
+            (location, sections, reader)
+        }
+        TransactionInput::Cached { .. } => unreachable!("restore reads directly from storage"),
+    };
+
+    // A supplied manifest can retain the transaction filename and timestamp
+    // while describing different fragments.
+    let original = held.manifest_location();
+    if (original.identity.is_some() && original.identity != location.identity)
+        || !same_read_snapshot(held.manifest(), &sections.manifest)
+    {
+        return Err(Error::RefConflict {
+            message: format!(
+                "Cannot restore version {version} of {}: the checked-out snapshot has changed",
+                held.uri()
+            ),
+        });
+    }
+    held.view().ensure_branch_exists().await?;
+    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
+        .await?
+        .map(Arc::unwrap_or_clone)
+        .unwrap_or_default();
+    Transaction::restore_loaded_manifest(
+        storage,
+        handler,
+        base,
+        (sections.manifest, indices),
+        config,
+        tx_path,
+        &current.manifest,
+    )
+    .await
 }
 
 async fn finish_transaction(
