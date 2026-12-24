@@ -1019,6 +1019,8 @@ public class Dataset implements Closeable {
    * @param sqlExpressions The SQL expressions to add columns
    * @param batchSize The number of rows to read at a time from the source dataset when applying the
    *     transform.
+   * @throws IllegalArgumentException if a child added to a stored list of structs has lists of
+   *     other lengths than the stored column; nothing is committed
    */
   public void addColumns(SqlExpressions sqlExpressions, Optional<Long> batchSize) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1060,6 +1062,8 @@ public class Dataset implements Closeable {
    * @param targetDecimalSchema names and types of the new narrow decimal columns
    * @param batchSize read batch size, or empty for the default
    * @throws IllegalArgumentException if the target is invalid or a value cannot be narrowed
+   * @throws IllegalArgumentException if a child added to a stored list of structs has lists of
+   *     other lengths than the stored column; nothing is committed
    */
   public void addColumns(
       ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {

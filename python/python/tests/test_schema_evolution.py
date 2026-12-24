@@ -1034,23 +1034,28 @@ def test_alter_columns_representable_downcast(tmp_path: Path, values, data_type)
     assert dataset.to_table()["x"].combine_chunks() == expected
 
 
-def _add_list_child(dataset, source, new_child):
+def _add_list_child(dataset, source, new_child, batch_size=None):
     if source == "reader":
-        dataset.add_columns(pa.table({"s": new_child}).to_reader())
+        reader = pa.table({"s": new_child}).to_reader()
+        dataset.add_columns(reader, batch_size=batch_size)
         return
 
     @lance.batch_udf(output_schema=pa.schema([pa.field("s", new_child.type)]))
     def child(batch):
-        return pa.record_batch([new_child], ["s"])
+        return pa.record_batch([new_child.take(batch["id"])], ["s"])
 
     if source == "udf":
-        dataset.add_columns(child)
+        dataset.add_columns(child, batch_size=batch_size)
     else:
-        merged, schema = dataset.get_fragments()[0].merge_columns(child)
+        fragment = dataset.get_fragments()[0]
+        merged, schema = fragment.merge_columns(child, batch_size=batch_size)
         operation = lance.LanceOperation.Merge([merged], schema)
         lance.LanceDataset.commit(dataset.uri, operation, read_version=dataset.version)
 
 
+# A batch of one row has the stored null list on its own. A read merges such a
+# batch whatever the new list holds, so the answer must not depend on the batches.
+@pytest.mark.parametrize("batch_size", [None, 1, 2])
 @pytest.mark.parametrize("source", ["reader", "udf", "fragments"])
 @pytest.mark.parametrize(
     "new_lists",
@@ -1060,7 +1065,9 @@ def _add_list_child(dataset, source, new_child):
         pytest.param([[{"z": 1}], [{"z": 2}], [{"z": 9}], []], id="stored_null"),
     ],
 )
-def test_add_columns_rejects_list_child_with_other_lengths(tmp_path, source, new_lists):
+def test_add_columns_rejects_list_child_with_other_lengths(
+    tmp_path, source, new_lists, batch_size
+):
     stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
     dataset = lance.write_dataset(stored, tmp_path)
     data_files = sorted(os.listdir(tmp_path / "data"))
@@ -1070,7 +1077,7 @@ def test_add_columns_rejects_list_child_with_other_lengths(tmp_path, source, new
         (OSError, ValueError),
         match="column `s` do not line up with the lists stored in fragment 0",
     ):
-        _add_list_child(dataset, source, new_child)
+        _add_list_child(dataset, source, new_child, batch_size)
 
     # Nothing was committed, the rejected file is gone and the table still reads.
     dataset = lance.dataset(tmp_path)
@@ -1125,6 +1132,18 @@ def test_add_columns_list_child_with_matching_lengths(tmp_path, source):
     assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], [], []]
 
 
+def test_add_columns_list_child_that_is_not_nullable(tmp_path):
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    required = pa.struct([pa.field("z", pa.int64(), nullable=False)])
+    new_child = pa.array([[{"z": 1}], [{"z": 2}], None, []], pa.list_(required))
+
+    _add_list_child(dataset, "reader", new_child)
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], None, []]
+
+
 def test_add_columns_list_child_from_sliced_batches(tmp_path):
     stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
     dataset = lance.write_dataset(stored, tmp_path)
@@ -1144,7 +1163,8 @@ def test_add_columns_list_child_from_sliced_batches(tmp_path):
     assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], None, []]
 
 
-def test_add_columns_checks_every_file_of_the_list(tmp_path):
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_add_columns_checks_every_file_of_the_list(tmp_path, batch_size):
     stored_type = pa.list_(pa.struct([("p", pa.int64())]))
     stored = pa.table({"id": [0, 1], "s": pa.array([None, None], stored_type)})
     dataset = lance.write_dataset(stored, tmp_path)
@@ -1153,20 +1173,44 @@ def test_add_columns_checks_every_file_of_the_list(tmp_path):
         return pa.array(lists, pa.list_(pa.struct([(name, pa.int64())])))
 
     # Null lists line up with anything, so the first child sets the lengths.
-    _add_list_child(dataset, "reader", child("q", [[{"q": 1}], [{"q": 2}]]))
+    first = child("q", [[{"q": 1}], [{"q": 2}]])
+    _add_list_child(dataset, "reader", first, batch_size)
     with_q = [[{"p": None, "q": 1}], [{"p": None, "q": 2}]]
     dataset = lance.dataset(tmp_path)
     assert dataset.to_table()["s"].to_pylist() == with_q
 
     # The next child has to line up with `q`, which is in the second data file.
     with pytest.raises(OSError, match="column `s` do not line up with the lists"):
-        _add_list_child(
-            dataset, "reader", child("z", [[{"z": 1}], [{"z": 2}, {"z": 9}]])
-        )
+        longer = child("z", [[{"z": 1}], [{"z": 2}, {"z": 9}]])
+        _add_list_child(dataset, "reader", longer, batch_size)
 
     dataset = lance.dataset(tmp_path)
     assert dataset.version == 2
     assert dataset.to_table()["s"].to_pylist() == with_q
+
+
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_add_columns_list_child_counts_deleted_rows(tmp_path, batch_size):
+    # The stored list is null in the one row that is left. The deleted rows still
+    # hold lists, and a compaction merges them with the new file.
+    lists = [[{"p": 1}, {"p": 2}], None, [{"p": 3}], [{"p": 4}]]
+    dataset = lance.write_dataset(pa.table({"id": [0, 1, 2, 3], "s": lists}), tmp_path)
+    dataset.delete("id != 1")
+    child_type = pa.list_(pa.struct([("z", pa.int64())]))
+
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        _add_list_child(
+            dataset, "reader", pa.array([[{"z": 9}]], child_type), batch_size
+        )
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 2
+
+    # A null list lines up, and the table can be scanned and compacted afterwards.
+    _add_list_child(dataset, "reader", pa.array([None], child_type), batch_size)
+    dataset = lance.dataset(tmp_path)
+    assert dataset.to_table(filter="id = 1")["s"].to_pylist() == [None]
+    dataset.optimize.compact_files()
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == [None]
 
 
 @pytest.mark.parametrize(
