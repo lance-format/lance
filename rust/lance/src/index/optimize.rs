@@ -3936,7 +3936,8 @@ mod tests {
 
         // The merge materialized the new addresses but kept the old zone boundaries.
         // A subsequent worker must be able to carry them into a current-version output.
-        append(&mut published, 8, 8).await;
+        let appended_rows = 8;
+        append(&mut published, appended_rows, appended_rows).await;
         let options = OptimizeOptions::merge(1);
         let plan = plan_optimize_indices(&published, &options).await.unwrap();
         let results = execute_plan(&published, &plan).await;
@@ -3946,7 +3947,8 @@ mod tests {
         commit_optimize_indices(&mut driver, results, &options)
             .await
             .unwrap();
-        let nulls: Vec<_> = (0..158).filter(|&id| value_is_null(id)).collect();
+        let num_rows = num_rows + appended_rows as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
         assert_srid_index_ids(&driver, index_type, "value IS NULL", &nulls).await;
     }
 
