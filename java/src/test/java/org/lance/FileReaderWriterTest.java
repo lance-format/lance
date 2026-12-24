@@ -21,6 +21,7 @@ import org.lance.file.LanceFileWriter;
 import org.lance.util.Range;
 
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.OutOfMemoryException;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.FieldVector;
@@ -38,6 +39,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
@@ -47,6 +50,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -131,6 +135,29 @@ public class FileReaderWriterTest {
 
     // close should be idempotent
     reader.close();
+  }
+
+  @Test
+  void testSchemaLoadFailureReleasesNativeReader(@TempDir Path tempDir) throws Exception {
+    String filePath = tempDir.resolve("failed_schema.lance").toString();
+    createSimpleFile(filePath);
+    try (BufferAllocator allocator = new RootAllocator();
+        BufferAllocator limitedAllocator = new RootAllocator(0);
+        LanceFileReader reader = LanceFileReader.open(filePath, allocator)) {
+      // Retain the native handle so the failure during open's schema initialization is observable.
+      java.lang.reflect.Field allocatorField = LanceFileReader.class.getDeclaredField("allocator");
+      allocatorField.setAccessible(true);
+      allocatorField.set(reader, limitedAllocator);
+      Method loadSchema = LanceFileReader.class.getDeclaredMethod("load_schema");
+      loadSchema.setAccessible(true);
+      InvocationTargetException failure =
+          assertThrows(InvocationTargetException.class, () -> loadSchema.invoke(reader));
+      assertTrue(failure.getCause() instanceof OutOfMemoryException);
+      IOException closed = assertThrows(IOException.class, reader::numRows);
+      assertEquals("FileReader has already been closed", closed.getMessage());
+      limitedAllocator.assertOpen();
+      allocator.assertOpen();
+    }
   }
 
   @Test

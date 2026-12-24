@@ -123,6 +123,15 @@ public class LanceFileReader implements AutoCloseable {
     try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
       populateSchemaNative(ffiArrowSchema.memoryAddress());
       return Utils.fromFfi(ffiArrowSchema, allocator);
+    } catch (Throwable failure) {
+      try {
+        close();
+      } catch (Throwable closeFailure) {
+        if (closeFailure != failure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      throw failure;
     }
   }
 
