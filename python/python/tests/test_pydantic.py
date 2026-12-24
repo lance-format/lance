@@ -362,6 +362,70 @@ def test_constrained_type_with_serialization_on_field_path_is_rejected():
             pydantic_to_schema(Hidden)
 
 
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
+def test_constrained_type_with_validator_decorator_is_rejected():
+    pydantic = pytest.importorskip("pydantic")
+    PositiveInt = pydantic.PositiveInt
+
+    class FieldValidator(BaseModel):
+        amounts: List[PositiveInt]
+
+        @pydantic.field_validator("amounts", mode="after")
+        @classmethod
+        def dollars(cls, values):
+            return [v / 100 for v in values]
+
+    class OtherFieldValidator(BaseModel):
+        name: str
+        amounts: List[PositiveInt]
+
+        @pydantic.field_validator("name")
+        @classmethod
+        def strip(cls, name):
+            return name.strip()
+
+    class ModelValidator(BaseModel):
+        amount: Optional[PositiveInt] = None
+
+        @pydantic.model_validator(mode="after")
+        def dollars(self):
+            return self
+
+    class Child(BaseModel):
+        amount: Optional[PositiveInt] = None
+
+    class ParentValidator(BaseModel):
+        child: Child
+
+        @pydantic.field_validator("child")
+        @classmethod
+        def keep(cls, child):
+            return child
+
+    class PlainWithValidator(BaseModel):
+        amounts: List[int]
+
+        @pydantic.field_validator("amounts")
+        @classmethod
+        def keep(cls, values):
+            return values
+
+    # The validator stores floats, so [175] is dumped as [1.75]; an inferred
+    # list<int64> would store it as [1].
+    row = FieldValidator(amounts=[175])
+    assert row.model_dump() == {"amounts": [1.75]}
+    for model in (FieldValidator, OtherFieldValidator, ModelValidator, ParentValidator):
+        with pytest.raises(TypeError, match="custom serialization or validators"):
+            pydantic_to_schema(model)
+    floats = pa.schema([pa.field("amounts", pa.list_(pa.float64()), False)])
+    with pytest.raises(TypeError, match="custom serialization or validators"):
+        _pydantic_table_with_schema(FieldValidator, [row], floats)
+
+    # A model without a nested constrained type is converted as before.
+    schema = pydantic_to_schema(PlainWithValidator)
+    assert schema.field("amounts").type == pa.list_(pa.int64())
+
+
 def test_constrained_non_scalar_type_is_rejected():
     pydantic = pytest.importorskip("pydantic")
 

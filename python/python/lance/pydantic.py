@@ -80,7 +80,7 @@ _CONSTRAINED_BASES: frozenset = frozenset(
 )
 
 # True while converting a field whose dumped value may differ from its annotation
-# because of custom serialization on the field or on its model.
+# because of custom serialization or validators on the field or on its model.
 _CUSTOM_SERIALIZER = contextvars.ContextVar("_CUSTOM_SERIALIZER", default=False)
 
 
@@ -360,6 +360,11 @@ def _has_custom_serializer(model: Type[pydantic.BaseModel], name: str) -> bool:
         decorators.model_serializers
         or decorators.field_serializers
         or decorators.computed_fields
+        # A validator can return a value of another type, which is then dumped.
+        or decorators.field_validators
+        or decorators.model_validators
+        or decorators.validators
+        or decorators.root_validators
         or model.model_dump is not pydantic.BaseModel.model_dump
         or model.model_config.get("extra") == "allow"
         or any(
@@ -422,7 +427,8 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         if _CUSTOM_SERIALIZER.get():
             raise TypeError(
                 f"Converting Pydantic type to Arrow Type: {tp} is in a field with "
-                "custom serialization, so its Arrow type cannot be inferred."
+                "custom serialization or validators, so its Arrow type cannot be "
+                "inferred."
             )
         return _py_type_to_arrow_type(base, field)
 
