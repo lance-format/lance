@@ -261,8 +261,8 @@ async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
     owner.table_state.storage = store.clone();
     owner.table_state.base = base;
     let keys = crate::dataset::blob::managed_paths(
-        &owner,
-        &owner,
+        owner.table_view(),
+        owner.table_view(),
         &BTreeSet::new(),
         &HashMap::from([((None, "_blobs/live.blob".into()), 0)]),
         true,
@@ -334,8 +334,8 @@ async fn payload_join_respects_storage_encoding(
         reference_opendal
     );
     let keys = crate::dataset::blob::managed_paths(
-        &snapshot,
-        &owner,
+        snapshot.table_view(),
+        owner.table_view(),
         &BTreeSet::new(),
         &HashMap::from([((Some(7), "_blobs/task/attempt/%61.payload".into()), 0)]),
         true,

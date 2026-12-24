@@ -18,6 +18,7 @@ use crate::dataset::Dataset;
 use lance_core::{Error, Result};
 use lance_io::storage::{Storage, StorageRegistry};
 use lance_io::stream::SendableRecordBatchStream;
+use lance_table_runtime::TableView;
 use lance_table_runtime::blob::field_contains_blob;
 
 #[cfg(test)]
@@ -69,23 +70,25 @@ enum BaseResolution {
 /// unavailable. Expired snapshots only verify paths on the owner's store
 /// under their resolved root.
 pub(in crate::dataset) async fn managed_paths(
-    dataset: &Dataset,
-    owner: &Dataset,
+    table: TableView<'_>,
+    owner: TableView<'_>,
     owner_base_ids: &BTreeSet<Option<u32>>,
     references: &HashMap<(Option<u32>, String), u64>,
     retained: bool,
 ) -> Result<Vec<(Option<String>, Path, u64)>> {
     let local_root = tokio::sync::OnceCell::new();
-    let retained_key =
-        async |store: &Storage, path: &Path| match store.resolve_local_reference(path).await {
-            Ok(key) => key.and_then(|p| p.into_os_string().into_string().ok()),
-            Err(error) => {
-                tracing::warn!(%path, %error, "Cannot resolve retained local blob reference");
-                None
-            }
-        };
-    let base = &owner.table_state.base;
-    let owner_store = &owner.table_state.storage;
+    let retained_key = async |store: &Storage, path: &Path| match store
+        .resolve_local_reference(path)
+        .await
+    {
+        Ok(key) => key.and_then(|p| p.into_os_string().into_string().ok()),
+        Err(error) => {
+            tracing::warn!(target: "lance::dataset::blob::managed", %path, %error, "Cannot resolve retained local blob reference");
+            None
+        }
+    };
+    let base = &owner.state().base;
+    let owner_store = &owner.state().storage;
     // OpenDAL trims whitespace at the end of a key, so append the directory
     // before normalizing to preserve trailing spaces in the table name.
     let directories = [base.clone().join("_blobs"), base.clone().join("data")];
@@ -100,12 +103,12 @@ pub(in crate::dataset) async fn managed_paths(
     };
     let mut paths = Vec::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
-    let primary = primary_root(dataset, owner, retained);
+    let primary = primary_root(table, owner, retained);
     for (&(base_id, ref uri), &size) in references {
         let root = match base_id {
             Some(id) => {
                 registered_root(
-                    dataset,
+                    table,
                     owner,
                     id,
                     owner_base_ids,
@@ -187,26 +190,23 @@ fn matches_store(
         || (retained && may_be_same_store(registry, owner, store.scheme(), &store.store_prefix))
 }
 
-fn primary_root(dataset: &Dataset, owner: &Dataset, retained: bool) -> BaseResolution {
-    let registry = dataset.session.store_registry();
+fn primary_root(table: TableView<'_>, owner: TableView<'_>, retained: bool) -> BaseResolution {
+    let registry = table.session().store_registry();
     if matches_store(
         registry.as_ref(),
-        &owner.table_state.storage,
-        &dataset.table_state.storage,
+        &owner.state().storage,
+        &table.state().storage,
         retained,
     ) {
-        BaseResolution::Resolved(
-            dataset.table_state.storage.clone(),
-            dataset.table_state.base.clone(),
-        )
+        BaseResolution::Resolved(table.state().storage.clone(), table.state().base.clone())
     } else {
         BaseResolution::Foreign
     }
 }
 
 async fn registered_root(
-    dataset: &Dataset,
-    owner: &Dataset,
+    table: TableView<'_>,
+    owner: TableView<'_>,
     base_id: u32,
     owner_base_ids: &BTreeSet<Option<u32>>,
     retained: bool,
@@ -215,19 +215,19 @@ async fn registered_root(
     if let Some(root) = resolution_by_base.get(&base_id) {
         return Ok(root.clone());
     }
-    let registry = dataset.session.store_registry();
-    let root = match dataset.storage(Some(base_id)).await {
+    let registry = table.session().store_registry();
+    let root = match table.storage(Some(base_id)).await {
         Ok(base_store) => {
             if !matches_store(
                 registry.as_ref(),
-                &owner.table_state.storage,
+                &owner.state().storage,
                 &base_store,
                 retained,
             ) {
                 BaseResolution::Foreign
             } else {
-                let root = dataset
-                    .manifest
+                let root = table
+                    .manifest()
                     .base_paths
                     .get(&base_id)
                     .ok_or_else(|| {

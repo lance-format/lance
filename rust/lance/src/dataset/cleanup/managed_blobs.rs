@@ -868,8 +868,8 @@ impl<'a> CleanupTask<'a> {
         // Only reuse unresolved references, never another snapshot's verdict.
         let resolve = async |references: &ManagedReferences| -> Result<bool> {
             let paths = crate::dataset::blob::managed_paths(
-                dataset,
-                self.dataset,
+                dataset.table_view(),
+                self.dataset.table_view(),
                 owner_base_ids,
                 references,
                 retained,
