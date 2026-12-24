@@ -1586,6 +1586,11 @@ immutable functions, so functions such as <code>now()</code> and <code>random()<
 <p>The result follows SQL three-valued logic: NULL for a null list, TRUE if the
 predicate is TRUE on some element, otherwise NULL if it is NULL on some element,
 otherwise FALSE. An empty list is FALSE.</p>
+<p>When simple predicates refer directly to scalar fields of a top-level
+list of structs, <code>any_element</code> and <code>count_elements</code> can read only the required
+children if the scan does not otherwise need the full list. Predicates over
+packed structs, other expressions, and snapshots with data overlays continue
+to read the list value normally.</p>
 <p>The same filter can be written as a lambda, which needs no quoting:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-55-1"><a id="__codelineno-55-1" name="__codelineno-55-1" href="#__codelineno-55-1"></a><span class="n">array_any_match</span><span class="p">(</span><span class="n">detections</span><span class="p">,</span><span class="w"> </span><span class="n">d</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">d</span><span class="p">.</span><span class="n">label</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'car'</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">d</span><span class="p">.</span><span class="n">confidence</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">0</span><span class="p">.</span><span class="mi">9</span><span class="p">)</span>
 </span></code></pre></div>
