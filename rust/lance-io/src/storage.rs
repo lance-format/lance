@@ -5691,7 +5691,7 @@ mod tests {
         writer.write_all(b"LOCAL").await.unwrap();
         Writer::shutdown(&mut writer).await.unwrap();
 
-        let file_path_os = Path::parse(file_path.to_str().unwrap()).unwrap();
+        let file_path_os = Path::from_filesystem_path(&file_path).unwrap();
         let obj_store = Storage::local();
         let buf = obj_store.read_one_all(&file_path_os).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
