@@ -882,10 +882,10 @@ let stream = scan_partial_state(
 .await?;
 ```
 
-The worker sends one request to locate the manifest version but does not
-download the manifest. Any version, branch or tag on the builder is
-replaced by the encoded snapshot. Filters use no scalar indices, the
-session caches are neither read nor filled, and `_rowoffset` is rejected.
+The worker sends no request for the manifest file. Any version, branch or
+tag on the builder is replaced by the encoded snapshot. Filters use no
+scalar indices, the session caches are neither read nor filled, and
+`_rowoffset` is rejected.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.

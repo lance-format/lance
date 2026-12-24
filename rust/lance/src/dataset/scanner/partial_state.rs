@@ -8,6 +8,7 @@ use std::sync::Arc;
 use lance_core::ROW_OFFSET;
 use lance_core::utils::address::RowAddress;
 use lance_table::format::pb;
+use lance_table::io::commit::ManifestNamingScheme;
 use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -27,8 +28,11 @@ struct PartialState {
     /// `(fragment_id, row_offset, row_count)` triples.
     #[prost(uint64, repeated, tag = "2")]
     slices: Vec<u64>,
+    /// Whether the manifest file is named by [`ManifestNamingScheme::V2`].
+    #[prost(bool, tag = "3")]
+    v2_manifest_naming: bool,
     /// Encoded last, so any truncation fails decoding or the version check.
-    #[prost(string, tag = "3")]
+    #[prost(string, tag = "4")]
     lance_version: String,
 }
 
@@ -108,6 +112,10 @@ impl Dataset {
         manifest.index_section = None;
         let state = PartialState {
             lance_version: LANCE_VERSION.to_string(),
+            v2_manifest_naming: match self.manifest_location().naming_scheme {
+                ManifestNamingScheme::V1 => false,
+                ManifestNamingScheme::V2 => true,
+            },
             manifest: pb::Manifest::from(&manifest).encode_to_vec(),
             slices: slices
                 .iter()
@@ -135,8 +143,6 @@ impl Dataset {
 ///
 /// Known limits:
 ///
-/// - The worker still sends one metadata request to locate the manifest
-///   version. It does not download the manifest.
 /// - Filters do not use scalar indices.
 /// - Nothing is cached between tasks.
 /// - The bytes are valid only for the same Lance version. They are not a
@@ -212,9 +218,14 @@ pub async fn scan_partial_state<T: AsRef<str>>(
         Some(branch) => builder.with_branch(branch, Some(manifest.version)),
         None => builder.with_version(manifest.version),
     };
+    let naming_scheme = if state.v2_manifest_naming {
+        ManifestNamingScheme::V2
+    } else {
+        ManifestNamingScheme::V1
+    };
     let dataset = builder
         .with_session(Arc::new(session))
-        .with_serialized_manifest(&state.manifest)?
+        .with_serialized_manifest_naming_scheme(&state.manifest, naming_scheme)?
         .load()
         .await?;
     let mut scanner = dataset.scan();
@@ -242,12 +253,15 @@ mod tests {
     use arrow_array::RecordBatch;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
+    use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::local::to_local_path;
+    use lance_io::storage::StorageParams;
+    use lance_io::utils::tracking_store::IOTracker;
     use rstest::rstest;
 
     use super::*;
@@ -373,6 +387,78 @@ mod tests {
             let ids = scan_ids(builder, &state, Some(FILTER)).await;
             assert_eq!(ids, (7..25).filter(|id| *id != 12).collect::<Vec<_>>());
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_partial_scan_sends_no_manifest_request() {
+        let (_dir, mut dataset) = fixture(false).await;
+        let version = dataset.version().version;
+        let branch = dataset.create_branch("exp", version, None).await.unwrap();
+        let expected = full_scan_ids(&dataset, Some(FILTER)).await;
+        for source in [&dataset, &branch] {
+            let state = source.serialize_partial_state(&slices(source)).unwrap();
+            let tracker = Arc::new(IOTracker::default());
+            let builder = DatasetBuilder::from_uri(source.uri()).with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
+                ..Default::default()
+            });
+            assert_eq!(scan_ids(builder, &state, Some(FILTER)).await, expected);
+            let requests = tracker.stats().requests;
+            assert!(!requests.is_empty(), "{}", source.uri());
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !request.path.as_ref().contains("_versions/")),
+                "{}: {requests:?}",
+                source.uri()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::v1_manifest_naming(false)]
+    #[case::v2_manifest_naming(true)]
+    #[tokio::test]
+    async fn partial_scan_of_dictionary_column_without_manifest_file(
+        #[case] v2_manifest_naming: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let dataset = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col(
+                "label",
+                array::dict::<Int32Type>(array::cycle_utf8_literals(&["a", "b", "c"])),
+            )
+            .into_dataset_with_params(
+                &dir,
+                FragmentCount::from(3),
+                FragmentRowCount::from(10),
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    enable_v2_manifest_paths: v2_manifest_naming,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(dataset.schema().has_dictionary_types());
+        let expected = dataset.scan().try_into_batch().await.unwrap();
+        let state = dataset.serialize_partial_state(&slices(&dataset)).unwrap();
+        std::fs::remove_file(to_local_path(&dataset.manifest_location().path)).unwrap();
+
+        let stream = scan_partial_state(
+            DatasetBuilder::from_uri(&dir),
+            &state,
+            &["id", "label"],
+            None,
+        )
+        .await
+        .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(
+            concat_batches(&expected.schema(), &batches).unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]
