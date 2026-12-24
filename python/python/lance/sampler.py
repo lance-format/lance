@@ -614,14 +614,28 @@ class FragmentSampler(Sampler):
         with_row_id: bool = False,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
-        fragments = self.iter_fragments(dataset, *args, **kwargs)
+        fragments = list(self.iter_fragments(dataset, *args, **kwargs))
+        defaults = getattr(dataset, "_default_scan_options", None) or {}
+        if any(defaults.get(key) is not None for key in _WHOLE_SCAN_OPTIONS) and {
+            fragment.fragment_id for fragment in fragments
+        } != {fragment.fragment_id for fragment in _sampler_fragments(dataset)}:
+            yield from _scan_rows_in_fragments(
+                dataset,
+                fragments,
+                batch_size=batch_size,
+                columns=columns,
+                filter=filter,
+                batch_readahead=batch_readahead,
+                with_row_id=with_row_id,
+            )
+            return
         scanner = dataset.scanner(
             batch_size=batch_size,
             columns=columns,
             filter=filter,
             with_row_id=with_row_id,
             batch_readahead=batch_readahead,
-            fragments=list(fragments),
+            fragments=fragments,
         )
         yield from scanner.to_batches()
 
@@ -631,6 +645,54 @@ class FragmentSampler(Sampler):
     ) -> Generator[lance.LanceFragment, None, None]:
         """Iterate over data fragments."""
         pass
+
+
+# Default scan options that pick rows from the whole scan. A scan of some of the
+# fragments would apply them to those fragments alone: each shard would get its
+# own window or its own top results.
+_WHOLE_SCAN_OPTIONS = (
+    "limit",
+    "offset",
+    "nearest",
+    "minhash_search",
+    "full_text_query",
+    "full_text_search",
+)
+
+
+def _scan_rows_in_fragments(
+    dataset: lance.LanceDataset,
+    fragments: list[lance.LanceFragment],
+    *,
+    batch_size: int,
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    filter: Optional[str],
+    batch_readahead: int,
+    with_row_id: bool,
+) -> Generator[pa.RecordBatch, None, None]:
+    """Yield the rows of the dataset's scan that are stored in *fragments*."""
+    scan_options = dict(
+        batch_size=batch_size,
+        columns=columns,
+        filter=filter,
+        with_row_id=with_row_id,
+        batch_readahead=batch_readahead,
+    )
+    # Only drop the row address column if the caller's scan would not return it.
+    keep_addresses = (
+        "_rowaddr" in dataset.scanner(**scan_options).projected_schema.names
+    )
+    fragment_ids = pa.array(
+        sorted({fragment.fragment_id for fragment in fragments}), pa.uint64()
+    )
+    scanner = dataset.scanner(**scan_options, with_row_address=True)
+    for batch in scanner.to_batches():
+        stored_in = pc.shift_right(batch["_rowaddr"], pa.scalar(32, pa.uint64()))
+        batch = batch.filter(pc.is_in(stored_in, value_set=fragment_ids))
+        if not keep_addresses:
+            batch = batch.remove_column(batch.schema.get_field_index("_rowaddr"))
+        if batch.num_rows:
+            yield batch
 
 
 def _sampler_fragments(dataset: lance.LanceDataset) -> list[lance.LanceFragment]:
@@ -655,6 +717,10 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     It yields batches from ``ds.fragments[rank::world_size]``.
 
     This sampler is more efficient than `ShardedBatchSampler` when the dataset is large.
+
+    If the dataset's ``default_scan_options`` hold a ``limit``, an ``offset`` or a
+    search, those apply to the whole scan: each rank reads the scan and keeps
+    the rows stored in its fragments, in scan order.
 
     Parameters
     ----------

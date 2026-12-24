@@ -1691,6 +1691,47 @@ def test_fragment_sampler_shards_only_saved_fragments(tmp_path, rank):
     ] == fragments[rank].to_table()["id"].to_pylist()
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"limit": 15},
+        {"offset": 25},
+        {"filter": "id % 3 != 0", "offset": 4, "limit": 12},
+        {"nearest": {"column": "vec", "q": [0.0, 1.0], "k": 5}},
+        {"full_text_query": "cat", "limit": 4},
+    ],
+)
+@pytest.mark.parametrize("filter", [None, "id >= 2"])
+@pytest.mark.parametrize("world_size", [2, 3])
+@pytest.mark.parametrize("randomize", [False, True])
+def test_fragment_sampler_shards_saved_window_and_search(
+    tmp_path, options, filter, world_size, randomize
+):
+    uri = tmp_path / "data.lance"
+    data = pa.table(
+        {
+            "id": range(40),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(80, dtype="float32"), 2),
+            "text": ["cat" if i % 3 == 0 else "dog" for i in range(40)],
+        }
+    )
+    ds = lance.write_dataset(data, uri, max_rows_per_file=10)
+    ds.create_scalar_index("text", "INVERTED")
+    ds.delete("id = 1 OR id = 27")
+    view = lance.dataset(uri, default_scan_options=options)
+    # A whole-scan read, as with a single rank.
+    expected = view.to_table(columns=["id"], filter=filter)
+
+    batches = []
+    for rank in range(world_size):
+        sampler = ShardedFragmentSampler(rank, world_size, randomize=randomize)
+        batches += list(sampler(view, columns=["id"], filter=filter, batch_size=4))
+    assert all(batch.schema == expected.schema for batch in batches)
+    ids = [i for batch in batches for i in batch["id"].to_pylist()]
+    # Every row of the saved scan exactly once, and no other rows.
+    assert Counter(ids) == Counter(expected["id"].to_pylist())
+
+
 @pytest.mark.parametrize("search", ["nearest", "full_text_query", "full_text_search"])
 def test_maybe_sample_saved_search(tmp_path, search, preserve_numpy_state):
     data = pa.table(
