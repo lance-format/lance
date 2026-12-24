@@ -78,7 +78,9 @@ fn resolved_inverted_params(params: &ScalarIndexParams) -> Result<InvertedIndexP
     Ok(serde_json::from_value(provided)?)
 }
 
-fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarIndexParams> {
+pub(super) fn scalar_params_from_inverted(
+    params: &InvertedIndexParams,
+) -> Result<ScalarIndexParams> {
     Ok(ScalarIndexParams::new("inverted".to_string()).with_params(&params.to_training_json()?))
 }
 
@@ -4381,13 +4383,9 @@ mod tests {
             "unexpected merge error: {err}"
         );
 
-        let expected_dataset_version = staged
-            .iter()
-            .map(|segment| segment.dataset_version)
-            .min()
-            .unwrap();
+        let merge_version = dataset.manifest.version;
         let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
-        assert_eq!(merged.dataset_version, expected_dataset_version);
+        assert_eq!(merged.dataset_version, merge_version);
         assert_eq!(
             merged.fragment_bitmap.as_ref().unwrap(),
             dataset.table_state.fragment_bitmap.as_ref()
@@ -4408,7 +4406,7 @@ mod tests {
             .load_indices_by_name("value_bloom_merged")
             .await
             .unwrap();
-        assert_eq!(committed[0].dataset_version, expected_dataset_version);
+        assert_eq!(committed[0].dataset_version, merge_version);
         let merged_logical = crate::index::scalar_logical::open_named_scalar_index(
             &dataset,
             "value",

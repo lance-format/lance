@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use lance_core::ROW_OFFSET;
+use lance_core::datatypes::Schema;
 use lance_core::utils::address::RowAddress;
 use lance_table::format::pb;
 use lance_table::io::commit::ManifestNamingScheme;
@@ -13,12 +14,63 @@ use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use prost::Message;
 use roaring::RoaringBitmap;
 
-use super::{DatasetRecordBatchStream, FragmentSlice};
+use super::{
+    DatasetRecordBatchStream, ExecutionStatsCallback, FragmentSlice, MaterializationStyle,
+};
 use crate::dataset::builder::DatasetBuilder;
 use crate::io::exec::Planner;
 use crate::{Dataset, Error, Result};
 
 const LANCE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Which columns a worker should defer until after filtering.
+/// See [`PartialScanOptions`] for an example.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LateMaterialization {
+    /// Fetch all columns early.
+    None,
+    /// Defer all columns where possible.
+    All,
+    /// Defer only these columns, identified by name in the encoded snapshot.
+    Columns(Vec<String>),
+}
+
+impl LateMaterialization {
+    fn resolve(&self, schema: &Schema) -> Result<MaterializationStyle> {
+        match self {
+            Self::None => Ok(MaterializationStyle::AllEarly),
+            Self::All => Ok(MaterializationStyle::AllLate),
+            Self::Columns(columns) => MaterializationStyle::all_early_except(columns, schema),
+        }
+    }
+}
+
+/// Worker-local settings for [`scan_partial_state_with_options`]. Unset fields
+/// keep the scanner defaults. These settings are never serialized.
+///
+/// ```
+/// use lance::dataset::scanner::{LateMaterialization, PartialScanOptions};
+/// let options = PartialScanOptions {
+///     batch_size: Some(1024),
+///     late_materialization: Some(LateMaterialization::Columns(vec!["image".into()])),
+///     ..Default::default()
+/// };
+/// ```
+#[derive(Clone, Default)]
+pub struct PartialScanOptions {
+    /// Maximum rows per batch. See [`super::Scanner::batch_size`].
+    pub batch_size: Option<usize>,
+    /// Maximum concurrent batch decodes. See [`super::Scanner::batch_readahead`].
+    pub batch_readahead: Option<usize>,
+    /// Maximum concurrent fragment reads. See [`super::Scanner::fragment_readahead`].
+    pub fragment_readahead: Option<usize>,
+    /// Byte budget for the I/O buffer. See [`super::Scanner::io_buffer_size`].
+    pub io_buffer_size: Option<u64>,
+    /// Overrides the scanner's materialization heuristic.
+    pub late_materialization: Option<LateMaterialization>,
+    /// Receives execution statistics for this scan.
+    pub scan_stats_callback: Option<ExecutionStatsCallback>,
+}
 
 #[derive(prost::Message)]
 struct PartialState {
@@ -175,6 +227,45 @@ pub async fn scan_partial_state<T: AsRef<str>>(
     columns: &[T],
     filter: Option<&str>,
 ) -> Result<DatasetRecordBatchStream> {
+    scan_partial_state_with_options(
+        builder,
+        state,
+        columns,
+        filter,
+        &PartialScanOptions::default(),
+    )
+    .await
+}
+
+/// Experimental: run [`scan_partial_state`] with worker-local read options.
+/// The same restrictions on the table, Lance version, projection and filter
+/// apply. Column names in [`LateMaterialization::Columns`] are resolved against
+/// the encoded snapshot's schema.
+///
+/// ```
+/// # use lance::Result;
+/// # use lance::dataset::builder::DatasetBuilder;
+/// # use lance::dataset::scanner::{PartialScanOptions, scan_partial_state_with_options};
+/// # async fn example(uri: &str, state: &[u8]) -> Result<()> {
+/// let options = PartialScanOptions { batch_size: Some(1024), ..Default::default() };
+/// let stream = scan_partial_state_with_options(
+///     DatasetBuilder::from_uri(uri),
+///     state,
+///     &["image"],
+///     Some("label = 2"),
+///     &options,
+/// )
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn scan_partial_state_with_options<T: AsRef<str>>(
+    builder: DatasetBuilder,
+    state: &[u8],
+    columns: &[T],
+    filter: Option<&str>,
+    options: &PartialScanOptions,
+) -> Result<DatasetRecordBatchStream> {
     let state = PartialState::decode(state).map_err(|error| {
         Error::invalid_input(format!(
             "cannot decode a partial table state of {} bytes: {error}",
@@ -244,12 +335,32 @@ pub async fn scan_partial_state<T: AsRef<str>>(
             "{ROW_OFFSET} is not supported when scanning a partial table state"
         )));
     }
+    if let Some(batch_size) = options.batch_size {
+        scanner.batch_size(batch_size);
+    }
+    if let Some(batch_readahead) = options.batch_readahead {
+        scanner.batch_readahead(batch_readahead);
+    }
+    if let Some(fragment_readahead) = options.fragment_readahead {
+        scanner.fragment_readahead(fragment_readahead);
+    }
+    if let Some(io_buffer_size) = options.io_buffer_size {
+        scanner.io_buffer_size(io_buffer_size);
+    }
+    if let Some(late_materialization) = &options.late_materialization {
+        scanner.materialization_style(late_materialization.resolve(dataset.schema())?);
+    }
+    if let Some(callback) = &options.scan_stats_callback {
+        scanner.scan_stats_callback(callback.clone());
+    }
     scanner.with_fragment_slices(&slices).await?;
     scanner.try_into_stream().await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use arrow_array::RecordBatch;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
@@ -367,6 +478,40 @@ mod tests {
             ids.sort_unstable();
             assert_eq!(ids, full_scan_ids(&dataset, filter).await, "{filter:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn partial_scan_applies_worker_read_options() {
+        let (dir, dataset) = fixture(false).await;
+        let state = dataset.serialize_partial_state(&slices(&dataset)).unwrap();
+        let reports = Arc::new(AtomicUsize::new(0));
+        let reported = reports.clone();
+        let options = PartialScanOptions {
+            batch_size: Some(2),
+            batch_readahead: Some(2),
+            fragment_readahead: Some(1),
+            io_buffer_size: Some(1 << 20),
+            late_materialization: Some(LateMaterialization::Columns(vec!["id".into()])),
+            scan_stats_callback: Some(Arc::new(move |_| {
+                reported.fetch_add(1, Ordering::Relaxed);
+            })),
+        };
+        let mut stream = scan_partial_state_with_options(
+            DatasetBuilder::from_uri(&dir),
+            &state,
+            &["id"],
+            Some(FILTER),
+            &options,
+        )
+        .await
+        .unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            assert!(batch.num_rows() <= 2, "{}", batch.num_rows());
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, full_scan_ids(&dataset, Some(FILTER)).await.len());
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
