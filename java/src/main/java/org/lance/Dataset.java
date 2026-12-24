@@ -2942,7 +2942,8 @@ public class Dataset implements Closeable {
   }
 
   private static Comparable<?> zoneBound(ValueVector bounds, int zone) {
-    Object bound = bounds.getObject(zone);
+    // getObject returns an empty string for a null when Arrow's null check is turned off.
+    Object bound = bounds.isNull(zone) ? null : bounds.getObject(zone);
     return bound instanceof Text ? bound.toString() : (Comparable<?>) bound;
   }
 
