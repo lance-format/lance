@@ -988,14 +988,14 @@ public class Dataset implements Closeable {
    * The features this version of the dataset has enabled, relative to the nearest edition, such as
    * {@code 16 +stable_row_ids}.
    */
-  public String features() {
+  public String getFeatures() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return nativeFeatures();
+      return nativeGetFeatures();
     }
   }
 
-  private native String nativeFeatures();
+  private native String nativeGetFeatures();
 
   /**
    * Move the dataset to another edition, or enable and disable features.

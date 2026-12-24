@@ -1068,6 +1068,11 @@ pub mod tests {
         manifest.update_max_fragment_id();
         manifest.transaction_file = None;
         manifest.transaction_section = None;
+        lance_table::feature_flags::apply_frag_reuse_with_stable_row_ids_flag(
+            &mut manifest,
+            &indices,
+        )
+        .unwrap();
         let location = crate::dataset::write_manifest_file(
             &dataset.table_state.object_store,
             dataset.table_state.commit_handler.as_ref(),

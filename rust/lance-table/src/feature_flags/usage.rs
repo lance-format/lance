@@ -99,10 +99,7 @@ fn features_in_use(
 }
 
 /// Refuse a manifest whose content needs a feature the table has not enabled.
-pub(crate) fn ensure_features_enabled(
-    manifest: &Manifest,
-    indices: &[IndexMetadata],
-) -> Result<()> {
+pub fn ensure_features_enabled(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<()> {
     let in_use = features_in_use(manifest, indices)?;
     let is_missing = |(feature, _): &&(Feature, &str)| !manifest.feature_set.is_enabled(*feature);
     let Some((_, operation)) = in_use.iter().find(is_missing) else {
@@ -195,7 +192,7 @@ pub fn is_feature_in_use(
 /// that starts to use a feature makes disabling it fail. `history_checked_through` is
 /// the last version of the table that the caller checked, with every version before it,
 /// for features that [`DisableRule::WhenUnusedInHistory`] covers.
-pub(crate) fn apply_feature_change(
+pub fn apply_feature_change(
     manifest: &mut Manifest,
     change: &FeatureChange,
     current: Option<(&Manifest, &[IndexMetadata])>,

@@ -1192,12 +1192,12 @@ public class DatasetTest {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       dataset = testDataset.createEmptyDataset();
-      assertEquals("14", dataset.features());
+      assertEquals("14", dataset.getFeatures());
       long version = dataset.version();
 
       dataset.updateFeatures(
           Optional.of("16"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
-      assertEquals("16 +stable_row_ids", dataset.features());
+      assertEquals("16 +stable_row_ids", dataset.getFeatures());
       assertEquals(version + 1, dataset.version());
 
       assertThrows(

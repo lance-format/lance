@@ -458,7 +458,7 @@ fn inner_native_update_features(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_nativeFeatures<'local>(
+pub extern "system" fn Java_org_lance_Dataset_nativeGetFeatures<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
 ) -> JString<'local> {
