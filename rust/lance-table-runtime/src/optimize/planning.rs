@@ -363,7 +363,10 @@ pub struct CompactionOptions {
     /// `CompactWithNeighbors` fragments whose size exceeds
     /// `ratio * sum(remaining_smaller_fragments)` are trimmed from the bin so
     /// already-large L1/L2 fragments are not repeatedly rewritten just to absorb
-    /// a small L0 tail. This bounds write amplification to size tiers while
+    /// a small L0 tail. Fragment sizes are compared in bytes when every
+    /// fragment in the bin reports a reliable single-file byte size, and
+    /// otherwise fall back to row counts across the whole bin so units are
+    /// never mixed. This bounds write amplification to size tiers while
     /// keeping `CompactItself` fragments untouched. Defaults to `None`.
     #[serde(default)]
     pub compaction_size_ratio: Option<f32>,
@@ -2653,17 +2656,20 @@ impl CandidateBin {
         if let Some(ratio) = compaction_size_ratio
             && self.fragments.len() > 1
         {
-            // Prefer known byte sizes; fall back to row count when file sizes are unavailable.
+            // Compare in bytes only when every fragment in the bin has a known
+            // single-file byte size; otherwise fall back to row counts for the
+            // whole bin so byte and row units are never mixed.
             let sizes: Vec<u128> = self
                 .fragments
                 .iter()
-                .zip(self.row_counts.iter())
-                .map(|(frag, &rows)| {
-                    fragment_file_bytes(frag, schema_field_ids)
-                        .map(u128::from)
-                        .unwrap_or_else(|| u128::from(rows.max(1) as u64))
-                })
-                .collect();
+                .map(|frag| fragment_file_bytes(frag, schema_field_ids).map(u128::from))
+                .collect::<Option<Vec<u128>>>()
+                .unwrap_or_else(|| {
+                    self.row_counts
+                        .iter()
+                        .map(|&rows| u128::from(rows.max(1) as u64))
+                        .collect()
+                });
 
             let mut suffix_sum: u128 = sizes.iter().copied().sum();
             let mut trim_prefix = 0_usize;
@@ -3175,18 +3181,19 @@ mod size_tier_tests {
 
         let (flat_bytes, flat_frags) = run_sim(None, None);
         let (tiered_bytes, tiered_frags) = run_sim(Some(1.2), Some(4));
-        println!(
-            "compaction simulation (1280 MiB ingested): flat={} MiB ({} frags, {:.2}x rewrite) vs tiered={} MiB ({} frags, {:.2}x rewrite)",
-            flat_bytes / mb,
+        tracing::info!(
+            flat_mib = flat_bytes / mb,
             flat_frags,
-            flat_bytes as f64 / (1280 * mb) as f64,
-            tiered_bytes / mb,
+            flat_rewrite_amp = flat_bytes as f64 / (1280 * mb) as f64,
+            tiered_mib = tiered_bytes / mb,
             tiered_frags,
-            tiered_bytes as f64 / (1280 * mb) as f64,
+            tiered_rewrite_amp = tiered_bytes as f64 / (1280 * mb) as f64,
+            "compaction simulation (1280 MiB ingested)"
         );
         // Under continuous background compaction, flat compaction rewrites growing
-        // fragments on every tick (~6.9x rewrite); size-tiered ratio guard cuts
-        // compaction write I/O by > 60% while keeping fragment count tiny.
+        // fragments on every tick (~6.3x rewrite); size-tiered ratio guard cuts
+        // compaction write I/O by > 50% while keeping fragment count tiny.
+        assert!(tiered_bytes > 0);
         assert!(
             tiered_bytes * 2 < flat_bytes,
             "expected tiered ({} MiB, {} frags) < half of flat ({} MiB, {} frags)",
@@ -3196,5 +3203,69 @@ mod size_tier_tests {
             flat_frags
         );
         assert!(tiered_frags <= 8);
+    }
+
+    #[test]
+    fn ratio_guard_uses_consistent_row_counts_for_mixed_fragment_layouts() {
+        let schema_fields = HashSet::from([0_i32, 1_i32]);
+        let mb = 1024 * 1024_u64;
+
+        let make_multi_file_frag = |id: u64, rows: usize| -> Fragment {
+            let mut frag = Fragment::new(id);
+            let mut f0 =
+                DataFile::new_unstarted(format!("{id}_a.lance"), ConcreteFileVersion::V2_2);
+            f0.fields = vec![0].into();
+            f0.file_size_bytes = CachedFileSize::new(10 * mb);
+            let mut f1 =
+                DataFile::new_unstarted(format!("{id}_b.lance"), ConcreteFileVersion::V2_2);
+            f1.fields = vec![1].into();
+            f1.file_size_bytes = CachedFileSize::new(10 * mb);
+            frag.files = vec![f0, f1];
+            frag.physical_rows = Some(rows);
+            frag
+        };
+
+        // Four equal-sized 20 MiB / 100-row fragments where fragment 0 is single-file
+        // (known byte size) and fragments 1..=3 are multi-file (unknown byte size).
+        // Falling back to row counts for the whole bin yields [100, 100, 100, 100],
+        // so fragment 0 is NOT falsely trimmed and all 4 fragments compact together.
+        let mixed_equal = CandidateBin {
+            fragments: vec![
+                make_frag(0, 20 * mb, 100),
+                make_multi_file_frag(1, 100),
+                make_multi_file_frag(2, 100),
+                make_multi_file_frag(3, 100),
+            ],
+            pos_range: 0..4,
+            candidacy: vec![CompactionCandidacy::CompactWithNeighbors; 4],
+            row_counts: vec![100, 100, 100, 100],
+            indices: Vec::new(),
+        };
+        let kept = mixed_equal
+            .apply_size_tier_policy(Some(4), Some(1.2), &schema_fields)
+            .expect("consistent row-count fallback must not trim equal mixed-layout fragments");
+        let kept_ids: Vec<u64> = kept.fragments.iter().map(|f| f.id).collect();
+        assert_eq!(kept_ids, vec![0, 1, 2, 3]);
+
+        // A genuinely disproportionate leading fragment (10,000 rows vs four 100-row
+        // multi-file fragments) is still trimmed under the row-count fallback.
+        let mixed_skewed = CandidateBin {
+            fragments: vec![
+                make_frag(0, 256 * mb, 10_000),
+                make_multi_file_frag(1, 100),
+                make_multi_file_frag(2, 100),
+                make_multi_file_frag(3, 100),
+                make_multi_file_frag(4, 100),
+            ],
+            pos_range: 0..5,
+            candidacy: vec![CompactionCandidacy::CompactWithNeighbors; 5],
+            row_counts: vec![10_000, 100, 100, 100, 100],
+            indices: Vec::new(),
+        };
+        let trimmed = mixed_skewed
+            .apply_size_tier_policy(Some(4), Some(1.2), &schema_fields)
+            .expect("four small multi-file fragments still compact");
+        let trimmed_ids: Vec<u64> = trimmed.fragments.iter().map(|f| f.id).collect();
+        assert_eq!(trimmed_ids, vec![1, 2, 3, 4]);
     }
 }

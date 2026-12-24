@@ -2089,7 +2089,11 @@ async fn test_size_tiered_compaction_wide_rows_reduces_rewrite_io_and_time() {
     ];
 
     let mut flat_reencode_written = 0_u64;
+    let mut flat_binary_copy_written = 0_u64;
     let mut tiered_written = 0_u64;
+    let mut tiered_runs = 0_usize;
+    let mut tiered_fragments_removed = 0_usize;
+    let mut tiered_final_frags = 0_usize;
 
     for (label, opts) in modes {
         let tmp = TempStrDir::default();
@@ -2151,23 +2155,44 @@ async fn test_size_tiered_compaction_wide_rows_reduces_rewrite_io_and_time() {
         assert_eq!(live_rows, total_rows);
         let final_frags = ds.get_fragments().len();
         let amp = compaction_written_bytes as f64 / ingested_bytes.max(1) as f64;
-        eprintln!(
-            "WIDE_COMPACT_BENCH mode={label} ingested_mib={:.2} compact_written_mib={:.2} rewrite_amp={:.2}x compact_ms={:.1} runs={compaction_runs} frags_removed={fragments_removed} final_frags={final_frags}",
-            ingested_bytes as f64 / (1024.0 * 1024.0),
-            compaction_written_bytes as f64 / (1024.0 * 1024.0),
-            amp,
-            compaction_ms,
+        tracing::info!(
+            mode = label,
+            ingested_mib = ingested_bytes as f64 / (1024.0 * 1024.0),
+            compact_written_mib = compaction_written_bytes as f64 / (1024.0 * 1024.0),
+            rewrite_amp = amp,
+            compact_ms = compaction_ms,
+            runs = compaction_runs,
+            frags_removed = fragments_removed,
+            final_frags,
+            "wide-row compaction benchmark metrics"
         );
-        if *label == "flat_reencode" {
-            flat_reencode_written = compaction_written_bytes;
-        }
-        if *label == "tiered_binary_copy" {
-            tiered_written = compaction_written_bytes;
+        match *label {
+            "flat_reencode" => flat_reencode_written = compaction_written_bytes,
+            "flat_binary_copy" => flat_binary_copy_written = compaction_written_bytes,
+            "tiered_binary_copy" => {
+                tiered_written = compaction_written_bytes;
+                tiered_runs = compaction_runs;
+                tiered_fragments_removed = fragments_removed;
+                tiered_final_frags = final_frags;
+            }
+            _ => {}
         }
     }
 
     assert!(
+        tiered_runs > 0 && tiered_fragments_removed > 0 && tiered_written > 0,
+        "expected size-tiered compaction to actually run and remove fragments: runs={tiered_runs}, removed={tiered_fragments_removed}, written={tiered_written}"
+    );
+    assert!(
+        tiered_final_frags < ticks,
+        "expected size-tiered compaction to reduce fragment count below {ticks}, got {tiered_final_frags}"
+    );
+    assert!(
+        tiered_written < flat_binary_copy_written / 2,
+        "expected size-tiered TryBinaryCopy to cut compaction write I/O by >50% vs flat TryBinaryCopy: flat_binary_copy={flat_binary_copy_written}, tiered={tiered_written}"
+    );
+    assert!(
         tiered_written < flat_reencode_written / 2,
-        "expected size-tiered compaction to cut wide-row compaction write I/O by >50%: flat={flat_reencode_written}, tiered={tiered_written}"
+        "expected size-tiered TryBinaryCopy to cut compaction write I/O by >50% vs flat Reencode: flat_reencode={flat_reencode_written}, tiered={tiered_written}"
     );
 }
