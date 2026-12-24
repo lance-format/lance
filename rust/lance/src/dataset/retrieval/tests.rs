@@ -375,7 +375,12 @@ async fn assigned_scalar_rejects_other_families(
     .await
     .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(error.to_string().contains("only B-tree"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("only B-tree, Bitmap, and LabelList"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -1173,49 +1178,6 @@ async fn assigned_bitmap_integer_boundaries(
 }
 
 #[rstest]
-#[tokio::test]
-async fn assigned_bitmap_rejects_label_list(#[values(false, true)] empty_scope: bool) {
-    let labels = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>([
-        Some(vec![Some(1)]),
-        Some(vec![Some(2)]),
-    ]);
-    let batch = RecordBatch::try_from_iter([("labels", Arc::new(labels) as ArrayRef)]).unwrap();
-    let mut ds = Dataset::write(batch_reader(batch), "memory://", None)
-        .await
-        .unwrap();
-    ds.create_index(
-        &["labels"],
-        IndexType::LabelList,
-        Some("labels_idx".into()),
-        &ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList),
-        true,
-    )
-    .await
-    .unwrap();
-    let ds = Arc::new(ds);
-    let scope = if empty_scope {
-        RoaringBitmap::new()
-    } else {
-        ds.fragment_bitmap().as_ref().clone()
-    };
-    let error = evaluate_assigned_scalar_filter(
-        &ds,
-        "labels_idx",
-        &col("labels").is_null(),
-        &scope,
-        &[],
-        &[],
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error.to_string().contains("only B-tree and Bitmap"),
-        "{error}"
-    );
-}
-
-#[rstest]
 #[case::range("value >= 'a'", vec![2, 3])]
 #[case::empty("value < ''", vec![])]
 #[tokio::test]
@@ -1279,6 +1241,606 @@ async fn assigned_bitmap_empty_range() {
     assert_eq!(coverage, scope);
     assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
     assert!(assigned_mask_addresses(&ds, &bounds.upper).is_empty());
+}
+
+fn string_list_batch(ids: &[i32], labels: Vec<Option<Vec<Option<&str>>>>) -> RecordBatch {
+    let mut builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+    for entry in labels {
+        match entry {
+            Some(items) => {
+                for item in items {
+                    builder.values().append_option(item);
+                }
+                builder.append(true);
+            }
+            None => builder.append(false),
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "labels",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap()
+}
+
+fn large_string_list_batch(ids: &[i32], labels: Vec<Option<Vec<Option<&str>>>>) -> RecordBatch {
+    let mut builder =
+        arrow_array::builder::LargeListBuilder::new(arrow_array::builder::StringBuilder::new());
+    for entry in labels {
+        match entry {
+            Some(items) => {
+                for item in items {
+                    builder.values().append_option(item);
+                }
+                builder.append(true);
+            }
+            None => builder.append(false),
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "labels",
+            DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap()
+}
+
+fn parse_assigned_expr(ds: &Dataset, sql: &str) -> datafusion_expr::Expr {
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(Schema::from(ds.schema())));
+    planner
+        .optimize_expr(planner.parse_filter(sql).unwrap())
+        .unwrap()
+}
+
+async fn write_segmented_label_list(
+    batch: RecordBatch,
+    stable_row_ids: bool,
+    max_rows_per_file: usize,
+) -> Arc<Dataset> {
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["labels"], IndexType::LabelList, &params)
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("labels_idx", "labels", staged)
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+    let segments = ds.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(segments.len(), fragments.len() as usize);
+    let expected_version = if stable_row_ids {
+        lance_index::scalar::label_list::LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32
+    } else {
+        lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32
+    };
+    assert!(segments.iter().all(|s| s.index_version == expected_version));
+    ds
+}
+
+async fn assert_assigned_label_list_exact(
+    ds: &Arc<Dataset>,
+    sql: &str,
+    expected_ids: &[i32],
+    verify_plan: bool,
+) {
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let segments = ds.load_indices_by_name("labels_idx").await.unwrap();
+    let assigned = segments.iter().rev().map(|s| s.uuid).collect::<Vec<_>>();
+    let expr = parse_assigned_expr(ds, sql);
+    let (bounds, coverage) =
+        evaluate_assigned_scalar_filter(ds, "labels_idx", &expr, &fragments, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact(), "{sql}");
+    assert_eq!(coverage, fragments, "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress, "{sql}");
+    let mut scan = ds.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address();
+    if verify_plan {
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("labels_idx"),
+            "{sql}: {plan}"
+        );
+    }
+    let indexed = scan.try_into_batch().await.unwrap();
+    scan.use_scalar_index(false);
+    let unindexed = scan.try_into_batch().await.unwrap();
+    assert_eq!(&indexed["id"], &unindexed["id"], "{sql}");
+    assert_eq!(
+        unindexed["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        expected_ids,
+        "{sql}"
+    );
+    let mut expected_addrs = unindexed[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected_addrs.sort_unstable();
+    assert_eq!(
+        assigned_mask_addresses(ds, &bounds.lower),
+        expected_addrs,
+        "{sql}"
+    );
+    assert_eq!(
+        assigned_mask_addresses(ds, &bounds.upper),
+        expected_addrs,
+        "{sql}"
+    );
+    assigned_transport_round_trip(&bounds, &coverage);
+}
+
+#[rstest]
+#[case::has("array_has(labels, 'a')", vec![0, 4, 6])]
+#[case::contains_alias("array_contains(labels, 'a')", vec![0, 4, 6])]
+#[case::has_absent("array_has(labels, 'missing')", vec![])]
+#[case::has_any("array_has_any(labels, ['a', 'c'])", vec![0, 4, 6])]
+#[case::has_any_dup("array_has_any(labels, ['a', 'a', 'b'])", vec![0, 1, 4, 6])]
+#[case::has_all("array_has_all(labels, ['a', 'b'])", vec![0])]
+#[case::has_all_dup("array_has_all(labels, ['a', 'a'])", vec![0, 4, 6])]
+#[case::not_has("NOT array_has(labels, 'a')", vec![1, 2, 5])]
+#[case::not_has_any("NOT array_has_any(labels, ['a', 'b'])", vec![2, 5])]
+#[case::not_has_all("NOT array_has_all(labels, ['a', 'b'])", vec![1, 2, 4, 5, 6])]
+#[case::and_expr("array_has(labels, 'a') AND array_has(labels, 'b')", vec![0])]
+#[case::or_expr("array_has(labels, 'a') OR array_has(labels, 'b')", vec![0, 1, 4, 6])]
+#[case::nested_not("NOT (array_has(labels, 'a') OR array_has(labels, 'b'))", vec![2, 5])]
+#[tokio::test]
+async fn assigned_label_list_predicates(
+    #[case] sql: &str,
+    #[case] expected_ids: Vec<i32>,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3, 4, 5, 6],
+        vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![Some("b")]),
+            Some(vec![]),
+            None,
+            Some(vec![Some("a"), None]),
+            Some(vec![None]),
+            Some(vec![Some("a"), Some("a")]),
+        ],
+    );
+    let ds = write_segmented_label_list(batch, stable_row_ids, 3).await;
+    assert_assigned_label_list_exact(&ds, sql, &expected_ids, sql == "array_has(labels, 'a')")
+        .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_label_list_all_null_column(#[values(false, true)] stable_row_ids: bool) {
+    let batch = string_list_batch(&[0, 1, 2, 3], vec![None, None, None, None]);
+    let ds = write_segmented_label_list(batch, stable_row_ids, 2).await;
+    for sql in [
+        "array_has(labels, 'a')",
+        "NOT array_has(labels, 'a')",
+        "array_has_any(labels, ['a', 'b'])",
+        "NOT array_has_any(labels, ['a', 'b'])",
+    ] {
+        assert_assigned_label_list_exact(&ds, sql, &[], false).await;
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_label_list_integer_and_large_list(#[values(false, true)] stable_row_ids: bool) {
+    let ints = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(2), None]),
+        Some(vec![]),
+        None,
+    ]);
+    let int_batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("labels", Arc::new(ints) as ArrayRef),
+    ])
+    .unwrap();
+    let ds = write_segmented_label_list(int_batch, stable_row_ids, 2).await;
+    assert_assigned_label_list_exact(&ds, "array_has_any(labels, [1, 2])", &[0, 1], true).await;
+    assert_assigned_label_list_exact(&ds, "NOT array_has(labels, 1)", &[1, 2], false).await;
+
+    let large_batch = large_string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![Some("b"), None]),
+            Some(vec![]),
+            None,
+        ],
+    );
+    let large_ds = write_segmented_label_list(large_batch, stable_row_ids, 2).await;
+    assert_assigned_label_list_exact(&large_ds, "array_has_all(labels, ['a', 'b'])", &[0], true)
+        .await;
+    assert_assigned_label_list_exact(&large_ds, "NOT array_has(labels, 'a')", &[1, 2], false).await;
+}
+
+#[rstest]
+#[case::null_needle("array_has(labels, NULL)")]
+#[case::empty_any("array_has_any(labels, [])")]
+#[case::empty_all("array_has_all(labels, [])")]
+#[case::null_in_any("array_has_any(labels, ['a', NULL])")]
+#[case::null_in_all("array_has_all(labels, ['a', NULL])")]
+#[case::null_list_any("array_has_any(labels, NULL)")]
+#[case::null_list_all("array_has_all(labels, NULL)")]
+#[case::whole_list_eq("labels = ['a']")]
+#[case::is_null("labels IS NULL")]
+#[case::is_not_null("labels IS NOT NULL")]
+#[case::mixed_unindexed("array_has(labels, 'a') AND id > 1")]
+#[tokio::test]
+async fn assigned_label_list_unknown(#[case] sql: &str) {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            Some(vec![Some("b"), None]),
+            Some(vec![]),
+            None,
+        ],
+    );
+    let ds = write_segmented_label_list(batch, false, 2).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("labels_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let expr = parse_assigned_expr(&ds, sql);
+    let result = evaluate_assigned_scalar_filter(&ds, "labels_idx", &expr, &scope, &assigned, &[])
+        .await
+        .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+}
+
+#[rstest]
+#[case::legacy_v0(0, false)]
+#[case::legacy_v0_empty_scope(0, true)]
+#[case::future_v3(3, false)]
+#[tokio::test]
+async fn assigned_label_list_rejects_unsupported_versions(
+    #[case] version: i32,
+    #[case] empty_scope: bool,
+) {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            None,
+            Some(vec![]),
+            Some(vec![Some("b")]),
+        ],
+    );
+    let ds = write_segmented_label_list(batch, false, 2).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = version;
+    let mutated = ds.as_ref().clone();
+    let mut manifest = mutated.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &mutated.table_state.storage,
+        mutated.table_state.commit_handler.as_ref(),
+        &mutated.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        mutated.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(mutated.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let expr = parse_assigned_expr(&mutated, "NOT array_has(labels, 'a')");
+    let err = evaluate_assigned_scalar_filter(&mutated, "labels_idx", &expr, &scope, &[], &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(
+        err.to_string().contains("unsupported format version"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn assigned_label_list_rejects_mixed_domains() {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            Some(vec![Some("b")]),
+            None,
+            Some(vec![]),
+        ],
+    );
+    let ds = write_segmented_label_list(batch, true, 2).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    // Flip one segment to row-ID domain (v1) while the other remains row-address (v2).
+    indices[0].index_version =
+        lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32;
+    let uuids = indices.iter().map(|i| i.uuid).collect::<Vec<_>>();
+    let mutated = ds.as_ref().clone();
+    let mut manifest = mutated.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &mutated.table_state.storage,
+        mutated.table_state.commit_handler.as_ref(),
+        &mutated.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        mutated.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(mutated.checkout_version(loc.version).await.unwrap());
+    let expr = parse_assigned_expr(&mutated, "array_has(labels, 'a')");
+    let err = evaluate_assigned_scalar_filter(
+        &mutated,
+        "labels_idx",
+        &expr,
+        mutated.fragment_bitmap().as_ref(),
+        &uuids,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("mixes row-ID"), "{err}");
+}
+
+#[tokio::test]
+async fn assigned_label_list_workers_and_payload_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            Some(vec![Some("b")]),
+            Some(vec![Some("a"), None]),
+            None,
+        ],
+    );
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+    let mut staged = Vec::new();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["labels"], IndexType::LabelList, &params)
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("labels_idx", "labels", staged)
+        .await
+        .unwrap();
+    let segments = ds.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let seg0 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let seg1 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(1))
+        .unwrap()
+        .uuid;
+    let expr = parse_assigned_expr(&ds, "array_has(labels, 'a')");
+    let full_scope = ds.fragment_bitmap().as_ref().clone();
+
+    // Partial assignment over full scope must stay conservative unknown.
+    let partial = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr,
+        &full_scope,
+        &[seg0],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &full_scope, &partial);
+
+    // Duplicate and unknown UUIDs must fail.
+    let dup = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr,
+        &full_scope,
+        &[seg0, seg0],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(dup, Error::InvalidInput { .. }), "{dup}");
+    let unknown = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr,
+        &full_scope,
+        &[Uuid::new_v4()],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(unknown, Error::InvalidInput { .. }), "{unknown}");
+
+    // Delete unassigned seg1 payload and reopen to bypass caches.
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(seg1.to_string()))
+        .await
+        .unwrap();
+    let reopened = Arc::new(Dataset::open(uri).await.unwrap());
+    let scope0 = RoaringBitmap::from_iter([0]);
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&reopened, "labels_idx", &expr, &scope0, &[seg0], &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, scope0);
+    assert_eq!(
+        assigned_mask_addresses(&reopened, &bounds.lower),
+        vec![u64::from(RowAddress::new_from_parts(0, 0))]
+    );
+}
+
+#[rstest]
+#[case::negative_zero(-0.0f64)]
+#[case::positive_zero(0.0f64)]
+#[tokio::test]
+async fn assigned_label_list_float_zero_array_has(
+    #[case] target: f64,
+    #[values(false, true)] large_list: bool,
+) {
+    let rows = [
+        Some(vec![Some(-0.0f64)]),
+        Some(vec![Some(1.0f64)]),
+        Some(vec![Some(0.0f64)]),
+        None,
+    ];
+    let values: ArrayRef = if large_list {
+        let mut builder = arrow_array::builder::LargeListBuilder::new(
+            arrow_array::builder::Float64Builder::new(),
+        );
+        for entry in rows {
+            match entry {
+                Some(items) => {
+                    for item in items {
+                        builder.values().append_option(item);
+                    }
+                    builder.append(true);
+                }
+                None => builder.append(false),
+            }
+        }
+        Arc::new(builder.finish())
+    } else {
+        let mut builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::Float64Builder::new());
+        for entry in rows {
+            match entry {
+                Some(items) => {
+                    for item in items {
+                        builder.values().append_option(item);
+                    }
+                    builder.append(true);
+                }
+                None => builder.append(false),
+            }
+        }
+        Arc::new(builder.finish())
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("labels", values),
+    ])
+    .unwrap();
+    let ds = write_segmented_label_list(batch, false, 2).await;
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("labels_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    // Raw (unnormalized) DataFusion expression must match both -0.0 and 0.0.
+    let raw = datafusion::functions_nested::expr_fn::array_has(col("labels"), lit(target));
+    let (bounds, coverage) =
+        evaluate_assigned_scalar_filter(&ds, "labels_idx", &raw, &fragments, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(coverage, fragments);
+    assert_eq!(
+        assigned_mask_addresses(&ds, &bounds.lower),
+        vec![
+            u64::from(RowAddress::new_from_parts(0, 0)),
+            u64::from(RowAddress::new_from_parts(1, 0)),
+        ]
+    );
 }
 
 fn vector_batch(start: i32, count: i32, dim: i32) -> RecordBatch {
