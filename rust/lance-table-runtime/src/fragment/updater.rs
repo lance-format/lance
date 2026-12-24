@@ -1352,7 +1352,7 @@ impl Updater {
         let mut fragment = Fragment::new(self.fragment.id() as u64);
         fragment.files.push(data_file);
         cleanup_data_fragments(
-            &self.table().state.object_store,
+            &self.table().state.storage,
             &self.table().state.base,
             self.target_base.as_ref().map(std::slice::from_ref),
             &[fragment],
@@ -2099,8 +2099,7 @@ mod tests {
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_datagen::RowCount;
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-    use lance_io::storage::BackendWrapper;
-    use lance_io::storage::backend::StorageBackend;
+    use lance_io::storage::{BackendWrapper, StorageBackend};
     use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;
@@ -4213,9 +4212,9 @@ mod tests {
         let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(move |backend| {
             Arc::new(ProxyBackend::new(backend, policy.clone())) as Arc<dyn StorageBackend>
         }));
-        let table = table.with_object_store_wrappers([wrapper]);
+        let table = table.with_backend_wrappers([wrapper]);
         let data_files = || async {
-            let files = table.state.object_store.list(Some(table.data_dir()));
+            let files = table.state.storage.list(Some(table.data_dir()));
             files.try_collect::<Vec<_>>().await.unwrap().len()
         };
 
