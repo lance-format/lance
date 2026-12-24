@@ -1926,6 +1926,63 @@ async fn vector_stale_overlay_blocked_and_replayed_flat() {
 }
 
 #[tokio::test]
+async fn exact_bitmap_filter_normalizes_float_comparisons() {
+    let batch = record_batch!(("value", Float64, [-0.0, 0.0, 1.0, -f64::NAN, f64::NAN])).unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["value"],
+        IndexType::Bitmap,
+        Some("value_idx".into()),
+        &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    let selected = segments.iter().map(|segment| segment.uuid).collect();
+    for (literal, fragment) in [(0.0, 0), (f64::NAN, 1)] {
+        let expr = col("value").eq(lit(literal));
+        assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+        let scope = RoaringBitmap::from_iter([fragment]);
+        for result in [
+            evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+            evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
+                .await,
+        ] {
+            let ExactScalarEval::Exact { mask, domain } = result.unwrap() else {
+                panic!("expected exact evaluation for {expr}");
+            };
+            assert_eq!(domain, MaskDomain::RowAddress);
+            let first = u64::from(RowAddress::new_from_parts(fragment, 0));
+            assert_eq!(assigned_mask_addresses(&ds, &mask), [first, first + 1]);
+        }
+    }
+
+    // Ordering against NaN needs the planner's comparison UDF, not a Bitmap range.
+    let expr = col("value").lt(lit(f64::NAN));
+    assert!(!can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+    for result in [
+        evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+        evaluate_scoped_exact_scalar_filter(&ds, &expr, None, &[], Some(&selected)).await,
+    ] {
+        assert!(matches!(
+            result.unwrap(),
+            ExactScalarEval::RequiresResidual { .. }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn exact_scalar_addresses_feed_stable_row_id_vector_search() {
     let mut ds = write_vector_dataset(48, 4, 24, true).await;
     ds.create_index(
