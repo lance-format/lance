@@ -278,7 +278,11 @@ class KMeans:
             if ones.shape[0] < ids.shape[0]:
                 ones = torch.ones(len(ids), out=ones, device=self.device)
 
-            new_centroids.index_add_(0, ids, chunk.type(torch.float32))
+            chunk = chunk.type(torch.float32)
+            if self.metric == "cosine":
+                # Average unit rows, or long rows pull the centroid towards them.
+                chunk = torch.nn.functional.normalize(chunk)
+            new_centroids.index_add_(0, ids, chunk)
             counts_per_part.index_add_(0, ids, ones[: ids.shape[0]])
             del ids
             del dists
