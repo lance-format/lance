@@ -6652,6 +6652,33 @@ def test_hnsw_returns_k_rows_with_many_duplicate_vectors(tmp_path):
         assert len(np.unique(ids)) == k
 
 
+@pytest.mark.parametrize(
+    "element_type", [pa.float32(), pa.float64()], ids=["f32", "f64"]
+)
+def test_vector_filter_arrow_half_query(tmp_path, element_type):
+    table = pa.table(
+        {
+            "id": range(6),
+            "vector": pa.array(
+                [[0, 0], [1, 0], [2, 0], [6, 0], None, [8, 0]],
+                type=pa.list_(element_type, 2),
+            ),
+            "text": ["match", "match", "match", "match", None, "other"],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    ds.create_scalar_index("text", "INVERTED")
+
+    query = pa.array(np.array([2, 0], dtype=np.float16))
+    result = ds.to_table(
+        columns=["id"],
+        filter=VectorSearchQuery("vector", query, k=2, metric="l2", use_index=False),
+        full_text_query=MatchQuery("match", column="text"),
+        prefilter=True,
+    )
+    assert sorted(result["id"].to_pylist()) == [1, 2]
+
+
 def test_vector_search_query_reads_one_shot_iterables(tmp_path: Path):
     values = [[0.0, 0.0], [2.0, 3.0]]
     table = pa.table(
