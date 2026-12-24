@@ -590,6 +590,29 @@ impl LsmScanner {
     /// [`Self::nprobes`], [`Self::minimum_nprobes`], [`Self::maximum_nprobes`],
     /// [`Self::refine`], and [`Self::distance_metric`].
     pub fn nearest(mut self, column: &str, key: &dyn Array, k: usize) -> Result<Self> {
+        self.set_nearest(column, key, k, None)?;
+        Ok(self)
+    }
+
+    /// Configure a vector search as in [`Self::nearest`] while retaining the
+    /// scanner if the query arguments are invalid. An absent metric uses L2.
+    ///
+    /// ```
+    /// use arrow_array::Float32Array;
+    /// use lance::dataset::mem_wal::LsmScanner;
+    ///
+    /// fn configure_search(scanner: &mut LsmScanner) -> lance::Result<()> {
+    ///     let query = Float32Array::from(vec![0.0, 1.0]);
+    ///     scanner.set_nearest("vector", &query, 10, None)
+    /// }
+    /// ```
+    pub fn set_nearest(
+        &mut self,
+        column: &str,
+        key: &dyn Array,
+        k: usize,
+        metric_type: Option<DistanceType>,
+    ) -> Result<()> {
         validate_nearest_query(key, k)?;
         self.search.set_vector(LsmVectorQuery {
             column: column.to_string(),
@@ -597,9 +620,9 @@ impl LsmScanner {
             k,
             probe_bounds: ProbeBounds::default(),
             refine_factor: None,
-            metric_type: None,
+            metric_type,
         });
-        Ok(self)
+        Ok(())
     }
 
     /// Search exactly `nprobes` IVF partitions on indexed arms by setting both

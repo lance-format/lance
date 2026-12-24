@@ -1121,6 +1121,81 @@ def _vector_search_table(ids):
     )
 
 
+def test_lsm_scanner_nearest_reads_unpublished_vectors(tmp_path):
+    def rows(ids, eligible):
+        return _vector_search_table(ids).append_column("eligible", pa.array(eligible))
+
+    ds = lance.write_dataset(
+        rows([10, 20, 30], [False, True, True]), tmp_path / "vec", max_rows_per_file=1
+    )
+    ds.initialize_mem_wal()
+    query = pa.array([0.0, 0.1, 0.2, 0.3], type=pa.float32())
+
+    def search(scanner):
+        return scanner.project(["id"]).filter("eligible").nearest("vector", query, k=2)
+
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(rows([1, 2], [True, True]))
+        writer.flush()
+        # Both old SSTable hits must be shadowed, even though the update fails
+        # the filter and the tombstone has no vector to score.
+        writer.put(rows([0, 1], [True, False]))
+        writer.delete(pa.table({"id": pa.array([2], type=pa.int32())}))
+
+        published = search(LsmScanner.latest(lance.dataset(ds.uri)))
+        assert published.to_table()["id"].to_pylist() == [1, 2]
+        scanner = search(writer.lsm_scanner())
+        hits = scanner.to_table()
+        # Exact squared L2 distances for the eligible live IDs 0, 20 and 30
+        # are 0, 16 and 36 respectively.
+        assert hits.column_names == ["id", "_distance"]
+        assert hits["id"].to_pylist() == [0, 20]
+        assert hits["_distance"].to_pylist() == pytest.approx([0.0, 16.0])
+
+        metadata = scanner.with_row_address().with_memtable_gen().to_table()
+        assert metadata["_rowaddr"].to_pylist() == [None, 1 << 32]
+        assert metadata["_memtable_gen"].to_pylist() == [2, 0]
+        page = scanner.nearest("vector", query, k=1).limit(1, offset=1).to_table()
+        assert page.equals(metadata.slice(1, 1))
+
+        writer.flush()
+        assert search(writer.lsm_scanner()).to_table().equals(hits)
+        assert search(LsmScanner.latest(lance.dataset(ds.uri))).to_table().equals(hits)
+        assert published.to_table()["id"].to_pylist() == [1, 2]
+
+
+def test_lsm_scanner_nearest_invalid_query(tmp_path):
+    ds = lance.write_dataset(_vector_search_table([10, 20, 30]), tmp_path / "vec")
+    scanner = LsmScanner.from_snapshots(ds, []).project(["id"])
+    query = pa.array([1.0] * _VDIM, type=pa.float32())
+    assert scanner.nearest("vector", query, k=1, metric="dot") is scanner
+    with pytest.raises(ValueError, match="k must be positive"):
+        scanner.nearest("vector", query, k=0)
+    with pytest.raises(ValueError, match="non-zero length"):
+        scanner.nearest("vector", query.slice(0, 0))
+    with pytest.raises(ValueError, match="non-null"):
+        scanner.nearest("vector", pa.array([None] * _VDIM, type=pa.float32()))
+    with pytest.raises(ValueError, match="manhattan"):
+        scanner.nearest("vector", query, metric="manhattan")
+    exact = ds.to_table(
+        columns=["id", "_distance"],
+        nearest={
+            "column": "vector",
+            "q": query,
+            "k": 1,
+            "metric": "dot",
+            "use_index": False,
+        },
+    )
+    assert scanner.to_table().equals(exact)
+
+    with pytest.raises(OSError, match="dimension 3 does not match column dimension 4"):
+        scanner.nearest("vector", query.slice(0, 3)).to_table()
+    assert scanner.nearest("vector", query, k=1).to_table()["id"].to_pylist() == [10]
+
+
 @pytest.mark.parametrize("pk_columns", [None, ["id"]])
 @pytest.mark.parametrize("distance_type", [None, "l2"])
 def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
