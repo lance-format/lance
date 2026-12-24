@@ -26,10 +26,10 @@ use super::cache::{
     PreparedRowIdFragmentKey, deletion_identity, load_deletions, precompute_inline_digests,
     sequence_identity, validate_deletion_base_id,
 };
-use super::{
-    INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, cached_inline_row_id_spans, get_row_id_index_with_cache,
-    read_row_id_sequence_from_context, try_resolve_point_take_row_id,
+use super::take::{
+    INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, cached_inline_row_id_spans, try_resolve_point_take_row_id,
 };
+use super::{get_row_id_index_with_cache, read_row_id_sequence_from_context};
 use crate::TableView;
 use crate::caches::RowIdIndexKey;
 
@@ -102,53 +102,81 @@ impl CacheKey for RowIdFragmentAliasKey {
 /// before delegating to the cached per-fragment / full-index path.
 const INLINE_DIRECT_TAKE_MAX_IDS: usize = 256;
 
+/// How a take finds rows that it cannot locate from inline row IDs alone.
+///
+/// Both give the same addresses for a valid table. They differ in what they load
+/// and cache, and so in which corruption outside the requested rows they report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowIdLookup {
+    /// Index every live row ID of the snapshot. Repeated takes of one snapshot
+    /// are fast, but each new version builds a new index.
+    CompleteIndex,
+    /// Look in each fragment, or in one merged group where many overlap. After a
+    /// commit only the changed fragments load, but every take visits all fragments
+    /// outside the group.
+    Fragments,
+}
+
 /// The live address of each requested ID, or `None` for one with no live row.
 ///
 /// Returns `Ok(None)` when the table has no stable row IDs, where an ID already
 /// is an address. Without deletions, a deleted row that no live copy replaces
-/// also resolves.
+/// also resolves, and `lookup` has no effect.
 pub async fn resolve_take_row_ids(
     view: TableView<'_>,
     row_ids: &[u64],
     with_deletions: bool,
+    lookup: RowIdLookup,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
     if !view.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
-    if let Some(addresses) = try_resolve_inline_take_row_ids(view, row_ids, with_deletions).await? {
+    if row_ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    // One ID over plain inline ranges needs no index, however many ranges overlap.
+    // `Fragments` with deletions skips this shortcut, which would not report
+    // invalid metadata in other fragments.
+    if (lookup == RowIdLookup::CompleteIndex || !with_deletions)
+        && let [row_id] = *row_ids
+        && let Some(address) = try_resolve_point_take_row_id(view, row_id, with_deletions).await?
+    {
+        return Ok(Some(vec![address]));
+    }
+    if with_deletions
+        && let Some(addresses) = try_resolve_inline_take_row_ids(view, row_ids).await?
+    {
         return Ok(Some(addresses));
     }
-    resolve_row_ids(view, row_ids, with_deletions).await
+    match lookup {
+        RowIdLookup::CompleteIndex => {
+            resolve_with_complete_index(view, row_ids, with_deletions).await
+        }
+        RowIdLookup::Fragments => resolve_row_ids(view, row_ids, with_deletions).await,
+    }
 }
 
-/// Fast low-allocation resolution for small `Dataset::take_rows` batches over
-/// bounded inline fragments, preserving every `Dataset` metadata error boundary,
-/// `next_row_id` upper bound, base-path-qualified deletion cache key, and warm
-/// index/group reuse.
-///
-/// Returns `Ok(None)` when the snapshot or request should fall back to
-/// [`resolve_row_ids`].
-async fn try_resolve_inline_take_row_ids(
+async fn resolve_with_complete_index(
     view: TableView<'_>,
     row_ids: &[u64],
     with_deletions: bool,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if row_ids.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    if !with_deletions {
-        // Preserve baseline's `ignore_deletions` error boundary: pure single-range
-        // single-ID lookups use `Table`'s fast path, while bitmap/overlapping
-        // snapshots delegate to `resolve_row_ids` -> `get_row_id_index_with`.
-        return if let [row_id] = *row_ids {
-            let table = view.to_table();
-            try_resolve_point_take_row_id(&table, row_id, false)
-                .await
-                .map(|opt| opt.map(|addr| vec![addr]))
-        } else {
-            Ok(None)
-        };
-    }
+    get_row_id_index_with_cache(&view.to_table(), with_deletions, &view.state.index_cache)
+        .await?
+        .map(|index| index.get_many(row_ids))
+        .transpose()
+}
+
+/// Fast low-allocation resolution for small batches over bounded inline
+/// fragments, or from a complete index or group that is already cached. It
+/// validates the same metadata and applies the same `next_row_id` bound as
+/// [`resolve_row_ids`].
+///
+/// Returns `Ok(None)` when the caller should use its [`RowIdLookup`].
+async fn try_resolve_inline_take_row_ids(
+    view: TableView<'_>,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Option<RowAddress>>>> {
     if row_ids.len() > INLINE_DIRECT_TAKE_MAX_IDS {
         return Ok(None);
     }
@@ -158,8 +186,8 @@ async fn try_resolve_inline_take_row_ids(
         return Ok(Some(vec![None; row_ids.len()]));
     }
 
-    // Step 1: Prefer an already-resident full RowIdIndex matching `with_deletions`,
-    // applying the same `next_row_id` upper-bound filter as the cold path.
+    // Step 1: Prefer an already-resident full RowIdIndex that applies deletions,
+    // with the same `next_row_id` upper-bound filter as the cold path.
     let (scoped_cache, e_tag) = view
         .state
         .row_visibility_cache(view.manifest, &view.state.index_cache);
@@ -195,17 +223,16 @@ async fn try_resolve_inline_take_row_ids(
         return Ok(Some(addresses));
     }
 
-    // Step 3: Preserve `Dataset`'s per-fragment metadata validation on every
-    // fragment (uncached so shared-session manifest views with distinct
-    // `base_paths` never bypass validation).
+    // Step 3: Validate the metadata of every fragment (uncached so
+    // shared-session manifest views with distinct `base_paths` never bypass
+    // validation).
     for fragment in view.manifest.fragments.iter() {
         let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
         validate_deletion_base_id(view, fragment)?;
     }
 
     // Step 4: Load cached declared-bound spans for eligible inline snapshots.
-    let table = view.to_table();
-    let spans = cached_inline_row_id_spans(&table, &view.state.index_cache).await?;
+    let spans = cached_inline_row_id_spans(view).await?;
     let Some(spans) = spans.as_ref() else {
         return Ok(None);
     };
@@ -271,7 +298,7 @@ async fn try_resolve_inline_take_row_ids(
         return Ok(Some(vec![live]));
     }
 
-    // Small-batch path (`with_deletions == true`, `2..=INLINE_DIRECT_TAKE_MAX_IDS`).
+    // Small-batch path (`2..=INLINE_DIRECT_TAKE_MAX_IDS` IDs).
     let batch = RowIdBatch::new(row_ids, view.manifest.next_row_id);
     let unique_ids = batch.ids();
 
@@ -375,14 +402,7 @@ pub async fn resolve_row_ids(
         return Ok(Some(vec![None; row_ids.len()]));
     }
     if !with_deletions {
-        return get_row_id_index_with_cache(
-            &view.to_table(),
-            with_deletions,
-            &view.state.index_cache,
-        )
-        .await?
-        .map(|index| index.get_many(row_ids))
-        .transpose();
+        return resolve_with_complete_index(view, row_ids, with_deletions).await;
     }
     if let Some(addresses) = super::group::try_resolve_with_group(view, row_ids).await? {
         return Ok(Some(addresses));
