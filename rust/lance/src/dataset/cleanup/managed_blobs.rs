@@ -446,20 +446,6 @@ impl std::error::Error for DetachedBlobScanError {
     }
 }
 
-/// Compare physical keys using the adapter that reads or lists this path.
-pub(in crate::dataset) async fn payload_key(
-    store: &Storage,
-    path: &Path,
-) -> Result<Option<String>> {
-    if super::locations::is_local_scheme(store.scheme()) {
-        return Ok(store
-            .canonicalize_local_path(path)
-            .await?
-            .and_then(|p| p.into_os_string().into_string().ok()));
-    }
-    Ok(Some(store.object_key(path).into_owned()))
-}
-
 /// Overlap column reads even for a single manifest without queuing all its scans.
 /// The operation's shared permits bound active scans across manifests and branches.
 const MANAGED_COLUMN_SCAN_CONCURRENCY: usize = 8;
@@ -867,7 +853,7 @@ impl<'a> CleanupTask<'a> {
         // Snapshot bindings can differ even for the same physical column.
         // Only reuse unresolved references, never another snapshot's verdict.
         let resolve = async |references: &ManagedReferences| -> Result<bool> {
-            let paths = crate::dataset::blob::managed_paths(
+            let paths = lance_table_runtime::blob::managed_paths(
                 dataset.table_view(),
                 self.dataset.table_view(),
                 owner_base_ids,

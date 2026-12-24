@@ -13,6 +13,7 @@ use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::{Storage, StorageRegistry, uri_to_url};
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use lance_table_runtime::blob::is_local_scheme;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
@@ -27,13 +28,6 @@ pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
         return path.clone();
     }
     Path::from_iter(relative_parts.unwrap())
-}
-
-pub(in crate::dataset) fn is_local_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme,
-        "file" | "file-object-store" | "file+uring" | "file+direct"
-    )
 }
 
 pub(super) fn relative_local_data_path(
@@ -78,7 +72,7 @@ pub(super) fn may_be_same_location(
     // The prefix includes the base's storage options, including the Azure account.
     let same_store = match registry.calculate_storage_prefix(uri, storage_options) {
         Ok(prefix) => {
-            crate::dataset::blob::may_be_same_store(registry, store, url.scheme(), &prefix)
+            lance_table_runtime::blob::may_be_same_store(registry, store, url.scheme(), &prefix)
         }
         Err(_) => true,
     };
@@ -266,7 +260,7 @@ impl<'a> CleanupTask<'a> {
                 let may_share_store = prefix.as_ref() == Some(&store.store_prefix)
                     || (retained
                         && prefix.as_ref().is_none_or(|prefix| {
-                            crate::dataset::blob::may_be_same_store(
+                            lance_table_runtime::blob::may_be_same_store(
                                 &registry,
                                 store,
                                 url.scheme(),

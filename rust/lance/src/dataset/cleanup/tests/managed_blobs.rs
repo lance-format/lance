@@ -248,7 +248,8 @@ fn s3_params(opendal: bool) -> StorageParams {
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
-    use super::super::{external_merge::PayloadMerge, managed_blobs::payload_key};
+    use super::super::external_merge::PayloadMerge;
+    use lance_table_runtime::blob::payload_key;
     let (store, base) = Storage::from_uri_and_params(
         Arc::new(StorageRegistry::default()),
         "s3://cleanup-test/table%20",
@@ -260,7 +261,7 @@ async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
         deletion::deletion_fixture(Arc::new(BulkDeleteObservations::new()), None).await?;
     owner.table_state.storage = store.clone();
     owner.table_state.base = base;
-    let keys = crate::dataset::blob::managed_paths(
+    let keys = lance_table_runtime::blob::managed_paths(
         owner.table_view(),
         owner.table_view(),
         &BTreeSet::new(),
@@ -306,7 +307,8 @@ async fn payload_join_respects_storage_encoding(
     #[case] reference_opendal: bool,
     #[case] reference_base: &str,
 ) -> Result<()> {
-    use super::super::{external_merge::PayloadMerge, managed_blobs::payload_key};
+    use super::super::external_merge::PayloadMerge;
+    use lance_table_runtime::blob::payload_key;
     let (store, _) = Storage::from_uri_and_params(
         Arc::new(StorageRegistry::default()),
         "s3://cleanup-test/table",
@@ -333,7 +335,7 @@ async fn payload_join_respects_storage_encoding(
             .uses_opendal_path_encoding(),
         reference_opendal
     );
-    let keys = crate::dataset::blob::managed_paths(
+    let keys = lance_table_runtime::blob::managed_paths(
         snapshot.table_view(),
         owner.table_view(),
         &BTreeSet::new(),

@@ -1199,7 +1199,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
     let child = parent.checkout_branch("child").await.unwrap();
     let foreign = child.storage(Some(7)).await.unwrap();
     assert_eq!(foreign.store_prefix, "s3$bucket-b");
-    assert!(!crate::dataset::blob::may_be_same_store(
+    assert!(!lance_table_runtime::blob::may_be_same_store(
         child.session.store_registry().as_ref(),
         &parent.table_state.storage,
         foreign.scheme(),

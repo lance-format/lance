@@ -8,6 +8,7 @@ use super::super::{
 };
 use super::*;
 use lance_table::cleanup::file_verdict::FileReference;
+use lance_table_runtime::blob::is_local_scheme;
 
 use std::sync::Mutex;
 
