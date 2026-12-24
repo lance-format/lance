@@ -145,6 +145,37 @@ LANCE_COMMIT_MESSAGE_KEY = "__lance_commit_message"
 # Mirrors Rust's `lance::dataset::DEFAULT_COMMIT_TIMEOUT`; keep the two in sync.
 _DEFAULT_COMMIT_TIMEOUT = timedelta(minutes=30)
 
+# FTS build options that create_scalar_index accepts as keyword arguments. With
+# an IndexConfig they are written into its parameters, which use the same names.
+_FTS_INDEX_OPTIONS = (
+    "analyzer",
+    "document_granularity",
+    "covering_columns",
+    "with_position",
+    "base_tokenizer",
+    "language",
+    "max_token_length",
+    "lower_case",
+    "stem",
+    "remove_stop_words",
+    "custom_stop_words",
+    "ascii_folding",
+    "min_ngram_length",
+    "max_ngram_length",
+    "prefix_only",
+    "block_size",
+    "split_identifiers",
+    "split_on_numerics",
+    "preserve_original",
+    "index_operators",
+    "memory_limit",
+    "num_workers",
+    "format_version",
+)
+# None disables the token length limit and selects the built-in stop words.
+# For the other options, None means the default, so it leaves the config as is.
+_FTS_OPTIONS_WITH_NONE = ("max_token_length", "custom_stop_words")
+
 
 def _resolve_blob_selection(
     ids: Optional[Union[List[int], pa.Array]],
@@ -4831,8 +4862,13 @@ class LanceDataset(pa.dataset.Dataset):
                 raise KeyError(f"{column} not found in schema")
             parameters = dict(index_type.parameters)
             if logical_index_type in ["INVERTED", "FTS"]:
-                for key in ("document_granularity", "covering_columns"):
-                    if key in kwargs:
+                # The native call reads only the config, so explicit options
+                # must be written into it to take precedence, as they do with a
+                # string index type.
+                for key in _FTS_INDEX_OPTIONS:
+                    if key in kwargs and (
+                        kwargs[key] is not None or key in _FTS_OPTIONS_WITH_NONE
+                    ):
                         parameters[key] = kwargs[key]
             config = json.dumps(parameters)
             kwargs["config"] = indices.IndexConfig(index_type.index_type, config)
@@ -5036,7 +5072,9 @@ class LanceDataset(pa.dataset.Dataset):
             selected text in one dataset row as one document. ``LIST_ELEMENT``
             treats each element of the deepest list on ``column`` as one document.
             If unset, uses the ``document_granularity`` parameter of an
-            ``IndexConfig``, or ``ROW`` when there is none.
+            ``IndexConfig``, or ``ROW`` when there is none. Like this option,
+            the other ``INVERTED`` options below, and ``format_version``,
+            override the parameters of an ``IndexConfig``.
 
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
