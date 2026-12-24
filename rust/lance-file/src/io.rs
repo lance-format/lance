@@ -103,34 +103,6 @@ impl LanceEncodingsIo {
         self
     }
 
-    /// Rejects a range before any buffer is sized from it.
-    ///
-    /// Ranges are computed from offsets and sizes stored in the file, so a
-    /// corrupt file can describe a range far past its end. Splitting or reading
-    /// such a range would allocate in proportion to the claimed size.
-    fn check_range(&self, range: &std::ops::Range<u64>) -> lance_core::Result<()> {
-        if range.start > range.end {
-            return Err(lance_core::Error::invalid_input(format!(
-                "Invalid read range {}..{}: start is after end",
-                range.start, range.end
-            )));
-        }
-        // Empty ranges schedule no I/O, so where they point does not matter.
-        if let Some(file_size) = self.scheduler.file_size()
-            && range.end > file_size
-            && !range.is_empty()
-        {
-            return Err(lance_core::Error::corrupt_file(
-                self.scheduler.reader().path().clone(),
-                format!(
-                    "read range {}..{} extends past the end of the file ({file_size} bytes)",
-                    range.start, range.end
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     fn effective_read_chunk_size(&self) -> u64 {
         match self.read_chunk_size {
             Some(size) if self.scheduler.is_direct_io() => size.max(self.scheduler.max_iop_size()),
@@ -223,11 +195,11 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> lance_encoding::SubmittedIoRequest {
+        if let Err(err) = self.scheduler.validate_ranges(&ranges) {
+            return lance_encoding::SubmittedIoRequest::Ready(Err(err), None);
+        }
         let read_chunk_size = self.effective_read_chunk_size();
         for range in &ranges {
-            if let Err(err) = self.check_range(range) {
-                return lance_encoding::SubmittedIoRequest::Ready(Err(err), None);
-            }
             // Empty ranges skip the I/O layer in submit_request (avoiding
             // coalescing across out-of-bounds empty ranges like [99..100, 101..101]),
             // and oversized ranges require chunk splitting + reassembly.
@@ -253,7 +225,8 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
-        if let Err(err) = ranges.iter().try_for_each(|range| self.check_range(range)) {
+        // Splitting below allocates in proportion to the range sizes.
+        if let Err(err) = self.scheduler.validate_ranges(&ranges) {
             return futures::future::ready(Err(err)).boxed();
         }
         if self.scheduler.has_payload_read_budget() {

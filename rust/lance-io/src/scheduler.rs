@@ -2661,7 +2661,7 @@ impl FileScheduler {
         // The final priority is a combination of the row offset and the file number
         let priority = ((self.base_priority as u128) << 64) + priority as u128;
 
-        if let Err(error) = validate_buffered_ranges(&request) {
+        if let Err(error) = self.validate_ranges(&request) {
             return Either::Left(std::future::ready(Err(error)));
         }
 
@@ -2960,7 +2960,7 @@ impl FileScheduler {
         if self.request_planner.is_some() || self.payload_read_budget.is_some() {
             return None;
         }
-        if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+        if let Err(error) = self.validate_ranges(std::slice::from_ref(range)) {
             return Some(Err(error));
         }
         if range.is_empty() {
@@ -3021,7 +3021,7 @@ impl FileScheduler {
         // Fast path for a single unsplit range with zero intermediate Vec allocations.
         if request.len() == 1 && self.request_planner.is_none() {
             let range = &request[0];
-            if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+            if let Err(error) = self.validate_ranges(std::slice::from_ref(range)) {
                 return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
             }
             if range.is_empty() {
@@ -3069,7 +3069,7 @@ impl FileScheduler {
             }
         }
 
-        if let Err(error) = validate_buffered_ranges(&request) {
+        if let Err(error) = self.validate_ranges(&request) {
             return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
         }
 
@@ -3251,13 +3251,37 @@ impl FileScheduler {
             .then_some(self.root.storage.store_prefix.as_str())
     }
 
-    /// Size of the file in bytes, if it was known when the file was opened.
+    /// Rejects ranges that cannot be read from this file, before anything is
+    /// allocated or split in proportion to their size.
     ///
-    /// Files opened with [`ScanScheduler::open_file`] always know their size;
-    /// [`ScanScheduler::open_reader`] and [`ScanScheduler::open_file_for_ranges`]
-    /// do not probe it.
-    pub fn file_size(&self) -> Option<u64> {
-        self.file_size
+    /// Every submit method runs this check. Call it directly only when splitting
+    /// ranges before submitting them. Ranges are often computed from offsets
+    /// stored in the file, so a non-empty range past the end of the file is
+    /// reported as [`Error::CorruptFile`]. Files opened with
+    /// [`ScanScheduler::open_reader`] or [`ScanScheduler::open_file_for_ranges`]
+    /// have no known size, so that part is skipped for them.
+    ///
+    /// ```
+    /// # use lance_io::scheduler::FileScheduler;
+    /// fn page_is_readable(file: &FileScheduler, offset: u64, size: u64) -> bool {
+    ///     file.validate_ranges(&[offset..offset + size]).is_ok()
+    /// }
+    /// ```
+    pub fn validate_ranges(&self, ranges: &[Range<u64>]) -> Result<()> {
+        validate_buffered_ranges(ranges)?;
+        if let Some(file_size) = self.file_size
+            && let Some(range) = ranges
+                .iter()
+                .find(|range| range.end > file_size && !range.is_empty())
+        {
+            return Err(Error::corrupt_file(
+                self.reader.path().clone(),
+                format!(
+                    "read range {range:?} extends past the end of the file ({file_size} bytes)"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Largest single read this scheduler issues; larger requests are split.
@@ -3641,6 +3665,50 @@ mod tests {
             data.is_err(),
             "undelivered slot must yield an error, got {data:?}",
         );
+    }
+
+    #[rstest]
+    #[case::small(90..101)]
+    #[case::huge(0..(1 << 62))]
+    #[tokio::test]
+    async fn test_read_past_end_of_file_is_rejected(#[case] range: Range<u64>) {
+        let storage = Arc::new(Storage::memory());
+        let path = Path::from("foo");
+        storage.put(&path, &[0; 100]).await.unwrap();
+        let scheduler = ScanScheduler::new(storage, SchedulerConfig::default_for_testing());
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+
+        let mut results = vec![
+            file.submit_single(range.clone(), 0).await.map(|b| vec![b]),
+            file.submit_request(vec![0..10, range.clone()], 0).await,
+        ];
+        for request in [vec![range.clone()], vec![0..10, range.clone()]] {
+            results.push(match file.submit_request_or_sync(request, 0) {
+                SubmittedRequest::Ready(result, _) => result,
+                SubmittedRequest::Pending(fut) => fut.await,
+            });
+        }
+        results.extend(
+            file.try_submit_single_range_sync(&range)
+                .map(|result| result.map(|b| vec![b])),
+        );
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("past the end of the file (100 bytes)"),
+                "{error}"
+            );
+        }
+
+        assert_eq!(file.submit_single(90..100, 0).await.unwrap().len(), 10);
+        // An empty range reads nothing, so where it points does not matter.
+        assert!(file.submit_single(101..101, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]
