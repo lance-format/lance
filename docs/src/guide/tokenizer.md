@@ -45,8 +45,8 @@ the code analyzer disables stemming and stop-word removal unless explicitly
 overridden. The exception is `max_token_length`: omitting it keeps the default
 length limit of 40 UTF-8 bytes, while `max_token_length=None` disables the limit.
 
-The `simple` and `code` tokenizers keep combining marks attached to the preceding
-word. For example, each treats `नमस्ते` as one word. With ASCII folding enabled,
+The `simple`, `code`, and `icu/split` tokenizers keep combining marks attached to the
+preceding word. For example, each treats `नमस्ते` as one word. With ASCII folding enabled,
 both `"naïve"` and `"nai\u0308ve"` (an `i` followed by a combining diaeresis) produce
 the search term `naive`. The length limit applies to the original UTF-8 spelling.
 

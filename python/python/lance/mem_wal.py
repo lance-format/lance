@@ -249,7 +249,10 @@ class ShardWriter:
         data : ReaderLike
             Any Arrow-compatible data `pyarrow.Table`,
             `pyarrow.RecordBatch`, ``RecordBatchReader``, pandas
-            DataFrame, etc.
+            DataFrame, etc. A JSON column takes JSON text typed as
+            ``pa.json_()``, the type :meth:`LanceDataset.to_table` returns
+            for it, at the top level or inside a struct or a list. A plain
+            string column is rejected.
         schema : pa.Schema, optional
             Schema hint, needed when *data* is a generator.
         max_bytes : int, default 268435456 (256 MiB)

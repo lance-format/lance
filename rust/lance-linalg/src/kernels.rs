@@ -87,16 +87,53 @@ pub fn argmin_value<T: Num + Bounded + PartialOrd + Copy>(
 ///
 /// Return `None` if the iterator is empty or all are `Nan/Inf`.
 #[inline]
-pub fn argmin_value_float<T: Float>(iter: impl Iterator<Item = T>) -> Option<(u32, T)> {
-    let mut min_idx = None;
-    let mut min_value = T::infinity();
-    for (idx, value) in iter.enumerate() {
-        if value < min_value {
-            min_value = value;
-            min_idx = Some(idx as u32);
+pub fn argmin_value_float<T: Float>(mut iter: impl Iterator<Item = T>) -> Option<(u32, T)> {
+    /// Four independent accumulators break the loop-carried dependency chain
+    /// on the minimum comparison.
+    const LANES: usize = 4;
+
+    let mut min_values = [T::infinity(); LANES];
+    let mut min_idxs = [u64::MAX; LANES];
+    let mut lane_idxs: [u64; LANES] = [0, 1, 2, 3];
+
+    while let Some(v0) = iter.next() {
+        if v0 < min_values[0] {
+            min_values[0] = v0;
+            min_idxs[0] = lane_idxs[0];
+        }
+        lane_idxs[0] = lane_idxs[0].wrapping_add(LANES as u64);
+
+        let Some(v1) = iter.next() else { break };
+        if v1 < min_values[1] {
+            min_values[1] = v1;
+            min_idxs[1] = lane_idxs[1];
+        }
+        lane_idxs[1] = lane_idxs[1].wrapping_add(LANES as u64);
+
+        let Some(v2) = iter.next() else { break };
+        if v2 < min_values[2] {
+            min_values[2] = v2;
+            min_idxs[2] = lane_idxs[2];
+        }
+        lane_idxs[2] = lane_idxs[2].wrapping_add(LANES as u64);
+
+        let Some(v3) = iter.next() else { break };
+        if v3 < min_values[3] {
+            min_values[3] = v3;
+            min_idxs[3] = lane_idxs[3];
+        }
+        lane_idxs[3] = lane_idxs[3].wrapping_add(LANES as u64);
+    }
+
+    let mut best_idx = u64::MAX;
+    let mut best_value = T::infinity();
+    for (value, idx) in min_values.into_iter().zip(min_idxs) {
+        if idx != u64::MAX && (value < best_value || (value == best_value && idx < best_idx)) {
+            best_value = value;
+            best_idx = idx;
         }
     }
-    min_idx.map(|idx| (idx, min_value))
+    (best_idx != u64::MAX).then_some((best_idx as u32, best_value))
 }
 
 /// Finds the index and value of the element minimizing `value + bias`,
@@ -557,6 +594,156 @@ mod tests {
         let empty_vec: Vec<i16> = vec![];
         let empty = Int16Array::from(empty_vec);
         assert_eq!(argmin_opt(empty.iter()), None)
+    }
+
+    #[test]
+    fn test_argmin_value_float_parity_and_edge_cases() {
+        fn scalar_oracle<T: Float>(iter: impl Iterator<Item = T>) -> Option<(u32, T)> {
+            let mut min_idx = None;
+            let mut min_value = T::infinity();
+            for (idx, value) in iter.enumerate() {
+                if value < min_value {
+                    min_value = value;
+                    min_idx = Some(idx as u32);
+                }
+            }
+            min_idx.map(|idx| (idx, min_value))
+        }
+
+        let assert_f32_eq = |values: &[f32]| {
+            assert_eq!(
+                argmin_value_float(values.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+                scalar_oracle(values.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+                "mismatch for len={}",
+                values.len()
+            );
+        };
+
+        // Lane/tail boundary lengths with minimum placed at every index.
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33] {
+            let descending: Vec<f32> = (0..len).map(|i| (len - i) as f32).collect();
+            assert_f32_eq(&descending);
+            for min_pos in 0..len {
+                let mut v = vec![10.0_f32; len];
+                v[min_pos] = -3.5;
+                assert_f32_eq(&v);
+            }
+        }
+
+        // Ties across lanes, chunks, and tails return the first minimum index.
+        let mut ties = [5.0_f32; 17];
+        ties[2] = 1.0;
+        ties[4] = 1.0; // earlier lane in later chunk
+        ties[16] = 1.0; // tail
+        assert_eq!(argmin_value_float(ties.iter().copied()), Some((2, 1.0)));
+
+        // -0.0 vs +0.0 ordering and sign-bit preservation across lanes and tails.
+        assert_f32_eq(&[0.0, -0.0]);
+        assert_f32_eq(&[-0.0, 0.0]);
+        let mut pos_then_neg = [1.0_f32; 17];
+        pos_then_neg[1] = 0.0;
+        pos_then_neg[4] = -0.0;
+        pos_then_neg[16] = -0.0;
+        assert_eq!(
+            argmin_value_float(pos_then_neg.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+            Some((1, 0.0_f32.to_bits()))
+        );
+
+        let mut neg_then_pos = [1.0_f32; 17];
+        neg_then_pos[1] = -0.0;
+        neg_then_pos[4] = 0.0;
+        neg_then_pos[16] = 0.0;
+        assert_eq!(
+            argmin_value_float(neg_then_pos.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+            Some((1, (-0.0_f32).to_bits()))
+        );
+
+        // Must stop polling at the first None on non-fused iterators.
+        let mut items = [Some(1.0_f32), None, Some(-1.0)].into_iter();
+        let mut iter = std::iter::from_fn(|| items.next().flatten());
+        assert_eq!(argmin_value_float(iter.by_ref()), Some((0, 1.0)));
+        assert_eq!(iter.next(), Some(-1.0));
+
+        // NaN, +Inf, -Inf, and T::max_value() (valid in argmin_value_float).
+        for len in [1, 4, 5, 8, 9, 17, 24] {
+            assert_f32_eq(&vec![f32::NAN; len]);
+            assert_f32_eq(&vec![f32::INFINITY; len]);
+            assert_f32_eq(&vec![f32::MAX; len]);
+        }
+        assert_eq!(
+            argmin_value_float([f32::NAN, f32::INFINITY, f32::MAX, f32::NAN].into_iter()),
+            Some((2, f32::MAX))
+        );
+        assert_f32_eq(&[
+            f32::NAN,
+            f32::MAX,
+            f32::INFINITY,
+            1e30,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -0.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -f32::MAX,
+        ]);
+
+        // Deterministic sweep across lengths 0..=40.
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_f32 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            match (state >> 58) & 0x7 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::MAX,
+                3 => 0.0,
+                4 => -0.0,
+                5 => -1.5,
+                _ => ((state >> 32) as i8) as f32 * 0.25,
+            }
+        };
+        for len in 0..=40 {
+            let values: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+            assert_f32_eq(&values);
+        }
+
+        // f64, f16, and bf16 parity.
+        let f64_vals = [f64::NAN, 1.0, f64::MAX, f64::INFINITY, -0.0, 0.0, -2.5];
+        assert_eq!(
+            argmin_value_float(f64_vals.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+            scalar_oracle(f64_vals.iter().copied()).map(|(i, v)| (i, v.to_bits()))
+        );
+
+        let f16_vals: Vec<f16> = (0..24)
+            .map(|i| match i {
+                0 | 4 | 16 => f16::NAN,
+                3 => f16::INFINITY,
+                5 => f16::MAX,
+                11 => f16::from_f32(-0.0),
+                19 => f16::from_f32(0.0),
+                _ => f16::from_f32((24 - i) as f32 * 0.5),
+            })
+            .collect();
+        assert_eq!(
+            argmin_value_float(f16_vals.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+            scalar_oracle(f16_vals.iter().copied()).map(|(i, v)| (i, v.to_bits()))
+        );
+        assert_eq!(argmin_value_float([f16::NAN; 24].into_iter()), None);
+
+        let bf16_vals: Vec<bf16> = (0..24)
+            .map(|i| match i {
+                1 | 5 | 17 => bf16::NAN,
+                4 => bf16::INFINITY,
+                6 => bf16::MAX,
+                12 => bf16::from_f32(0.0),
+                20 => bf16::from_f32(-0.0),
+                _ => bf16::from_f32((24 - i) as f32 * 0.5),
+            })
+            .collect();
+        assert_eq!(
+            argmin_value_float(bf16_vals.iter().copied()).map(|(i, v)| (i, v.to_bits())),
+            scalar_oracle(bf16_vals.iter().copied()).map(|(i, v)| (i, v.to_bits()))
+        );
+        assert_eq!(argmin_value_float([bf16::NAN; 24].into_iter()), None);
     }
 
     #[rstest]
