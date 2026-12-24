@@ -1219,9 +1219,12 @@ async fn assigned_bitmap_unknown(#[case] sql: &str) {
     assert_assigned_unknown(&ds, &scope, &result);
 }
 
+#[rstest]
 #[tokio::test]
-async fn assigned_bitmap_empty_range() {
-    let ds = assigned_scalar_fixture(false, IndexType::Bitmap).await;
+async fn exact_scalar_prepared_empty_range(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
+    let ds = assigned_scalar_fixture(false, index_type).await;
     let assigned = ds
         .load_indices_by_name("grp_idx")
         .await
@@ -1241,6 +1244,22 @@ async fn assigned_bitmap_empty_range() {
     assert_eq!(coverage, scope);
     assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
     assert!(assigned_mask_addresses(&ds, &bounds.upper).is_empty());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+
+    let selected = assigned.into_iter().collect();
+    let scope = RoaringBitmap::from_iter([1]);
+    assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+    for result in [
+        evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+        evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected)).await,
+    ] {
+        let result = result.unwrap();
+        let ExactScalarEval::Exact { mask, domain } = result else {
+            panic!("prepared empty range must remain exact: {result:?}");
+        };
+        assert_eq!(domain, MaskDomain::RowAddress);
+        assert!(assigned_mask_addresses(&ds, mask.as_ref()).is_empty());
+    }
 }
 
 fn string_list_batch(ids: &[i32], labels: Vec<Option<Vec<Option<&str>>>>) -> RecordBatch {
@@ -2768,14 +2787,28 @@ async fn fts_segment_search_and_stale_overlay_replay() {
     assert_eq!(texts.value(0), "submarine silent water");
 }
 
+#[rstest]
 #[tokio::test]
-async fn exact_bitmap_filter_normalizes_float_comparisons() {
-    let batch = record_batch!(("value", Float64, [-0.0, 0.0, 1.0, -f64::NAN, f64::NAN])).unwrap();
+async fn exact_scalar_nan_comparisons(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+    #[values(false, true)] float32: bool,
+) {
+    let (batch, nan) = if float32 {
+        (
+            record_batch!(("value", Float32, [1.0, -f32::NAN, f32::NAN])).unwrap(),
+            lit(f32::NAN),
+        )
+    } else {
+        (
+            record_batch!(("value", Float64, [1.0, -f64::NAN, f64::NAN])).unwrap(),
+            lit(f64::NAN),
+        )
+    };
     let mut ds = Dataset::write(
         batch_reader(batch),
         "memory://",
         Some(WriteParams {
-            max_rows_per_file: 3,
+            max_rows_per_file: 1,
             ..Default::default()
         }),
     )
@@ -2783,9 +2816,9 @@ async fn exact_bitmap_filter_normalizes_float_comparisons() {
     .unwrap();
     ds.create_index(
         &["value"],
-        IndexType::Bitmap,
+        index_type,
         Some("value_idx".into()),
-        &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap),
+        &ScalarIndexParams::new(index_type.to_string()),
         true,
     )
     .await
@@ -2793,35 +2826,46 @@ async fn exact_bitmap_filter_normalizes_float_comparisons() {
     let ds = Arc::new(ds);
     let segments = ds.load_indices_by_name("value_idx").await.unwrap();
     let selected = segments.iter().map(|segment| segment.uuid).collect();
-    for (literal, fragment) in [(0.0, 0), (f64::NAN, 1)] {
-        let expr = col("value").eq(lit(literal));
+    let scope = RoaringBitmap::from_iter([1]);
+    let planner = Planner::new(Arc::new(Schema::from(ds.schema())));
+    let equality = col("value").eq(nan.clone());
+    let negative_nan = u64::from(RowAddress::new_from_parts(1, 0));
+    let positive_nan = u64::from(RowAddress::new_from_parts(2, 0));
+    for expr in [equality.clone(), planner.optimize_expr(equality).unwrap()] {
         assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
-        let scope = RoaringBitmap::from_iter([fragment]);
-        for result in [
-            evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
-            evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
-                .await,
+        for (result, expected) in [
+            (
+                evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+                vec![negative_nan, positive_nan],
+            ),
+            (
+                evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
+                    .await,
+                vec![negative_nan],
+            ),
         ] {
             let ExactScalarEval::Exact { mask, domain } = result.unwrap() else {
                 panic!("expected exact evaluation for {expr}");
             };
             assert_eq!(domain, MaskDomain::RowAddress);
-            let first = u64::from(RowAddress::new_from_parts(fragment, 0));
-            assert_eq!(assigned_mask_addresses(&ds, &mask), [first, first + 1]);
+            assert_eq!(assigned_mask_addresses(&ds, &mask), expected);
         }
     }
 
-    // Ordering against NaN needs the planner's comparison UDF, not a Bitmap range.
-    let expr = col("value").lt(lit(f64::NAN));
-    assert!(!can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
-    for result in [
-        evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
-        evaluate_scoped_exact_scalar_filter(&ds, &expr, None, &[], Some(&selected)).await,
-    ] {
-        assert!(matches!(
-            result.unwrap(),
-            ExactScalarEval::RequiresResidual { .. }
-        ));
+    // Ordering against NaN needs the planner's comparison UDF.
+    let range = col("value").lt(nan);
+    for expr in [range.clone(), planner.optimize_expr(range).unwrap()] {
+        assert!(!can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+        for result in [
+            evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+            evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
+                .await,
+        ] {
+            assert!(matches!(
+                result.unwrap(),
+                ExactScalarEval::RequiresResidual { .. }
+            ));
+        }
     }
 }
 
@@ -2860,11 +2904,11 @@ async fn exact_scalar_system_column_requires_residual() {
 
 #[rstest]
 #[case::eq(ComparisonOperator::Eq, vec![1, 2, 5, 6])]
-#[case::ne(ComparisonOperator::NotEq, vec![0, 3, 7])]
+#[case::ne(ComparisonOperator::NotEq, vec![0, 3, 7, 8, 9])]
 #[case::lt(ComparisonOperator::Lt, vec![0])]
 #[case::le(ComparisonOperator::LtEq, vec![0, 1, 2, 5, 6])]
-#[case::gt(ComparisonOperator::Gt, vec![3, 7])]
-#[case::ge(ComparisonOperator::GtEq, vec![1, 2, 3, 5, 6, 7])]
+#[case::gt(ComparisonOperator::Gt, vec![3, 7, 8, 9])]
+#[case::ge(ComparisonOperator::GtEq, vec![1, 2, 3, 5, 6, 7, 8, 9])]
 #[tokio::test]
 async fn exact_scalar_prepared_float_comparisons(
     #[case] operator: ComparisonOperator,
@@ -2883,6 +2927,8 @@ async fn exact_scalar_prepared_float_comparisons(
             Some(-0.0),
             Some(0.0),
             Some(2.0),
+            Some(-f32::NAN),
+            Some(f32::NAN),
         ]))
     } else {
         Arc::new(Float64Array::from(vec![
@@ -2894,12 +2940,14 @@ async fn exact_scalar_prepared_float_comparisons(
             Some(-0.0),
             Some(0.0),
             Some(2.0),
+            Some(-f64::NAN),
+            Some(f64::NAN),
         ]))
     };
     let batch = RecordBatch::try_from_iter([
         (
             "id",
-            Arc::new(Int32Array::from((0..8).collect::<Vec<_>>())) as ArrayRef,
+            Arc::new(Int32Array::from((0..10).collect::<Vec<_>>())) as ArrayRef,
         ),
         ("value", values),
     ])
@@ -2924,7 +2972,7 @@ async fn exact_scalar_prepared_float_comparisons(
     .await
     .unwrap();
     let ds = Arc::new(ds);
-    assert_eq!(ds.fragments().len(), 4);
+    assert_eq!(ds.fragments().len(), 5);
     let selected = ds
         .load_indices_by_name("value_idx")
         .await
@@ -2935,7 +2983,7 @@ async fn exact_scalar_prepared_float_comparisons(
     let scope = ds
         .fragment_bitmap()
         .iter()
-        .take(3)
+        .filter(|&fragment| fragment != 3)
         .collect::<RoaringBitmap>();
     let zero = if negative_zero { -0.0f64 } else { 0.0f64 };
     let literal = if float32 { lit(zero as f32) } else { lit(zero) };
@@ -2988,36 +3036,6 @@ async fn exact_scalar_prepared_float_comparisons(
         assert_eq!(domain, MaskDomain::RowAddress);
         assert_eq!(assigned_mask_addresses(&ds, mask.as_ref()), scoped_expected);
     }
-}
-
-#[rstest]
-#[tokio::test]
-async fn exact_scalar_prepared_empty_range(
-    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
-) {
-    let batch = record_batch!(("value", Int32, [0, 1, 2])).unwrap();
-    let mut ds = Dataset::write(batch_reader(batch), "memory://", None)
-        .await
-        .unwrap();
-    ds.create_index(
-        &["value"],
-        index_type,
-        Some("value_idx".into()),
-        &ScalarIndexParams::new(index_type.to_string()),
-        true,
-    )
-    .await
-    .unwrap();
-    let ds = Arc::new(ds);
-    let expr = col("value").gt(lit(1i32)).and(col("value").lt(lit(1i32)));
-    assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
-    let result = evaluate_exact_scalar_filter(&ds, &expr, None, &[])
-        .await
-        .unwrap();
-    let ExactScalarEval::Exact { mask, .. } = result else {
-        panic!("prepared empty range must remain exact: {result:?}");
-    };
-    assert!(assigned_mask_addresses(&ds, mask.as_ref()).is_empty());
 }
 
 #[tokio::test]
