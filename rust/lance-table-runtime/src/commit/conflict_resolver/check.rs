@@ -1116,6 +1116,9 @@ impl<'a> TransactionRebase<'a> {
             // id) would otherwise drop that index during manifest build,
             // bypassing the cast-on-indexed-column guard. One that retypes the
             // field in place would leave the index describing the old type.
+            // So would a cast of a field nested in it, such as the item of an
+            // indexed list: the list keeps its id and logical type, so the
+            // fields nested in it are checked as well.
             Operation::CreateIndex { new_indices, .. } => {
                 let Operation::Merge { schema, .. } = &self.transaction.operation else {
                     return Err(wrong_operation_err(&self.transaction.operation));
@@ -1128,12 +1131,10 @@ impl<'a> TransactionRebase<'a> {
                         if field_id < 0 {
                             return false;
                         }
-                        let Some(after) = schema.field_by_id(field_id) else {
-                            return true;
-                        };
-                        read_schema
-                            .field_by_id(field_id)
-                            .is_some_and(|before| after.logical_type != before.logical_type)
+                        match read_schema.field_by_id(field_id) {
+                            Some(before) => removed_or_retyped(before, schema),
+                            None => schema.field_by_id(field_id).is_none(),
+                        }
                     };
                     if new_indices.iter().any(|index| {
                         !is_system_index(index)
@@ -1525,4 +1526,22 @@ impl<'a> TransactionRebase<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `field`, or a field nested in it, is missing from `schema` or has
+/// another logical type there.
+///
+/// Fields are matched by id, so a child added under `field`, a rename and a
+/// nullability change do not count: an index on `field` still fits those.
+fn removed_or_retyped(
+    field: &lance_core::datatypes::Field,
+    schema: &lance_core::datatypes::Schema,
+) -> bool {
+    schema
+        .field_by_id(field.id)
+        .is_none_or(|now| now.logical_type != field.logical_type)
+        || field
+            .children
+            .iter()
+            .any(|child| removed_or_retyped(child, schema))
 }
