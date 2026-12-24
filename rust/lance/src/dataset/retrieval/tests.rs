@@ -8,12 +8,12 @@ use std::sync::atomic::Ordering;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int32Array, RecordBatch,
     RecordBatchIterator, StringArray, StructArray, UInt64Array, record_batch,
     types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
-use datafusion_expr::{col, lit};
+use datafusion_expr::{Operator as ComparisonOperator, col, expr::BinaryExpr, lit};
 use futures::FutureExt;
 use lance_core::datatypes::OnMissing;
 use lance_core::utils::address::RowAddress;
@@ -909,6 +909,115 @@ async fn assigned_bitmap_predicates(
     )
     .unwrap();
     assert_assigned_bitmap_batch(batch, sql, expected_ids, stable_row_ids).await;
+}
+
+#[rstest]
+#[case::eq(ComparisonOperator::Eq, vec![1, 2])]
+#[case::ne(ComparisonOperator::NotEq, vec![0, 3])]
+#[case::lt(ComparisonOperator::Lt, vec![0])]
+#[case::le(ComparisonOperator::LtEq, vec![0, 1, 2])]
+#[case::gt(ComparisonOperator::Gt, vec![3])]
+#[case::ge(ComparisonOperator::GtEq, vec![1, 2, 3])]
+#[tokio::test]
+async fn assigned_scalar_prepared_float_comparisons(
+    #[case] operator: ComparisonOperator,
+    #[case] expected_ids: Vec<i32>,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+    #[values(false, true)] float32: bool,
+    #[values(false, true)] negative_zero: bool,
+) {
+    let values: ArrayRef = if float32 {
+        Arc::new(Float32Array::from(vec![
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+        ]))
+    } else {
+        Arc::new(Float64Array::from(vec![
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+        ]))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+        ),
+        ("value", values),
+    ])
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["value"],
+        index_type,
+        Some("value_idx".into()),
+        &ScalarIndexParams::new(index_type.to_string()),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let zero = if negative_zero { -0.0f64 } else { 0.0f64 };
+    let literal = if float32 { lit(zero as f32) } else { lit(zero) };
+    let direct = Expr::BinaryExpr(BinaryExpr::new(
+        Box::new(col("value")),
+        operator,
+        Box::new(literal),
+    ));
+    let planner = Planner::new(Arc::new(Schema::from(ds.schema())));
+    let normalized = planner.optimize_expr(direct.clone()).unwrap();
+    let mut scan = ds.scan();
+    scan.filter(&format!("value {operator} {zero:?}"))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut ids = oracle["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, expected_ids);
+    let mut expected = oracle[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    // The direct expression must reach the Rust boundary without optimization.
+    // The normalized form also checks callers that already use the planner.
+    for expr in [direct, normalized] {
+        let (bounds, coverage) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert!(bounds.is_exact(), "{expr}");
+        assert_eq!(coverage, scope);
+        assert_eq!(bounds.domain, MaskDomain::RowAddress);
+        assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected);
+        assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
+        assigned_transport_round_trip(&bounds, &coverage);
+    }
 }
 
 async fn assert_assigned_bitmap_batch(
