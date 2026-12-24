@@ -2,15 +2,17 @@
 
 Status: proposal for discussion. Nothing here is implemented in Lance.
 
+This is meant as input to the query and training stages of the [index plugin plan](https://github.com/westonpace/lance-index-plugins) led by Weston Pace. That plan sets the crate layout and the order of work. This document follows both, with a few additions. Comparisons are with its [roadmap](https://github.com/westonpace/lance-index-plugins/blob/main/ROADMAP.md) as of 2026-12-11.
+
 ## Proposal
 
-Every index type, built in or third party, implements one small trait. An index can answer three kinds of question:
+Every index type, built in or third party, implements the same small traits. An index can answer three kinds of question:
 
 - **Filter:** which rows match this predicate?
 - **Ordered:** what are the rows in key order?
 - **Ranked:** what are the top k rows by score?
 
-Lance owns the query plan for each kind. The index says whether it can help, then answers for one segment at a time. It never sees a DataFusion plan, a manifest or another segment.
+Shared code owns the query plan for each kind. The index says whether it can help, then answers for one segment at a time. It never sees a DataFusion plan, a manifest or another segment.
 
 This works because of one rule: **an index accelerates a function, but does not define it.** Lance has to answer queries over fragments that no index covers, so `st_intersects` or `bm25` must work without an index. A crate therefore registers its functions separately from its index types. If an index is missing or declines, the query gets slower, not wrong.
 
@@ -18,40 +20,60 @@ The proposal needs no table format change.
 
 ## Decisions needed
 
-1. **Should Lance own the query plan?** The [plugin roadmap](https://github.com/lance-format/lance/pull/11710) expects each index to act as a query optimizer, with one shared optimizer for scalar indices. I suggest extending the shared one to ranked queries and making per-index optimizers the exception.
-2. **Should the interface crate have its own release schedule?** I suggest yes. Otherwise every plugin has to be updated for every Lance release.
-3. **What should happen when an index can't be used?** I suggest scanning, as the format specifies today, but with a warning and a setting to return an error instead. On a large table, a silent scan can look like an outage.
+1. **Should the traits an index implements avoid DataFusion types?** I suggest yes. The plan puts the query and training traits in `lance-index-datafusion`. If they use `Expr` or DataFusion streams, a plugin behind a C ABI can't implement them, and the plan aims for a stable ABI eventually. The optimizers can still live in that crate and use DataFusion freely.
+2. **How does a plugin reach its files?** To load statistics, the plan passes only the index UUID, and the plugin gets a store from a factory it was given at registration. How the factory finds the right directory is [still open](https://github.com/westonpace/lance-index-plugins/issues/14). I suggest passing file access with each call instead, which avoids the problem and is what a C ABI needs. This would reopen a [decision already made](https://github.com/westonpace/lance-index-plugins/issues/10).
+3. **Should the index-facing traits have their own release schedule?** I suggest yes. Otherwise every plugin has to be updated for every Lance release.
+4. **What should happen when an index can't be used?** I suggest scanning, as the format specifies today, but with a warning and a setting to return an error instead. On a large table, a silent scan can look like an outage.
 
-## Why the current interfaces don't get us there
+## Comparison with the plan
 
-- There are three plugin mechanisms: `IndexPluginRegistry` for scalar indices, `IndexExtension` for vector indices (partly unimplemented), and `MemIndexPlugin` for in-memory indices.
-- `ScalarIndexPlugin` has 37 methods. `VectorIndex` has 45, and many assume an IVF structure.
-- Built-in vector indices skip the registry. `index/loading.rs` matches on strings such as `"IVF_RQ"`.
-- `lance` downcasts to concrete index types about 48 times in 24 files. RTREE has its own crate, but `lance` still refers to it by name.
+| Topic | Plan | This proposal |
+|---|---|---|
+| Dependencies | `lance` names no index; the final binary registers them | Same |
+| Traits | Separate storage, query and training traits | Same |
+| Filters | A shared "sargable optimizer" that indices plug into | Same idea; `QueryIndex` is what they would implement |
+| Vector search | A `StandardVectorIndex` abstraction, not yet designed | One ranked interface for both vector search and FTS |
+| Other queries | Any index can act as an optimizer | Same, but not available over the C ABI |
+| Training | A trait based on DataFusion | Arrow streams; the index declares the sample and order it needs |
+| Expressions | Dropping DataFusion's `Expr` may need a new expression language ([#7981](https://github.com/lance-format/lance/issues/7981)) | `Clause` covers one indexed column compared with constants. The optimizer handles AND, OR and NOT |
+| Functions on unindexed rows | Not covered yet | Registered separately from indices |
+| Version checks and ABI evolution | Not covered yet | See [Versioning](#versioning) |
+| Caching, statistics, in-memory indices | Separate traits | Not designed here |
 
 ## The interface
 
 ```rust
-pub trait IndexPlugin: Send + Sync {
+// In lance-index-core: all that `lance` itself needs. The plan's statistics and
+// details methods belong here too.
+pub trait IndexStorage: Send + Sync {
     /// Name, type URLs, and the versions and flags supported for each.
     fn descriptor(&self) -> IndexDescriptor;
+}
 
+// In lance-index-api: what an index crate implements.
+pub trait IndexPlugin: IndexStorage {
+    fn as_query(&self) -> Option<&dyn QueryIndex> { None }
+    fn as_build(&self) -> Option<&dyn BuildIndex> { None }
+}
+
+pub trait QueryIndex: Send + Sync {
     // Planning: synchronous, no I/O. `None` means "I can't help".
     fn operators(&self, seg: &SegmentMeta) -> Result<Vec<OperatorPattern>>;
     fn plan_filter(&self, seg: &SegmentMeta, clauses: &[Clause]) -> Result<Option<FilterPlan>>;
     fn plan_ordered(&self, seg: &SegmentMeta) -> Result<bool>;
     fn plan_rank(&self, seg: &SegmentMeta, clause: &Clause) -> Result<Option<RankPlan>>;
 
-    // Building
+    async fn open(&self, seg: &SegmentMeta, files: Arc<dyn SegmentReader>)
+        -> Result<Arc<dyn IndexSegment>>;
+}
+
+pub trait BuildIndex: Send + Sync {
     fn plan_build(&self, spec: &BuildSpec) -> Result<BuildPlan>;
     async fn train(&self, plan: &BuildPlan, sample: BatchStream) -> Result<Bytes>;
     async fn build(&self, plan: &BuildPlan, model: Option<Bytes>, data: BatchStream,
                    out: Arc<dyn SegmentWriter>) -> Result<SegmentMeta>;
     async fn merge(&self, inputs: Vec<MergeInput>, new_data: Option<BatchStream>,
                    out: Arc<dyn SegmentWriter>) -> Result<SegmentMeta>;
-
-    async fn open(&self, seg: &SegmentMeta, files: Arc<dyn SegmentReader>)
-        -> Result<Arc<dyn IndexSegment>>;
 }
 
 pub trait IndexSegment: Send + Sync {
@@ -62,9 +84,9 @@ pub trait IndexSegment: Send + Sync {
 }
 ```
 
-Only `descriptor`, `plan_build`, `build` and `open` are required. The rest default to "not supported". (`#[async_trait]` is omitted here.)
+Only `descriptor`, `open`, `plan_build` and `build` have no default. The rest default to "not supported". (`#[async_trait]` is omitted here.)
 
-A `Clause` is a function name, the position of the indexed column, and the constant arguments. `SegmentMeta` is the type URL, details, version and flags from the manifest. The plans are plain data with an opaque `query` that Lance hands back at execution, so they can be serialized.
+A `Clause` is a function name, the position of the indexed column, and the constant arguments. `SegmentMeta` is the type URL, details, version and flags from the manifest. The plans are plain data with an opaque `query` that comes back at execution, so they can be serialized.
 
 | | BTREE | RTREE | IVF_RQ | FTS |
 |---|---|---|---|---|
@@ -78,9 +100,11 @@ A `Clause` is a function name, the position of the indexed column, and the const
 
 ## Querying
 
-1. Lance splits the filter into clauses and offers each segment the ones it declared in `operators`.
+Shared optimizers in `lance-index-datafusion` do the planning:
+
+1. Split the filter into clauses and offer each segment the ones it declared in `operators`.
 2. The plugin returns a plan or declines.
-3. Lance builds one of three generic nodes: `IndexFilterExec`, `OrderedIndexScanExec` or `IndexRankExec`.
+3. Build one of three generic nodes: `IndexFilterExec`, `OrderedIndexScanExec` or `IndexRankExec`.
 
 Those nodes handle deleted rows, uncovered fragments, rechecking, rescoring and merging across segments, so no index has to.
 
@@ -90,7 +114,7 @@ Ranked queries need three more rules:
 - **Statistics come before scores.** BM25 depends on counts over the whole table. Lance collects `rank_state` from each segment, computes the same for uncovered rows, merges them and passes the total to `rank`. FTS already does a version of this in `SharedFtsScorerExec`.
 - **Defaults apply to every row.** If the query names no metric, the index's metric is used for uncovered rows too, as Lance does today. If that index can't be read, its default is unknown, so the query must fail and ask for a metric.
 
-**Escape hatch.** Some queries won't fit, such as FTS across several columns. For these, a plugin can supply DataFusion optimizer rules through a separate Rust trait. That trait is unstable, must be compiled with the same Lance version, and isn't available over FFI.
+**Escape hatch.** Some queries won't fit, such as FTS across several columns. For these, a plugin can supply its own optimizer, as the plan describes. That interface uses DataFusion's plan types, so it must be compiled with the same Lance version and isn't available over FFI.
 
 ## Training and building
 
@@ -136,23 +160,28 @@ The first row is already in the format. The last can use an existing field, but 
 
 ## Crates
 
+This is the plan's layout. The parts I'm suggesting are marked with `+`.
+
 ```
-lance-index-api          traits and plain data; Arrow, but no DataFusion
+lance-index-core          what lance needs to manage tables
+lance-index-utils         helpers shared between indices
++ lance-index-api         QueryIndex, BuildIndex and plain data; Arrow, but no DataFusion
+lance-index-datafusion    shared optimizers and generic nodes; training that drives BuildIndex
 ├── lance-index-btree
-├── lance-index-ivf      IVF_RQ and the other IVF types, which share a details message
-├── lance-index-fts      also registers BM25 and tokenizers
-├── lance-geo            RTREE; also registers st_* functions
-├── lance-index-ffi      C ABI adapters, both directions
-└── lance-index-testkit  conformance tests
-lance                    registry, planning, generic nodes; names no index type
-pylance, lance-jni       choose the default plugins
+├── lance-index-vector    IVF_RQ and the other vector types, which share a details message
+├── lance-index-inverted  FTS; + also registers BM25 and tokenizers
+└── lance-geo             RTREE; + also registers st_* functions
++ lance-index-ffi         C ABI adapters, both directions
++ lance-index-testkit     conformance tests
+lance                     depends only on lance-index-core
+pylance, lance-jni        choose the plugins
 ```
 
-The registry belongs to the `Session`, so sessions can use different plugins.
+The new traits could go in `lance-index-utils` instead, but a separate crate lets them keep a stable version while the helpers change. Plugin crates may depend on each other, as the JSON index does on BTREE and FTS.
 
 ## FFI
 
-The C ABI is generated from the same traits by one generic adapter. A Rust author implements `IndexPlugin` and calls a macro. Lance sees a foreign plugin as just another `IndexPlugin`.
+The C ABI is generated from the same traits by one generic adapter. A Rust author implements the traits and calls a macro. Lance sees a foreign plugin as just another `IndexPlugin`.
 
 It follows the conventions in `lance-io-ffi`: versioned headers, optional function pointers, completion callbacks, and separate runtimes and allocators. In addition:
 
@@ -174,24 +203,28 @@ It follows the conventions in `lance-io-ffi`: versioned headers, optional functi
 
 ## Alternatives
 
-**Each index is an optimizer.** This is the most flexible option. But every index would have to handle deleted rows, coverage and fallback correctly, and the interface would include DataFusion's plan types, which rules out a stable ABI. I'd keep it only as the escape hatch.
+**Every index brings its own optimizer.** This is the most flexible option, but each index would have to handle deleted rows, coverage and fallback correctly. The plan avoids this for scalar indices with a shared optimizer. I'd do the same for vector search and FTS.
 
 **C ABI first, used by built-in indices too.** This would test the ABI early, but freeze it before FTS and IVF_RQ had shaped it.
 
-## Migration
+## How this fits the plan's stages
 
-1. Add `lance-index-api`, the session registry, whole-URL matching and the conformance tests. Adapt existing scalar plugins to the new trait.
-2. Move RTREE, then BTREE.
-3. Move IVF_RQ, then FTS, keeping the current fast paths until benchmarks match. Try the FTS statistics exchange early, since it is the riskiest part.
-4. Release the C ABI as experimental. Call it stable once a plugin outside this repository has shipped.
+- **Storage (now):** nothing here needs to change it, unless you reopen how plugins reach their files.
+- **Training:** use `BuildIndex` as a starting point.
+- **Query:** use `QueryIndex` as a starting point. Keep the current fast paths for vector search and FTS until benchmarks match.
+- **Before the query stage:** try the FTS statistics exchange on real code. It is the riskiest part, and the plan reaches FTS last.
+- **Afterwards:** release the C ABI as experimental. Call it stable once a plugin outside this repository has shipped.
 
 ## What has been tested, and what hasn't
 
-I built a throwaway prototype of about 650 lines (not committed). It has toy versions of all four indices, a host that names none of them, and the C ABI adapter. Filters, ordering and BM25 scores matched brute force, and IVF_RQ reached at least 90% recall when probing every partition. This held for direct calls, the in-process C ABI and a `dlopen`ed library.
+I built a throwaway prototype of about 2,500 lines (not committed). It has toy versions of all four indices, a small host that names none of them, and the C ABI adapter. The host is not DataFusion, so I have not shown that a DataFusion optimizer can drive these traits. Filters, ordering and BM25 scores matched brute force, and IVF_RQ reached at least 90% recall when probing every partition. This held for direct calls, the in-process C ABI and a `dlopen`ed library.
 
 Still open:
 
 - **Performance.** Nothing was benchmarked. Segments search independently, so sharing the current k-th best score between them would need an addition to `RankRequest`.
 - **Untested behaviour.** Cancellation, concurrency, remote storage, covering columns, moved rows, and merging through the C ABI.
 - **Deleted rows in BM25 statistics.** Deleting rows after building shifts scores slightly compared with a scan. The function's contract has to allow this.
-- **Out of scope for now.** JSON-path and list-element indices, which are really indices on expressions, and in-memory indices for MemWAL.
+- **Table facts for the optimizer.** A shared optimizer outside `lance` needs to know which fragments are covered and which rows are deleted. Neither the plan nor this proposal says how it finds out.
+- **Build settings.** Today's `OptimizeOptions` and progress reporting still need a place in `BuildIndex`.
+- **Predicates.** Only clauses joined by AND were tested, not OR or NOT.
+- **Not covered.** Indices on expressions, such as JSON paths and list elements.
