@@ -50,8 +50,8 @@ use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
-    check_mem_wal_dir_id, check_schema_change, load_mem_wal_index_details, new_mem_wal_index_meta,
-    update_mem_wal_index_compacted_sstables,
+    check_mem_wal_dir_id, check_schema_change, load_mem_wal_for_dir, load_mem_wal_index_details,
+    new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
@@ -67,13 +67,13 @@ use crate::transaction::{
 };
 use lance_core::datatypes::{
     LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
-    LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
+    LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
 };
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, warn_if_legacy_storage_version};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -170,7 +170,7 @@ fn writes_config_key(operation: &Operation, key: &str) -> bool {
 }
 
 /// Re-encode inline row id sequences in their smallest wire form when the
-/// table has opted in.
+/// table has opted in, preserving cached encodings for untouched fragments.
 ///
 /// Fragments that the previous manifest already re-encoded are left alone
 /// (their inline bytes are the very same allocation), so a commit pays only
@@ -196,8 +196,9 @@ pub(super) fn apply_range_segments(
                 .collect()
         })
         .unwrap_or_default();
-    let fragments = Arc::make_mut(&mut manifest.fragments);
-    for fragment in fragments.iter_mut() {
+
+    let mut rewrites = Vec::new();
+    for (index, fragment) in manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             continue;
         };
@@ -211,8 +212,23 @@ pub(super) fn apply_range_segments(
         // piece in between, which cost one table 278 GB of merged map; on that
         // table the fragments concerned grew by 4 MB in all.
         if encoded.len() < data.len() || sequence.range_runs_span_a_gap() {
-            fragment.row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+            rewrites.push((index, encoded));
         }
+    }
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+
+    let mut carried = manifest.take_encoded_fragments();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    for (index, encoded) in rewrites {
+        fragments[index].row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+        if let Some((cached, _)) = &mut carried {
+            cached[index] = None;
+        }
+    }
+    if let Some((cached, retained_bytes)) = carried {
+        manifest.set_encoded_fragments(cached, retained_bytes);
     }
     Ok(())
 }
@@ -286,7 +302,7 @@ impl Transaction {
     /// state (SSTables, WAL entries, MemTables), so the result matches no
     /// point in time. Returns [`Error::NotSupported`].
     async fn refuse_mem_wal_restore(
-        object_store: &ObjectStore,
+        storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
         version: u64,
@@ -299,10 +315,10 @@ impl Transaction {
             Some("target")
         } else if current_manifest.index_section.is_some() {
             let location = commit_handler
-                .resolve_version_location(base_path, current_manifest.version, &object_store.inner)
+                .resolve_version_location(base_path, current_manifest.version, storage)
                 .await?;
             let current_indices =
-                read_manifest_indexes(object_store, &location, current_manifest).await?;
+                read_manifest_indexes(storage, &location, current_manifest).await?;
             has_mem_wal(&current_indices).then_some("current")
         } else {
             None
@@ -318,7 +334,7 @@ impl Transaction {
     }
 
     pub async fn restore_old_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
         version: u64,
@@ -335,20 +351,28 @@ impl Transaction {
             ));
         }
         let location = commit_handler
-            .resolve_version_location(base_path, version, &object_store.inner)
+            .resolve_version_location(base_path, version, storage)
             .await?;
-        let mut manifest = read_manifest(object_store, &location.path, location.size).await?;
+        let mut manifest = read_manifest(storage, &location.path, location.size).await?;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
         // manifests before apply_feature_flags can clear their unknown bits and
         // republish the referenced files as legacy-compatible.
         ensure_can_read_manifest(&manifest)?;
         ensure_can_write_manifest(&manifest)?;
+        if let Some(target) = manifest.table_uuid
+            && current_manifest.table_uuid != Some(target)
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot restore version {version} with table_uuid {target} into a table with table_uuid {:?}",
+                current_manifest.table_uuid
+            )));
+        }
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
-        let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
+        let indices = read_manifest_indexes(storage, &location, &manifest).await?;
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
-            object_store,
+            storage,
             commit_handler,
             base_path,
             version,
@@ -396,6 +420,7 @@ impl Transaction {
                  collide with ids this table has already used"
             )));
         }
+        manifest.table_uuid = current_manifest.table_uuid;
         inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
         Ok((manifest, indices))
     }
@@ -424,7 +449,9 @@ impl Transaction {
 
     /// Checks a `CreateIndex` writing the MemWAL index: a rewrite must keep the
     /// current `dir_id`; an initialization must find no MemWAL index.
+    /// A concurrent projection may have removed a source since planning.
     fn check_mem_wal_create_index(
+        schema: &Schema,
         indices: &[IndexMetadata],
         new_indices: &[IndexMetadata],
         removed_indices: &[IndexMetadata],
@@ -435,19 +462,21 @@ impl Transaction {
         else {
             return Ok(());
         };
+        let details = load_mem_wal_index_details(new_mem_wal.clone())?;
         if removed_indices
             .iter()
             .any(|idx| idx.name == MEM_WAL_INDEX_NAME)
         {
-            let dir_id = load_mem_wal_index_details(new_mem_wal.clone())?.dir_id;
-            return check_mem_wal_dir_id(indices, &dir_id);
-        }
-        if indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
+            let current = load_mem_wal_for_dir(indices, &details.dir_id)?;
+            if details.preserves_sharding(&current) {
+                return Ok(());
+            }
+        } else if indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
             return Err(Error::invalid_input(
                 "MemWAL is already initialized on this dataset.",
             ));
         }
-        Ok(())
+        details.check_sharding_sources(None, schema)
     }
 
     /// Apply MemWAL index-coverage rules once the final index list is known.
@@ -1561,7 +1590,12 @@ impl Transaction {
                 removed_indices,
                 ..
             } => {
-                Self::check_mem_wal_create_index(&final_indices, new_indices, removed_indices)?;
+                Self::check_mem_wal_create_index(
+                    &schema,
+                    &final_indices,
+                    new_indices,
+                    removed_indices,
+                )?;
                 final_fragments.extend(maybe_existing_fragments?.clone());
                 let removed_uuids = removed_indices
                     .iter()
@@ -2457,8 +2491,6 @@ impl Transaction {
             // So we always use new_from_previous which preserves base_paths
             let mut prev_manifest =
                 Manifest::new_from_previous(current_manifest, schema, Arc::new(fragments));
-            // A later `Arc::make_mut` of the fragment list (range segment
-            // re-encoding) moves it and so drops what is carried over here.
             if let Some(changed_fragment_ids) = changed_fragment_ids {
                 prev_manifest.reuse_encoded_fragments(current_manifest, changed_fragment_ids);
             }
@@ -8674,11 +8706,11 @@ mod tests {
     /// it, without its length prefix.
     async fn write_manifest_message(manifest: &mut Manifest) -> Vec<u8> {
         use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::{WriteExt, Writer};
-        use object_store::path::Path;
 
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("manifest");
         let mut writer = store.create(&path).await.unwrap();
         let pos = crate::io::manifest::write_manifest(writer.as_mut(), manifest, None, None)
@@ -8878,6 +8910,79 @@ mod tests {
         )
         .await;
         assert_eq!(next.fragments[1].files.len(), 1);
+    }
+
+    fn inline_row_id_fragment(id: u64, physical_rows: usize, ids: &RowIdSequence) -> Fragment {
+        let mut fragment = Fragment::new(id).with_physical_rows(physical_rows);
+        fragment.add_file(
+            format!("{id}.lance"),
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            std::num::NonZero::new(1000 + id),
+        );
+        fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(ids).into()));
+        fragment
+    }
+
+    #[tokio::test]
+    async fn test_append_with_range_segments_preserves_encoded_cache() {
+        let fragments = (0..8u64)
+            .map(|id| {
+                inline_row_id_fragment(id, 100, &RowIdSequence::from(id * 100..id * 100 + 100))
+            })
+            .collect();
+        let mut base = make_stable_row_id_manifest(fragments);
+        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        base.next_row_id = 800;
+        base.config
+            .insert(RANGE_SEGMENTS_CONFIG_KEY.to_string(), "true".to_string());
+        base.update_max_fragment_id();
+        write_manifest_message(&mut base).await;
+        assert_eq!(cached_fragment_ids(&base), (0..8).collect::<Vec<_>>());
+
+        let added = inline_row_id_fragment(0, 100, &RowIdSequence::from(800u64..900));
+        let next = apply_and_check(
+            &base,
+            Operation::Append {
+                fragments: vec![added],
+            },
+            &(0..8).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(next.fragments.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn test_enabling_range_segments_reencodes_only_rewritten_fragments() {
+        let mut gapped_ids = RowIdSequence::from(0u64..100);
+        gapped_ids.extend(RowIdSequence::from(1_000_000u64..1_000_100));
+
+        let mut base = make_stable_row_id_manifest(vec![
+            inline_row_id_fragment(0, 100, &RowIdSequence::from(0u64..100)),
+            inline_row_id_fragment(1, 200, &gapped_ids),
+        ]);
+        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        base.next_row_id = 1_000_100;
+        base.update_max_fragment_id();
+        write_manifest_message(&mut base).await;
+        assert_eq!(cached_fragment_ids(&base), vec![0, 1]);
+
+        let next = apply_and_check(
+            &base,
+            Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![(RANGE_SEGMENTS_CONFIG_KEY, Some("true")).into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            &[0],
+        )
+        .await;
+        assert_ne!(base.fragments[1].row_id_meta, next.fragments[1].row_id_meta);
     }
 
     #[test]

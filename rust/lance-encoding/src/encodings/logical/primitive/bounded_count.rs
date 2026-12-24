@@ -36,8 +36,35 @@ pub fn bounded_page_decode_bytes(
     read: impl Fn(Range<u64>) -> Result<Bytes>,
     check_caller: impl Fn() -> Result<()>,
 ) -> Result<(u64, u64)> {
+    bounded_page_ranges_decode_bytes(
+        data_type,
+        page,
+        std::slice::from_ref(&rows),
+        encoded,
+        inspection_budget,
+        read,
+        check_caller,
+    )
+}
+
+/// Bound temporary decode memory and the final Arrow output for one or more
+/// disjoint flat row ranges within a single physical page.
+#[doc(hidden)]
+pub fn bounded_page_ranges_decode_bytes(
+    data_type: &DataType,
+    page: &PageInfo,
+    ranges: &[Range<u64>],
+    encoded: u64,
+    inspection_budget: u64,
+    read: impl Fn(Range<u64>) -> Result<Bytes>,
+    check_caller: impl Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
     check_caller()?;
-    if rows.start >= rows.end || rows.end > page.num_rows {
+    if ranges.is_empty()
+        || ranges
+            .iter()
+            .any(|rows| rows.start >= rows.end || rows.end > page.num_rows)
+    {
         return Err(Error::invalid_input("count range is outside the data page"));
     }
     if page
@@ -50,7 +77,10 @@ pub fn bounded_page_decode_bytes(
             "count page byte range overflows",
         ));
     }
-    let selected = rows.end - rows.start;
+    let selected = ranges
+        .iter()
+        .try_fold(0u64, |sum, rows| sum.checked_add(rows.end - rows.start))
+        .ok_or_else(|| Error::invalid_input("count range length overflows"))?;
     let width = data_type.primitive_width().or_else(|| match data_type {
         DataType::Boolean => Some(1),
         DataType::FixedSizeBinary(width) => usize::try_from(*width).ok(),
@@ -92,6 +122,7 @@ pub fn bounded_page_decode_bytes(
                     .and_then(|codec| codec.compression.as_ref());
                 let mut codec_workspace = 0;
                 let mut decoded_values = 0u64;
+                let mut unpacked_inner = 0u64;
                 if let Some(Compression::General(general)) = value_compression {
                     let compression = general.compression.as_ref().ok_or_else(|| {
                         Error::corrupt_file_named("count data page", "missing mini-block codec")
@@ -102,17 +133,29 @@ pub fn bounded_page_decode_bytes(
                             "missing inner mini-block codec",
                         )
                     })?;
-                    let split = matches!(
-                        &inner.compression,
-                        Some(Compression::ByteStreamSplit(split))
-                            if layout.dictionary.is_none()
-                                && matches!(split.bits_per_value, 16 | 32 | 64)
-                                && width.map(|width| width as u64 * 8) == Some(split.bits_per_value)
-                    );
-                    if !simple_variable(inner)
-                        && !matches!(inner.compression, Some(Compression::Flat(_)))
-                        && !split
+                    let inner_fixed_bytes = fixed_miniblock_bytes(inner, layout.num_buffers)
+                        .filter(|_| {
+                            !matches!(inner.compression, Some(Compression::IntegerBitpacking(_)))
+                        });
+                    if layout.dictionary.is_some() {
+                        let Some(index_bytes) = inner_fixed_bytes.filter(|&bytes| bytes <= 8)
+                        else {
+                            return Err(Error::backpressure(
+                                "cannot bound the inner mini-block codec",
+                            ));
+                        };
+                        if !matches!(inner.compression, Some(Compression::Flat(_))) {
+                            unpacked_inner = page.num_rows.saturating_mul(index_bytes);
+                        }
+                    } else if simple_variable(inner) {
+                        unpacked_inner = 0;
+                    } else if let Some(inner_bytes) =
+                        inner_fixed_bytes.filter(|&bytes| width.map(|w| w as u64) == Some(bytes))
                     {
+                        if !matches!(inner.compression, Some(Compression::Flat(_))) {
+                            unpacked_inner = page.num_rows.saturating_mul(inner_bytes);
+                        }
+                    } else {
                         return Err(Error::backpressure(
                             "cannot bound the inner mini-block codec",
                         ));
@@ -122,10 +165,14 @@ pub fn bounded_page_decode_bytes(
                         .saturating_mul(64)
                         .saturating_add(layout.num_buffers.saturating_mul(128))
                         .saturating_add(4096);
-                    admit(index_workspace, inspect, "mini-block inspection")?;
+                    admit(
+                        index_workspace.saturating_add(unpacked_inner),
+                        inspect,
+                        "mini-block inspection",
+                    )?;
                     let config =
                         CompressionConfig::new(compression.scheme().try_into()?, compression.level);
-                    inspect_miniblock_frames(layout, buffers, rows, &read, |frame| {
+                    inspect_miniblock_frames(layout, buffers, ranges, &read, |frame| {
                         check_caller()?;
                         let (bytes, workspace) = compressed_frame_bound(
                             config,
@@ -136,13 +183,27 @@ pub fn bounded_page_decode_bytes(
                         decoded_values = decoded_values.saturating_add(bytes);
                         codec_workspace = codec_workspace.max(workspace);
                         admit(
-                            decoded_values.saturating_add(codec_workspace),
+                            decoded_values
+                                .saturating_add(unpacked_inner)
+                                .saturating_add(codec_workspace),
                             inspect,
                             "mini-block decode",
                         )
                     })?;
                 }
                 if let Some(dictionary) = layout.dictionary.as_ref() {
+                    if !matches!(value_compression, Some(Compression::General(_)))
+                        && layout
+                            .value_compression
+                            .as_ref()
+                            .and_then(|codec| fixed_miniblock_bytes(codec, layout.num_buffers))
+                            .filter(|&bytes| bytes <= 8)
+                            .is_none()
+                    {
+                        return Err(Error::backpressure(
+                            "cannot bound the dictionary index codec",
+                        ));
+                    }
                     let (start, size) = buffers.dictionary.ok_or_else(|| {
                         Error::corrupt_file_named("count data page", "missing dictionary")
                     })?;
@@ -167,14 +228,18 @@ pub fn bounded_page_decode_bytes(
                         largest.saturating_mul(selected),
                         workspace
                             .saturating_add(codec_workspace)
-                            .saturating_add(decoded_values),
+                            .saturating_add(decoded_values)
+                            .saturating_add(unpacked_inner),
                     )
                 } else if matches!(value_compression, Some(Compression::General(_))) {
-                    // A byte-stream split holds the inflated input and an
-                    // equally sized interleaved output at the same time.
+                    // Fixed-width inner codecs (such as byte-stream split,
+                    // inline bitpacking, or RLE) can hold both the inflated
+                    // General frame and an unpacked chunk buffer concurrently.
                     (
-                        decoded_values,
-                        decoded_values.saturating_add(codec_workspace),
+                        decoded_values.max(unpacked_inner),
+                        decoded_values
+                            .saturating_add(unpacked_inner)
+                            .saturating_add(codec_workspace),
                     )
                 } else if width.is_some() {
                     (0, 0)
@@ -209,7 +274,7 @@ pub fn bounded_page_decode_bytes(
                         layout,
                         &page.buffer_offsets_and_sizes,
                         page.num_rows,
-                        rows,
+                        ranges,
                         &read,
                         |frame| {
                             let (bytes, workspace) =
@@ -281,6 +346,47 @@ fn admit(bytes: u64, budget: u64, work: &str) -> Result<()> {
 
 fn simple_variable(encoding: &CompressiveEncoding) -> bool {
     matches!(&encoding.compression, Some(Compression::Variable(_)))
+}
+
+fn fixed_miniblock_bytes(encoding: &CompressiveEncoding, num_buffers: u64) -> Option<u64> {
+    match (&encoding.compression, num_buffers) {
+        (Some(Compression::Flat(flat)), 1)
+            if matches!(flat.bits_per_value, 8 | 16 | 32 | 64 | 128) =>
+        {
+            Some(flat.bits_per_value / 8)
+        }
+        (Some(Compression::InlineBitpacking(packed)), 1)
+            if matches!(packed.uncompressed_bits_per_value, 8 | 16 | 32 | 64) =>
+        {
+            Some(packed.uncompressed_bits_per_value / 8)
+        }
+        (Some(Compression::IntegerBitpacking(packed)), 1)
+            if matches!(packed.bits_per_value, 8 | 16 | 32 | 64) =>
+        {
+            Some(u64::from(packed.bits_per_value / 8))
+        }
+        (Some(Compression::ByteStreamSplit(split)), 1)
+            if matches!(split.bits_per_value, 16 | 32 | 64) =>
+        {
+            Some(split.bits_per_value / 8)
+        }
+        (Some(Compression::Rle(rle)), 2) => {
+            let flat_bits = |codec: Option<&CompressiveEncoding>| match codec
+                .and_then(|c| c.compression.as_ref())
+            {
+                Some(Compression::Flat(flat)) => Some(flat.bits_per_value),
+                _ => None,
+            };
+            match (
+                flat_bits(rle.values.as_deref()),
+                flat_bits(rle.run_lengths.as_deref()),
+            ) {
+                (Some(bits @ (8 | 16 | 32 | 64)), Some(8)) => Some(bits / 8),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn variable_bytes(encoding: Option<&CompressiveEncoding>, encoded: u64) -> Result<u64> {

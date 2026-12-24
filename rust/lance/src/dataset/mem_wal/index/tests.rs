@@ -1034,7 +1034,7 @@ fn vector_schema() -> Arc<ArrowSchema> {
 #[case::hnsw_ok(MemIndexSpec::hnsw("idx", 2, "vector", DistanceType::L2), None)]
 #[case::hnsw_not_a_vector(
     MemIndexSpec::hnsw("idx", 0, "id", DistanceType::L2),
-    Some("requires a FixedSizeList<Float32> column")
+    Some("requires a FixedSizeList<Float16> or FixedSizeList<Float32> column")
 )]
 #[case::hnsw_wrong_item_type(
     MemIndexSpec::hnsw("idx", 3, "f64_vector", DistanceType::L2),
@@ -1587,10 +1587,15 @@ fn a_failed_index_leaves_the_batches_unindexed(#[case] rows_per_batch: usize) {
     assert_eq!(store.indexed_count(), 0);
 }
 
-/// An index that panics on its own thread fails the write, naming it.
+/// An index that panics fails the write, naming it, while sibling indexes still
+/// finish and the batches remain unindexed.
 #[test]
 fn a_panicking_index_fails_the_write() {
-    let store = IndexStore::from_specs(
+    let counter = Arc::new(ApplyCounter {
+        columns: vec!["id".to_string()],
+        ..Default::default()
+    });
+    let mut store = IndexStore::from_specs(
         &[
             MemIndexSpec::btree("id_idx", 0, "id"),
             wrapped(
@@ -1603,6 +1608,8 @@ fn a_panicking_index_fails_the_write() {
         8,
     )
     .unwrap();
+    store.add_index("zz_counter".to_string(), counter.clone());
+
     let error = store
         .insert_batches(&three_batches(PARALLEL_INDEX_MIN_ROWS + 64))
         .unwrap_err();
@@ -1612,6 +1619,9 @@ fn a_panicking_index_fails_the_write() {
             .contains("'name_idx' panicked: insert panicked"),
         "{error}"
     );
+    assert_eq!(counter.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(counter.batches.load(Ordering::Relaxed), 3);
+    assert_eq!(store.indexed_count(), 0);
 }
 
 /// The store's own key index, single-column or composite, takes every row and

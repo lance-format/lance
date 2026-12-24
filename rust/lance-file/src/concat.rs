@@ -83,7 +83,7 @@ impl EncodedFileInput {
     }
 
     /// The path used to read this input.
-    pub fn path(&self) -> &object_store::path::Path {
+    pub fn path(&self) -> &lance_io::storage::Path {
         self.scheduler.reader().path()
     }
 
@@ -321,7 +321,7 @@ fn validate_blob_field(
     array: &ArrayRef,
     selected: &[bool],
     blob_ids: Option<&Range<u32>>,
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
 ) -> Result<()> {
     if field.is_blob() {
         let descriptors = array.as_struct();
@@ -1132,19 +1132,19 @@ where
 /// # use std::sync::Arc;
 /// # use lance_core::Result;
 /// # use lance_file::concat::{concat_files, EncodedFileInput, FileConcatOptions, FileConcatResult, FileConcatTarget};
-/// # use lance_io::object_store::ObjectStore;
-/// # use object_store::path::Path;
+/// # use lance_io::storage::Storage;
+/// # use lance_io::storage::Path;
 /// # async fn stitch(
 /// #     target: &FileConcatTarget,
 /// #     inputs: &[EncodedFileInput],
-/// #     output_store: Arc<ObjectStore>,
+/// #     output_store: Arc<Storage>,
 /// #     output_path: Path,
 /// # ) -> Result<FileConcatResult> {
 /// let store = output_store.clone();
 /// concat_files(
 ///     target,
 ///     inputs,
-///     move || async move { store.create(&output_path).await },
+///     move || async move { Ok(store.create(&output_path).await?) },
 ///     FileConcatOptions::default(),
 /// )
 /// .await
@@ -1163,6 +1163,14 @@ where
     if ordered_inputs.is_empty() {
         return Err(Error::invalid_input(
             "concat_files requires at least one complete input file",
+        ));
+    }
+    if ordered_inputs
+        .iter()
+        .any(|input| input.scheduler.has_payload_read_budget())
+    {
+        return Err(Error::invalid_input(
+            "encoded file concatenation does not support a query-owned read budget",
         ));
     }
     let raw_metadata = futures::future::try_join_all(ordered_inputs.iter().map(|input| async {
@@ -1184,7 +1192,9 @@ where
         .into_iter()
         .zip(ordered_inputs.iter())
         .map(|(metadata, input)| match metadata {
-            RawFileMetadataOpen::Current { version, metadata } => {
+            RawFileMetadataOpen::Current {
+                version, metadata, ..
+            } => {
                 versions::finish_metadata(version, metadata).map_err(file_context(&input.scheduler))
             }
             RawFileMetadataOpen::Legacy { .. } => Err(Error::internal(
@@ -1274,20 +1284,20 @@ mod tests {
     use futures::future::{BoxFuture, ready};
     use lance_core::{deepsize::DeepSizeOf, utils::tempfile::TempObjFile};
     use lance_encoding::encoder::{EncodingOptions, encode_batch};
+    use lance_io::storage::Path;
     use lance_io::{
-        object_store::{ObjectStore, ObjectStoreParams},
         scheduler::{ScanScheduler, SchedulerConfig},
+        storage::{Storage, StorageParams},
         traits::{Reader, Writer},
         utils::CachedFileSize,
     };
-    use object_store::{ObjectStoreExt, path::Path};
     use tokio::{io::AsyncWriteExt, sync::Notify};
 
     use super::*;
 
     async fn write_file(
-        store: &Arc<ObjectStore>,
-        path: &object_store::path::Path,
+        store: &Arc<Storage>,
+        path: &lance_io::storage::Path,
         version: ConcreteFileVersion,
         values: &[i32],
     ) -> Arc<Schema> {
@@ -1306,8 +1316,8 @@ mod tests {
     }
 
     async fn input(
-        store: Arc<ObjectStore>,
-        path: &object_store::path::Path,
+        store: Arc<Storage>,
+        path: &lance_io::storage::Path,
         expected_num_rows: u64,
     ) -> EncodedFileInput {
         let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
@@ -1355,7 +1365,7 @@ mod tests {
 
     #[tokio::test]
     async fn concat_streams_non_monotonic_page_buffers() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let first_path = TempObjFile::default();
         let reordered_path = TempObjFile::default();
         let output_path = TempObjFile::default();
@@ -1441,7 +1451,7 @@ mod tests {
         let result = concat_files(
             &FileConcatTarget::new(version, schema),
             &[first_input, reordered_input],
-            || store.create(&output_path),
+            || async { Ok(store.create(&output_path).await?) },
             FileConcatOptions {
                 // Rule out whole-part prefetch and force the streaming path.
                 read_batch_bytes: 1,
@@ -1460,7 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn concat_writes_relocated_metadata_and_reuses_single_input() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let first_path = TempObjFile::default();
         let second_path = TempObjFile::default();
         let output_path = TempObjFile::default();
@@ -1481,7 +1491,7 @@ mod tests {
                 let factory_calls = factory_calls.clone();
                 move || async move {
                     factory_calls.fetch_add(1, Ordering::SeqCst);
-                    store.create(&output_path).await
+                    Ok(store.create(&output_path).await?)
                 }
             },
             FileConcatOptions::default(),
@@ -1535,10 +1545,10 @@ mod tests {
         #[values(1, 2)] batches_per_file: usize,
     ) {
         // Keep the small-file cache from hiding the payload read requests.
-        let (store, _) = ObjectStore::from_uri_and_params(
+        let (store, _) = Storage::from_uri_and_params(
             Arc::new(Default::default()),
             "memory://",
-            &ObjectStoreParams {
+            &StorageParams {
                 block_size: Some(64),
                 ..Default::default()
             },
@@ -1611,7 +1621,7 @@ mod tests {
                 let output_path = output_path.clone();
                 move || async move {
                     store.io_stats_incremental();
-                    store.create(&output_path).await
+                    Ok(store.create(&output_path).await?)
                 }
             },
             FileConcatOptions {
@@ -1673,7 +1683,7 @@ mod tests {
 
     #[tokio::test]
     async fn concat_rejects_summary_inputs_without_creating_output() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let version = ConcreteFileVersion::V2_3;
         let batch = arrow_array::record_batch!(("value", Int32, [1])).unwrap();
         let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
@@ -1698,7 +1708,7 @@ mod tests {
         let result = concat_files(
             &FileConcatTarget::new(version, Arc::new(schema)),
             &inputs,
-            || store.create(&output),
+            || async { Ok(store.create(&output).await?) },
             Default::default(),
         )
         .await
@@ -1715,7 +1725,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_does_not_create_output() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let first_path = TempObjFile::default();
         let second_path = TempObjFile::default();
         let schema = write_file(&store, &first_path, ConcreteFileVersion::V2_1, &[1]).await;
@@ -1748,7 +1758,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_input_is_unsupported_without_creating_output() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let current_path = TempObjFile::default();
         let legacy_path = TempObjFile::default();
         let schema = write_file(&store, &current_path, ConcreteFileVersion::V2_1, &[1]).await;
@@ -1784,7 +1794,7 @@ mod tests {
 
     #[tokio::test]
     async fn incompatible_column_buffers_and_incomplete_metadata_are_rejected() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let path = TempObjFile::default();
         let schema = write_file(&store, &path, ConcreteFileVersion::V2_1, &[1, 2]).await;
         let encoded_input = input(store, &path, 2).await;
@@ -1893,14 +1903,14 @@ mod tests {
             2
         }
 
-        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
             Box::pin(ready(Ok(self.bytes.len())))
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
             let bytes = self.bytes.slice(range);
             let later_read_started = self.later_read_started.clone();
             let is_first = self.is_first;
@@ -1914,14 +1924,14 @@ mod tests {
             })
         }
 
-        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
             Box::pin(ready(Ok(self.bytes.clone())))
         }
     }
 
     #[tokio::test]
     async fn data_file_parts_overlap_payload_reads_and_keep_input_order() {
-        let store = Arc::new(ObjectStore::memory().with_io_parallelism(2).unwrap());
+        let store = Arc::new(Storage::memory().with_io_parallelism(2).unwrap());
         let first_path = Path::from("first.lance");
         let second_path = Path::from("second.lance");
         let output_path = Path::from("output.lance");
@@ -1935,7 +1945,7 @@ mod tests {
             let mut part = DataFilePart::open(input(store.clone(), &path, 3).await, None, None)
                 .await
                 .unwrap();
-            let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+            let bytes = store.read_one_all(&path).await.unwrap();
             let reader = Arc::new(OrderedTestReader {
                 path,
                 bytes,
@@ -1953,7 +1963,7 @@ mod tests {
             concat_data_file_parts(
                 &FileConcatTarget::new(version, schema),
                 &parts,
-                || store.create(&output_path),
+                || async { Ok(store.create(&output_path).await?) },
                 FileConcatOptions::default(),
             ),
         )
@@ -1993,7 +2003,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_file_parts_reject_overlapping_blob_leases_before_output() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let first_path = TempObjFile::default();
         let second_path = TempObjFile::default();
         let schema = write_file(&store, &first_path, ConcreteFileVersion::V2_1, &[1]).await;
@@ -2032,7 +2042,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_and_corrupt_inputs_are_errors_without_output() {
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let valid_path = TempObjFile::default();
         let missing_path = TempObjFile::default();
         let corrupt_path = TempObjFile::default();

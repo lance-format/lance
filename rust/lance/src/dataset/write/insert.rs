@@ -59,6 +59,7 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_preassigned_data_file_name(
         mut self,
         preassigned_data_file_name: impl Into<String>,
@@ -135,6 +136,25 @@ impl<'a> InsertBuilder<'a> {
                 .await;
         }
         dataset
+    }
+
+    /// Write partitions of one input in parallel and publish one overwrite.
+    #[doc(hidden)]
+    pub async fn execute_overwrite_partitions<S: StreamingWriteSource>(
+        &self,
+        first: S,
+        remaining: Vec<S>,
+    ) -> Result<Dataset> {
+        let (params, session) = self.runtime_params();
+        let table = Box::pin(
+            self.runtime_builder(&params, &session)
+                .execute_overwrite_partitions(
+                    DataFusionWriteSource(first),
+                    remaining.into_iter().map(DataFusionWriteSource).collect(),
+                ),
+        )
+        .await?;
+        Ok(Dataset::from_committed_table(table, session))
     }
 
     /// Write data files and return the physical [`WrittenFragments`] without
@@ -1048,7 +1068,7 @@ mod test {
     async fn dir_entries(dataset: &Dataset, subdir: &str) -> Vec<String> {
         let mut entries = dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(dataset.table_state.base.clone().join(subdir))
             .await
             .unwrap();

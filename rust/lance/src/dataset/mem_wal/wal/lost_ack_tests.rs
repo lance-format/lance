@@ -12,7 +12,7 @@ fn id_batch(id: i32) -> RecordBatch {
     record_batch!(("id", Int32, [id])).unwrap()
 }
 
-async fn open_appender() -> (Arc<ObjectStore>, Path, Arc<FailControls>, WalAppender) {
+async fn open_appender() -> (Arc<Storage>, Path, Arc<FailControls>, WalAppender) {
     let (store, base, controls) = failing_memory_store().await;
     let appender = WalAppender::open(store.clone(), base.clone(), "", Uuid::new_v4(), 0)
         .await
@@ -99,6 +99,12 @@ async fn test_append_conflict_at_existing_position(#[case] is_retry: bool) {
 async fn test_append_first_conflict_can_retry_after_failed_fence_read() {
     let (store, base, controls, predecessor) = open_appender().await;
     let shard_id = predecessor.shard_id();
+    // Model a predecessor that had already resolved position 1 before the
+    // successor claimed epoch 2, so its delayed PUT races the successor's
+    // PUT at position 1 instead of aborting during lazy position discovery.
+    predecessor
+        .seed_next_position(FIRST_WAL_ENTRY_POSITION)
+        .await;
     let appender = WalAppender::open(store.clone(), base.clone(), "", shard_id, 0)
         .await
         .unwrap();
@@ -272,14 +278,9 @@ async fn test_flush_lost_ack(#[case] wal_only: bool, #[case] fail_read: bool) {
     controls.set_lost_ack(true);
     controls.fail_wal_puts(1);
     let batch = id_batch(7);
-    let target = (!wal_only).then(|| MemTableDataTarget::new(5, appender.writer_epoch(), 10));
-    let source = if let Some(target) = &target {
-        let batch_store = Arc::new(BatchStore::with_capacity_at_target(
-            10,
-            0,
-            Some(target.clone()),
-            target.generation,
-        ));
+    let generation = (!wal_only).then_some(5);
+    let source = if let Some(generation) = generation {
+        let batch_store = Arc::new(BatchStore::with_capacity_at_generation(10, 0, generation));
         batch_store.append(batch.clone()).unwrap();
         WalFlushSource::BatchStore { batch_store }
     } else {
@@ -335,11 +336,7 @@ async fn test_flush_lost_ack(#[case] wal_only: bool, #[case] fail_read: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        entry.generation,
-        target.as_ref().map(|target| target.generation)
-    );
-    assert_eq!(entry.target, target);
+    assert_eq!(entry.generation, generation);
     assert_eq!(entry.batches, vec![batch]);
     assert_eq!(
         tailer.next_position().await.unwrap(),

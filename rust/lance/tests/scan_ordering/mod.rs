@@ -4,18 +4,21 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    BinaryArray, Int32Array, RecordBatch, RecordBatchIterator, StringArray, UInt32Array,
-    record_batch,
+    ArrayRef, BinaryArray, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+    RecordBatchIterator, RecordBatchReader, StringArray, UInt32Array, cast::AsArray, record_batch,
+    types::Int32Type,
 };
-use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_ord::sort::{SortColumn, lexsort_to_indices};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SortOptions};
 use arrow_select::take;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use lance::Dataset;
 use lance::dataset::WriteParams;
-use lance::dataset::scanner::{ColumnOrdering, OrderedIndexMode};
+use lance::dataset::scanner::{ColumnOrdering, MaterializationStyle, OrderedIndexMode};
 use lance::index::DatasetIndexExt;
+use lance_arrow::FixedSizeListArrayExt;
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
@@ -224,5 +227,287 @@ async fn test_byte_key_ordering_served_by_btree(#[case] prefix: bool) {
             Some(vec![DataType::Utf8View, DataType::Int32])
         );
         assert_eq!(scan.try_into_batch().await.unwrap(), expected);
+    }
+}
+
+/// A fast search returns the same rows whether or not a B-tree supplies the
+/// order: those in fragments that the filter's index covers.
+#[rstest]
+#[case::same_column("ts >= 0", [10, 11])]
+#[case::other_column("cat = 1", [5, 6])]
+#[tokio::test]
+async fn test_ordered_fast_search_skips_fragments_outside_filter_index(
+    #[case] filter: &str,
+    #[case] expected: [i32; 2],
+) {
+    // Fragment 0 is in both indexes, fragment 1 only in `cat`, fragment 2 in neither.
+    let mut dataset = Dataset::write(
+        ordered_fast_search_batch([10, 11]),
+        "memory://",
+        Some(WriteParams::default()),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    dataset
+        .create_index(&["ts"], IndexType::BTree, None, &params, false)
+        .await
+        .unwrap();
+    dataset
+        .append(ordered_fast_search_batch([5, 6]), None)
+        .await
+        .unwrap();
+    dataset
+        .create_index(&["cat"], IndexType::BTree, None, &params, false)
+        .await
+        .unwrap();
+    dataset
+        .append(ordered_fast_search_batch([0, 1]), None)
+        .await
+        .unwrap();
+
+    for mode in [OrderedIndexMode::Off, OrderedIndexMode::Required] {
+        let mut scan = dataset.scan();
+        scan.ordered_index(mode)
+            .fast_search()
+            .filter(filter)
+            .unwrap()
+            .project(&["ts"])
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(2), None)
+            .unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert_eq!(
+            plan.contains("OrderedIndexScan"),
+            mode == OrderedIndexMode::Required,
+            "{plan}"
+        );
+        let rows = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            rows["ts"].as_primitive::<Int32Type>().values(),
+            &expected,
+            "{plan}"
+        );
+    }
+}
+
+fn ordered_fast_search_batch(ts: [i32; 2]) -> impl RecordBatchReader + Send + 'static {
+    let batch = record_batch!(("ts", Int32, ts.to_vec()), ("cat", Int32, [1, 1])).unwrap();
+    RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
+}
+
+/// A top-k reads the sort keys and the narrow columns, and takes the wide
+/// columns for the rows that survive the limit. A full sort, a scan that reads
+/// every column early, and a limit that keeps every row still read everything
+/// in one pass.
+#[rstest]
+#[tokio::test]
+async fn test_top_k_takes_wide_columns_after_limit(
+    #[values(false, true)] enable_stable_row_ids: bool,
+) {
+    let num_rows = 240;
+    // Every value of `x` repeats, and every 13th row is null.
+    let x = Int32Array::from_iter((0..num_rows).map(|i| (i % 13 != 0).then_some(i * 7 % 11)));
+    let vector = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..num_rows * 16).map(|value| value as f32)),
+        16,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..num_rows)) as ArrayRef,
+        ),
+        ("x", Arc::new(x) as ArrayRef),
+        ("vector", Arc::new(vector) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 64,
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Row 22 holds the smallest `x`.
+    dataset.delete("id = 22").await.unwrap();
+
+    // The four fragments hold 239 live rows.
+    for (case, limit, offset, style, source_read, takes_vector) in [
+        (
+            "top-k",
+            Some(5),
+            None,
+            MaterializationStyle::Heuristic,
+            "projection=[id, x], num_fragments=4, range_before=None, range_after=None, row_id=true",
+            true,
+        ),
+        (
+            "offset and limit leave one row",
+            Some(235),
+            Some(3),
+            MaterializationStyle::Heuristic,
+            "projection=[id, x], num_fragments=4, range_before=None, range_after=None, row_id=true",
+            true,
+        ),
+        (
+            "offset and limit keep every row",
+            Some(236),
+            Some(3),
+            MaterializationStyle::Heuristic,
+            "projection=[id, x, vector], num_fragments=4, range_before=None, range_after=None, row_id=false",
+            false,
+        ),
+        (
+            "full sort",
+            None,
+            None,
+            MaterializationStyle::Heuristic,
+            "projection=[id, x, vector], num_fragments=4, range_before=None, range_after=None, row_id=false",
+            false,
+        ),
+        (
+            "all early",
+            Some(5),
+            None,
+            MaterializationStyle::AllEarly,
+            "projection=[id, x, vector], num_fragments=4, range_before=None, range_after=None, row_id=false",
+            false,
+        ),
+    ] {
+        let mut scan = dataset.scan();
+        scan.order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+            .unwrap()
+            .limit(limit, offset)
+            .unwrap()
+            .materialization_style(style);
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains(source_read), "{case}:\n{plan}");
+        assert_eq!(
+            plan.contains("projection=[vector], source=stream(_rowid)"),
+            takes_vector,
+            "{case}:\n{plan}"
+        );
+    }
+
+    let all_rows = dataset.scan().try_into_batch().await.unwrap();
+    for (ascending, nulls_first) in [(true, false), (false, true)] {
+        let order = lexsort_to_indices(
+            &[
+                SortColumn {
+                    values: all_rows["x"].clone(),
+                    options: Some(SortOptions {
+                        descending: !ascending,
+                        nulls_first,
+                    }),
+                },
+                SortColumn {
+                    values: all_rows["id"].clone(),
+                    options: None,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let sorted = take::take_record_batch(&all_rows, &order).unwrap();
+        for (limit, offset) in [(5, 0), (5, 3), (235, 3), (300, 0)] {
+            let mut scan = dataset.scan();
+            scan.order_by(Some(vec![
+                ColumnOrdering {
+                    column_name: "x".into(),
+                    ascending,
+                    nulls_first,
+                },
+                ColumnOrdering::asc_nulls_first("id".into()),
+            ]))
+            .unwrap()
+            .limit(Some(limit as i64), Some(offset as i64))
+            .unwrap();
+            let expected = sorted.slice(offset, limit.min(sorted.num_rows() - offset));
+            assert_eq!(
+                scan.try_into_batch().await.unwrap(),
+                expected,
+                "ascending={ascending}, nulls_first={nulls_first}, limit={limit}, offset={offset}"
+            );
+        }
+    }
+}
+
+/// A limit above the take threshold of non-covering ordered reads keeps the
+/// one-pass read under the default materialization style, as the ordered-index
+/// path does. An explicit late style still takes after the limit.
+#[tokio::test]
+async fn test_top_k_above_take_threshold_reads_in_one_pass() {
+    let num_rows = 10_240;
+    let vector = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..num_rows * 16).map(|value| value as f32)),
+        16,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..num_rows)) as ArrayRef,
+        ),
+        (
+            "x",
+            Arc::new(Int32Array::from_iter_values((0..num_rows).rev())) as ArrayRef,
+        ),
+        ("vector", Arc::new(vector) as ArrayRef),
+    ])
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (case, limit, style, source_read, take) in [
+        (
+            "at the threshold",
+            10_000,
+            MaterializationStyle::Heuristic,
+            "projection=[id, x], num_fragments=1, range_before=None, range_after=None, row_id=true",
+            Some("projection=[vector], source=stream(_rowid)"),
+        ),
+        (
+            "above the threshold",
+            10_001,
+            MaterializationStyle::Heuristic,
+            "projection=[id, x, vector], num_fragments=1, range_before=None, range_after=None, row_id=false",
+            None,
+        ),
+        (
+            "above the threshold, all late",
+            10_001,
+            MaterializationStyle::AllLate,
+            "projection=[x], num_fragments=1, range_before=None, range_after=None, row_id=true",
+            Some("projection=[id, vector], source=stream(_rowid)"),
+        ),
+    ] {
+        let mut scan = dataset.scan();
+        scan.order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+            .unwrap()
+            .limit(Some(limit), None)
+            .unwrap()
+            .materialization_style(style);
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains(source_read), "{case}:\n{plan}");
+        assert_eq!(
+            plan.contains("source=stream"),
+            take.is_some(),
+            "{case}:\n{plan}"
+        );
+        if let Some(take) = take {
+            assert!(plan.contains(take), "{case}:\n{plan}");
+        }
     }
 }

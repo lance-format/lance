@@ -44,6 +44,7 @@ pub(in crate::index) async fn merge_segments(
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
 ) -> Result<(IndexMetadata, bool)> {
+    lance_index::resources::admission::check_unscoped_index_build("n-gram segment merge")?;
     let merge = SegmentMerge::new(dataset, "NGram", &segments)?;
     let field_path = merge.field_path();
     let json_details = segments[0].index_details.as_deref().filter(|details| {
@@ -75,7 +76,7 @@ pub(in crate::index) async fn merge_segments(
         frag_reuse_index
             .as_ref()
             .expect("requires_rebuild implies a fragment-reuse index")
-            .remap_fragment_bitmap(&mut fragment_bitmap)?;
+            .remap_fragment_bitmap_for_index(&mut fragment_bitmap, &segments[0].name)?;
         fragment_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
         let new_uuid = Uuid::new_v4();
         let params = if let Some(details) = json_details {

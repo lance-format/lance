@@ -613,6 +613,7 @@ mod tests {
     use super::*;
     use crate::feature_flags::FLAG_OBJECT_METADATA;
     use crate::format::{BasePath, ClusteringDefinition, DataFile};
+    use crate::system_index::mem_wal::{MemWalIndexDetails, new_mem_wal_index_meta};
     use crate::transaction::action::test_support::frag_reuse::{
         btree_details, history, table, tagged_history, vector_details,
     };
@@ -1463,11 +1464,10 @@ mod tests {
 
     #[test]
     fn test_unrecorded_coverage_is_not_the_same_as_covering_nothing() {
-        let unknown = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
-            covered_fragments: None,
-            ..segment(MEM_WAL_INDEX_NAME, vec![]).into_parts()
-        })
-        .unwrap();
+        let manifest = backed_manifest();
+        let mem_wal =
+            new_mem_wal_index_meta(manifest.version, MemWalIndexDetails::default()).unwrap();
+        let unknown = AddIndexSegment::try_new_unchecked(mem_wal.try_into().unwrap()).unwrap();
         let empty = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             covered_fragments: Some(Vec::new()),
             ..segment("empty", vec![]).into_parts()
@@ -1475,7 +1475,7 @@ mod tests {
         .unwrap();
 
         let (_, indices) = apply_with_indices(
-            &backed_manifest(),
+            &manifest,
             vec![
                 Action::AddIndexSegment(unknown),
                 Action::AddIndexSegment(empty),
@@ -1667,6 +1667,7 @@ mod tests {
     #[rstest]
     #[case::without_details(None, 1, false)]
     #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::vector(vector_details(), 4, true)]
     #[case::legacy_btree(btree_details(), 0, false)]
     #[case::btree(btree_details(), 1, true)]
     fn test_a_segment_beside_a_tagged_history_must_store_row_addresses(

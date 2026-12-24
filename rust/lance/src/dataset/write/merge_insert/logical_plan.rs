@@ -20,29 +20,15 @@ use std::{
 };
 
 use crate::Dataset;
+use crate::dataset::WriteParams;
 use crate::dataset::write::merge_insert::exec::{
     DeleteOnlyMergeInsertExec, FullSchemaMergeInsertExec, InPlaceMergeInsertExec,
     MergeConditionExec,
 };
-use crate::dataset::{WhenMatched, WhenNotMatchedBySource, WriteParams};
 
-use super::{MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams};
-
-/// Which write half a planned merge insert will use.
-///
-/// This is the *resolved* choice, so it has no `Auto`: the caller's
-/// [`MergeInsertWriteMode`](super::MergeInsertWriteMode) is resolved against the
-/// operation by [`MergeInsertJob::select_write_sink`](super::MergeInsertJob) before
-/// the plan is built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum WriteSink {
-    /// Delete the matched rows and write whole rows into new fragments.
-    RewriteRows,
-    /// Attach new data files for the source columns to the fragments that
-    /// already hold the matched rows and tombstone the old versions of those
-    /// columns.
-    RewriteColumns,
-}
+use super::{
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams, MergeInsertWriteStrategy,
+};
 
 /// Conditions over target columns, evaluated by [`MergeConditionExec`] on the
 /// rows they gate rather than folded into `__action`.
@@ -69,7 +55,8 @@ pub struct MergeInsertWriteNode {
     pub(crate) dataset: Arc<Dataset>,
     pub(crate) params: MergeInsertParams,
     pub(crate) source_skipped_duplicates: Arc<AtomicU64>,
-    pub(crate) write_sink: WriteSink,
+    /// The write strategy the merge's route resolved, which picks the exec.
+    pub(crate) write: MergeInsertWriteStrategy,
     pub(crate) spill_session_context: SessionContext,
     pub(crate) spill_execution_options: LanceExecutionOptions,
     /// Blob columns supplied by the source, excluding target-filled columns.
@@ -85,7 +72,7 @@ impl std::fmt::Debug for MergeInsertWriteNode {
             .field("dataset", &self.dataset)
             .field("params", &self.params)
             .field("source_skipped_duplicates", &self.source_skipped_duplicates)
-            .field("write_sink", &self.write_sink)
+            .field("write", &self.write)
             .field("spill_execution_options", &self.spill_execution_options)
             .field("source_blob_columns", &self.source_blob_columns)
             .field("deferred", &self.deferred)
@@ -97,7 +84,7 @@ impl std::fmt::Debug for MergeInsertWriteNode {
 impl PartialEq for MergeInsertWriteNode {
     fn eq(&self, other: &Self) -> bool {
         self.params == other.params
-            && self.write_sink == other.write_sink
+            && self.write == other.write
             && self.source_blob_columns == other.source_blob_columns
             && self.deferred == other.deferred
             && self.input == other.input
@@ -110,7 +97,7 @@ impl Eq for MergeInsertWriteNode {}
 impl std::hash::Hash for MergeInsertWriteNode {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.params.hash(state);
-        self.write_sink.hash(state);
+        self.write.hash(state);
         self.source_blob_columns.hash(state);
         self.deferred.hash(state);
         self.input.hash(state);
@@ -121,7 +108,7 @@ impl std::hash::Hash for MergeInsertWriteNode {
 impl PartialOrd for MergeInsertWriteNode {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         match self.params.partial_cmp(&other.params) {
-            Some(Ordering::Equal) => match self.write_sink.cmp(&other.write_sink) {
+            Some(Ordering::Equal) => match (self.write as u8).cmp(&(other.write as u8)) {
                 Ordering::Equal => match self.source_blob_columns.cmp(&other.source_blob_columns) {
                     Ordering::Equal => match self.deferred.partial_cmp(&other.deferred) {
                         Some(Ordering::Equal) => self.input.partial_cmp(&other.input),
@@ -146,7 +133,7 @@ impl MergeInsertWriteNode {
         dataset: Arc<Dataset>,
         params: MergeInsertParams,
         source_skipped_duplicates: Arc<AtomicU64>,
-        write_sink: WriteSink,
+        write: MergeInsertWriteStrategy,
         spill_session_context: SessionContext,
         spill_execution_options: LanceExecutionOptions,
         source_blob_columns: Vec<String>,
@@ -159,7 +146,7 @@ impl MergeInsertWriteNode {
             dataset,
             params,
             source_skipped_duplicates,
-            write_sink,
+            write,
             spill_session_context,
             spill_execution_options,
             source_blob_columns,
@@ -212,7 +199,7 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
             "MergeInsertWrite: on=[{}], when_matched={}, when_not_matched={}, when_not_matched_by_source={}",
             on_keys, when_matched, when_not_matched, when_not_matched_by_source
         )?;
-        if self.write_sink == WriteSink::RewriteColumns {
+        if self.write == MergeInsertWriteStrategy::RewriteColumns {
             write!(f, ", mode=RewriteColumns")?;
         }
         Ok(())
@@ -238,7 +225,7 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
             self.dataset.clone(),
             self.params.clone(),
             self.source_skipped_duplicates.clone(),
-            self.write_sink,
+            self.write,
             self.spill_session_context.clone(),
             self.spill_execution_options.clone(),
             self.source_blob_columns.clone(),
@@ -255,11 +242,9 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
         let input_schema = self.input.schema();
         let mut necessary_columns = Vec::new();
 
-        // Check if this is a delete-only operation (no writes needed)
         // In delete-only mode, we only need the key columns from source for matching.
-        // This must agree with the exec `MergeInsertPlanner` picks: every other exec
-        // reads the dataset columns the source carries from `source.*`.
-        let delete_only = MergeInsertPlanner::is_delete_only(&self.params);
+        // Every other exec reads the dataset columns the source carries from `source.*`.
+        let delete_only = self.write == MergeInsertWriteStrategy::DeleteOnly;
 
         for (i, (qualifier, field)) in input_schema.iter().enumerate() {
             let should_include = match qualifier {
@@ -300,7 +285,7 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                 // Include unqualified columns like "__action" - tells us what operation to perform
                 None if field.name() == MERGE_ACTION_COLUMN => true,
 
-                // Partial-schema upsert: the `create_plan` builder adds
+                // Partial-schema upsert: `merge_logical_plan` adds
                 // unqualified columns (named after dataset fields) for every
                 // column missing from the source, filled from the target
                 // side of the join or with NULL. Those columns carry the
@@ -335,24 +320,9 @@ pub struct MergeInsertPlanner {
     /// The job's write parameters for the data files the planned node writes.
     /// They live on the planner because the logical node must stay comparable.
     pub(crate) write_params: Arc<WriteParams>,
-}
-
-impl MergeInsertPlanner {
-    /// Check if this is a delete-only operation that can use the optimized path.
-    ///
-    /// In addition to deleting only unmatched target rows, supports matched deletes when:
-    /// - `when_matched` is `Delete`
-    /// - `insert_not_matched` is `false` (no inserts)
-    /// - `delete_not_matched_by_source` is `Keep` (no additional deletes of unmatched target rows)
-    fn is_delete_only(params: &MergeInsertParams) -> bool {
-        params.deletes_only_unmatched_targets()
-            || matches!(params.when_matched, WhenMatched::Delete)
-                && !params.insert_not_matched
-                && matches!(
-                    params.delete_not_matched_by_source,
-                    WhenNotMatchedBySource::Keep
-                )
-    }
+    /// Optional collector for deferred single-PUT uploads on eligible
+    /// committed merge-insert attempts.
+    pub(crate) pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 #[async_trait]
@@ -384,39 +354,45 @@ impl ExtensionPlanner for MergeInsertPlanner {
                     )?);
                 }
 
-                let exec: Arc<dyn ExecutionPlan> = if Self::is_delete_only(&write_node.params) {
-                    Arc::new(DeleteOnlyMergeInsertExec::try_new(
-                        input,
-                        write_node.dataset.clone(),
-                        write_node.params.clone(),
-                        write_node.source_skipped_duplicates.clone(),
-                    )?)
-                } else if write_node.write_sink == WriteSink::RewriteColumns {
-                    let exec = InPlaceMergeInsertExec::try_new(
-                        input,
-                        write_node.dataset.clone(),
-                        write_node.params.clone(),
-                        write_node.source_skipped_duplicates.clone(),
-                        write_node.spill_session_context.clone(),
-                        write_node.spill_execution_options.clone(),
-                        self.write_params.clone(),
-                    )?;
-                    match update_if_deferred {
-                        true => Arc::new(exec.with_update_if_deferred()),
-                        false => Arc::new(exec),
+                let exec: Arc<dyn ExecutionPlan> = match write_node.write {
+                    MergeInsertWriteStrategy::DeleteOnly => {
+                        Arc::new(DeleteOnlyMergeInsertExec::try_new(
+                            input,
+                            write_node.dataset.clone(),
+                            write_node.params.clone(),
+                            write_node.source_skipped_duplicates.clone(),
+                        )?)
                     }
-                } else {
-                    let exec = FullSchemaMergeInsertExec::try_new(
-                        input,
-                        write_node.dataset.clone(),
-                        write_node.params.clone(),
-                        write_node.source_skipped_duplicates.clone(),
-                        write_node.source_blob_columns.clone(),
-                        self.write_params.clone(),
-                    )?;
-                    match update_if_deferred {
-                        true => Arc::new(exec.with_update_if_deferred()),
-                        false => Arc::new(exec),
+                    MergeInsertWriteStrategy::RewriteColumns => {
+                        let exec = InPlaceMergeInsertExec::try_new(
+                            input,
+                            write_node.dataset.clone(),
+                            write_node.params.clone(),
+                            write_node.source_skipped_duplicates.clone(),
+                            write_node.spill_session_context.clone(),
+                            write_node.spill_execution_options.clone(),
+                            self.write_params.clone(),
+                        )?
+                        .with_pending_data_uploads(self.pending_data_uploads.clone());
+                        match update_if_deferred {
+                            true => Arc::new(exec.with_update_if_deferred()),
+                            false => Arc::new(exec),
+                        }
+                    }
+                    MergeInsertWriteStrategy::RewriteRows => {
+                        let exec = FullSchemaMergeInsertExec::try_new(
+                            input,
+                            write_node.dataset.clone(),
+                            write_node.params.clone(),
+                            write_node.source_skipped_duplicates.clone(),
+                            write_node.source_blob_columns.clone(),
+                            self.write_params.clone(),
+                        )?
+                        .with_pending_data_uploads(self.pending_data_uploads.clone());
+                        match update_if_deferred {
+                            true => Arc::new(exec.with_update_if_deferred()),
+                            false => Arc::new(exec),
+                        }
                     }
                 };
                 Some(exec)

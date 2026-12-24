@@ -17,18 +17,18 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
-use lance::dataset::mem_wal::{ShardWriter, ShardWriterConfig};
+use lance::dataset::mem_wal::{MAX_WAL_FLUSH_INTERVAL, ShardWriter, ShardWriterConfig};
 use lance::memory::{
     IvfPartitionCopies, METRIC_COMPONENT, METRIC_IVF_PARTITION_BACKING, describe_metrics,
     refresh_metrics, set_observation,
 };
 use lance_datafusion::exec::{LanceExecutionOptions, get_session_context, new_session_context};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 use metrics::Unit;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-use object_store::path::Path;
 use uuid::Uuid;
 
 /// Refreshes the gauges and returns the component gauges, by label value.
@@ -144,7 +144,7 @@ async fn check_components(snapshotter: &Snapshotter) {
 
     // I/O schedulers: the reads they admitted and their callers have not
     // received yet.
-    let store = Arc::new(ObjectStore::memory());
+    let store = Arc::new(Storage::memory());
     let path = Path::from("data");
     store.put(&path, &[0_u8; 1000]).await.unwrap();
     let config = |use_lite_scheduler| SchedulerConfig {
@@ -211,7 +211,7 @@ async fn check_components(snapshotter: &Snapshotter) {
     // MemWAL writers: a memtable, and the pending batches of a WAL-only
     // writer that has no reason to append them yet.
     let uri = "memory://mem_wal";
-    let (store, base_path) = ObjectStore::from_uri(uri).await.unwrap();
+    let (store, base_path) = Storage::from_uri(uri).await.unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -240,7 +240,8 @@ async fn check_components(snapshotter: &Snapshotter) {
             shard_id: Uuid::new_v4(),
             durable_write: false,
             enable_memtable: false,
-            max_wal_flush_interval: None,
+            // Keep the put pending: the ticker does not fire during the test.
+            max_wal_flush_interval: Some(MAX_WAL_FLUSH_INTERVAL),
             ..Default::default()
         },
         schema,

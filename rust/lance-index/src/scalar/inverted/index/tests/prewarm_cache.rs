@@ -132,7 +132,7 @@ async fn test_byte_prewarm_reopens_serialized_groups(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -295,7 +295,7 @@ async fn cached_fts_versions_release_posting_readers(
     let tmpdir = TempObjDir::default();
     let metadata_cache = Arc::new(LanceCache::with_capacity(1 << 20));
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         metadata_cache.clone(),
     ));
@@ -348,7 +348,7 @@ async fn cached_fts_versions_release_posting_readers(
         for request_store in [
             store.clone(),
             Arc::new(LanceIndexStore::new(
-                ObjectStore::local().into(),
+                Storage::local().into(),
                 tmpdir.clone(),
                 metadata_cache.clone(),
             )),
@@ -460,7 +460,7 @@ impl CacheBackend for CacheWithoutResidentProbe {
 async fn test_posting_cache_conflict_across_partitions() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -590,7 +590,7 @@ async fn test_posting_cache_conflict_across_partitions() {
 async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -766,7 +766,7 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
 async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_warming_impacts() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -833,7 +833,7 @@ async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_
 async fn test_packed_prewarm_groups_do_not_retain_the_full_chunk() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -973,7 +973,7 @@ async fn test_prewarm_streams_in_chunks_preserves_content(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1119,7 +1119,7 @@ async fn test_prewarm_streams_in_chunks_with_positions(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1331,7 +1331,7 @@ async fn test_prewarm_restores_metadata_after_persistent_posting_pressure(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1407,7 +1407,7 @@ async fn test_prewarm_restores_metadata_after_persistent_posting_pressure(
 async fn test_strict_modern_prewarm_fails_when_index_cache_cannot_hold_all_partitions() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1762,7 +1762,7 @@ impl IndexStore for ScopedCountingStore {
 async fn test_partition_scoped_load_validation_and_persistent_ids() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1824,7 +1824,7 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     // Rejects unpartitioned store without metadata.lance.
     let empty_dir = TempObjDir::default();
     let empty_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         empty_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1913,10 +1913,10 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     let legacy_fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
         "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
     );
-    let legacy_obj_path = object_store::path::Path::from_filesystem_path(&legacy_fixture_path)
+    let legacy_obj_path = lance_io::storage::Path::from_filesystem_path(&legacy_fixture_path)
         .expect("valid legacy fixture path");
     let legacy_inner: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         legacy_obj_path,
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2038,7 +2038,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
 
     let tmpdir = TempObjDir::default();
     let lance_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2269,7 +2269,7 @@ async fn test_prewarm_same_df_high_tf_skew_preserves_positions_and_boundaries(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2511,7 +2511,7 @@ async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: Dire
     }
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::with_format_version(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
@@ -2623,7 +2623,7 @@ async fn test_packed_single_block_bm25_search_populates_bound_cache_lazily() {
 
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));

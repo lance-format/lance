@@ -18,6 +18,7 @@ mod flat_combined_fields;
 mod flat_match;
 mod match_query;
 pub(crate) mod matches;
+mod minimum_should_match;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
@@ -40,6 +41,7 @@ pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
 pub use match_query::MatchQueryExec;
+pub(crate) use minimum_should_match::MinimumShouldMatchExec;
 pub use phrase::PhraseQueryExec;
 pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
 
@@ -2443,7 +2445,7 @@ mod tests {
         .await
         .unwrap();
         let stored = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2478,13 +2480,42 @@ mod tests {
                 .count(),
             101
         );
-        build_snapshot
-            .commit_existing_index_segments("text_idx", "text", vec![merged])
+        // Conflict resolution now rejects a stale staged build that straddles a
+        // committed deferred rewrite group. Verify that rejection, then persist
+        // the legacy straddled metadata directly at the current manifest version
+        // so this test keeps covering read-time healing and FRI cleanup.
+        let conflict = build_snapshot
+            .commit_existing_index_segments("text_idx", "text", vec![merged.clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, crate::Error::RetryableCommitConflict { .. }),
+            "unexpected error: {conflict}"
+        );
+        let old_text_indices: Vec<_> = stored
+            .iter()
+            .filter(|i| i.name == "text_idx")
+            .cloned()
+            .collect();
+        let mut legacy_merged = merged;
+        legacy_merged.name = "text_idx".to_string();
+        dataset
+            .apply_commit(
+                crate::dataset::transaction::Transaction::new(
+                    dataset.manifest.version,
+                    crate::dataset::transaction::Operation::CreateIndex {
+                        new_indices: vec![legacy_merged],
+                        removed_indices: old_text_indices,
+                    },
+                    None,
+                ),
+                &Default::default(),
+                &Default::default(),
+            )
             .await
             .unwrap();
-        dataset = build_snapshot;
         let raw = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2528,7 +2559,7 @@ mod tests {
         // postings. Warm the index while the original FRI mapping still exists.
         dataset.delete("false").await.unwrap();
         let stored = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )

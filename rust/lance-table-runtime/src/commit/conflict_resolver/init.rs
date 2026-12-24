@@ -40,6 +40,7 @@ impl<'a> TransactionRebase<'a> {
         };
         Self::for_commit_attempt(
             &read,
+            &read,
             transaction,
             affected_rows,
             Some(&read),
@@ -48,13 +49,24 @@ impl<'a> TransactionRebase<'a> {
         .await
     }
 
+    /// `previous` is the version the last attempt of this commit loaded, or
+    /// `dataset` if there was none.
     pub(in crate::commit) async fn for_commit_attempt(
         dataset: &Table,
+        previous: &Table,
         transaction: Transaction,
         affected_rows: Option<&'a RowAddrTreeMap>,
         row_read: Option<&Table>,
         inserted_row_count: Option<u64>,
     ) -> Result<Self> {
+        // A lost attempt has moved the transaction onto the version it loaded.
+        // Reading that version again would give other writers two more requests
+        // of time to win the next race as well.
+        let rebased_on = if previous.manifest.version == transaction.read_version {
+            previous
+        } else {
+            dataset
+        };
         match &transaction.operation {
             // These operations add new fragments or don't modify any.
             Operation::Append { .. }
@@ -104,6 +116,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::Delete {
@@ -152,11 +165,12 @@ impl<'a> TransactionRebase<'a> {
                         read_schema: None,
                         reuse: Default::default(),
                         staged_replay: false,
+                        delete_row_overlap_requires_retry: false,
                     });
                 }
 
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 let mut rebase = Self {
                     transaction,
@@ -174,6 +188,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 };
                 if rebase.row_history.is_some() {
                     rebase.validate_row_rewrite(inserted_row_count);
@@ -199,7 +214,7 @@ impl<'a> TransactionRebase<'a> {
                 };
 
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 let reuse = rewrite_reuse_state(dataset, &transaction).await?;
                 Ok(Self {
@@ -218,13 +233,14 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse,
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::DataReplacement { replacements, .. } => {
                 let modified_fragment_ids =
                     replacements.iter().map(|r| r.0).collect::<HashSet<_>>();
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 Ok(Self {
                     transaction,
@@ -242,13 +258,14 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::DataOverlay { groups } => {
                 let modified_fragment_ids =
                     groups.iter().map(|g| g.fragment_id).collect::<HashSet<_>>();
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 Ok(Self {
                     transaction,
@@ -266,12 +283,13 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::Merge { fragments, .. } => {
                 let modified_fragment_ids = fragments.iter().map(|f| f.id).collect::<HashSet<_>>();
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 Ok(Self {
                     transaction,
@@ -286,9 +304,10 @@ impl<'a> TransactionRebase<'a> {
                     current_live: None,
                     current_schema: None,
                     read_fragments: None,
-                    read_schema: None,
+                    read_schema: Some(dataset.schema().clone()),
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             // An unrecognized operation cannot be rebased: we don't know what it touches.
@@ -318,10 +337,10 @@ impl<'a> TransactionRebase<'a> {
         self
     }
 
-    /// Use the transaction's read snapshot for every CreateIndex check, and
-    /// to name the fields an action set's conflict message mentions. The
-    /// submitting handle may already be newer, hiding rewritten columns or
-    /// removed fields when compared with the latest version.
+    /// Use the transaction's read snapshot for CreateIndex and Merge schema
+    /// checks, and to name the fields an action set's conflict message
+    /// mentions. The submitting handle may already be newer, hiding rewritten
+    /// columns or removed fields when compared with the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
         match self.transaction.operation {
             Operation::CreateIndex { .. } => {
@@ -331,7 +350,7 @@ impl<'a> TransactionRebase<'a> {
                 });
                 self.read_schema = Some(dataset.schema().clone());
             }
-            Operation::CompositeOperation(_) => {
+            Operation::Merge { .. } | Operation::CompositeOperation(_) => {
                 self.read_schema = Some(dataset.schema().clone());
             }
             _ => {}
@@ -512,23 +531,147 @@ impl<'a> TransactionRebase<'a> {
         }
         Ok(())
     }
+
+    /// Refuse an index commit when an index it creates or removes changed in
+    /// cleaned-up history.
+    ///
+    /// The missing transactions never reach `check_create_index_txn`, so the
+    /// index lists of the read version and of the latest one are compared
+    /// instead; see `index_segments_changed`.
+    pub(crate) async fn check_missing_index_changes(
+        &mut self,
+        missing: &[u64],
+        read: &Table,
+        latest: &Table,
+    ) -> Result<()> {
+        if missing.is_empty()
+            || !matches!(self.transaction.operation, Operation::CreateIndex { .. })
+        {
+            return Ok(());
+        }
+        let read_indices = read.load_index_metadata().await?;
+        let latest_indices = latest.load_index_metadata().await?;
+        if index_segments_changed(&self.transaction.operation, &read_indices, &latest_indices) {
+            let latest_version = latest.manifest.version;
+            return Err(Error::retryable_commit_conflict_source(
+                latest_version,
+                format!(
+                    "versions {missing:?} between transaction read version {} and latest \
+                     version {latest_version} were cleaned up, so {} cannot safely check \
+                     conflicts with changes to the indices it creates or removes; retry the \
+                     operation on the latest version",
+                    self.transaction.read_version, self.transaction.operation
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether an index that `operation` creates or removes has other segments in
+/// `latest` than in `read`, the index lists at the latest version and at the
+/// transaction's read version.
+///
+/// A new segment joins or replaces the segments published under its name, so
+/// those must be the ones the transaction read: a segment added since would
+/// cover the same fragments twice, and one removed since would be put back. A
+/// removed segment that is gone while its index remains was replaced or
+/// remapped, and dropping the old UUID would keep the new one. Removing an
+/// index that is gone altogether stays idempotent, as for two concurrent drops.
+///
+/// The MemWAL index follows the same rule: every change to it mints a new
+/// UUID, and a rewrite built on the entry the transaction read would discard
+/// the compaction progress recorded since. Only the fragment reuse index is
+/// exempt, because the finish checks it against the latest manifest itself.
+pub(super) fn index_segments_changed(
+    operation: &Operation,
+    read: &[IndexMetadata],
+    latest: &[IndexMetadata],
+) -> bool {
+    let Operation::CreateIndex {
+        new_indices,
+        removed_indices,
+    } = operation
+    else {
+        return false;
+    };
+    let created = new_indices
+        .iter()
+        .map(|index| index.name.as_str())
+        .collect::<HashSet<_>>();
+    let touched = new_indices
+        .iter()
+        .chain(removed_indices)
+        .map(|index| index.name.as_str())
+        .filter(|name| *name != FRAG_REUSE_INDEX_NAME)
+        .collect::<HashSet<_>>();
+    // Group each list once. A drop names every segment of its index, so
+    // rescanning both lists per touched segment is quadratic in their number.
+    let mut read_segments = HashMap::<&str, HashSet<_>>::new();
+    let mut latest_segments = HashMap::<&str, HashSet<_>>::new();
+    for (segments, indices) in [(&mut read_segments, read), (&mut latest_segments, latest)] {
+        for index in indices
+            .iter()
+            .filter(|index| touched.contains(index.name.as_str()))
+        {
+            segments
+                .entry(index.name.as_str())
+                .or_default()
+                .insert(index.uuid);
+        }
+    }
+    touched.iter().any(|name| {
+        let at_latest = latest_segments.get(name);
+        (created.contains(name) || at_latest.is_some()) && at_latest != read_segments.get(name)
+    })
 }
 
 /// Whether a schema change hidden in a history gap could be undone or violated
-/// by `operation`. A Project replaces the schema with one derived from its read
-/// version. New rows were only validated against the read schema, and their
-/// files keep the field ids they were written with: a field that was dropped,
-/// recast or reused by an overwrite would read them back as nulls or as the
-/// wrong type, and a column that became non-nullable could hold their nulls.
+/// by `operation`. A Project or a Merge replaces the schema with one derived
+/// from its read version, so it would drop a field added in the gap, and any
+/// index created there on a field it removes. New rows were only validated
+/// against the read schema, and their files keep the field ids they were
+/// written with: a field that was dropped, recast or reused by an overwrite
+/// would read them back as nulls or as the wrong type, and a column that
+/// became non-nullable could hold their nulls.
 fn conflicts_with_unseen_schema_change(
     operation: &Operation,
     read_schema: &Schema,
     latest_schema: &Schema,
 ) -> bool {
     let new_fragments = match operation {
-        Operation::Project { .. } => return true,
+        Operation::Project { .. } | Operation::Merge { .. } => return true,
         Operation::Append { fragments } => fragments,
         Operation::Update { new_fragments, .. } => new_fragments,
+        // An index describes the fields it was built on. One that was dropped
+        // or recast in the gap (a cast mints a new field id) would stay
+        // attached to a column that no longer exists.
+        Operation::CreateIndex { new_indices, .. } => {
+            // A MemWAL index commit conflicts with every `Merge` it can see
+            // (`check_create_index_txn`), and a schema that changed in the gap
+            // may be the work of one.
+            if read_schema != latest_schema
+                && new_indices
+                    .iter()
+                    .any(|index| index.name == MEM_WAL_INDEX_NAME)
+            {
+                return true;
+            }
+            return new_indices
+                .iter()
+                .filter(|index| !is_system_index(index))
+                .flat_map(|index| index.dependency_fields().into_owned())
+                .any(|field| {
+                    match (
+                        read_schema.field_by_id(field),
+                        latest_schema.field_by_id(field),
+                    ) {
+                        (Some(read), Some(latest)) => read.data_type() != latest.data_type(),
+                        _ => true,
+                    }
+                });
+        }
         _ => return false,
     };
     if new_fragments.is_empty() {

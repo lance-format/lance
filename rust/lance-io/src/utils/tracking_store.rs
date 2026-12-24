@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Make assertions about IO operations to an [ObjectStore].
+//! Make assertions about IO operations to an [Storage](crate::storage::Storage).
 //!
 //! When testing code that performs IO, you will often want to make assertions
 //! about the number of reads and writes performed, the amount of data read or
 //! written, and the number of disjoint periods where at least one IO is in-flight.
 //!
-//! This modules provides [`IOTracker`] which can be used to wrap any object store.
+//! This module provides [`IOTracker`] which can be used to wrap any [`StorageBackend`].
 use std::fmt::{Display, Formatter};
 use std::ops::Range;
 #[cfg(feature = "test-util")]
@@ -22,17 +22,14 @@ use bytes::Bytes;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    UploadPart,
-};
 
-use crate::object_store::WrappingObjectStore;
 #[cfg(feature = "metrics")]
-use crate::object_store::metrics::{InFlightGuard, record_outcome};
-use object_store::list::PaginatedListStore;
+use crate::storage::metrics::{InFlightGuard, record_outcome};
+use crate::storage::{
+    BackendWrapper, CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload,
+    ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend, UploadPart,
+};
 
 #[cfg(not(feature = "test-util"))]
 const NUM_COUNTER_SHARDS: usize = 16;
@@ -187,7 +184,7 @@ pub struct IOTracker {
     #[cfg(not(feature = "test-util"))]
     counters: Arc<ShardedIoCounters>,
     /// The `base` label for the object store metrics published by IO that
-    /// bypasses the `object_store` layer (see [`Self::begin_io`]). `None` when
+    /// bypasses the `StorageBackend` layer (see [`Self::begin_io`]). `None` when
     /// the IO cannot be attributed to a store, in which case no metrics are
     /// published.
     #[cfg(feature = "metrics")]
@@ -267,7 +264,7 @@ impl IOTracker {
 
     /// Record a read operation for tracking.
     ///
-    /// This is used by readers that bypass the ObjectStore layer (like LocalObjectReader)
+    /// This is used by readers that bypass the StorageBackend layer (like LocalObjectReader)
     /// to ensure their IO operations are still tracked.
     pub fn record_read(
         &self,
@@ -281,7 +278,7 @@ impl IOTracker {
 
     /// Record a write operation for tracking.
     ///
-    /// This is used by writers that bypass the ObjectStore layer (like LocalWriter)
+    /// This is used by writers that bypass the StorageBackend layer (like LocalWriter)
     /// to ensure their IO operations are still tracked.
     pub fn record_write(
         &self,
@@ -307,7 +304,7 @@ impl IOTracker {
     }
 
     /// Label the metrics published through [`Self::begin_io`] with the prefix of
-    /// the store this tracker belongs to, so IO that bypasses the `object_store`
+    /// the store this tracker belongs to, so IO that bypasses the backend
     /// layer carries the same `base` label as the store's metered operations.
     ///
     /// Only `meter_store` should call this, so that labelling the tracker and
@@ -324,7 +321,7 @@ impl IOTracker {
     }
 
     /// Begin an operation that talks to storage without going through the
-    /// `object_store` layer, and so is invisible to the `MeteredObjectStore`
+    /// `StorageBackend` layer, and so is invisible to the `MeteredBackend`
     /// wrapper: the optimized local reads and writes go straight to the
     /// filesystem. `operation` must be one of the labels that wrapper uses
     /// (`get`, `put`, `head`, ...) so this IO aggregates with the rest.
@@ -350,7 +347,7 @@ impl IOTracker {
 }
 
 /// Publishes the object store metrics for a single operation that bypassed the
-/// `object_store` layer (see [`IOTracker::begin_io`]).
+/// `StorageBackend` layer (see [`IOTracker::begin_io`]).
 ///
 /// The operation is only counted by [`Self::record`]; one dropped before that —
 /// a cancelled read, an abandoned write — counts as neither a success nor a
@@ -389,29 +386,23 @@ impl IoMetricsGuard {
     }
 }
 
-impl WrappingObjectStore for IOTracker {
-    fn wrap(&self, _store_prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for IOTracker {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        target: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         #[cfg(feature = "test-util")]
         {
-            Arc::new(IoTrackingStore::new(target, self.stats.clone()))
+            Arc::new(IoTrackingBackend::new(target, self.stats.clone()))
         }
         #[cfg(not(feature = "test-util"))]
         {
-            Arc::new(IoTrackingStore {
+            Arc::new(IoTrackingBackend {
                 target,
                 stats: StatsSink::Sharded(self.counters.clone()),
             })
         }
-    }
-
-    // A pushed-down listing records itself against the store's tracker, so it is already
-    // counted without passing through here.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -537,7 +528,6 @@ pub struct IoRequestRecord {
 #[cfg(feature = "test-util")]
 impl std::fmt::Debug for IoRequestRecord {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        // For example: "put /path/to/file range: 0-100"
         write!(
             f,
             "IORequest(method={}, path=\"{}\"",
@@ -558,41 +548,27 @@ impl Display for IoStats {
 }
 
 #[derive(Debug)]
-pub struct IoTrackingStore {
-    target: Arc<dyn ObjectStore>,
+pub struct IoTrackingBackend {
+    target: Arc<dyn StorageBackend>,
     stats: StatsSink,
     #[cfg(feature = "test-util")]
     active_requests: Arc<AtomicU16>,
 }
 
-impl Display for IoTrackingStore {
+impl Display for IoTrackingBackend {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:#?}", self)
     }
 }
 
-impl IoTrackingStore {
-    pub fn new(target: Arc<dyn ObjectStore>, stats: Arc<Mutex<IoStats>>) -> Self {
+impl IoTrackingBackend {
+    pub fn new(target: Arc<dyn StorageBackend>, stats: Arc<Mutex<IoStats>>) -> Self {
         Self {
             target,
             stats: StatsSink::Mutex(stats),
             #[cfg(feature = "test-util")]
             active_requests: Arc::new(AtomicU16::new(0)),
         }
-    }
-
-    fn record_read(
-        &self,
-        method: &'static str,
-        path: &Path,
-        num_bytes: u64,
-        range: Option<Range<u64>>,
-    ) {
-        self.stats.record_read(method, path, num_bytes, range);
-    }
-
-    fn record_write(&self, method: &'static str, path: &Path, num_bytes: u64) {
-        self.stats.record_write(method, path, num_bytes);
     }
 
     #[cfg(feature = "test-util")]
@@ -609,15 +585,16 @@ impl IoTrackingStore {
 
 #[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
-impl ObjectStore for IoTrackingStore {
+impl StorageBackend for IoTrackingBackend {
     async fn put_opts(
         &self,
         location: &Path,
         bytes: PutPayload,
         opts: PutOptions,
-    ) -> OSResult<PutResult> {
+    ) -> StorageResult<PutResult> {
         let _guard = self.stage_guard();
-        self.record_write("put_opts", location, bytes.content_length() as u64);
+        self.stats
+            .record_write("put_opts", location, bytes.content_length() as u64);
         self.target.put_opts(location, bytes, opts).await
     }
 
@@ -625,10 +602,10 @@ impl ObjectStore for IoTrackingStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         let _guard = self.stage_guard();
         let target = self.target.put_multipart_opts(location, opts).await?;
-        Ok(Box::new(IoTrackingMultipartUpload {
+        Ok(Box::new(IoTrackingBackendMultipartUpload {
             target,
             stats: self.stats.clone(),
             #[cfg(feature = "test-util")]
@@ -638,7 +615,7 @@ impl ObjectStore for IoTrackingStore {
         }))
     }
 
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         let _guard = self.stage_guard();
         let is_head = options.head;
         let result = self.target.get_opts(location, options).await;
@@ -648,7 +625,7 @@ impl ObjectStore for IoTrackingStore {
             } else {
                 result.range.end - result.range.start
             };
-            self.record_read(
+            self.stats.record_read(
                 if is_head { "head" } else { "get_opts" },
                 location,
                 num_bytes,
@@ -658,11 +635,15 @@ impl ObjectStore for IoTrackingStore {
         result
     }
 
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> StorageResult<Vec<Bytes>> {
         let _guard = self.stage_guard();
         let result = self.target.get_ranges(location, ranges).await;
         if let Ok(result) = &result {
-            self.record_read(
+            self.stats.record_read(
                 "get_ranges",
                 location,
                 result.iter().map(|b| b.len() as u64).sum(),
@@ -674,8 +655,8 @@ impl ObjectStore for IoTrackingStore {
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         let stats = self.stats.clone();
         let tracked = locations
             .map_ok(move |path| {
@@ -686,10 +667,11 @@ impl ObjectStore for IoTrackingStore {
         self.target.delete_stream(tracked)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let _guard = self.stage_guard();
         let default_path = Path::default();
-        self.record_read("list", prefix.unwrap_or(&default_path), 0, None);
+        self.stats
+            .record_read("list", prefix.unwrap_or(&default_path), 0, None);
         self.target.list(prefix)
     }
 
@@ -697,17 +679,18 @@ impl ObjectStore for IoTrackingStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let _guard = self.stage_guard();
         let default_path = Path::default();
-        self.record_read("list_with_offset", prefix.unwrap_or(&default_path), 0, None);
+        self.stats
+            .record_read("list_with_offset", prefix.unwrap_or(&default_path), 0, None);
         self.target.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         let _guard = self.stage_guard();
         let default_path = Path::default();
-        self.record_read(
+        self.stats.record_read(
             "list_with_delimiter",
             prefix.unwrap_or(&default_path),
             0,
@@ -716,21 +699,37 @@ impl ObjectStore for IoTrackingStore {
         self.target.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
         let _guard = self.stage_guard();
-        self.record_write("copy", from, 0);
+        let result = self.target.list_paginated(prefix, options).await;
+        if !matches!(&result, Err(Error::NotSupported { .. })) {
+            let path = prefix
+                .and_then(|p| Path::parse(p).ok())
+                .unwrap_or_else(|| Path::from(prefix.unwrap_or_default()));
+            self.stats.record_read("list_paginated", &path, 0, None);
+        }
+        result
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+        let _guard = self.stage_guard();
+        self.stats.record_write("copy", from, 0);
         self.target.copy_opts(from, to, opts).await
     }
 
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
         let _guard = self.stage_guard();
-        self.record_write("rename", from, 0);
+        self.stats.record_write("rename", from, 0);
         self.target.rename_opts(from, to, opts).await
     }
 }
 
 #[derive(Debug)]
-struct IoTrackingMultipartUpload {
+struct IoTrackingBackendMultipartUpload {
     target: Box<dyn MultipartUpload>,
     #[cfg(feature = "test-util")]
     path: Path,
@@ -740,12 +739,12 @@ struct IoTrackingMultipartUpload {
 }
 
 #[lance_derive::async_trait]
-impl MultipartUpload for IoTrackingMultipartUpload {
-    async fn abort(&mut self) -> OSResult<()> {
+impl MultipartUpload for IoTrackingBackendMultipartUpload {
+    async fn abort(&mut self) -> StorageResult<()> {
         self.target.abort().await
     }
 
-    async fn complete(&mut self) -> OSResult<PutResult> {
+    async fn complete(&mut self) -> StorageResult<PutResult> {
         self.target.complete().await
     }
 
@@ -802,16 +801,18 @@ impl Drop for StageGuard {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use object_store::ObjectStore as _;
     use object_store::memory::InMemory;
-    use object_store::path::Path;
 
-    use super::{IoStats, IoTrackingStore};
+    use super::{IoStats, IoTrackingBackend};
+    use crate::storage::{Path, StorageBackend};
 
     #[tokio::test]
     async fn test_list_with_offset_records_stage() {
         let stats = Arc::new(Mutex::new(IoStats::default()));
-        let store = IoTrackingStore::new(Arc::new(InMemory::new()), stats.clone());
+        let store = IoTrackingBackend::new(
+            crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new())),
+            stats.clone(),
+        );
 
         let stream = store.list_with_offset(None, &Path::from("offset"));
         drop(stream);
@@ -825,9 +826,8 @@ mod sharded_counter_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use object_store::path::Path;
-
     use super::IOTracker;
+    use crate::storage::{BackendWrapper, PaginatedListOptions, Path, PutPayload};
 
     #[test]
     fn test_concurrent_incremental_stats_never_tears_iops_and_bytes() {
@@ -916,5 +916,33 @@ mod sharded_counter_tests {
         assert_eq!(total_read_bytes, expected_ops * READ_BYTES);
         assert_eq!(total_write_iops, expected_ops);
         assert_eq!(total_written_bytes, expected_ops * WRITE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn test_io_tracking_backend_counts_rw_and_skips_unsupported_pagination() {
+        let tracker = IOTracker::default();
+        let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
+            object_store::memory::InMemory::new(),
+        ));
+        let wrapped = BackendWrapper::wrap(&tracker, "memory", backend);
+        let path = Path::from("tracked/file.bin");
+
+        wrapped
+            .put(&path, PutPayload::from_static(b"12345"))
+            .await
+            .unwrap();
+        let bytes = wrapped.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), b"12345");
+        let err = wrapped
+            .list_paginated(Some("tracked"), PaginatedListOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::storage::Error::NotSupported { .. }));
+
+        let stats = tracker.stats();
+        assert_eq!(stats.write_iops, 1);
+        assert_eq!(stats.written_bytes, 5);
+        assert_eq!(stats.read_iops, 1);
+        assert_eq!(stats.read_bytes, 5);
     }
 }

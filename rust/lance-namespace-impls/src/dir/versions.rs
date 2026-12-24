@@ -6,13 +6,15 @@ use std::collections::{HashMap, HashSet};
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use lance_core::Result;
 use lance_core::utils::parse::str_is_truthy;
+use lance_io::storage::{
+    Error as StorageError, ObjectMeta, Path, PutMode, PutOptions, Result as StorageResult,
+};
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
     CreateTableVersionResponse, ListTableVersionsResponse, TableVersion,
 };
+use lance_table::format::{STAGED_VERSION, is_detached_version};
 use lance_table::io::commit::{ManifestNamingScheme, VERSIONS_DIR};
-use object_store::path::Path;
-use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStoreExt, PutMode, PutOptions};
 
 use super::DirectoryNamespace;
 
@@ -96,7 +98,7 @@ impl DirectoryNamespace {
             return Ok(false);
         }
 
-        let staging_bytes = match self.object_store.read_object(staging_path).await {
+        let staging_bytes = match self.storage.read_object(staging_path).await {
             Ok(r) => r.bytes().await.map_err(|e| {
                 lance_core::Error::from(NamespaceError::Internal {
                     message: format!(
@@ -105,7 +107,7 @@ impl DirectoryNamespace {
                     ),
                 })
             })?,
-            Err(ObjectStoreError::NotFound { .. }) => return Ok(false),
+            Err(StorageError::NotFound { .. }) => return Ok(false),
             Err(e) => {
                 return Err(lance_core::Error::from(NamespaceError::Internal {
                     message: format!(
@@ -117,7 +119,7 @@ impl DirectoryNamespace {
         };
 
         let final_bytes = self
-            .object_store
+            .storage
             .read_object(final_path)
             .await
             .map_err(|e| {
@@ -157,7 +159,7 @@ impl DirectoryNamespace {
             .await?
         {
             // Best-effort cleanup of a retry's staging blob.
-            if let Err(e) = self.object_store.inner.delete(args.staging_path).await {
+            if let Err(e) = self.storage.delete(args.staging_path).await {
                 log::warn!(
                     "Failed to delete staging manifest at '{}': {:?}",
                     args.staging_path,
@@ -181,7 +183,28 @@ impl DirectoryNamespace {
         ))
     }
 
-    /// Enforce version CAS: requested version must be `latest + 1` (or bootstrap).
+    /// Validate before the retry path can accept an existing manifest.
+    pub(super) fn version_manifest_path(
+        table_path: &Path,
+        version: u64,
+        naming_scheme: Option<&str>,
+    ) -> Result<Path> {
+        if version == STAGED_VERSION {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "Invalid version -1 (staged sentinel) for table at '{table_path}'"
+                ),
+            }
+            .into());
+        }
+        let scheme = match naming_scheme {
+            Some("V1") => ManifestNamingScheme::V1,
+            _ => ManifestNamingScheme::V2,
+        };
+        Ok(scheme.manifest_path(table_path, version))
+    }
+
+    /// Attached versions must advance the head by one. Detached versions require an existing V2 head.
     ///
     /// Empty-chain bootstrap:
     /// - main must start at v1
@@ -194,10 +217,40 @@ impl DirectoryNamespace {
         table_path: &Path,
         version: u64,
         table_uri: &str,
+        naming_scheme: Option<&str>,
         is_branch: bool,
         branch_parent_version: Option<u64>,
     ) -> Result<()> {
+        // Both schemes name detached manifests alike. Allow retries of an
+        // existing manifest, but require V2 before publishing a new one.
+        if is_detached_version(version) && naming_scheme == Some("V1") {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "Detached version {version} requires V2 manifest paths for table at '{table_path}'"
+                ),
+            }
+            .into());
+        }
         let latest = self.list_versions_under(table_path, true, Some(1)).await?;
+        if is_detached_version(version) {
+            let Some(head) = latest.first() else {
+                return Err(NamespaceError::ConcurrentModification {
+                    message: format!(
+                        "Cannot create detached version {version} for table at '{table_uri}' with no attached versions"
+                    ),
+                }.into());
+            };
+            let v2 = ManifestNamingScheme::V2.manifest_path(table_path, head.version as u64);
+            if head.manifest_path != v2.as_ref() {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Detached version {version} requires a V2 head for table at '{table_uri}'"
+                    ),
+                }
+                .into());
+            }
+            return Ok(());
+        }
         let expected = match latest.first() {
             Some(v) => (v.version as u64).checked_add(1).ok_or_else(|| {
                 lance_core::Error::from(NamespaceError::ConcurrentModification {
@@ -244,29 +297,28 @@ impl DirectoryNamespace {
         staging_path: &Path,
         final_path: &Path,
         staging_manifest_path: &str,
-    ) -> std::result::Result<(), ObjectStoreError> {
+    ) -> std::result::Result<(), StorageError> {
         match self
-            .object_store
+            .storage
             .copy_if_not_exists(staging_path, final_path)
             .await
         {
             Ok(()) => Ok(()),
-            Err(ObjectStoreError::NotImplemented { .. })
-            | Err(ObjectStoreError::NotSupported { .. }) => {
+            Err(StorageError::NotSupported { .. }) => {
                 let manifest_data = self
-                    .object_store
+                    .storage
                     .read_object(staging_path)
                     .await?
                     .bytes()
                     .await
-                    .map_err(|e| ObjectStoreError::Generic {
+                    .map_err(|e| StorageError::Generic {
                         store: "DirectoryNamespace",
                         source: Box::new(std::io::Error::other(format!(
                             "Failed to read staging manifest bytes at '{}': {}",
                             staging_manifest_path, e
                         ))),
                     })?;
-                self.object_store
+                self.storage
                     .put_payload_opts(
                         final_path,
                         manifest_data.into(),
@@ -288,39 +340,42 @@ impl DirectoryNamespace {
         descending: bool,
         limit: Option<i32>,
     ) -> Result<Vec<TableVersion>> {
-        let table_path = self.object_store_path_from_uri(table_uri)?;
+        let table_path = self.storage_path_from_uri(table_uri)?;
         self.list_versions_under(&table_path, descending, limit)
             .await
     }
 
-    /// Resolve an attached version without listing the branch history for each tag.
+    /// Resolve an attached or detached version without listing the branch history for each tag.
     pub(super) async fn find_stored_version(
         &self,
         table_uri: &str,
         version: i64,
     ) -> Result<Option<TableVersion>> {
-        let Ok(number) = u64::try_from(version) else {
-            return Ok(None);
-        };
-        let table_path = self.object_store_path_from_uri(table_uri)?;
-        let lookup = async |scheme: ManifestNamingScheme| {
+        let table_path = self.storage_path_from_uri(table_uri)?;
+        let lookup = async |scheme: ManifestNamingScheme, number: u64| {
             let path = scheme.manifest_path(&table_path, number);
-            match self.object_store.inner.head(&path).await {
+            match self.storage.stat(&path).await {
                 Ok(mut meta) => {
                     // HEAD can return a re-encoded location. Keep the request path
                     // that successfully addressed this manifest.
                     meta.location = path;
                     Ok(Some(table_version(number, meta)))
                 }
-                Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+                Err(StorageError::NotFound { .. }) => Ok(None),
                 Err(error) => Err(lance_core::Error::from(NamespaceError::Internal {
                     message: format!("Failed to stat manifest {path}: {error}"),
                 })),
             }
         };
+        if version < -1 {
+            return lookup(ManifestNamingScheme::V2, version as u64).await;
+        }
+        let Ok(number) = u64::try_from(version) else {
+            return Ok(None);
+        };
         let (v1, v2) = futures::try_join!(
-            lookup(ManifestNamingScheme::V1),
-            lookup(ManifestNamingScheme::V2)
+            lookup(ManifestNamingScheme::V1, number),
+            lookup(ManifestNamingScheme::V2, number)
         )?;
         match (v1, v2) {
             // A partial path migration may have both names. Preserve the
@@ -342,7 +397,7 @@ impl DirectoryNamespace {
         table_path: &Path,
         low: u64,
         high: u64,
-    ) -> object_store::Result<Option<Vec<TableVersion>>> {
+    ) -> Result<Option<Vec<TableVersion>>> {
         let dir = table_path.clone().join(VERSIONS_DIR);
         let low_digits = low.to_string();
         if low_digits.len() != high.to_string().len() {
@@ -352,8 +407,7 @@ impl DirectoryNamespace {
         let v1_start = dir.clone().join(low_digits);
         let v1_end = ManifestNamingScheme::V1.manifest_path(table_path, high);
         if self
-            .object_store
-            .inner
+            .storage
             .list_with_offset(Some(&dir), &v1_start)
             .try_next()
             .await?
@@ -366,7 +420,7 @@ impl DirectoryNamespace {
         // This also works when cleanup has removed either endpoint.
         let start = dir.clone().join(format!("{:020}", u64::MAX - high));
         let end = ManifestNamingScheme::V2.manifest_path(table_path, low);
-        let mut objects = self.object_store.inner.list_with_offset(Some(&dir), &start);
+        let mut objects = self.storage.list_with_offset(Some(&dir), &start);
         let mut versions = Vec::new();
         let mut expected = high;
         while let Some(meta) = objects.try_next().await? {
@@ -402,12 +456,12 @@ impl DirectoryNamespace {
         if limit == Some(0) {
             return Ok(ListTableVersionsResponse::default());
         }
-        let table_path = self.object_store_path_from_uri(table_uri)?;
+        let table_path = self.storage_path_from_uri(table_uri)?;
         let versions_dir = table_path.clone().join(VERSIONS_DIR);
         // Only use seeks on ordered backends with native offset support. Some
         // stores implement list_with_offset by streaming from the beginning.
-        if self.object_store.list_is_lexically_ordered
-            && matches!(self.object_store.scheme(), "s3" | "s3+ddb")
+        if self.storage.list_is_lexically_ordered
+            && matches!(self.storage.scheme(), "s3" | "s3+ddb")
             && let (Some(after), Some(limit)) = (after, limit)
             && let Some(high) = after.checked_add(limit as i64 + 1)
             && let Some(mut versions) = self
@@ -425,7 +479,7 @@ impl DirectoryNamespace {
                 ..Default::default()
             });
         }
-        let mut manifests = self.object_store.list_objects(Some(&versions_dir));
+        let mut manifests = self.storage.list_objects(Some(&versions_dir));
         let mut versions = Vec::new();
         let keep = limit.map(|n| n + 1);
         while let Some(meta) =
@@ -498,7 +552,35 @@ impl DirectoryNamespace {
         if limit == Some(0) {
             return Ok(ListTableVersionsResponse::default());
         }
-        let table_path = self.object_store_path_from_uri(table_uri)?;
+        let table_path = self.storage_path_from_uri(table_uri)?;
+        // Only use seeks on ordered backends with native offset support. Some
+        // stores implement list_with_offset by streaming from the beginning.
+        if self.storage.list_is_lexically_ordered
+            && matches!(self.storage.scheme(), "s3" | "s3+ddb")
+            && let (Some(before), Some(limit)) = (before, limit)
+            && let Ok(limit_i64) = i64::try_from(limit)
+            && let Some(high) = before.checked_sub(1)
+            && let Some(low) = high.checked_sub(limit_i64)
+            && low >= 1
+            && let Some(mut versions) = self
+                .dense_version_window(&table_path, low as u64, high as u64)
+                .await
+                .map_err(|err| {
+                    let versions_dir = table_path.clone().join(VERSIONS_DIR);
+                    NamespaceError::Internal {
+                        message: format!(
+                            "Failed to list manifest files under '{versions_dir}': {err}"
+                        ),
+                    }
+                })?
+        {
+            versions.truncate(limit);
+            return Ok(ListTableVersionsResponse {
+                page_token: versions.last().map(|v| v.version.to_string()),
+                versions,
+                ..Default::default()
+            });
+        }
         // One extra row tells whether another page follows.
         let mut versions = self
             .list_versions_below(
@@ -550,14 +632,14 @@ impl DirectoryNamespace {
         }
         let versions_dir = table_path.clone().join(VERSIONS_DIR);
         let mut stream = self
-            .object_store
+            .storage
             .read_dir_all(&versions_dir, None)
             .try_filter_map(|meta| {
                 let manifest = Self::committed_manifest(table_path, &meta.location)
                     .map(|(scheme, version)| (scheme, table_version(version, meta)));
                 std::future::ready(Ok(manifest))
             });
-        let list_err = |e: lance_core::Error| {
+        let list_err = |e: StorageError| {
             lance_core::Error::from(NamespaceError::Internal {
                 message: format!(
                     "Failed to list manifest files under '{}': {}",
@@ -585,7 +667,7 @@ impl DirectoryNamespace {
         // unpadded, so lexical order diverges from version order across
         // digit widths (`10.manifest` sorts before `2.manifest`); V1
         // listings are always collected and sorted numerically.
-        let list_is_ordered = self.object_store.list_is_lexically_ordered;
+        let list_is_ordered = self.storage.list_is_lexically_ordered;
         let stream_matches_request =
             list_is_ordered && scheme == ManifestNamingScheme::V2 && descending;
         //
@@ -641,7 +723,7 @@ impl DirectoryNamespace {
     ) -> Result<i64> {
         // The native S3 store supports DeleteObjects and reports outcomes by key.
         // Keep the existing single-path behavior for other providers.
-        let batch_s3_deletes = self.object_store.scheme() == "s3"
+        let batch_s3_deletes = self.storage.scheme() == "s3"
             && !self
                 .storage_options
                 .as_ref()
@@ -655,12 +737,12 @@ impl DirectoryNamespace {
                 Some(b) => self.resolve_branch_location(&table_uri, b).await?,
                 None => table_uri,
             };
-            let table_path = self.object_store_path_from_uri(&table_uri)?;
+            let table_path = self.storage_path_from_uri(&table_uri)?;
             let versions_dir_path = table_path.clone().join(VERSIONS_DIR);
 
             // Match listed files, not constructed names (`{version}.manifest` misses V2).
             let manifest_metas: Vec<_> = self
-                .object_store
+                .storage
                 .read_dir_all(&versions_dir_path, None)
                 .try_collect()
                 .await
@@ -700,18 +782,18 @@ impl DirectoryNamespace {
                     }
                     let pending = batch.iter().map(ToString::to_string).collect();
                     let locations = stream::iter(batch.into_iter().map(Ok)).boxed();
-                    let results = self.object_store.delete_stream(locations);
+                    let results = self.storage.delete_stream(locations);
                     deleted_count += count_manifest_deletes(&table_uri, pending, results).await?;
                 }
                 continue;
             }
 
             for (v, version_path) in matched {
-                match self.object_store.inner.delete(&version_path).await {
+                match self.storage.delete(&version_path).await {
                     Ok(_) => {
                         deleted_count += 1;
                     }
-                    Err(object_store::Error::NotFound { .. }) => {}
+                    Err(StorageError::NotFound { .. }) => {}
                     Err(e) => {
                         return Err(NamespaceError::Internal {
                             message: format!(
@@ -731,13 +813,13 @@ impl DirectoryNamespace {
 async fn count_manifest_deletes(
     table_uri: &str,
     mut pending: HashSet<String>,
-    mut results: BoxStream<'static, object_store::Result<Path>>,
+    mut results: BoxStream<'static, StorageResult<Path>>,
 ) -> Result<i64> {
     let mut deleted_count = 0;
     while let Some(result) = results.next().await {
         match result {
             Ok(path) if pending.remove(path.as_ref()) => deleted_count += 1,
-            Err(ObjectStoreError::NotFound { ref path, .. }) if pending.remove(path) => {}
+            Err(StorageError::NotFound { ref path, .. }) if pending.remove(path) => {}
             outcome => {
                 let message = match outcome {
                     Ok(path) => format!("unexpected delete result for '{path}'"),
@@ -800,7 +882,7 @@ mod tests {
         let pending = HashSet::from(["v1.manifest".to_string(), "v2.manifest".to_string()]);
         let mut results = vec![Ok(Path::from(deleted))];
         if let Some(path) = absent {
-            results.push(Err(ObjectStoreError::NotFound {
+            results.push(Err(StorageError::NotFound {
                 path: path.to_string(),
                 source: "object is absent".into(),
             }));

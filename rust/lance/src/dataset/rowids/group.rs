@@ -439,7 +439,7 @@ async fn maybe_build_group(
                     .await;
                 Ok::<_, Error>((frag_idx, source, seq))
             })
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+            .buffer_unordered(dataset.table_state.storage.io_parallelism())
             .try_collect()
             .await?;
 
@@ -552,7 +552,7 @@ async fn build_dense_lookup(
         .await?;
     }
 
-    let io_par = dataset.table_state.object_store.io_parallelism();
+    let io_par = dataset.table_state.storage.io_parallelism();
     let batch_size = io_par.clamp(1, 32);
     let mut stream = futures::stream::iter(remaining)
         .map(|(frag_idx, source)| async move {
@@ -696,7 +696,7 @@ async fn build_sparse_lookup(
         }
     }
 
-    let io_par = dataset.table_state.object_store.io_parallelism();
+    let io_par = dataset.table_state.storage.io_parallelism();
     let mut stream = futures::stream::iter(remaining)
         .map(|(frag_idx, source)| async move {
             let fragment = &dataset.manifest.fragments[frag_idx];
@@ -937,7 +937,7 @@ async fn resolve_with_route(
                     Ok::<_, Error>((frag_id, dv))
                 }
             })
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+            .buffer_unordered(dataset.table_state.storage.io_parallelism())
             .try_collect()
             .await?
     };

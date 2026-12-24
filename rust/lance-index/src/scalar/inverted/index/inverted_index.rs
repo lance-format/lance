@@ -4,6 +4,8 @@
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
+use crate::scalar::lance_format::{admitted_index_path_len, index_payload_budget};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
@@ -45,6 +47,20 @@ pub struct InvertedIndex {
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]). See
     /// [`ScalarIndex::results_are_row_addresses`].
     pub(super) results_are_row_addresses: bool,
+    /// Whether the stored document identities are untranslated physical row
+    /// addresses (either a `>= INVERTED_ROW_ADDR_DOMAIN_VERSION` `_rowaddr`
+    /// segment, or a `< INVERTED_ROW_ADDR_DOMAIN_VERSION` `_rowid` segment on a
+    /// dataset without stable row IDs or fragment reuse).
+    pub(super) identities_are_row_addresses: bool,
+    _admitted_settings: Option<Arc<dyn Send + Sync>>,
+}
+
+struct IndexOpenSettings {
+    params: InvertedIndexParams,
+    partitions: Vec<u64>,
+    token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
+    admission: Option<Arc<dyn Send + Sync>>,
 }
 
 enum InvertedLoadRemapping {
@@ -66,6 +82,7 @@ pub struct InvertedIndexLoad<'a> {
     remapping: InvertedLoadRemapping,
     index_cache: &'a LanceCache,
     results_are_row_addresses: bool,
+    row_ids_are_addresses: bool,
     partition_ids: Option<Arc<[u64]>>,
 }
 
@@ -87,6 +104,15 @@ impl InvertedIndexLoad<'_> {
         } else {
             self
         }
+    }
+
+    /// Mark a `< INVERTED_ROW_ADDR_DOMAIN_VERSION` `_rowid` segment as storing
+    /// physical row addresses directly when opened on a dataset without stable
+    /// row IDs or fragment reuse.
+    #[doc(hidden)]
+    pub fn with_row_ids_as_addresses(mut self, row_ids_are_addresses: bool) -> Self {
+        self.row_ids_are_addresses = row_ids_are_addresses;
+        self
     }
 
     /// Restrict the load to an explicit non-empty subset of physical
@@ -112,6 +138,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
             remapping,
             index_cache,
             results_are_row_addresses,
+            row_ids_are_addresses,
             partition_ids,
         } = self;
         match remapping {
@@ -121,6 +148,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     frag_reuse_index,
                     index_cache,
                     results_are_row_addresses,
+                    row_ids_are_addresses,
                     partition_ids,
                 ))
             }
@@ -130,6 +158,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     remapping,
                     index_cache,
                     results_are_row_addresses,
+                    row_ids_are_addresses,
                     partition_ids,
                 ))
             }
@@ -256,6 +285,47 @@ impl InvertedIndex {
         self.tokenizer.clone()
     }
 
+    /// Tokenize one exact plain-text query with the index's own analyzer.
+    /// Retain the returned reservation with the tokens, including when they
+    /// are moved to a prepared scorer or shared across physical row windows.
+    #[doc(hidden)]
+    pub fn tokenize_exact_admitted(
+        &self,
+        text: &str,
+        memory: &FtsSearchMemory,
+    ) -> Result<(Tokens, datafusion_execution::memory_pool::MemoryReservation)> {
+        let (mut tokenizer, lease) = self.admitted_tokenizer(text, memory)?;
+        let tokens = try_collect_query_tokens(text, &mut tokenizer)?;
+        Ok((tokens, lease))
+    }
+
+    pub(super) fn admitted_tokenizer(
+        &self,
+        text: &str,
+        memory: &FtsSearchMemory,
+    ) -> Result<(
+        Box<dyn LanceTokenizer>,
+        datafusion_execution::memory_pool::MemoryReservation,
+    )> {
+        self.validate_admitted_row_documents(memory)?;
+        if self._admitted_settings.is_none() {
+            return Err(Error::backpressure(
+                "FTS analyzer settings were not admitted",
+            ));
+        }
+        // The admitted analyzers emit one token per source word. Allow for
+        // tokenizer cloning, transient normalization and stemmer scratch,
+        // token strings and simultaneous old/new position and group arrays.
+        let bytes = text
+            .len()
+            .checked_mul(512)
+            .and_then(|bytes| bytes.checked_add(32 * 1024))
+            .ok_or_else(|| Error::backpressure("FTS tokenizer workspace exceeds its size bound"))?;
+        let lease = memory.reservation();
+        reserve_bytes(Some(&lease), bytes)?;
+        Ok((self.tokenizer(), lease))
+    }
+
     /// Get the configured tokenizer with the query syntax for the requested fuzziness.
     ///
     /// ```
@@ -328,6 +398,7 @@ impl InvertedIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         if segments.len() != old_data_filters.len() {
             return Err(Error::invalid_input(
                 "expected one old-data filter per inverted segment",
@@ -371,6 +442,7 @@ impl InvertedIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
             Error::invalid_input("cannot merge inverted index without at least one source segment")
         })?;
@@ -480,9 +552,109 @@ impl MergeCompatibility {
 }
 
 impl InvertedIndex {
+    fn read_open_settings(
+        reader: &dyn IndexReader,
+        store: &dyn IndexStore,
+        requested: Option<Arc<[u64]>>,
+    ) -> Result<IndexOpenSettings> {
+        let metadata = &reader.schema().metadata;
+        let params = metadata
+            .get("params")
+            .ok_or_else(|| Error::index("params not found in metadata"))?;
+        let partitions = metadata
+            .get("partitions")
+            .ok_or_else(|| Error::index("partitions not found in metadata"))?;
+        let admission = if let Some(budget) = index_payload_budget(store) {
+            let overflows = || Error::backpressure("FTS index settings exceed their size bound");
+            let partitions_count = partitions.bytes().filter(|byte| *byte == b',').count() + 1;
+            // Include decoded JSON strings and vectors, the simple text
+            // analyzer and built-in English stop-word table, and the limited
+            // per-partition owners that are not stored in file read leases.
+            let partition_bytes = (admitted_index_path_len(store) as u64)
+                .checked_mul(12)
+                .and_then(|bytes| bytes.checked_add(8192))
+                .ok_or_else(overflows)?;
+            let workspace = (params.len() as u64)
+                .checked_mul(96)
+                .and_then(|bytes| bytes.checked_add(128 * 1024))
+                .and_then(|bytes| {
+                    bytes.checked_add((partitions_count as u64).checked_mul(partition_bytes)?)
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        (requested.as_deref().map_or(0, <[u64]>::len) as u64).checked_mul(64)?,
+                    )
+                })
+                .ok_or_else(overflows)?;
+            Some(Arc::from(budget.reserve(workspace)?))
+        } else {
+            None
+        };
+        let params: InvertedIndexParams = serde_json::from_str(params)?;
+        if admission.is_some()
+            && (!matches!(
+                params.base_tokenizer.as_str(),
+                "simple" | "whitespace" | "raw"
+            ) || !matches!(params.lance_tokenizer.as_deref(), None | Some("text"))
+                || params.language != super::super::tokenizer::Language::English
+                || params.custom_stop_words.is_some()
+                || params.max_token_length.is_none_or(|length| length > 256))
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires a bounded plain-text analyzer",
+            ));
+        }
+        let partitions: Vec<u64> = serde_json::from_str(partitions)?;
+        let partitions = Self::select_requested_partitions(partitions, requested)?;
+        let token_set_format = metadata
+            .get(TOKEN_SET_FORMAT_KEY)
+            .map(|name| TokenSetFormat::from_str(name))
+            .transpose()?
+            .unwrap_or(TokenSetFormat::Arrow);
+        let format_version = parse_format_version_from_metadata(metadata)?;
+        Ok(IndexOpenSettings {
+            params,
+            partitions,
+            token_set_format,
+            format_version,
+            admission,
+        })
+    }
+
+    async fn read_deleted_fragments(
+        reader: &dyn IndexReader,
+        admitted: bool,
+    ) -> Result<RoaringBitmap> {
+        if reader.num_rows() == 0 {
+            return Ok(RoaringBitmap::new());
+        }
+        let metadata = reader.read_range(0..1, None).await?;
+        let Some(column) = metadata.column_by_name(DELETED_FRAGMENTS_COL) else {
+            return Ok(RoaringBitmap::new());
+        };
+        let values = column.as_binary_opt::<i32>().expect_ok()?;
+        let bytes = values.value(0);
+        if admitted {
+            let empty = RoaringBitmap::new();
+            let mut serialized = [0; 2 * std::mem::size_of::<u32>()];
+            empty.serialize_into(&mut serialized[..])?;
+            if bytes != serialized {
+                return Err(Error::backpressure(
+                    "admitted FTS search requires a segment without deleted fragments",
+                ));
+            }
+            Ok(empty)
+        } else {
+            Ok(RoaringBitmap::deserialize_from(bytes)?)
+        }
+    }
+
     /// Preserve shared decoded state without retaining request-owned readers.
     pub(in super::super) fn cache_snapshot(&self) -> Result<Option<Self>> {
-        if self.is_legacy() || self.partitions.iter().any(|part| part.is_legacy()) {
+        if index_payload_budget(self.store.as_ref()).is_some()
+            || self.is_legacy()
+            || self.partitions.iter().any(|part| part.is_legacy())
+        {
             return Ok(None);
         }
         let mut snapshot = self.clone();
@@ -527,6 +699,15 @@ impl InvertedIndex {
         remapping: Option<DocumentRemapping>,
         index_cache: Option<&LanceCache>,
     ) -> Result<Option<Self>> {
+        if index_payload_budget(self.store.as_ref()).is_some()
+            || index_payload_budget(store.as_ref()).is_some()
+        {
+            // Request-owned readers and the metadata they share may only be
+            // reused under the same budget and unchanged physical mapping.
+            let same_request =
+                remapping.is_none() && self.store.is_same_storage_binding(store.as_ref());
+            return Ok(same_request.then(|| self.clone()));
+        }
         if self.is_legacy() || self.partitions.iter().any(|part| part.is_legacy()) {
             return Ok(None);
         }
@@ -572,6 +753,8 @@ impl InvertedIndex {
             deleted_fragments: self.deleted_fragments.clone(),
             allowed_rows: self.allowed_rows.clone(),
             results_are_row_addresses: self.results_are_row_addresses,
+            identities_are_row_addresses: self.identities_are_row_addresses,
+            _admitted_settings: self._admitted_settings.clone(),
         }))
     }
 
@@ -641,9 +824,11 @@ impl InvertedIndex {
             document_projections_resident: Arc::new(AtomicBool::new(false)),
             deleted_fragments: RoaringBitmap::new(),
             allowed_rows: None,
+            _admitted_settings: None,
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
+            identities_are_row_addresses: false,
         }))
     }
 
@@ -715,9 +900,11 @@ impl InvertedIndex {
             document_projections_resident: Arc::new(AtomicBool::new(false)),
             deleted_fragments: RoaringBitmap::new(),
             allowed_rows: None,
+            _admitted_settings: None,
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
+            identities_are_row_addresses: false,
         }))
     }
 
@@ -911,6 +1098,7 @@ impl InvertedIndex {
             remapping: InvertedLoadRemapping::RowId(frag_reuse_index),
             index_cache,
             results_are_row_addresses: true,
+            row_ids_are_addresses: false,
             partition_ids: None,
         }
     }
@@ -920,52 +1108,46 @@ impl InvertedIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        row_ids_are_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
     {
+        let admitted = index_payload_budget(store.as_ref()).is_some();
+        let identities_are_row_addresses =
+            results_are_row_addresses || (row_ids_are_addresses && frag_reuse_index.is_none());
+        if admitted && (!identities_are_row_addresses || frag_reuse_index.is_some()) {
+            return Err(Error::backpressure(
+                "admitted FTS search requires the native address domain without remapping",
+            ));
+        }
+        let no_cache;
+        let index_cache = if admitted {
+            no_cache = LanceCache::no_cache();
+            &no_cache
+        } else {
+            index_cache
+        };
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
         // for old index format, there is no metadata file, and it's just like a single partition
 
         match store.open_index_file(METADATA_FILE).await {
             Ok(reader) => {
-                let params = reader
-                    .schema()
-                    .metadata
-                    .get("params")
-                    .ok_or(Error::index("params not found in metadata".to_owned()))?;
-                let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
-                let partitions = reader
-                    .schema()
-                    .metadata
-                    .get("partitions")
-                    .ok_or(Error::index("partitions not found in metadata".to_owned()))?;
-                let partitions: Vec<u64> = serde_json::from_str(partitions)?;
-                let partitions =
-                    Self::select_requested_partitions(partitions, requested_partitions)?;
-                let token_set_format = reader
-                    .schema()
-                    .metadata
-                    .get(TOKEN_SET_FORMAT_KEY)
-                    .map(|name| TokenSetFormat::from_str(name))
-                    .transpose()?
-                    .unwrap_or(TokenSetFormat::Arrow);
-                let format_version = parse_format_version_from_metadata(&reader.schema().metadata)?;
-
-                // Load deleted_fragments if present (optional for backward compatibility)
-                let deleted_fragments = if reader.num_rows() > 0 {
-                    let metadata_batch = reader.read_range(0..1, None).await?;
-                    if let Some(col) = metadata_batch.column_by_name(DELETED_FRAGMENTS_COL) {
-                        let arr = col.as_binary_opt::<i32>().expect_ok()?;
-                        RoaringBitmap::deserialize_from(arr.value(0))?
-                    } else {
-                        RoaringBitmap::new()
-                    }
-                } else {
-                    RoaringBitmap::new()
-                };
+                let IndexOpenSettings {
+                    mut params,
+                    partitions,
+                    token_set_format,
+                    format_version,
+                    admission,
+                } = Self::read_open_settings(
+                    reader.as_ref(),
+                    store.as_ref(),
+                    requested_partitions,
+                )?;
+                let deleted_fragments =
+                    Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
@@ -1027,8 +1209,11 @@ impl InvertedIndex {
                     deleted_fragments,
                     allowed_rows: None,
                     results_are_row_addresses,
+                    identities_are_row_addresses,
+                    _admitted_settings: admission,
                 }))
             }
+            Err(metadata_error) if admitted => Err(metadata_error),
             Err(metadata_error) => {
                 let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
                     store.as_ref(),
@@ -1055,6 +1240,7 @@ impl InvertedIndex {
             remapping: InvertedLoadRemapping::Batch(remapping),
             index_cache,
             results_are_row_addresses: true,
+            row_ids_are_addresses: false,
             partition_ids: None,
         }
     }
@@ -1064,50 +1250,44 @@ impl InvertedIndex {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        row_ids_are_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
+        let admitted = index_payload_budget(store.as_ref()).is_some();
+        let identities_are_row_addresses =
+            results_are_row_addresses || (row_ids_are_addresses && remapping.is_none());
+        if admitted && (!identities_are_row_addresses || remapping.is_some()) {
+            return Err(Error::backpressure(
+                "admitted FTS search requires the native address domain without remapping",
+            ));
+        }
+        let no_cache;
+        let index_cache = if admitted {
+            no_cache = LanceCache::no_cache();
+            &no_cache
+        } else {
+            index_cache
+        };
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
         // for old index format, there is no metadata file, and it's just like a single partition
 
         match store.open_index_file(METADATA_FILE).await {
             Ok(reader) => {
-                let params = reader
-                    .schema()
-                    .metadata
-                    .get("params")
-                    .ok_or(Error::index("params not found in metadata".to_owned()))?;
-                let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
-                let partitions = reader
-                    .schema()
-                    .metadata
-                    .get("partitions")
-                    .ok_or(Error::index("partitions not found in metadata".to_owned()))?;
-                let partitions: Vec<u64> = serde_json::from_str(partitions)?;
-                let partitions =
-                    Self::select_requested_partitions(partitions, requested_partitions)?;
-                let token_set_format = reader
-                    .schema()
-                    .metadata
-                    .get(TOKEN_SET_FORMAT_KEY)
-                    .map(|name| TokenSetFormat::from_str(name))
-                    .transpose()?
-                    .unwrap_or(TokenSetFormat::Arrow);
-                let format_version = parse_format_version_from_metadata(&reader.schema().metadata)?;
-
-                // Load deleted_fragments if present (optional for backward compatibility)
-                let deleted_fragments = if reader.num_rows() > 0 {
-                    let metadata_batch = reader.read_range(0..1, None).await?;
-                    if let Some(col) = metadata_batch.column_by_name(DELETED_FRAGMENTS_COL) {
-                        let arr = col.as_binary_opt::<i32>().expect_ok()?;
-                        RoaringBitmap::deserialize_from(arr.value(0))?
-                    } else {
-                        RoaringBitmap::new()
-                    }
-                } else {
-                    RoaringBitmap::new()
-                };
+                let IndexOpenSettings {
+                    mut params,
+                    partitions,
+                    token_set_format,
+                    format_version,
+                    admission,
+                } = Self::read_open_settings(
+                    reader.as_ref(),
+                    store.as_ref(),
+                    requested_partitions,
+                )?;
+                let deleted_fragments =
+                    Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
@@ -1169,8 +1349,11 @@ impl InvertedIndex {
                     deleted_fragments,
                     allowed_rows: None,
                     results_are_row_addresses,
+                    identities_are_row_addresses,
+                    _admitted_settings: admission,
                 }))
             }
+            Err(metadata_error) if admitted => Err(metadata_error),
             Err(metadata_error) => {
                 let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
                     store.as_ref(),
@@ -1561,6 +1744,7 @@ impl InvertedIndex {
         dest_store: &dyn IndexStore,
         fields: &[i32],
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         let mut builder = self.to_builder();
         let files = builder
             .remap_with(mapping, self.store.clone(), dest_store, fields)
@@ -1628,6 +1812,7 @@ impl ScalarIndex for InvertedIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted update")?;
         let mut builder = self.to_builder();
         let files = builder
             .update(new_data, dest_store, old_data_filter)

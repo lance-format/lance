@@ -511,6 +511,16 @@ impl<'a> Selector<'a> {
         let JsonbItemType::Array(arr_len) = jsonb_item_type else {
             return Ok(());
         };
+        // A malformed header can claim up to 2^29 elements. Reject it before a
+        // range such as `$[0 to last]` is expanded to that length.
+        let fits = match &parent_item {
+            JsonbItem::Raw(raw) => raw.entry_count_fits(0, arr_len),
+            JsonbItem::Owned(owned) => owned.as_raw().entry_count_fits(0, arr_len),
+            _ => true,
+        };
+        if !fits {
+            return Err(Error::InvalidJsonb);
+        }
         // One slot per element the indices name, in the order and with the
         // multiplicity they name it: `$[5, 0]` selects 5 then 0, `$[1, 1]`
         // selects the second element twice.

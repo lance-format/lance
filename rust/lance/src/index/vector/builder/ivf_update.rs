@@ -152,14 +152,24 @@ pub(super) async fn update_ivf(
         )));
     }
 
+    let concurrency = partition_scan_concurrency(dataset, sources);
     // Gather only candidate ids, not vectors. The sample is selected from the
     // same sorted union as the former reader-based split implementation.
-    let mut candidates = Vec::with_capacity(splits.len());
+    let mut candidates = vec![RoaringTreemap::new(); splits.len()];
     let mut split_positions = HashMap::with_capacity(splits.len());
     for (position, split) in splits.iter().enumerate() {
-        candidates.push(partition_row_ids(sources, split.partition).await?);
         split_positions.insert(split.partition, position);
     }
+    let split_partitions: Vec<usize> = splits.iter().map(|split| split.partition).collect();
+    for_each_partition_row_ids(
+        sources,
+        &split_partitions,
+        concurrency,
+        |position, _source_idx, ids| {
+            candidates[position] |= ids;
+        },
+    )
+    .await?;
     let mut batches = input.open().await?;
     while let Some(batch) = batches.try_next().await? {
         let transformer = transformer.clone();
@@ -312,9 +322,19 @@ pub(super) async fn update_ivf(
         reassigned_partitions.extend(neighbors.values().iter().copied());
     }
     let mut reassign_ids = RoaringTreemap::new();
-    for partition in &reassigned_partitions {
-        reassign_ids |= partition_row_ids(sources, partition as usize).await?;
-    }
+    let reassigned_list: Vec<usize> = reassigned_partitions
+        .iter()
+        .map(|partition| partition as usize)
+        .collect();
+    for_each_partition_row_ids(
+        sources,
+        &reassigned_list,
+        concurrency,
+        |_position, _source_idx, ids| {
+            reassign_ids |= ids;
+        },
+    )
+    .await?;
     let mut model = ivf.clone();
     model.centroids = Some(centroids);
     Ok((
@@ -396,34 +416,115 @@ fn row_ids(batch: &RecordBatch) -> Result<&UInt64Array> {
     Ok(ids)
 }
 
-async fn partition_row_ids(sources: &[ExistingIndex], partition: usize) -> Result<RoaringTreemap> {
+fn partition_scan_concurrency(dataset: &Dataset, sources: &[ExistingIndex]) -> usize {
+    if constrained_vector_batch_bytes().is_some()
+        || sources
+            .iter()
+            .any(|source| !source.index.supports_row_id_only_partition_reader())
+    {
+        return 1;
+    }
+    sources
+        .iter()
+        .filter_map(|source| {
+            source
+                .coverage
+                .as_deref()
+                .map(|coverage| coverage.dataset.table_state.storage.io_parallelism())
+        })
+        .fold(dataset.table_state.storage.io_parallelism(), usize::min)
+        .max(1)
+}
+
+async fn resolve_source_filters<'a>(
+    sources: &'a [ExistingIndex],
+    needed: &[bool],
+) -> Result<Vec<Option<&'a OldIndexDataFilter>>> {
+    let mut filters = Vec::with_capacity(sources.len());
+    for (source, &needed) in sources.iter().zip(needed) {
+        let filter = if needed {
+            source.old_data_filter().await?
+        } else {
+            None
+        };
+        filters.push(filter);
+    }
+    Ok(filters)
+}
+
+async fn scan_partition_row_ids(
+    source: &ExistingIndex,
+    partition: usize,
+    filter: Option<&OldIndexDataFilter>,
+) -> Result<RoaringTreemap> {
     let mut ids = RoaringTreemap::new();
-    for source in sources {
-        if partition >= source.index.ivf_model().num_partitions() {
-            continue;
-        }
-        let filter = source.old_data_filter().await?;
-        let mut batches = source
-            .index
-            .partition_reader(partition, false, &NoOpMetricsCollector)
-            .await?;
-        while let Some(batch) = batches.try_next().await? {
-            let batch_ids = row_ids(&batch)?;
-            if let Some(filter) = filter {
-                let keep = filter.filter_row_ids(batch_ids);
-                ids.extend(
-                    batch_ids
-                        .values()
-                        .iter()
-                        .zip(keep.values())
-                        .filter_map(|(id, keep)| keep.then_some(*id)),
-                );
-            } else {
-                ids.extend(batch_ids.values().iter().copied());
-            }
+    let mut batches = source
+        .index
+        .partition_reader(partition, false, &NoOpMetricsCollector)
+        .await?;
+    while let Some(batch) = batches.try_next().await? {
+        let batch_ids = row_ids(&batch)?;
+        if let Some(filter) = filter {
+            let keep = filter.filter_row_ids(batch_ids);
+            ids.extend(
+                batch_ids
+                    .values()
+                    .iter()
+                    .zip(keep.values())
+                    .filter_map(|(id, keep)| keep.then_some(*id)),
+            );
+        } else {
+            ids.extend(batch_ids.values().iter().copied());
         }
     }
     Ok(ids)
+}
+
+async fn for_each_partition_row_ids(
+    sources: &[ExistingIndex],
+    partitions: &[usize],
+    concurrency: usize,
+    mut on_ids: impl FnMut(usize, usize, RoaringTreemap),
+) -> Result<()> {
+    let mut needed = vec![false; sources.len()];
+    for &partition in partitions {
+        for (source_idx, source) in sources.iter().enumerate() {
+            if partition < source.index.ivf_model().num_partitions() {
+                needed[source_idx] = true;
+            }
+        }
+    }
+    let filters = resolve_source_filters(sources, &needed).await?;
+    let mut part_idx = 0usize;
+    let mut source_idx = 0usize;
+    let tasks = std::iter::from_fn(move || {
+        while part_idx < partitions.len() {
+            let partition = partitions[part_idx];
+            while source_idx < sources.len() {
+                let current_source = source_idx;
+                source_idx += 1;
+                if partition < sources[current_source].index.ivf_model().num_partitions() {
+                    return Some((part_idx, partition, current_source));
+                }
+            }
+            part_idx += 1;
+            source_idx = 0;
+        }
+        None
+    });
+    let mut scanned = stream::iter(tasks.map(|(part_idx, partition, source_idx)| {
+        let source = &sources[source_idx];
+        let filter = filters[source_idx];
+        async move {
+            let ids = scan_partition_row_ids(source, partition, filter).await?;
+            Ok::<_, Error>((part_idx, source_idx, ids))
+        }
+    }))
+    .buffered(concurrency.max(1));
+    while let Some((part_idx, source_idx, ids)) = scanned.try_next().await? {
+        on_ids(part_idx, source_idx, ids);
+    }
+    Ok(())
 }
 
 /// Spill the sampled new rows once. Each partition gets a range selection into
@@ -1395,6 +1496,353 @@ mod tests {
         }
         assert!(saw_child_null, "expected mid-stream child null in sample");
         assert!(saw_valid_after, "expected valid single-vector replacement");
+        Ok(())
+    }
+
+    pub(super) struct MockPartitionIndex {
+        ivf: IvfModel,
+        partitions: Vec<Vec<Vec<u64>>>,
+        errors: HashMap<usize, String>,
+        delay: std::time::Duration,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MockPartitionIndex {
+        pub(super) fn new(
+            partitions: Vec<Vec<Vec<u64>>>,
+            errors: HashMap<usize, String>,
+            delay: std::time::Duration,
+            in_flight: Arc<std::sync::atomic::AtomicUsize>,
+            peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            let num_partitions = partitions.len();
+            let centroids = FixedSizeListArray::try_new_from_values(
+                Float32Array::from(vec![0.0; num_partitions]),
+                1,
+            )
+            .unwrap();
+            let mut ivf = IvfModel::new(centroids, None);
+            for part in &partitions {
+                let len: usize = part.iter().map(Vec::len).sum();
+                ivf.add_partition(len as u32);
+            }
+            Self {
+                ivf,
+                partitions,
+                errors,
+                delay,
+                in_flight,
+                peak_in_flight,
+            }
+        }
+    }
+
+    impl std::fmt::Debug for MockPartitionIndex {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockPartitionIndex")
+                .field("num_partitions", &self.partitions.len())
+                .finish()
+        }
+    }
+
+    impl lance_core::cache::DeepSizeOf for MockPartitionIndex {
+        fn deep_size_of_children(&self, _context: &mut lance_core::cache::Context) -> usize {
+            0
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance_index::Index for MockPartitionIndex {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_index(self: Arc<Self>) -> Arc<dyn lance_index::Index> {
+            self
+        }
+
+        async fn prewarm(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn statistics(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn index_type(&self) -> lance_index::IndexType {
+            lance_index::IndexType::Vector
+        }
+
+        async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+            Ok(RoaringBitmap::new())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl lance_index::vector::VectorIndex for MockPartitionIndex {
+        async fn search(
+            &self,
+            _: &lance_index::vector::Query,
+            _: Arc<dyn lance_index::prefilter::PreFilter>,
+            _: &dyn lance_index::metrics::MetricsCollector,
+        ) -> Result<RecordBatch> {
+            unimplemented!()
+        }
+
+        fn find_partitions(
+            &self,
+            _: &lance_index::vector::Query,
+        ) -> Result<(UInt32Array, Float32Array)> {
+            unimplemented!()
+        }
+
+        async fn search_in_partition(
+            &self,
+            _: usize,
+            _: &lance_index::vector::Query,
+            _: Arc<dyn lance_index::prefilter::PreFilter>,
+            _: &dyn lance_index::metrics::MetricsCollector,
+        ) -> Result<RecordBatch> {
+            unimplemented!()
+        }
+
+        fn total_partitions(&self) -> usize {
+            self.partitions.len()
+        }
+
+        fn is_loadable(&self) -> bool {
+            false
+        }
+
+        fn use_residual(&self) -> bool {
+            false
+        }
+
+        async fn load(
+            &self,
+            _: Arc<dyn lance_io::traits::Reader>,
+            _: usize,
+            _: usize,
+        ) -> Result<Box<dyn lance_index::vector::VectorIndex>> {
+            unimplemented!()
+        }
+
+        fn num_rows(&self) -> u64 {
+            self.partitions
+                .iter()
+                .flat_map(|p| p.iter())
+                .map(|b| b.len() as u64)
+                .sum()
+        }
+
+        fn row_ids(&self) -> Box<dyn Iterator<Item = &u64>> {
+            unimplemented!()
+        }
+
+        async fn remap(
+            &mut self,
+            _: &lance_core::utils::row_addr_remap::RowAddrRemap,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn partition_reader(
+            &self,
+            partition_id: usize,
+            _with_vector: bool,
+            _metrics: &dyn lance_index::metrics::MetricsCollector,
+        ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+            struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let current = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_in_flight
+                .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+            let _guard = InFlightGuard(self.in_flight.clone());
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if let Some(msg) = self.errors.get(&partition_id) {
+                return Err(Error::invalid_input(msg.clone()));
+            }
+            let batches = self.partitions[partition_id]
+                .iter()
+                .map(|ids| {
+                    RecordBatch::try_from_iter([(
+                        ROW_ID,
+                        Arc::new(UInt64Array::from(ids.clone())) as ArrayRef,
+                    )])
+                    .map_err(datafusion::common::DataFusionError::from)
+                })
+                .collect::<Vec<_>>();
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                ROW_ID,
+                DataType::UInt64,
+                false,
+            )]));
+            Ok(Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema,
+                    stream::iter(batches),
+                ),
+            ))
+        }
+
+        async fn to_batch_stream(
+            &self,
+            _: bool,
+        ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+            unimplemented!()
+        }
+
+        fn ivf_model(&self) -> &IvfModel {
+            &self.ivf
+        }
+
+        fn quantizer(&self) -> lance_index::vector::quantizer::Quantizer {
+            unimplemented!()
+        }
+
+        fn partition_size(&self, part_id: usize) -> usize {
+            self.partitions
+                .get(part_id)
+                .map(|p| p.iter().map(Vec::len).sum())
+                .unwrap_or(0)
+        }
+
+        fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
+            unimplemented!()
+        }
+
+        fn metric_type(&self) -> DistanceType {
+            DistanceType::L2
+        }
+    }
+
+    #[tokio::test]
+    async fn for_each_partition_row_ids_respects_concurrency_and_matches_serial() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let make_sources = |in_flight: Arc<AtomicUsize>, peak: Arc<AtomicUsize>| {
+            let s0 = Arc::new(MockPartitionIndex::new(
+                vec![
+                    vec![vec![0, 1], vec![2]],
+                    vec![vec![10, 11]],
+                    vec![vec![20]],
+                    vec![vec![30, 31]],
+                ],
+                HashMap::new(),
+                std::time::Duration::from_millis(20),
+                in_flight.clone(),
+                peak.clone(),
+            ));
+            let s1 = Arc::new(MockPartitionIndex::new(
+                vec![vec![vec![100]], vec![vec![110, 111]], vec![vec![120]]],
+                HashMap::new(),
+                std::time::Duration::from_millis(20),
+                in_flight,
+                peak,
+            ));
+            vec![
+                ExistingIndex::unfiltered(s0, true),
+                ExistingIndex::unfiltered(s1, true),
+            ]
+        };
+        let partitions = [0, 1, 2, 3];
+
+        // Serial (concurrency == 1)
+        let in_flight_serial = Arc::new(AtomicUsize::new(0));
+        let peak_serial = Arc::new(AtomicUsize::new(0));
+        let mut serial_rows = vec![RoaringTreemap::new(); partitions.len()];
+        let mut serial_order = Vec::new();
+        for_each_partition_row_ids(
+            &make_sources(in_flight_serial, peak_serial.clone()),
+            &partitions,
+            1,
+            |part_idx, source_idx, ids| {
+                serial_order.push((part_idx, source_idx));
+                serial_rows[part_idx] |= ids;
+            },
+        )
+        .await?;
+        assert_eq!(peak_serial.load(Ordering::SeqCst), 1);
+
+        // Concurrent (concurrency == 3)
+        let in_flight_par = Arc::new(AtomicUsize::new(0));
+        let peak_par = Arc::new(AtomicUsize::new(0));
+        let mut par_rows = vec![RoaringTreemap::new(); partitions.len()];
+        let mut par_order = Vec::new();
+        for_each_partition_row_ids(
+            &make_sources(in_flight_par, peak_par.clone()),
+            &partitions,
+            3,
+            |part_idx, source_idx, ids| {
+                par_order.push((part_idx, source_idx));
+                par_rows[part_idx] |= ids;
+            },
+        )
+        .await?;
+        let peak = peak_par.load(Ordering::SeqCst);
+        assert!(peak > 1 && peak <= 3, "unexpected peak_in_flight={peak}");
+        assert_eq!(par_order, serial_order);
+        assert_eq!(par_rows, serial_rows);
+        // Out-of-bounds partition 3 on source 1 must be skipped cleanly.
+        assert_eq!(par_rows[3].iter().collect::<Vec<_>>(), vec![30, 31]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn for_each_partition_row_ids_preserves_partition_task_error_order() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        let index = Arc::new(MockPartitionIndex::new(
+            vec![vec![vec![0]], vec![vec![1]], vec![vec![2]], vec![vec![3]]],
+            HashMap::from([(1, "err-part-1".to_string()), (3, "err-part-3".to_string())]),
+            std::time::Duration::from_millis(20),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let sources = [ExistingIndex::unfiltered(index, true)];
+        let err = for_each_partition_row_ids(&sources, &[0, 1, 2, 3], 4, |_, _, _| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("err-part-1"), "got: {err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partition_scan_concurrency_falls_back_to_serial_for_full_partition_reader()
+    -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::UInt64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1u64])) as ArrayRef],
+        )?;
+        let reader = arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let dataset = Dataset::write(reader, dir.as_str(), None).await?;
+
+        let index = Arc::new(MockPartitionIndex::new(
+            vec![vec![vec![0]]],
+            HashMap::new(),
+            std::time::Duration::ZERO,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        assert!(!index.supports_row_id_only_partition_reader());
+        let sources = [ExistingIndex::unfiltered(index, true)];
+        assert_eq!(partition_scan_concurrency(&dataset, &sources), 1);
         Ok(())
     }
 }

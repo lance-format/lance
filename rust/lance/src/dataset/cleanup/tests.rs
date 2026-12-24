@@ -48,14 +48,18 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use humantime::parse_duration;
 use lance_core::utils::tempfile::TempStrDir;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 #[cfg(any(feature = "aws", feature = "azure"))]
-use lance_io::object_store::storage_options::StorageOptionsAccessor;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
+use lance_io::storage::storage_options::StorageOptionsAccessor;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
+use lance_io::utils::testing::{DelayConfig, DelayedBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
 use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::{
@@ -64,13 +68,6 @@ use lance_table::io::commit::{
 use lance_table::io::deletion::deletion_file_path;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector, some_batch};
 use mock_instant::thread_local::MockClock;
-use object_store::ObjectMeta;
-use object_store::ObjectStoreExt;
-use object_store::throttle::{ThrottleConfig, ThrottledStore};
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult,
-};
 use rstest::rstest;
 use uuid::Uuid;
 
@@ -81,6 +78,8 @@ mod base_paths;
 mod branch_lineage;
 
 mod branch_source;
+
+mod cache_reclamation;
 
 mod concurrency;
 
@@ -95,6 +94,7 @@ mod indices;
 mod inventory;
 
 mod managed_blobs;
+mod mem_wal_blobs;
 
 tokio::task_local! {
     pub(super) static FAIL_CHILD_SPILL: Arc<tokio::sync::Notify>;
@@ -110,47 +110,38 @@ mod retention;
 mod rooted_base_paths;
 
 #[derive(Debug)]
-struct MockObjectStore {
+struct MockStorage {
     delete_latency: Duration,
-    policy: Arc<Mutex<ProxyObjectStorePolicy>>,
+    policy: Arc<Mutex<ProxyBackendPolicy>>,
     last_modified_times: Arc<Mutex<HashMap<Path, DateTime<Utc>>>>,
 }
 
-impl WrappingObjectStore for MockObjectStore {
+impl BackendWrapper for MockStorage {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        let original: Arc<dyn object_store::ObjectStore> = if self.delete_latency.is_zero() {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        let original: Arc<dyn StorageBackend> = if self.delete_latency.is_zero() {
             original
         } else {
-            Arc::new(ThrottledStore::new(
+            Arc::new(DelayedBackend::new(
                 original,
-                ThrottleConfig {
+                DelayConfig {
                     wait_delete_per_call: self.delete_latency,
                     ..Default::default()
                 },
             ))
         };
-        Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-    }
-
-    // Injects behaviour into every request, so a listing must not go around it.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
+        Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
 }
 
-impl MockObjectStore {
+impl MockStorage {
     pub(crate) fn new() -> Self {
         let instance = Self {
             delete_latency: Duration::ZERO,
-            policy: Arc::new(Mutex::new(ProxyObjectStorePolicy::new())),
+            policy: Arc::new(Mutex::new(ProxyBackendPolicy::new())),
             last_modified_times: Arc::new(Mutex::new(HashMap::new())),
         };
         instance.add_timestamp_policy();
@@ -197,7 +188,7 @@ struct BulkDeleteObservations {
     /// Reject whole requests with one pathless error, as a provider outage does.
     fail_whole_request: AtomicBool,
     gate: Mutex<Option<DeleteGate>>,
-    request_store: Option<Arc<dyn object_store::ObjectStore>>,
+    request_store: Option<Arc<dyn StorageBackend>>,
     /// Inject the per-path rejection and omission classes, so a retry can finish.
     inject_outcomes: AtomicBool,
 }
@@ -224,20 +215,20 @@ impl BulkDeleteObservations {
 /// though the request removed it.
 #[derive(Debug)]
 struct BulkDeleteStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     observations: Arc<BulkDeleteObservations>,
     /// Cost of one delete operation: one path, or one whole batch.
     latency: Duration,
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for BulkDeleteStore {
+impl StorageBackend for BulkDeleteStore {
     async fn put_opts(
         &self,
         location: &Path,
         bytes: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, bytes, opts).await
     }
 
@@ -245,25 +236,29 @@ impl object_store::ObjectStore for BulkDeleteStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         self.inner.get_opts(location, options).await
     }
 
-    // `ObjectStoreExt::delete` routes a single delete through `delete_stream` with
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    // `StorageBackend::delete` routes a single delete through `delete_stream` with
     // one path, so this override covers both shapes: one operation per call.
 
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         let inner = Arc::clone(&self.inner);
         let observations = Arc::clone(&self.observations);
         let latency = self.latency;
@@ -293,7 +288,7 @@ impl object_store::ObjectStore for BulkDeleteStore {
             tokio::time::sleep(latency).await;
             if observations.fail_whole_request.load(Ordering::SeqCst) {
                 return stream::once(async move {
-                    Err(object_store::Error::Generic {
+                    Err(StorageError::Generic {
                         store: "BulkDeleteStore",
                         source: "bulk delete request rejected".into(),
                     })
@@ -309,14 +304,14 @@ impl object_store::ObjectStore for BulkDeleteStore {
                     continue;
                 }
                 if inject && path.as_ref().contains("-denied-") {
-                    outcomes.push(Err(object_store::Error::PermissionDenied {
+                    outcomes.push(Err(StorageError::PermissionDenied {
                         path: path.to_string(),
                         source: std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
                     }));
                     continue;
                 }
                 if inject && path.as_ref().contains(BULK_REJECTED) {
-                    outcomes.push(Err(object_store::Error::Generic {
+                    outcomes.push(Err(StorageError::Generic {
                         store: "BulkDeleteStore",
                         source: format!("bulk delete rejected {path}").into(),
                     }));
@@ -326,7 +321,7 @@ impl object_store::ObjectStore for BulkDeleteStore {
                     // Another cleanup removed the key after the listing: the
                     // removal is real and the report is not-found.
                     let _ = inner.delete(&path).await;
-                    outcomes.push(Err(object_store::Error::NotFound {
+                    outcomes.push(Err(StorageError::NotFound {
                         path: path.to_string(),
                         source: "removed after the listing".into(),
                     }));
@@ -343,7 +338,7 @@ impl object_store::ObjectStore for BulkDeleteStore {
         .boxed()
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -351,21 +346,28 @@ impl object_store::ObjectStore for BulkDeleteStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
+    async fn list_paginated(
         &self,
-        from: &Path,
-        to: &Path,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
         self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, opts).await
     }
 }
 
@@ -381,25 +383,17 @@ struct BulkDeleteStoreWrapper {
     latency: Duration,
 }
 
-impl WrappingObjectStore for BulkDeleteStoreWrapper {
+impl BackendWrapper for BulkDeleteStoreWrapper {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(BulkDeleteStore {
             inner: original,
             observations: Arc::clone(&self.observations),
             latency: self.latency,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -418,12 +412,12 @@ struct MockDatasetFixture {
     // is dropped
     tmpdir: TempStrDir,
     dataset_path: String,
-    mock_store: Arc<MockObjectStore>,
+    mock_store: Arc<MockStorage>,
 }
 
 impl MockDatasetFixture {
     fn assert_no_data_lists(&self, dataset: &Dataset) {
-        let stats = dataset.table_state.object_store.io_stats_snapshot();
+        let stats = dataset.table_state.storage.io_stats_snapshot();
         for prefix in [
             dataset.data_dir(),
             dataset.table_state.base.clone().join("_blobs"),
@@ -453,8 +447,8 @@ impl MockDatasetFixture {
     fn try_new() -> Result<Self> {
         let tmpdir = TempStrDir::default();
         let tmpdir_path = tmpdir.as_str();
-        // Use file-object-store:// scheme so that writes go through the ObjectStore
-        // wrapper chain (MockObjectStore) instead of the optimized local writer path.
+        // Use file-object-store:// scheme so that writes go through the Storage
+        // wrapper chain (MockStorage) instead of the optimized local writer path.
         // The path must always start with "/" (three slashes after the scheme) so that
         // on Windows, a drive letter like "C:" isn't parsed as the URL authority.
         let path_prefix = if tmpdir_path.starts_with('/') {
@@ -466,7 +460,7 @@ impl MockDatasetFixture {
         Ok(Self {
             tmpdir,
             dataset_path,
-            mock_store: Arc::new(MockObjectStore::new()),
+            mock_store: Arc::new(MockStorage::new()),
         })
     }
 
@@ -477,9 +471,9 @@ impl MockDatasetFixture {
             .join(uuid.to_string())
     }
 
-    fn os_params(&self) -> ObjectStoreParams {
-        ObjectStoreParams {
-            object_store_wrapper: Some(self.mock_store.clone()),
+    fn os_params(&self) -> StorageParams {
+        StorageParams {
+            backend_wrappers: vec![self.mock_store.clone()],
             ..Default::default()
         }
     }
@@ -639,7 +633,7 @@ impl MockDatasetFixture {
     async fn open(&self) -> Result<Box<Dataset>> {
         let ds = DatasetBuilder::from_uri(&self.dataset_path)
             .with_read_params(ReadParams {
-                store_options: Some(self.os_params()),
+                store_params: Some(self.os_params()),
                 ..Default::default()
             })
             .load()
@@ -656,7 +650,7 @@ impl MockDatasetFixture {
     async fn load_dataset(&self, uri: &str) -> Result<Dataset> {
         DatasetBuilder::from_uri(uri)
             .with_read_params(ReadParams {
-                store_options: Some(self.os_params()),
+                store_params: Some(self.os_params()),
                 ..Default::default()
             })
             .load()
@@ -677,10 +671,9 @@ impl MockDatasetFixture {
     }
 
     async fn count_files(&self) -> Result<FileCounts> {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
-            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
-                .await?;
+            Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
         let mut file_stream = os.read_dir_all(&path, None);
         let mut file_count = FileCounts {
             num_data_files: 0,
@@ -705,10 +698,9 @@ impl MockDatasetFixture {
     }
 
     async fn count_blob_files(&self) -> Result<usize> {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
-            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
-                .await?;
+            Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
         let mut file_stream = os.read_dir_all(&path, None);
         let mut blob_count = 0usize;
         while let Some(path) = file_stream.try_next().await? {
@@ -728,7 +720,7 @@ impl MockDatasetFixture {
 
 // Global buffers can precede or follow pages. Locate the actual page bytes
 // before simulating legacy data or checking overlap with cleanup GETs.
-async fn page_ranges(store: &Arc<ObjectStore>, path: &Path) -> Vec<std::ops::Range<u64>> {
+async fn page_ranges(store: &Arc<Storage>, path: &Path) -> Vec<std::ops::Range<u64>> {
     let scheduler = lance_io::scheduler::ScanScheduler::new(
         store.clone(),
         lance_io::scheduler::SchedulerConfig::max_bandwidth(store),
@@ -805,6 +797,28 @@ fn local_file_uri(scheme: &str, path: &str) -> String {
     format!("{scheme}://{path_prefix}{path}")
 }
 
+/// Unit tests mock the clock at the Unix epoch, so every object a test writes
+/// looks newer than cleanup's run start and the upload deadline keeps it.
+/// Moving the clock a day past real time lets cleanup collect them.
+fn clock_past_blob_upload_deadline() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    MockClock::set_system_time(now + Duration::from_secs(86_400));
+}
+
+/// Freezes the write times a [`MockDatasetFixture`] records and moves the clock
+/// a day on, past the `_blobs/` upload deadline of every object written so far.
+fn age_past_blob_upload_deadline(fixture: &MockDatasetFixture) {
+    fixture
+        .mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("record_file_time");
+    MockClock::advance_system_time(Duration::from_secs(86_400));
+}
+
 fn expire_below(version: u64, delete_unverified: bool) -> CleanupPolicy {
     CleanupPolicy {
         before_version: Some(version),
@@ -833,7 +847,7 @@ struct IdentifiedStore {
     /// A version whose first lookup moves its record off the recorded copy, as
     /// finalizing the commit does: the copy is copied to the given canonical
     /// path, the record is repointed and the copy is deleted.
-    finalize_on_lookup: Mutex<Option<(u64, Arc<ObjectStore>, Path)>>,
+    finalize_on_lookup: Mutex<Option<(u64, Arc<Storage>, Path)>>,
     /// Whether that lookup answers with the record as it was before the move,
     /// as when the version is finalized between the lookup and the read.
     answers_before_finalizing: bool,
@@ -848,9 +862,9 @@ impl VersionTagResolver for IdentifiedStore {
     async fn resolve_version_tags(
         &self,
         _: &str,
-        _: &ObjectStore,
-        _: &ObjectStoreRegistry,
-        _: Option<&ObjectStoreParams>,
+        _: &Storage,
+        _: &StorageRegistry,
+        _: Option<&StorageParams>,
         _: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>> {
         Ok(vec![])
@@ -902,11 +916,11 @@ impl ExternalManifestStore for IdentifiedStore {
                 .ok_or_else(|| Error::not_found(format!("@{version}")))
         };
         let before = row()?;
-        if let Some((_, object_store, canonical)) = finalize {
+        if let Some((_, storage, canonical)) = finalize {
             let staging = Path::parse(&before.0).unwrap();
-            object_store.copy(&staging, &canonical).await?;
+            storage.copy(&staging, &canonical).await?;
             self.rows.lock().unwrap().get_mut(&version).unwrap().0 = canonical.to_string();
-            object_store.delete(&staging).await?;
+            storage.delete(&staging).await?;
         }
         let row = if self.answers_before_finalizing {
             before

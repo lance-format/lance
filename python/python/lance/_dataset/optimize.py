@@ -7,7 +7,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterable, Literal, Optional, TypedDict
 
-from ..lance import Compaction, CompactionMetrics
+from ..lance import (
+    Compaction,
+    CompactionMetrics,
+    PackEvacuationMetrics,
+    _evacuate_blob_packs,
+)
 
 if TYPE_CHECKING:
     import uuid
@@ -62,12 +67,14 @@ class DatasetOptimizer:
          * Repacks a fragment's columns into fewer data files, when
            ``max_data_files_per_fragment`` asks for it
 
-        This method preserves the insertion order of the dataset. This may mean
-        it leaves small fragments in the dataset if they are not adjacent to
-        other fragments that need compaction. For example, if you have fragments
-        with row counts 5 million, 100, and 5 million, the middle fragment will
-        not be compacted because the fragments it is adjacent to do not need
-        compaction.
+        Compaction does not guarantee insertion order across the dataset.
+        Each rewrite task preserves the relative order of surviving rows,
+        but rewritten fragments receive new IDs. For example, if fragments
+        0 and 1 merge into fragment 3 and fragment 2 stays unchanged, the
+        manifest lists fragment 2 before fragment 3.
+
+        This method only merges adjacent fragments, so a small fragment may
+        remain unmerged if neither neighbor needs compaction.
 
         The dataset moves to the new version once the compaction commits. If
         another thread is using the dataset at that moment, it stays at its
@@ -133,6 +140,20 @@ class DatasetOptimizer:
         defer_index_remap: bool, optional
             Whether to defer index remapping during compaction. If not specified,
             uses the manifest config value, or False.
+
+            A dataset with stable row IDs can defer remapping only if every index
+            stores row addresses (``results_are_row_addrs`` in the
+            ``segment_formats`` of ``dataset.stats.index_stats(name)``). Otherwise
+            compaction fails with "Cannot compact with defer_index_remap" and lists
+            the indices it cannot confirm. A vector index built on such a dataset
+            stores stable row IDs by default, so compact without
+            ``defer_index_remap`` there. Rebuild a scalar index written by an older
+            release with ``create_scalar_index(..., replace=True)``.
+
+            The first deferred compaction on a dataset with stable row IDs also
+            sets a feature flag. Lance releases older than 17 cannot open that
+            version or any later one, even after the fragment reuse index is
+            cleaned up.
         num_threads: int, optional
             The number of threads to use when performing compaction. If not
             specified, defaults to the number of cores on the machine.
@@ -268,6 +289,115 @@ class DatasetOptimizer:
         }
         return Compaction.execute(self._dataset, opts)
 
+    def evacuate_blob_packs(
+        self,
+        *,
+        columns: Optional[Iterable[str]] = None,
+        min_dead_bytes_ratio: Optional[float] = None,
+        min_reclaim_to_rewrite_ratio: Optional[float] = None,
+        max_bytes_to_rewrite: Optional[int] = None,
+        force: bool = False,
+    ) -> PackEvacuationMetrics:
+        """Repack sparse Managed Blob payloads at the branch head without moving rows.
+
+        Routine mode skips objects protected by tags, branch heads or fork
+        points, detached snapshots, and version hints. Ordinary unpinned
+        history can expire normally.
+
+        With ``force=True``, targeted Managed or Packed payloads are moved and
+        deleted slots are cleared at the current branch head regardless of cost
+        thresholds, ``max_bytes_to_rewrite``, or snapshot pins. This may
+        temporarily increase storage. Physical deletion still requires removing
+        any remaining tags, branches, or other references that pin the old
+        packs, expiring old snapshots, and running cleanup.
+
+        On Lance file format 2.2, a rewrite that would separate a nested Blob
+        column from its siblings is rejected before staging to preserve
+        compatibility with older readers (format 2.3 supports nested sibling
+        splits). A concurrent commit rejects evacuation so a retry can reassess
+        liveness.
+
+        The dataset handle moves to the new version after commit. If another
+        thread holds a borrow on the handle at that moment, it stays at its
+        previous version and a warning is logged; call ``checkout_latest()``
+        after that thread finishes to see the new version.
+
+        Parameters
+        ----------
+        columns : Iterable[str], optional
+            Blob v2 leaf column paths (nested leaves use dot-separated paths).
+            ``None`` or an empty iterable targets every Managed Blob v2 leaf.
+        min_dead_bytes_ratio : float, optional
+            Minimum fraction of an object unreferenced by live rows in
+            ``[0.0, 1.0]``. ``None`` uses the Rust default (``0.3``). Ignored
+            when ``force=True``.
+        min_reclaim_to_rewrite_ratio : float, optional
+            Minimum finite, non-negative ratio of dead bytes per byte copied.
+            ``None`` uses the Rust default (``0.5``). Ignored when
+            ``force=True``.
+        max_bytes_to_rewrite : int, optional
+            Non-negative limit on relocated pack bytes in routine mode. ``0``
+            is valid and still evacuates 100%-dead objects with no live bytes.
+            Inline bytes copied with a column are excluded. ``None`` means
+            unlimited. Ignored when ``force=True``.
+        force : bool, default False
+            When ``True``, move every targeted Managed or Packed object and
+            clear deleted slots at the current branch head only, ignoring cost
+            thresholds, ``max_bytes_to_rewrite``, and snapshot pins.
+
+        Returns
+        -------
+        PackEvacuationMetrics
+            Payload accounting for the committed evacuation. File metadata is
+            excluded.
+
+        Raises
+        ------
+        TypeError
+            If ``columns`` is a bare ``str`` or ``bytes`` or yields non-``str``
+            elements, if ratios are not real numbers (or are ``bool``), if
+            ``max_bytes_to_rewrite`` is not an integer (or is ``bool``), or if
+            ``force`` is not a ``bool``.
+        ValueError
+            If the table does not use Managed Blobs, uses a file format older
+            than 2.2, attempts a nested sibling split on format 2.2, specifies
+            an unknown or non-Blob column, passes a negative or out-of-range
+            ``max_bytes_to_rewrite``, or passes invalid threshold ratios with
+            ``force=False``.
+        lance.commit.CommitConflictError
+            If a concurrent commit modified the dataset before evacuation
+            committed.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> field = lance.blob_field("blob", inline_size_threshold=0)
+        >>> payloads = [bytes([i]) * 64 for i in range(10)]
+        >>> schema = pa.schema([pa.field("id", pa.int64()), field])
+        >>> data = {"id": range(10), "blob": lance.blob_array(payloads)}
+        >>> table = pa.table(data, schema=schema)
+        >>> uri = "memory://evacuate_blob_packs"
+        >>> ds = lance.write_dataset(table, uri, data_storage_version="2.2")
+        >>> ds.delete("id < 6")
+        {'num_deleted_rows': 6}
+        >>> metrics = ds.optimize.evacuate_blob_packs()
+        >>> metrics.objects_evacuated
+        1
+        >>> metrics.live_bytes_rewritten
+        256
+        """
+        if not isinstance(force, bool):
+            raise TypeError(f"force must be a bool, got {type(force).__name__}")
+        return _evacuate_blob_packs(
+            self._dataset,
+            columns=columns,
+            min_dead_bytes_ratio=min_dead_bytes_ratio,
+            min_reclaim_to_rewrite_ratio=min_reclaim_to_rewrite_ratio,
+            max_bytes_to_rewrite=max_bytes_to_rewrite,
+            force=force,
+        )
+
     def inline_deletions(self) -> int:
         """Move small deletion vectors from ``_deletions/`` files into the manifest.
 
@@ -291,6 +421,13 @@ class DatasetOptimizer:
         int
             The number of fragments whose deletion vector moved into the
             manifest. Nothing is committed when it is zero.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
 
         Examples
         --------
@@ -498,6 +635,13 @@ class DatasetOptimizer:
             Config options for automatic cleanup of the dataset.
             If set, dataset's old versions will be automatically
             cleaned up according to this parameter.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._dataset._ds.update_config(
             {
@@ -507,7 +651,15 @@ class DatasetOptimizer:
         )
 
     def disable_auto_cleanup(self, **kwargs):
-        """Disable every automatic cleanup activation form."""
+        """Disable every automatic cleanup activation form.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+        """
         config = self._dataset.config()
         keys = [
             "lance.auto_cleanup.interval",

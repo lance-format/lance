@@ -10,7 +10,6 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
-from tqdm.auto import tqdm
 
 from . import write_dataset
 from .dependencies import (
@@ -33,7 +32,14 @@ def _normalize_vectors(vectors, ndim):
         if isinstance(vectors, np.ndarray) and vectors.ndim == 2 and len(vectors) == 0:
             ndim = vectors.shape[1]
         else:
-            ndim = len(next(iter(vectors)))
+            try:
+                first = next(iter(vectors))
+            except StopIteration:
+                raise ValueError(
+                    "Cannot infer vector dimensionality from empty input; "
+                    "pass ndim explicitly"
+                ) from None
+            ndim = len(first)
     values = np.array(vectors, dtype="float32", order="C").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 
@@ -106,10 +112,12 @@ def vec_to_table(
     if isinstance(data, dict):
         if names is None:
             names = ["id", "vector"]
-        elif not isinstance(names, (list, tuple)) and len(names) == 2:
+        elif not isinstance(names, (list, tuple)) or len(names) != 2:
             raise ValueError(
                 "If data is a dict, names must be a list or tuple of 2 strings"
             )
+        else:
+            names = list(names)
         values = list(data.values())
         if check_ndim:
             ndim = _validate_ndim(values, ndim)
@@ -123,8 +131,12 @@ def vec_to_table(
             names = ["vector"]
         elif isinstance(names, str):
             names = [names]
-        elif not isinstance(names, (list, tuple)) and len(names) == 1:
-            raise ValueError(f"names cannot be more than 1 got {len(names)}")
+        elif not isinstance(names, (list, tuple)):
+            raise ValueError(f"names must be a list or tuple of 1 entry, got {names!r}")
+        elif len(names) != 1:
+            raise ValueError(f"names must contain exactly 1 entry, got {len(names)}")
+        else:
+            names = list(names)
         if check_ndim:
             ndim = _validate_ndim(data, ndim)
         vectors = _normalize_vectors(data, ndim)
@@ -343,9 +355,13 @@ def compute_pq_codes(
     Tuple[Union[str, Path], List[str]]
         The absolute path of the pq codes dataset and shuffle buffers
     """
+    from tqdm.auto import tqdm
+
     from .torch.data import LanceDataset as TorchDataset
 
-    torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
+    device = kmeans_list[0].device
+    if torch.device(device).type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
     num_rows = dataset.count_rows()
 
@@ -377,8 +393,6 @@ def compute_pq_codes(
 
     progress = tqdm(total=num_rows)
     progress.set_description("Assigning PQ codes")
-
-    device = kmeans_list[0].device
 
     def _pq_codes_assignment() -> Iterable[pa.RecordBatch]:
         with torch.no_grad():
@@ -474,10 +488,13 @@ def compute_partitions(
     str
         The absolute path of the partition dataset.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
-    torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
+    if torch.device(kmeans.device).type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
     num_rows = dataset.count_rows()
 
@@ -671,10 +688,13 @@ def one_pass_assign_ivf_pq_on_accelerator(
     str
         The absolute path of the ivfpq codes dataset, as precomputed partition buffers.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
-    torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
+    if torch.device(ivf_kmeans.device).type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
     num_rows = dataset.count_rows()
 

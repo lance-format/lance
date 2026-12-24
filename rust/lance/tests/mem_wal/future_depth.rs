@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Compile-time canary for issue #8416.
+//! Compile-time checks for MemWAL futures used by downstream crates.
 //!
-//! A downstream crate awaiting the mem_wal point-lookup futures must prove
-//! their auto traits within rustc's default `recursion_limit` of 128. This
-//! integration-test crate deliberately carries no `recursion_limit`
-//! attribute, so the `Send` obligations below are solved exactly as a
-//! consumer's would be, and the nested frames mirror the downstream call
-//! shape reported in the issue. A depth regression in the scanner's future
-//! nesting fails this crate's build instead of every consumer's.
+//! This integration-test crate uses rustc's default `recursion_limit` of 128.
+//! The `Send` checks mirror the nested point-lookup calls from #8416 and the
+//! Python executor's calls to initialize MemWAL and open a shard writer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -17,10 +13,15 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::scalar::ScalarValue;
-use lance::Result;
 use lance::dataset::mem_wal::scanner::{LsmPointLookupPlanner, LsmScanner};
+use lance::dataset::mem_wal::{DatasetMemWalExt, WriterOptions};
+use lance::{Dataset, Result};
+use uuid::Uuid;
 
-fn require_send<F: Future + Send>(future: F) -> F {
+fn require_send<F: Future + Send>(future: F) -> F
+where
+    F::Output: Send,
+{
     future
 }
 
@@ -110,4 +111,29 @@ fn downstream_futures_fit_default_recursion_limit(
     keys: &[ScalarValue],
 ) {
     std::mem::drop(require_send(app_layer(planner, scanner, keys)));
+}
+
+#[allow(dead_code)]
+fn writer_futures_fit_default_recursion_limit(
+    dataset: Arc<Dataset>,
+    shard_id: Uuid,
+    options: WriterOptions,
+) {
+    let mut initial_dataset = Arc::clone(&dataset);
+    let defaults = options.clone().with_builtin_defaults();
+    std::mem::drop(require_send(async move {
+        Arc::make_mut(&mut initial_dataset)
+            .initialize_mem_wal()
+            .writer_defaults(defaults)
+            .execute()
+            .await?;
+        Ok::<_, lance::Error>(initial_dataset)
+    }));
+    std::mem::drop(require_send(async move {
+        dataset
+            .mem_wal_writer_builder(shard_id)
+            .with_options(options)
+            .open()
+            .await
+    }));
 }

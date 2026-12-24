@@ -23,7 +23,6 @@ use super::{
     ScalarIndex, ScalarIndexParams, SearchResult, TextQuery,
 };
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
-use crate::metrics::NoOpMetricsCollector;
 use crate::pbold;
 use crate::scalar::expression::{ScalarQueryParser, TextQueryParser};
 use crate::scalar::registry::{
@@ -53,7 +52,8 @@ use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, limit_comp
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
+use lance_io::scheduler::SchedulerConfig;
+use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_tokenizer::{
@@ -115,6 +115,11 @@ const POSTING_LIST_READ_BATCH_ROWS: usize = 1024;
 
 /// Input batches decoded ahead of the consumer.
 const POSTING_LIST_READ_BATCH_READAHEAD: u32 = 2;
+
+/// Target 4 MiB of decoded postings per batch on local spills. This uses
+/// V2.0's deferred payload reads so posting bytes are scheduled when the
+/// decoder needs them.
+const SPILL_READ_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 use std::sync::LazyLock;
 
@@ -665,6 +670,7 @@ impl NGramIndex {
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram merge segments")?;
         let frag_reuse_index = frag_reuse_index
             .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
         let remappers = vec![frag_reuse_index; segment_stores.len()];
@@ -689,6 +695,9 @@ impl NGramIndex {
         remappers: &[Option<Arc<dyn RowIdRemapper>>],
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build(
+            "n-gram merge segments with remapper",
+        )?;
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         // Pure consolidation has no new rows, so skip `train` (and its
         // worker-per-partition tokenization pipeline) entirely.
@@ -767,17 +776,41 @@ impl Index for NGramIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+        if self.tokens.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let reader = self.list_reader.reader.clone();
+        let batch_rows = if reader.guarantees_byte_splitting() {
+            POSTING_LIST_READ_BATCH_ROWS as u64
+        } else {
+            1
+        };
+        let mut batches = reader
+            .read_record_batch_stream(batch_rows, POSTING_LIST_READ_BATCH_READAHEAD)
+            .await?;
         let mut frag_ids = RoaringBitmap::new();
-        for row_offset in self.tokens.values() {
-            let list = self
-                .list_reader
-                .ngram_list(*row_offset, &NoOpMetricsCollector)
-                .await?;
-            frag_ids.extend(
-                list.bitmap
-                    .iter()
-                    .map(|row_addr| RowAddress::from(row_addr).fragment_id()),
-            );
+        while let Some(batch) = batches.try_next().await? {
+            let postings = batch
+                .column_by_name(POSTING_LIST_COL)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        POSTINGS_FILENAME,
+                        format!("missing column {POSTING_LIST_COL}"),
+                    )
+                })?
+                .as_binary::<i32>();
+            for i in 0..batch.num_rows() {
+                let bitmap = RoaringTreemap::deserialize_from(postings.value(i)).map_err(|e| {
+                    Error::internal(format!("Error deserializing ngram list: {}", e))
+                })?;
+                let list = self.list_reader.posting_list(bitmap).await?;
+                frag_ids.extend(
+                    list.bitmap
+                        .bitmaps()
+                        .filter(|(_, bm)| !bm.is_empty())
+                        .map(|(frag_id, _)| frag_id),
+                );
+            }
         }
         Ok(frag_ids)
     }
@@ -792,6 +825,7 @@ impl NGramIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram remap")?;
         let reader = self.store.open_index_file(POSTINGS_FILENAME).await?;
         let mut writer = dest_store
             .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
@@ -875,23 +909,22 @@ impl ScalarIndex for NGramIndex {
                 Ok(SearchResult::at_most(RowAddrTreeMap::from(row_ids)))
             }
             TextQuery::Regex(pattern) => {
-                let trigram_query = ngram_regex::regex_to_trigram_query(pattern);
+                let trigram_query = ngram_regex::regex_to_trigram_query(pattern)
+                    .prune_absent(|token| self.tokens.contains_key(&token));
                 match &trigram_query {
                     // No usable trigram structure (e.g. `a.b`, `.*`): the index
                     // cannot prune, so every row must be rechecked.
                     ngram_regex::TrigramQuery::All => {
                         Ok(SearchResult::at_least(RowAddrTreeMap::new()))
                     }
-                    // The pattern is provably unsatisfiable.
+                    // The pattern is provably unsatisfiable (or requires an absent trigram).
                     ngram_regex::TrigramQuery::None => {
                         Ok(SearchResult::exact(RowAddrTreeMap::new()))
                     }
                     _ => {
                         let mut tokens = HashSet::new();
                         ngram_regex::collect_tokens(&trigram_query, &mut tokens);
-                        // Fetch the posting list for every trigram the condition
-                        // references; a token absent from the index contributes
-                        // an empty list, which `eval_trigram_query` handles.
+                        // Fetch the posting list for every trigram surviving pruning.
                         let present = tokens.into_iter().filter_map(|token| {
                             self.tokens.get(&token).map(|offset| (token, *offset))
                         });
@@ -904,9 +937,9 @@ impl ScalarIndex for NGramIndex {
                         .try_collect::<Vec<(u32, Arc<NGramPostingList>)>>()
                         .await?;
                         metrics.record_comparisons(lists.len());
-                        let bitmaps: HashMap<u32, RoaringTreemap> = lists
-                            .into_iter()
-                            .map(|(token, list)| (token, list.bitmap.clone()))
+                        let bitmaps: HashMap<u32, &RoaringTreemap> = lists
+                            .iter()
+                            .map(|(token, list)| (*token, &list.bitmap))
                             .collect();
                         let row_ids = ngram_regex::eval_trigram_query(&trigram_query, &bitmaps);
                         Ok(SearchResult::at_most(RowAddrTreeMap::from(row_ids)))
@@ -942,6 +975,7 @@ impl ScalarIndex for NGramIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram update")?;
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         let spill_files = builder.train(new_data).await?;
 
@@ -1376,11 +1410,14 @@ impl NGramIndexBuilder {
         let tokenizer = NGRAM_TOKENIZER.clone();
 
         let tmpdir = Arc::new(TempDir::default());
-        let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
-            tmpdir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
+        let spill_store = Arc::new(
+            LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                tmpdir.obj_path(),
+                Arc::new(LanceCache::no_cache()),
+            )
+            .with_read_batch_size_bytes(SPILL_READ_BATCH_BYTES),
+        );
 
         Ok(Self {
             tokenizer,
@@ -1530,6 +1567,7 @@ impl NGramIndexBuilder {
     }
 
     pub async fn train(&mut self, data: SendableRecordBatchStream) -> Result<Vec<usize>> {
+        crate::resources::admission::check_unscoped_index_build("ngram build")?;
         let schema = data.schema();
         Self::validate_schema(schema.as_ref())?;
 
@@ -1829,8 +1867,8 @@ impl NGramIndexBuilder {
         index_of_left: usize,
         index_of_right: usize,
         output_index: usize,
+        read_buffer_bytes: u64,
     ) -> Result<()> {
-        // We fully load the small file into memory and then stream the large file
         info!(
             "Merge spill files {} and {} into {}",
             index_of_left, index_of_right, output_index
@@ -1840,9 +1878,14 @@ impl NGramIndexBuilder {
             .new_index_file(&Self::spill_filename(output_index), POSTINGS_SCHEMA.clone())
             .await?;
 
+        // Each input can await another input while holding prefetched bytes.
+        // A shared scheduler can fill with those unconsumed buffers and block
+        // the read needed to resume the merge, even with idle I/O slots.
+        let left_store = spill_store.with_io_buffer_size(read_buffer_bytes);
+        let right_store = spill_store.with_io_buffer_size(read_buffer_bytes);
         let (left_stream, right_stream) = futures::try_join!(
-            Self::stream_spill(spill_store.clone(), index_of_left),
-            Self::stream_spill(spill_store.clone(), index_of_right)
+            Self::stream_spill(left_store, index_of_left),
+            Self::stream_spill(right_store, index_of_right)
         )?;
 
         Self::merge_spill_streams(left_stream, right_stream, writer.as_mut()).await?;
@@ -1896,7 +1939,11 @@ impl NGramIndexBuilder {
 
         let mut spill_counter = spill_files.iter().max().expect_ok()? + 1;
         while spill_files.len() > 1 {
-            let mut new_spills = Vec::with_capacity(spill_files.len() / 2);
+            let pairs = spill_files.len() / 2;
+            let readers = 2 * limit_compute_concurrency(pairs);
+            let read_buffer_bytes =
+                (SchedulerConfig::default_io_buffer_bytes() / readers as u64).max(1);
+            let mut new_spills = Vec::with_capacity(pairs);
             while spill_files.len() >= 2 {
                 let left = spill_files.pop().expect_ok()?;
                 let right = spill_files.pop().expect_ok()?;
@@ -1905,6 +1952,7 @@ impl NGramIndexBuilder {
                     left,
                     right,
                     spill_counter + new_spills.len(),
+                    read_buffer_bytes,
                 ));
             }
             for i in 0..new_spills.len() {
@@ -1949,6 +1997,7 @@ impl NGramIndexBuilder {
         spill_files: Vec<usize>,
         old_index: Option<Arc<dyn IndexStore>>,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("n-gram index write")?;
         let mut writer = store
             .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
             .await?;
@@ -2194,6 +2243,7 @@ impl NGramIndexPlugin {
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("n-gram train ngram index")?;
         Self::train_ngram_index_with_progress(
             batches_source,
             index_store,
@@ -2251,6 +2301,7 @@ impl BasicTrainer for NGramIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ngram trainer")?;
         // `fragment_ids` only scopes the rows scanned into `data`; the builder
         // always writes one canonical file, so a per-fragment build is a segment.
         let file =
@@ -2443,18 +2494,18 @@ mod tests {
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::{StreamExt, TryStreamExt, stream};
     use itertools::Itertools;
-    use lance_core::cache::{CacheDecode, CacheEntry, CacheKey};
+    use lance_core::cache::{CacheDecode, CacheEntry, CacheKey, WeakLanceCache};
     use lance_core::{Error, ROW_ADDR, Result, cache::LanceCache, utils::tempfile::TempDir};
     use lance_datagen::{BatchCount, ByteCount, RowCount};
     use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_io::stream::{
         RecordBatchStream, RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter,
     };
     use lance_select::RowAddrTreeMap;
     use lance_tokenizer::TextAnalyzer;
-    use roaring::RoaringTreemap;
+    use roaring::{RoaringBitmap, RoaringTreemap};
     use std::pin::Pin;
     use tokio::sync::{Notify, Semaphore};
 
@@ -2471,8 +2522,8 @@ mod tests {
 
     use super::{
         MAX_POSTING_LIST_BATCH_BYTES, NGRAM_TOKENIZER, NGramIndexSpillState, NGramPostingList,
-        NGramPostingListKey, POSTING_LIST_READ_BATCH_ROWS, POSTINGS_FILENAME, POSTINGS_SCHEMA,
-        ngram_to_token, tokenize_visitor,
+        NGramPostingListKey, NGramPostingListReader, POSTING_LIST_READ_BATCH_ROWS,
+        POSTINGS_FILENAME, POSTINGS_SCHEMA, ngram_to_token, tokenize_visitor,
     };
 
     #[rstest]
@@ -2644,7 +2695,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let test_store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2838,7 +2889,7 @@ mod tests {
         let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let (_index, _merges, tmpdir) = do_train(builder, data).await;
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2895,9 +2946,9 @@ mod tests {
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let spill_files = builder.train(data).await.unwrap();
         let tmpdir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2911,9 +2962,9 @@ mod tests {
         let num_lists = index.tokens.len();
         assert_eq!(num_lists, values.len());
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         index.prewarm().await.unwrap();
-        let prewarm_iops = object_store.io_stats_incremental().read_iops;
+        let prewarm_iops = storage.io_stats_incremental().read_iops;
         assert!(
             prewarm_iops < num_lists as u64 / 4,
             "prewarm issued {prewarm_iops} requests for {num_lists} posting lists"
@@ -2972,6 +3023,196 @@ mod tests {
             SearchResult::at_most(RowAddrTreeMap::from_iter([moved(0)]))
         );
         assert_eq!(loads.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_included_frags_streams_without_caching() {
+        // Three hex digits each: one trigram (one posting list) per row,
+        // spread across 16 fragments (256 rows each).
+        let values = (0..4096).map(|i| format!("{i:03x}")).collect::<Vec<_>>();
+        let row_addrs = (0..4096u32)
+            .map(|i| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    i / 256,
+                    i % 256,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(&values)),
+                Arc::new(UInt64Array::from_iter_values(row_addrs)),
+            ],
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ));
+        let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let spill_files = builder.train(data).await.unwrap();
+        let tmpdir = TempDir::default();
+        let storage = Arc::new(Storage::local());
+        let store = Arc::new(LanceIndexStore::new(
+            storage.clone(),
+            tmpdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        builder
+            .write_index(store.as_ref(), spill_files, None)
+            .await
+            .unwrap();
+
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        let index = NGramIndex::load(store, None, &cache, true).await.unwrap();
+        let num_lists = index.tokens.len();
+        assert_eq!(num_lists, values.len());
+
+        storage.io_stats_incremental();
+        let frags = index.calculate_included_frags().await.unwrap();
+        let iops = storage.io_stats_incremental().read_iops;
+
+        assert_eq!(frags, RoaringBitmap::from_iter(0..16u32));
+        assert!(
+            iops < num_lists as u64 / 4,
+            "calculate_included_frags issued {iops} requests for {num_lists} posting lists"
+        );
+        for row_offset in index.tokens.values() {
+            let key = NGramPostingListKey {
+                row_offset: *row_offset,
+            };
+            assert!(
+                cache.get_with_key(&key).await.is_none(),
+                "posting list {row_offset} should not be cached by calculate_included_frags"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_calculate_included_frags_empty_index() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let empty = RecordBatch::new_empty(schema.clone());
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(empty))),
+        ));
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (stored_index, _merges, _tmpdir) = do_train(builder, data).await;
+        assert!(stored_index.tokens.is_empty());
+
+        let counting_reader = Arc::new(StreamCountingReader::new(
+            stored_index.list_reader.reader.clone(),
+        ));
+        let stream_calls = counting_reader.stream_calls.clone();
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = NGramIndex {
+            tokens: stored_index.tokens.clone(),
+            list_reader: Arc::new(NGramPostingListReader {
+                reader: counting_reader,
+                frag_reuse_index: None,
+                batch_remapper: None,
+                index_cache: WeakLanceCache::from(&cache),
+            }),
+            tokenizer: NGRAM_TOKENIZER.clone(),
+            io_parallelism: stored_index.io_parallelism,
+            store: stored_index.store.clone(),
+            results_are_row_addresses: true,
+        };
+
+        let frags = index.calculate_included_frags().await.unwrap();
+        assert!(frags.is_empty());
+        assert_eq!(stream_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_included_frags_applies_runtime_remapping() {
+        use crate::scalar::lookup_test_util::CompactedToFragmentOne;
+
+        // Every row starts in fragment 0; CompactedToFragmentOne moves live rows
+        // to fragment 1 and drops deleted rows.
+        let values = ["alpha", "beta", "gamma"];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(values)),
+                Arc::new(UInt64Array::from_iter_values(0..values.len() as u64)),
+            ],
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ));
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (stored_index, _merges, _tmpdir) = do_train(builder, data).await;
+        let cache = LanceCache::with_capacity(1024 * 1024);
+
+        // Partial deletion via sync frag_reuse_index: live rows move to fragment 1.
+        let partial_remapper = Arc::new(CompactedToFragmentOne {
+            deleted: HashSet::from([1]),
+        });
+        let index = NGramIndex::load(
+            stored_index.store.clone(),
+            Some(partial_remapper.clone()),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            RoaringBitmap::from_iter([1u32])
+        );
+
+        // Full deletion via sync frag_reuse_index: no fragments remain.
+        let full_remapper = Arc::new(CompactedToFragmentOne {
+            deleted: HashSet::from([0, 1, 2]),
+        });
+        let index = NGramIndex::load(
+            stored_index.store.clone(),
+            Some(full_remapper.clone()),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(index.calculate_included_frags().await.unwrap().is_empty());
+
+        // Same checks via async batch_remapper path.
+        let index = NGramIndex::load_with_remapping(
+            stored_index.store.clone(),
+            Some(partial_remapper),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            index.calculate_included_frags().await.unwrap(),
+            RoaringBitmap::from_iter([1u32])
+        );
+
+        let index = NGramIndex::load_with_remapping(
+            stored_index.store.clone(),
+            Some(full_remapper),
+            &cache,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(index.calculate_included_frags().await.unwrap().is_empty());
     }
 
     #[test_log::test(tokio::test)]
@@ -3038,11 +3279,97 @@ mod tests {
             SearchResult::at_least(RowAddrTreeMap::new())
         );
 
-        // A trigram that is absent from the index -> empty candidate set.
+        // A trigram that is absent from the index -> exact empty result with no I/O.
         assert_eq!(
             search(&index, "zzz").await,
-            SearchResult::at_most(RowAddrTreeMap::new())
+            SearchResult::exact(RowAddrTreeMap::new())
         );
+    }
+
+    #[derive(Default)]
+    struct ComparisonMetrics(AtomicUsize);
+
+    impl MetricsCollector for ComparisonMetrics {
+        fn record_parts_loaded(&self, _num_parts: usize) {}
+        fn record_index_loads(&self, _num_indexes: usize) {}
+        fn record_comparisons(&self, num_comparisons: usize) {
+            self.0.fetch_add(num_comparisons, Ordering::Relaxed);
+        }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_ngram_regex_pruning_skips_dead_branches() {
+        let data = StringArray::from_iter_values([
+            "cat",     // 0
+            "cat dog", // 1
+            "cat elk", // 2
+            "rhino",   // 3
+            "mouse",   // 4
+        ]);
+        let row_ids = UInt64Array::from_iter_values((0..data.len()).map(|i| i as u64));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(data), Arc::new(row_ids)]).unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ));
+
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (index, _merges, _tmpdir) = do_train(builder, data).await;
+
+        // Unsatisfiable AND (present high-freq trigram + absent trigram):
+        // must return Exact(empty) with 0 posting-list reads.
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex("cat.*zzz".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::exact(RowAddrTreeMap::new()));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 0);
+
+        // Partially satisfiable OR: dead branch (`.*cat.*zzz`) is pruned before I/O,
+        // so only the surviving branch's posting list (`elk`) is read.
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(
+                &TextQuery::Regex("(.*cat.*zzz)|(elk.*)".to_string()),
+                &metrics,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_most(RowAddrTreeMap::from_iter([2])));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 1);
+
+        // Anchored alternation also absorbs the redundant `OR(cat, elk)` prefix
+        // clause after `cat.*zzz` is pruned, leaving only `elk` (1 read).
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex("(cat.*zzz)|(elk)".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_most(RowAddrTreeMap::from_iter([2])));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 1);
+
+        // `All` regex still returns AtLeast(empty).
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex(".*".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_least(RowAddrTreeMap::new()));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 0);
+
+        let metrics = ComparisonMetrics::default();
+        let res = index
+            .search(&TextQuery::Regex("a.b".to_string()), &metrics)
+            .await
+            .unwrap();
+        assert_eq!(res, SearchResult::at_least(RowAddrTreeMap::new()));
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 0);
     }
 
     #[test_log::test(tokio::test)]
@@ -3111,7 +3438,7 @@ mod tests {
 
         let tmpdir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3178,7 +3505,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3215,7 +3542,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3277,7 +3604,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3343,7 +3670,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3497,7 +3824,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3598,7 +3925,7 @@ mod tests {
     #[test]
     fn test_remap_then_keep_relocates_and_filters() {
         use arrow_array::UInt32Array;
-        use roaring::{RoaringBitmap, RoaringTreemap};
+        use roaring::RoaringTreemap;
         use uuid::Uuid;
 
         use super::NGramIndexSpillState;
@@ -3680,6 +4007,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn spill_merge_preserves_postings_with_a_tight_read_budget() {
+        let builder = NGramIndexBuilder::try_new(Default::default()).unwrap();
+        let store = builder.spill_store.clone();
+        for (id, tokens, row_addresses) in [(1, vec![1, 3], [2, 4]), (2, vec![2, 3], [2, 6])] {
+            let mut writer = store
+                .new_index_file(
+                    &NGramIndexBuilder::spill_filename(id),
+                    POSTINGS_SCHEMA.clone(),
+                )
+                .await
+                .unwrap();
+            let state = NGramIndexSpillState {
+                tokens: UInt32Array::from(tokens),
+                bitmaps: row_addresses
+                    .into_iter()
+                    .map(|row| [row].into_iter().collect())
+                    .collect(),
+            };
+            NGramIndexBuilder::write_state(writer.as_mut(), state)
+                .await
+                .unwrap();
+            writer.finish().await.unwrap();
+        }
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            NGramIndexBuilder::merge_spill_files(store.clone(), 1, 2, 3, 1),
+        )
+        .await
+        .expect("spill inputs must make progress with idle I/O slots")
+        .unwrap();
+
+        let states = NGramIndexBuilder::stream_spill(store, 3).await.unwrap();
+        let states = states.try_collect::<Vec<_>>().await.unwrap();
+        let postings: Vec<_> = states
+            .into_iter()
+            .flat_map(|state| {
+                state
+                    .tokens
+                    .values()
+                    .to_vec()
+                    .into_iter()
+                    .zip(state.bitmaps)
+            })
+            .map(|(token, bitmap)| (token, bitmap.iter().collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(postings, vec![(1, vec![2]), (2, vec![2]), (3, vec![4, 6])]);
+    }
+
     #[test]
     fn test_spill_state_chunks_by_byte_size() {
         let bitmaps = (0..8u64)
@@ -3732,7 +4109,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -3795,7 +4172,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -3860,7 +4237,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

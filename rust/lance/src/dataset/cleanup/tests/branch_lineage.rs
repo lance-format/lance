@@ -292,7 +292,7 @@ impl BranchDatasetFixture {
         let branch_path = self.dataset.table_state.base.clone();
 
         // Count files in a directory, filtering by optional extension(s).
-        async fn count_dir(os: &ObjectStore, dir: &Path, exts: Option<&[&str]>) -> Result<usize> {
+        async fn count_dir(os: &Storage, dir: &Path, exts: Option<&[&str]>) -> Result<usize> {
             let mut count = 0usize;
             let mut s = os.read_dir_all(dir, None);
             while let Some(meta) = s.try_next().await? {
@@ -312,7 +312,7 @@ impl BranchDatasetFixture {
 
         let manifest_dir = branch_path.clone().join("_versions");
         self.counts.num_manifest_files = count_dir(
-            &self.dataset.table_state.object_store,
+            &self.dataset.table_state.storage,
             &manifest_dir,
             Some(&["manifest"]),
         )
@@ -321,25 +321,21 @@ impl BranchDatasetFixture {
 
         // Transactions: count files under _transactions (extension .txn)
         let txn_dir = branch_path.clone().join("_transactions");
-        self.counts.num_tx_files = count_dir(
-            &self.dataset.table_state.object_store,
-            &txn_dir,
-            Some(&["txn"]),
-        )
-        .await
-        .unwrap_or(0);
+        self.counts.num_tx_files =
+            count_dir(&self.dataset.table_state.storage, &txn_dir, Some(&["txn"]))
+                .await
+                .unwrap_or(0);
 
         // Indices: count files under _indices
         let idx_dir = branch_path.clone().join(crate::dataset::INDICES_DIR);
-        self.counts.num_index_files =
-            count_dir(&self.dataset.table_state.object_store, &idx_dir, None)
-                .await
-                .unwrap_or(0);
+        self.counts.num_index_files = count_dir(&self.dataset.table_state.storage, &idx_dir, None)
+            .await
+            .unwrap_or(0);
 
         // Deletions: count files under _deletions (extensions .arrow / .bin)
         let del_dir = branch_path.clone().join("_deletions");
         self.counts.num_delete_files = count_dir(
-            &self.dataset.table_state.object_store,
+            &self.dataset.table_state.storage,
             &del_dir,
             Some(&["arrow", "bin"]),
         )
@@ -349,7 +345,7 @@ impl BranchDatasetFixture {
         // Data files: count .lance files under data/
         let data_dir = branch_path.clone().join(crate::dataset::DATA_DIR);
         self.counts.num_data_files = count_dir(
-            &self.dataset.table_state.object_store,
+            &self.dataset.table_state.storage,
             &data_dir,
             Some(&["lance"]),
         )
@@ -1307,6 +1303,7 @@ async fn lineage_retention_covers_inherited_overlay_files() {
         root_location,
         &inspection,
         &legacy_expiry(&task).with_branch_held(branch_versions),
+        None,
         false,
     )
     .await
@@ -1361,9 +1358,7 @@ async fn cleanup_keeps_descendant_compaction_output_with_retained_source(
         main
     };
 
-    let archive = object_store::local::LocalFileSystem::new()
-        .path_to_filesystem(&parent.data_dir().join("archive"))
-        .unwrap();
+    let archive = lance_io::local::path_to_filesystem(&parent.data_dir().join("archive")).unwrap();
     let archive_id = 7;
     let base = BasePath::new(
         archive_id,
@@ -1592,7 +1587,7 @@ async fn keep_set_covers_referenced_overlay_files() {
     )
     .unwrap();
     let inspection = task
-        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .process_manifests(&legacy_expiry(&task), None, CleanupInspection::default())
         .await
         .unwrap();
     let kept: HashSet<&Path> = inspection

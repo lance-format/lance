@@ -17,6 +17,7 @@ import org.lance.fragment.DataFile;
 
 import com.google.common.base.MoreObjects;
 
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -115,7 +116,8 @@ public final class DataOverlay implements Operation {
    * retry). The value remains part of the transaction model so transactions read from native code
    * can represent it exactly.
    */
-  public static final class DataOverlayFile {
+  public static final class DataOverlayFile implements Serializable {
+    private static final long serialVersionUID = 1L;
     private final DataFile dataFile;
     private final OverlayCoverage coverage;
     private final long committedVersion;
@@ -150,6 +152,15 @@ public final class DataOverlay implements Operation {
     }
 
     @Override
+    public String toString() {
+      return MoreObjects.toStringHelper(this)
+          .add("dataFile", dataFile)
+          .add("coverage", coverage.isShared() ? "shared" : "per-field")
+          .add("committedVersion", committedVersion)
+          .toString();
+    }
+
+    @Override
     public boolean equals(Object o) {
       if (this == o) return true;
       if (o == null || getClass() != o.getClass()) return false;
@@ -169,7 +180,8 @@ public final class DataOverlay implements Operation {
    * Portable RoaringBitmap bytes for shared or per-field overlay coverage. Per-field bitmaps are
    * ordered to match the overlay data file's fields.
    */
-  public static final class OverlayCoverage {
+  public static final class OverlayCoverage implements Serializable {
+    private static final long serialVersionUID = 1L;
     private final boolean shared;
     private final List<byte[]> bitmaps;
 

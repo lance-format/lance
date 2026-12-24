@@ -14,14 +14,14 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
-    datatypes::Schema,
+    datatypes::{Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{DataStorageFormat, Fragment, Manifest, RowIdMeta};
 use lance_table::io::deletion::{deletion_file_path, write_deletion_file};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
-use object_store::path::Path;
 use rstest::rstest;
 use tempfile::TempDir;
 
@@ -40,7 +40,7 @@ async fn number_table(
     const ROWS_PER_FRAGMENT: usize = 4;
     let dir = tempfile::tempdir().unwrap();
     let base = Path::from_absolute_path(dir.path()).unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let version = ConcreteFileVersion::V2_1;
     let mut fragments = Vec::with_capacity(fragment_deletions.len());
     for slot in 0..fragment_deletions.len() {
@@ -102,7 +102,7 @@ async fn number_table(
 fn deletion_reads(table: &Table) -> Vec<Path> {
     table
         .state
-        .object_store
+        .storage
         .io_stats_incremental()
         .requests
         .into_iter()
@@ -128,7 +128,7 @@ fn values(batch: &RecordBatch) -> &[i32] {
 async fn test_offset_mapping_skips_wholly_deleted_fragment() {
     // Dataset deletion normally removes wholly deleted fragments from the manifest.
     let (_dir, table) = number_table(None, &[&[], &[0, 1, 2, 3], &[]]).await;
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
     let addresses = row_offsets_to_row_addresses(&table.get_fragments(), &[4, 3, 4, 8])
         .await
         .unwrap();
@@ -187,7 +187,7 @@ async fn test_take_selected_deletion_reads(
         .iter()
         .map(|&slot| deletion_path(&table, slot))
         .collect();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
 
     let columns: &[&str] = if with_row_offset {
         &["i", ROW_OFFSET]
@@ -207,7 +207,7 @@ async fn test_take_selected_deletion_reads(
         );
     }
     if offsets.is_empty() {
-        assert_eq!(table.state.object_store.io_stats_snapshot().read_iops, 0);
+        assert_eq!(table.state.storage.io_stats_snapshot().read_iops, 0);
     }
     let mut actual_paths = deletion_reads(&table);
     actual_paths.sort_unstable();
@@ -221,7 +221,7 @@ async fn test_stable_point_take_reads_candidate_deletions() {
     let (_dir, table) = number_table(Some(&starts), &[&[0][..]; 8]).await;
     let expected_path = deletion_path(&table, 7);
     let schema = table.schema();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
 
     assert_eq!(values(&table.take_rows(&[31], schema).await.unwrap()), [31]);
     assert_eq!(deletion_reads(&table), [expected_path]);
@@ -281,7 +281,7 @@ async fn test_stable_point_take_checks_each_candidate_copy() {
     table.state.manifest_location.e_tag = None;
     let mut expected = [deletion_path(&table, 0), deletion_path(&table, 1)];
     expected.sort();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
     let projection = TakeProjection::try_new(Arc::new(table.clone()), table.schema()).unwrap();
     let ignore = TakeOptions {
         ignore_deletions: true,
@@ -351,7 +351,7 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
     assert_eq!(system(ROW_LAST_UPDATED_AT_VERSION), [1, 1, 1, 1]);
 
     let empty = Schema::default();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
     let batch = table.take_rows(&[21, 11, 10, 21], &empty).await.unwrap();
     assert_eq!((batch.num_rows(), batch.num_columns()), (3, 0));
     let batch = table.take(&[4, 0, 4, 2], &empty).await.unwrap();
@@ -359,7 +359,7 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
     assert!(
         table
             .state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .iter()
@@ -368,9 +368,43 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
 }
 
 #[tokio::test]
+async fn test_take_physical_unsorted_addresses_do_not_leak_row_addr() {
+    let (_dir, table) = number_table(None, &[&[], &[]]).await;
+    let projection = Projection::from_schema(
+        Arc::new(table.clone()),
+        &table.schema().project(&["i"]).unwrap(),
+    )
+    .unwrap();
+    let second_fragment_row0 = u64::from(RowAddress::new_from_parts(1, 0));
+    for (addresses, expected) in [
+        (&[0_u64, 3][..], &[0_i32, 3][..]), // ascending within one fragment
+        (&[0_u64, second_fragment_row0][..], &[0_i32, 4][..]), // ascending across fragments
+        (&[3_u64, 0][..], &[3_i32, 0][..]), // unsorted within one fragment
+        (&[second_fragment_row0, 0_u64][..], &[4_i32, 0][..]), // unsorted across fragments
+    ] {
+        let batch = table
+            .take_physical(
+                TakeSelection::RowAddresses(addresses),
+                &projection,
+                false,
+                TakeOptions::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            batch.column_by_name(ROW_ADDR).is_none(),
+            "take {addresses:?} leaked _rowaddr into schema {:?}",
+            batch.schema_ref().fields()
+        );
+        assert_eq!(values(&batch), expected);
+    }
+}
+
+#[tokio::test]
 async fn test_legacy_untrusted_physical_rows_and_clean_offsets_io() {
     let (_dir, clean_table) = number_table(None, &[&[], &[]]).await;
-    clean_table.state.object_store.io_stats_incremental();
+    clean_table.state.storage.io_stats_incremental();
     let clean_offsets = clean_table.fragment_row_offsets().await.unwrap();
     assert_eq!(clean_offsets[&0].row_offset, 0);
     assert!(clean_offsets[&0].deletion_vector.is_none());
@@ -379,7 +413,7 @@ async fn test_legacy_untrusted_physical_rows_and_clean_offsets_io() {
     assert!(
         clean_table
             .state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .is_empty()
@@ -434,8 +468,7 @@ async fn test_take_shares_scheduler_across_fragments_without_deadlock() {
     // Exercise `take_fragment_groups` directly with a tiny 1-byte `io_buffer_size`
     // to verify reader_priority ordering prevents head-of-line deadlock under
     // extreme backpressure.
-    let tiny_scheduler =
-        ScanScheduler::new(table.state.object_store.clone(), SchedulerConfig::new(1));
+    let tiny_scheduler = ScanScheduler::new(table.state.storage.clone(), SchedulerConfig::new(1));
     let read_config = FragReadConfig::default().with_scan_scheduler(tiny_scheduler);
     let row_addrs: Vec<u64> = (0..16u32)
         .map(|frag| u64::from(RowAddress::new_from_parts(frag, frag % 4)))
@@ -489,11 +522,17 @@ async fn run_cloud_take_concurrency_test(
     use arrow_array::FixedSizeBinaryArray;
     use bytes::Bytes;
     use futures::stream::BoxStream;
-    use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
-    use object_store::{
-        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as OSStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    use lance_io::storage::{
+        BackendConfig, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult, RenameOptions, Result as StorageResult, StorageBackend,
     };
+    use lance_io::storage::{
+        DEFAULT_CLOUD_IO_PARALLELISM, StorageParams, StorageProvider,
+        providers::local::FileStoreProvider,
+    };
+    use lance_io::utils::testing::TestStorageProvider;
+    use url::Url;
 
     #[derive(Debug, Default)]
     struct FileReadStats {
@@ -504,11 +543,10 @@ async fn run_cloud_take_concurrency_test(
 
     #[derive(Debug)]
     struct DelayedCountingStore {
-        inner: Arc<dyn OSStore>,
+        inner: Arc<dyn StorageBackend>,
         delay: Duration,
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
-        total: Arc<AtomicUsize>,
         per_file: Arc<Mutex<HashMap<Path, FileReadStats>>>,
     }
 
@@ -516,7 +554,6 @@ async fn run_cloud_take_concurrency_test(
         fn enter_read(&self, location: &Path) {
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(cur, Ordering::SeqCst);
-            self.total.fetch_add(1, Ordering::SeqCst);
             let mut map = self.per_file.lock().unwrap();
             let entry = map.entry(location.clone()).or_default();
             entry.active += 1;
@@ -540,27 +577,23 @@ async fn run_cloud_take_concurrency_test(
     }
 
     #[async_trait::async_trait]
-    impl OSStore for DelayedCountingStore {
+    impl StorageBackend for DelayedCountingStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> StorageResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
             let track = location.as_ref().contains(".lance");
             if track {
                 self.enter_read(location);
@@ -576,7 +609,7 @@ async fn run_cloud_take_concurrency_test(
             &self,
             location: &Path,
             ranges: &[Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
+        ) -> StorageResult<Vec<Bytes>> {
             let track = location.as_ref().contains(".lance");
             if track {
                 self.enter_read(location);
@@ -590,29 +623,45 @@ async fn run_cloud_take_concurrency_test(
         }
         fn delete_stream(
             &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
+            locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             self.inner.delete_stream(locations)
         }
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
+        fn list_with_offset(
             &self,
             prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            offset: &Path,
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            opts: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, opts).await
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy_opts(
             &self,
             from: &Path,
             to: &Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            options: CopyOptions,
+        ) -> StorageResult<()> {
             self.inner.copy_opts(from, to, options).await
+        }
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, options).await
         }
     }
 
@@ -624,7 +673,7 @@ async fn run_cloud_take_concurrency_test(
 
     let dir = tempfile::tempdir().unwrap();
     let base = Path::from_absolute_path(dir.path()).unwrap();
-    let write_store = ObjectStore::local();
+    let write_store = Storage::local();
     let version = ConcreteFileVersion::V2_1;
     let mut fragments = Vec::with_capacity(NUM_FRAGS);
     for slot in 0..NUM_FRAGS {
@@ -684,37 +733,35 @@ async fn run_cloud_take_concurrency_test(
     publish_manifest(&write_store, &base, &mut manifest).await;
     let local_table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
 
-    // Wrap the underlying store as a delayed `s3://` cloud ObjectStore whose
-    // provider default is `DEFAULT_CLOUD_IO_PARALLELISM` (64). Explicit
-    // `block_size = Some(4096)` keeps strided 4 KiB rows as independent GETs
-    // without requiring huge temp files.
+    // Use local files for the bytes, but keep the cloud default distinct from an
+    // explicit limit of 64. The file-object-store provider defaults to 8.
+    let local = FileStoreProvider
+        .new_backend(
+            Url::from_directory_path(dir.path()).unwrap(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
     let active_reads = Arc::new(AtomicUsize::new(0));
     let peak_reads = Arc::new(AtomicUsize::new(0));
-    let total_reads = Arc::new(AtomicUsize::new(0));
     let per_file = Arc::new(Mutex::new(HashMap::<Path, FileReadStats>::new()));
     let delayed = Arc::new(DelayedCountingStore {
-        inner: local_table.state.object_store.inner.clone(),
+        inner: local.backend,
         delay: Duration::from_millis(if explicit_io_limit == Some(1) { 2 } else { 10 }),
         active: active_reads.clone(),
         peak: peak_reads.clone(),
-        total: total_reads.clone(),
         per_file: per_file.clone(),
     });
-    let base_store = ObjectStore::new(
-        delayed,
-        url::Url::parse("s3://test-bucket/").unwrap(),
-        Some(4096),
-        None,
-        false,
-        true,
-        DEFAULT_CLOUD_IO_PARALLELISM,
-        1,
-        None,
-    );
-    let tracked_store = Arc::new(match explicit_io_limit {
-        Some(limit) => base_store.with_io_parallelism(limit).unwrap(),
-        None => base_store,
-    });
+    let provider = TestStorageProvider(BackendConfig::new(delayed, "s3"));
+    let tracked_store = Arc::new(provider.build(
+        Url::parse("s3://bucket/").unwrap(),
+        &StorageParams {
+            // Keep strided 4 KiB rows as independent GETs.
+            block_size: Some(4096),
+            io_parallelism: explicit_io_limit,
+            ..Default::default()
+        },
+    ));
     let expected_store_io = explicit_io_limit.unwrap_or(DEFAULT_CLOUD_IO_PARALLELISM);
     let expected_per_file_cap = take_io_parallelism
         .map(|cap| cap.get() as usize)
@@ -723,7 +770,7 @@ async fn run_cloud_take_concurrency_test(
     assert_eq!(tracked_store.io_parallelism(), expected_store_io);
 
     let mut state = local_table.state.clone();
-    state.object_store = tracked_store;
+    state.storage = tracked_store;
     let table = Table::from_parts(
         state,
         local_table.manifest.clone(),

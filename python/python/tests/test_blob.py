@@ -23,6 +23,7 @@ import lance
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 from lance import Blob, BlobColumn, BlobFile, DatasetBasePath
 from lance.blob import BlobType
@@ -1624,11 +1625,13 @@ def test_scan_blob(tmp_path, dataset_with_blobs):
 
 
 def test_blob_extension_write_inline(tmp_path):
-    table = pa.table({"blob": lance.blob_array([b"foo", b"bar"])})
+    batch = pa.record_batch([pa.array([1, 2])], names=["feature"])
+    table = pa.table({"blob": lance.blob_array([b"foo", batch.serialize()])})
     ds = lance.write_dataset(
         table,
         tmp_path / "test_ds_v2",
         data_storage_version="2.2",
+        max_rows_per_file=1,
     )
 
     desc = ds.to_table(columns=["blob"]).column("blob").chunk(0)
@@ -1637,6 +1640,8 @@ def test_blob_extension_write_inline(tmp_path):
     blobs = ds.take_blobs("blob", indices=[0, 1])
     with blobs[0] as f:
         assert f.read() == b"foo"
+    with blobs[1] as f:
+        assert pa.ipc.read_record_batch(f, batch.schema) == batch
 
 
 def test_complete_blob_schema_survives_create(tmp_path):
@@ -2355,6 +2360,111 @@ def test_blob_extension_write_external_ingest_rejects_reference_only_options(tmp
             external_blob_mode="ingest",
             allow_external_blob_outside_bases=True,
         )
+
+
+@pytest.fixture
+def add_columns_blob_dataset(tmp_path):
+    values, payloads, initial_bases = _add_columns_blob_v2_values(tmp_path)
+    # Exercise packed and dedicated descriptors instead of managed sidecars.
+    table = pa.table(
+        {"id": range(6), "blob": lance.blob_array([*values, None, b""])},
+        metadata={"lance.blob.managed": "false"},
+    )
+    ds = lance.write_dataset(
+        table,
+        tmp_path / "dataset",
+        data_storage_version="2.2",
+        initial_bases=initial_bases,
+        max_rows_per_file=2,
+        max_rows_per_group=2,
+    )
+    assert len(ds.get_fragments()) == 3
+    return ds, payloads
+
+
+@pytest.mark.parametrize("read_columns", [["blob"], None], ids=["selected", "all"])
+def test_add_columns_reads_blob_v2_descriptors(add_columns_blob_dataset, read_columns):
+    ds, payloads = add_columns_blob_dataset
+    descriptor = ds.to_table(columns=["blob"]).schema.field("blob")
+
+    @lance.batch_udf()
+    def blob_kind(batch):
+        assert batch.schema.names == (read_columns or ["id", "blob"])
+        assert batch["blob"].type == descriptor.type
+        return pa.record_batch([pc.struct_field(batch["blob"], "kind")], ["blob_kind"])
+
+    ds.add_columns(blob_kind, read_columns=read_columns)
+    assert ds.to_table()["blob_kind"].to_pylist() == [0, 1, 2, 3, None, 0]
+    blobs = ds.take_blobs("blob", indices=range(6))
+    assert [b.readall() if b is not None else None for b in blobs] == [
+        *payloads,
+        None,
+        b"",
+    ]
+
+
+def test_add_columns_sql_reads_blob_v2_descriptors(add_columns_blob_dataset):
+    ds, _ = add_columns_blob_dataset
+    before = ds.to_table()["blob"]
+    ds.add_columns({"blob_kind": "blob.kind", "blob_size": "blob.size"})
+    ds.add_columns({"descriptor": "blob"})
+    ds.add_columns({"id2": "id + 1"})
+    ds = lance.dataset(ds.uri)
+    table = ds.to_table()
+    assert table["blob_kind"].to_pylist() == [0, 1, 2, 3, None, 0]
+    assert table["blob_size"].to_pylist() == [
+        row["size"] if row is not None else None for row in before.to_pylist()
+    ]
+    assert table["id2"].to_pylist() == list(range(1, 7))
+    assert table["blob"] == table["descriptor"] == before
+    field = ds.schema.field("descriptor")
+    assert field.type == before.type
+    assert b"ARROW:extension:name" not in (field.metadata or {})
+    assert b"lance-encoding:blob" not in (field.metadata or {})
+
+
+def test_add_columns_blob_v2_checkpoint_resume(tmp_path, add_columns_blob_dataset):
+    ds, _ = add_columns_blob_dataset
+    checkpoint = tmp_path / "checkpoint.sqlite"
+    output = pa.schema([("blob_kind", pa.uint8())])
+    calls = []
+
+    @lance.batch_udf(output_schema=output, checkpoint_file=checkpoint)
+    def blob_kind(batch):
+        row = batch["id"][0].as_py()
+        calls.append(row)
+        if calls == [0, 1, 2, 3]:
+            # One completed fragment and one cached batch in the next fragment.
+            raise RuntimeError("interrupted blob UDF")
+        return pa.record_batch([pc.struct_field(batch["blob"], "kind")], schema=output)
+
+    with pytest.raises(OSError, match="interrupted blob UDF"):
+        ds.add_columns(blob_kind, batch_size=1)
+    ds.add_columns(blob_kind, batch_size=1)
+    assert calls == [0, 1, 2, 3, 3, 4, 5]
+    assert ds.to_table()["blob_kind"].to_pylist() == [0, 1, 2, 3, None, 0]
+
+
+@pytest.mark.parametrize("version", ["2.0", "2.1"])
+def test_add_columns_legacy_blob_stays_binary(tmp_path, version):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1]}), tmp_path / "dataset", data_storage_version=version
+    )
+    field = pa.field(
+        "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+    )
+    payloads = [b"one", b"two"]
+    ds.add_columns(
+        pa.table([pa.array(payloads, pa.large_binary())], schema=pa.schema([field]))
+    )
+
+    @lance.batch_udf(output_schema=pa.schema([("copy", pa.large_binary())]))
+    def copy_blob(batch):
+        assert batch["blob"].type == pa.large_binary()
+        return pa.record_batch([batch["blob"]], ["copy"])
+
+    ds.add_columns(copy_blob, read_columns=["blob"])
+    assert ds.to_table()["copy"].to_pylist() == payloads
 
 
 def test_blob_extension_add_columns_record_batch_reader_all_kinds(tmp_path):
@@ -3465,6 +3575,7 @@ def _lazy_blob_values(dataset):
     [
         pytest.param([b"", b"payload", None], False, id="leading_empty"),
         pytest.param([b"", b"", b""], False, id="all_empty"),
+        pytest.param([None, None, None], False, id="all_null"),
         pytest.param(
             [b"payload", b"", None, b"tail", b""],
             False,
@@ -3484,6 +3595,7 @@ def test_blob_v2_lazy_preserves_empty_and_null(tmp_path, values, has_sidecar):
         pa.Table.from_arrays([lance.blob_array(values)], schema=schema),
         dataset_path,
         data_storage_version="2.2",
+        max_rows_per_file=2,
     )
 
     descriptions = dataset.to_table(columns=["blob"]).column("blob").to_pylist()
@@ -3811,6 +3923,15 @@ def test_to_pandas_blob_only_fragment_slices(tmp_path):
     split = ds.scanner().plan_splits(max_rows=2)[1]
     frame = ds.to_pandas(columns=["blob"], fragment_slices=split)
     assert [blob.readall() for blob in frame["blob"]] == [b"c", b"d"]
+
+    ids = ds.to_table(columns=["id"], with_row_id=True)["_rowid"].to_pylist()
+    masked = ds.to_pandas(
+        columns=["blob"],
+        fragment_slices=split,
+        row_addr_allowlist=lance.serialize_row_addrs(ids[1:]),
+        row_addr_blocklist=lance.serialize_row_addrs(ids[2:3]),
+    )
+    assert [blob.readall() for blob in masked["blob"]] == [b"d"]
 
 
 def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
@@ -4381,3 +4502,370 @@ def test_blob_filter_preserves_binary_output(tmp_path, prefilter, indexed, filte
     assert sorted(result["blob"].to_pylist()) == sorted(
         value for value in payloads if value is not None
     )
+
+
+def _make_managed_blob_table(ids, payloads, *, column="blob"):
+    field = lance.blob_field(column, inline_size_threshold=0)
+    schema = pa.schema([pa.field("id", pa.int64()), field])
+    return pa.Table.from_arrays(
+        [pa.array(ids, type=pa.int64()), lance.blob_array(payloads)],
+        schema=schema,
+    )
+
+
+def _blob_pack_uris(ds, column="blob"):
+    rows = ds.to_table(columns=[column], blob_handling="all_descriptions").to_pylist()
+    return {row[column]["blob_uri"] for row in rows if row[column] is not None}
+
+
+def test_evacuate_blob_packs_routine_and_noop(tmp_path):
+    from lance.optimize import PackEvacuationMetrics
+
+    uri = tmp_path / "evacuate_routine.lance"
+    payloads = [bytes([i]) * 100 for i in range(10)]
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), payloads),
+        uri,
+        data_storage_version="2.2",
+    )
+    old_uris = _blob_pack_uris(ds)
+    assert len(old_uris) == 1
+
+    ds.delete("id < 6")
+    version_before = ds.version
+    metrics = ds.optimize.evacuate_blob_packs()
+
+    assert isinstance(metrics, PackEvacuationMetrics)
+    assert ds.version == version_before + 1
+    assert metrics == PackEvacuationMetrics(
+        fragments_rewritten=1,
+        objects_evacuated=1,
+        live_bytes_rewritten=400,
+        estimated_bytes_reclaimed=600,
+        packs_written=1,
+    )
+    assert metrics == pickle.loads(pickle.dumps(metrics))
+    assert "PackEvacuationMetrics(" in repr(metrics)
+    assert metrics != PackEvacuationMetrics(0, 0, 0, 0, 0)
+
+    new_uris = _blob_pack_uris(ds)
+    assert len(new_uris) == 1
+    assert new_uris.isdisjoint(old_uris)
+    assert [data for _, data in ds.read_blobs("blob", indices=range(4))] == payloads[6:]
+
+    version_after = ds.version
+    noop = ds.optimize.evacuate_blob_packs()
+    assert noop == PackEvacuationMetrics(0, 0, 0, 0, 0)
+    assert ds.version == version_after
+
+
+@pytest.mark.parametrize("pin", ["tag", "branch"])
+def test_evacuate_blob_packs_pins_and_force_purge(tmp_path, pin):
+    from datetime import timedelta
+
+    from lance.optimize import PackEvacuationMetrics
+
+    uri = tmp_path / f"evacuate_pin_{pin}.lance"
+    payloads = [bytes([i]) * 100 for i in range(10)]
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), payloads),
+        uri,
+        data_storage_version="2.2",
+    )
+    v1 = ds.version
+    old_files = set(uri.glob("_blobs/*.blob"))
+    assert len(old_files) == 1
+    old_file = next(iter(old_files))
+
+    if pin == "tag":
+        ds.tags.create("pin", v1)
+    else:
+        ds.create_branch("pin_branch", v1)
+
+    ds.delete("id < 6")
+    version_before = ds.version
+    assert ds.optimize.evacuate_blob_packs() == PackEvacuationMetrics(0, 0, 0, 0, 0)
+    assert ds.version == version_before
+
+    forced = ds.optimize.evacuate_blob_packs(force=True)
+    assert forced.objects_evacuated == 1
+    assert forced.live_bytes_rewritten == 400
+    assert ds.version == version_before + 1
+    assert old_file.exists()
+
+    if pin == "tag":
+        ds.tags.delete("pin")
+    else:
+        ds.branches.delete("pin_branch")
+
+    ds.cleanup_old_versions(older_than=timedelta(0), delete_unverified=False)
+    assert not old_file.exists()
+    assert [data for _, data in ds.read_blobs("blob", indices=range(4))] == payloads[6:]
+
+
+def test_evacuate_blob_packs_dense_pack_requires_force(tmp_path):
+    from lance.optimize import PackEvacuationMetrics
+
+    uri = tmp_path / "evacuate_dense.lance"
+    payloads = [bytes([i]) * 100 for i in range(10)]
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), payloads),
+        uri,
+        data_storage_version="2.2",
+    )
+    ds.delete("id = 0")
+    version_before = ds.version
+    assert ds.optimize.evacuate_blob_packs() == PackEvacuationMetrics(0, 0, 0, 0, 0)
+    assert ds.version == version_before
+
+    forced = ds.optimize.evacuate_blob_packs(force=True)
+    assert forced.objects_evacuated == 1
+    assert forced.live_bytes_rewritten == 900
+    assert ds.version == version_before + 1
+
+
+def test_evacuate_blob_packs_max_bytes_budget(tmp_path):
+    uri = tmp_path / "evacuate_budget.lance"
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), [bytes([i]) * 100 for i in range(10)]),
+        uri,
+        data_storage_version="2.2",
+    )
+    for start in (10, 20):
+        ds = lance.write_dataset(
+            _make_managed_blob_table(
+                range(start, start + 10), [bytes([i]) * 100 for i in range(10)]
+            ),
+            uri,
+            mode="append",
+        )
+    # Deleting all of A removes its fragment. B and C each retain 200 live bytes.
+    ds.delete("id < 10 OR (id >= 10 AND id < 18) OR (id >= 20 AND id < 28)")
+
+    assert len(ds.get_fragments()) == 2
+    version_before = ds.version
+    zero_budget = ds.optimize.evacuate_blob_packs(max_bytes_to_rewrite=0)
+    assert ds.version == version_before
+    assert zero_budget.objects_evacuated == 0
+    assert zero_budget.live_bytes_rewritten == 0
+
+    partial_budget = ds.optimize.evacuate_blob_packs(max_bytes_to_rewrite=200)
+    assert partial_budget.objects_evacuated == 1
+    assert partial_budget.live_bytes_rewritten == 200
+
+    forced = ds.optimize.evacuate_blob_packs(max_bytes_to_rewrite=0, force=True)
+    # Force also rewrites the dense replacement created by the partial run.
+    assert forced.objects_evacuated == 2
+    assert forced.live_bytes_rewritten == 400
+    expected = [bytes([i]) * 100 for i in (8, 9, 8, 9)]
+    assert [data for _, data in ds.read_blobs("blob", indices=range(4))] == expected
+
+
+def test_evacuate_blob_packs_columns_and_v22_nested_split(tmp_path):
+    uri = tmp_path / "evacuate_columns.lance"
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            lance.blob_field(
+                "a", inline_size_threshold=0, pack_file_size_threshold=10_000
+            ),
+            lance.blob_field(
+                "b", inline_size_threshold=0, pack_file_size_threshold=20_000
+            ),
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [
+            pa.array(range(10), type=pa.int64()),
+            lance.blob_array([b"a" * 100 for _ in range(10)]),
+            lance.blob_array([b"b" * 100 for _ in range(10)]),
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(table, uri, data_storage_version="2.2")
+    a_before = _blob_pack_uris(ds, "a")
+    b_before = _blob_pack_uris(ds, "b")
+    assert len(a_before) == 1
+    assert len(b_before) == 1
+    assert a_before.isdisjoint(b_before)
+    ds.delete("id < 6")
+
+    metrics_a = ds.optimize.evacuate_blob_packs(columns=["a"])
+    assert metrics_a.objects_evacuated == 1
+    assert _blob_pack_uris(ds, "a").isdisjoint(a_before)
+    assert _blob_pack_uris(ds, "b") == b_before
+
+    # Empty columns behaves identically to None (selects remaining Blob v2 leaf).
+    metrics_rest = ds.optimize.evacuate_blob_packs(columns=[])
+    assert metrics_rest.objects_evacuated == 1
+    assert _blob_pack_uris(ds, "b").isdisjoint(b_before)
+
+    # Lance 2.2 rejects splitting nested Blob columns from siblings before staging.
+    nested_uri = tmp_path / "evacuate_nested_v22.lance"
+    nested_struct = pa.StructArray.from_arrays(
+        [
+            lance.blob_array([b"x" * 100 for _ in range(10)]),
+            lance.blob_array([b"y" * 100 for _ in range(10)]),
+        ],
+        fields=[
+            lance.blob_field("a", inline_size_threshold=0),
+            lance.blob_field("b", inline_size_threshold=0),
+        ],
+    )
+    nested_table = pa.Table.from_arrays(
+        [pa.array(range(10), type=pa.int64()), nested_struct],
+        schema=pa.schema(
+            [pa.field("id", pa.int64()), pa.field("parent", nested_struct.type)]
+        ),
+    )
+    nested_ds = lance.write_dataset(
+        nested_table, nested_uri, data_storage_version="2.2"
+    )
+    nested_ds.delete("id < 6")
+    nested_version = nested_ds.version
+    with pytest.raises(ValueError, match="would split a nested column"):
+        nested_ds.optimize.evacuate_blob_packs(columns=["parent.a"], force=True)
+    assert nested_ds.version == nested_version
+    with pytest.raises(ValueError, match="would split a nested column"):
+        nested_ds.optimize.evacuate_blob_packs()
+    assert nested_ds.version == nested_version
+
+
+def test_evacuate_blob_packs_validation(tmp_path):
+    from fractions import Fraction
+
+    uri = tmp_path / "evacuate_validation.lance"
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), [bytes([i]) * 100 for i in range(10)]),
+        uri,
+        data_storage_version="2.2",
+    )
+    ds.delete("id < 6")
+    version_before = ds.version
+
+    # Advance storage via a separate handle so we prove failures keep `ds` untouched.
+    concurrent = lance.dataset(uri)
+    concurrent.delete("id = 6")
+
+    for bad_ratio in [True, np.bool_(True), np.timedelta64(1, "s"), 1j, "0.3"]:
+        with pytest.raises(TypeError):
+            ds.optimize.evacuate_blob_packs(min_dead_bytes_ratio=bad_ratio)
+        with pytest.raises(TypeError):
+            ds.optimize.evacuate_blob_packs(min_reclaim_to_rewrite_ratio=bad_ratio)
+
+    for bad_budget in [True, np.bool_(True), 1.5, np.timedelta64(1, "s")]:
+        with pytest.raises(TypeError):
+            ds.optimize.evacuate_blob_packs(max_bytes_to_rewrite=bad_budget)
+
+    for bad_cols in ["blob", b"blob", [123]]:
+        with pytest.raises(TypeError):
+            ds.optimize.evacuate_blob_packs(columns=bad_cols)
+
+    for bad_force in [1, np.bool_(True), "false", None]:
+        with pytest.raises(TypeError):
+            ds.optimize.evacuate_blob_packs(force=bad_force)
+
+    for bad_dead in [-0.1, 1.1, float("nan"), float("inf"), float("-inf")]:
+        with pytest.raises(ValueError):
+            ds.optimize.evacuate_blob_packs(min_dead_bytes_ratio=bad_dead)
+
+    for bad_reclaim in [-0.1, float("nan"), float("inf"), float("-inf")]:
+        with pytest.raises(ValueError):
+            ds.optimize.evacuate_blob_packs(min_reclaim_to_rewrite_ratio=bad_reclaim)
+
+    for bad_budget_val in [-1, 2**64]:
+        with pytest.raises(ValueError):
+            ds.optimize.evacuate_blob_packs(max_bytes_to_rewrite=bad_budget_val)
+
+    for bad_col_name in [["missing"], ["id"]]:
+        with pytest.raises(ValueError):
+            ds.optimize.evacuate_blob_packs(columns=bad_col_name)
+
+    with pytest.raises(ValueError):
+        ds.optimize.evacuate_blob_packs(max_bytes_to_rewrite=-1, force=True)
+    with pytest.raises(ValueError):
+        ds.optimize.evacuate_blob_packs(columns=["missing"], force=True)
+    assert ds.version == version_before
+
+    # Non-Managed-Blobs table rejected.
+    unmanaged_uri = tmp_path / "unmanaged.lance"
+    unmanaged_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            lance.blob_field("blob", inline_size_threshold=0),
+        ],
+        metadata={"lance.blob.managed": "false"},
+    )
+    unmanaged = lance.write_dataset(
+        pa.Table.from_arrays(
+            [
+                pa.array(range(4), type=pa.int64()),
+                lance.blob_array([b"a" * 64 for _ in range(4)]),
+            ],
+            schema=unmanaged_schema,
+        ),
+        unmanaged_uri,
+        data_storage_version="2.2",
+    )
+    with pytest.raises(ValueError):
+        unmanaged.optimize.evacuate_blob_packs()
+
+    # Ecosystem numeric types accepted; force=True ignores invalid threshold ratios.
+    metrics = ds.optimize.evacuate_blob_packs(
+        min_dead_bytes_ratio=0,
+        min_reclaim_to_rewrite_ratio=np.int64(0),
+        max_bytes_to_rewrite=np.int64(1024),
+    )
+    assert metrics.objects_evacuated == 1
+    assert (
+        ds.optimize.evacuate_blob_packs(
+            min_dead_bytes_ratio=np.float32(0.5),
+            min_reclaim_to_rewrite_ratio=Fraction(1, 2),
+        ).objects_evacuated
+        == 0
+    )
+    assert (
+        ds.optimize.evacuate_blob_packs(
+            min_dead_bytes_ratio=-1.0,
+            min_reclaim_to_rewrite_ratio=float("nan"),
+            force=True,
+        ).objects_evacuated
+        == 1
+    )
+
+
+def test_evacuate_blob_packs_while_handle_is_borrowed(tmp_path):
+    uri = tmp_path / "evacuate_borrowed.lance"
+    payloads = [bytes([i]) * 100 for i in range(10)]
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), payloads),
+        uri,
+        data_storage_version="2.2",
+    )
+    ds.delete("id < 6")
+    version_before = ds.version
+
+    # Tag creation holds a mutable borrow while converting the version.
+    class EvacuateOnIndex:
+        def __index__(self):
+            ds.optimize.evacuate_blob_packs()
+            return version_before
+
+    with pytest.raises(RuntimeError, match="Already mutably borrowed"):
+        ds.tags.create("busy", EvacuateOnIndex())
+    assert lance.dataset(uri).version == version_before
+
+    results = []
+
+    class EvacuateOnIter:
+        def __iter__(self):
+            results.append(ds.optimize.evacuate_blob_packs())
+            return iter([])
+
+    ds._ds.take_scan(EvacuateOnIter())
+
+    assert results[0].objects_evacuated == 1
+    assert ds.version == version_before
+    ds.checkout_latest()
+    assert ds.version == version_before + 1
+    assert [data for _, data in ds.read_blobs("blob", indices=range(4))] == payloads[6:]

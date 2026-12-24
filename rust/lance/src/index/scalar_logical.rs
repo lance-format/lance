@@ -85,7 +85,7 @@ impl SegmentFanout {
             let limit = match by_base.entry(index.base_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store_for_index(index).await?;
+                    let store = dataset.storage_for_index(index).await?;
                     *entry.insert(store.is_local().then(|| store.io_parallelism()))
                 }
             };
@@ -517,6 +517,13 @@ pub async fn open_named_scalar_index(
     open_scalar_index_segments(dataset, column, index_name, None, None, metrics).await
 }
 
+pub(super) fn segment_intersects_scope(index: &IndexMetadata, fragments: &RoaringBitmap) -> bool {
+    index
+        .fragment_bitmap
+        .as_ref()
+        .is_none_or(|coverage| !coverage.is_disjoint(fragments))
+}
+
 /// Open selected scalar index segments whose coverage intersects `fragments`.
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
@@ -534,12 +541,7 @@ pub async fn open_scalar_index_segments(
         indices.retain(|index| segment_uuids.contains(&index.uuid));
     }
     if let Some(fragments) = fragments {
-        indices.retain(|index| {
-            index
-                .fragment_bitmap
-                .as_ref()
-                .is_none_or(|coverage| coverage.intersection_len(fragments) > 0)
-        });
+        indices.retain(|index| segment_intersects_scope(index, fragments));
     }
     if metrics.records_index_segments() {
         metrics.record_index_segments(
@@ -972,9 +974,9 @@ mod tests {
         let dir = TempStrDir::default();
         let local_clone_dir = TempStrDir::default();
         let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
-        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
+        let storage_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), object_store_clone_uri.as_str())
+            (dir.as_str(), storage_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
@@ -985,15 +987,15 @@ mod tests {
             ..Default::default()
         };
         if !local_source {
-            #[allow(deprecated)]
-            let store = lance_io::object_store::ObjectStoreParams {
-                object_store: Some((
-                    Arc::new(object_store::memory::InMemory::new()),
-                    lance_io::object_store::uri_to_url(source_uri)?,
-                )),
-                ..Default::default()
-            };
-            params.store_params = Some(store);
+            let session = Arc::new(crate::session::Session::default());
+            session.store_registry().insert(
+                "memory",
+                Arc::new(
+                    lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider::default(
+                    ),
+                ),
+            );
+            params.session = Some(session);
             params.commit_handler = Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
             ));
@@ -1029,12 +1031,12 @@ mod tests {
             open_named_scalar_index(&clone, "key", "key_idx", &NoOpMetricsCollector).await?;
         let logical = index.as_any().downcast_ref::<LogicalScalarIndex>().unwrap();
         let plan = &logical.fanout;
-        assert_eq!(clone.table_state.object_store.is_local(), !local_source);
+        assert_eq!(clone.table_state.storage.is_local(), !local_source);
         if local_source {
             assert_eq!(plan.local, [0, 1]);
             assert_eq!(
                 plan.local_limit,
-                source.table_state.object_store.io_parallelism()
+                source.table_state.storage.io_parallelism()
             );
             assert!(plan.remote.is_empty());
         } else {
@@ -2537,7 +2539,7 @@ mod tests {
                 )
             })
             .collect();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset

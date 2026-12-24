@@ -178,6 +178,7 @@ public class MultiBaseTest {
 
     assertNotNull(ds);
     assertEquals(primary, ds.uri());
+    assertTrue(ds.uuid().isEmpty());
     assertEquals(500, ds.countRows());
     assertEquals(2, ds.getBasePaths().size());
     assertEquals(
@@ -202,6 +203,7 @@ public class MultiBaseTest {
             .reader(initReader)
             .uri(primary)
             .mode(WriteParams.WriteMode.CREATE)
+            .enableTableUUID(true)
             .initialBases(bases)
             .targetBases(Arrays.asList("base1"))
             .maxRowsPerFile(100)
@@ -219,6 +221,8 @@ public class MultiBaseTest {
             .execute();
 
     assertEquals(400, appended.countRows());
+    assertTrue(base.uuid().isPresent());
+    assertEquals(base.uuid(), appended.uuid());
   }
 
   @Test

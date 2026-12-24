@@ -24,9 +24,9 @@ use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
-use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
@@ -287,7 +287,7 @@ impl<'a> TableView<'a> {
         if selection.is_empty() {
             return Ok(None);
         }
-        let store = &self.state.object_store;
+        let store = &self.state.storage;
         let store_io_parallelism = store.io_parallelism();
         let fragment_concurrency = options
             .io_parallelism
@@ -343,7 +343,7 @@ impl<'a> TableView<'a> {
                 // Only auto-scale multi-fragment cloud IOPs when the store is
                 // running at its unmodified cloud default parallelism. Any
                 // user override (such as `LANCE_IO_THREADS=1/2/4` or
-                // `ObjectStoreParams::io_parallelism`) or sub-default store
+                // `StorageParams::io_parallelism`) or sub-default store
                 // keeps `ScanScheduler::new(store, config)` so neither global
                 // nor per-file concurrency can exceed the configured cap, even
                 // when fragment workloads are unbalanced.
@@ -504,6 +504,10 @@ impl<'a> TableView<'a> {
         let mut unique = row_addrs.to_vec();
         unique.sort_unstable();
         unique.dedup();
+        // The reorder below matches rows by their returned _rowaddr values, so
+        // the column is force-enabled here even when the caller did not ask for
+        // it; remember whether it was requested so it can be dropped afterwards.
+        let row_addr_requested = config.with_row_address;
         let batch = self
             .take_fragment_groups(
                 &unique,
@@ -517,9 +521,14 @@ impl<'a> TableView<'a> {
 
         // Some rows may have been deleted. Reorder using returned addresses
         // and restore duplicates from the original request.
+        let row_addr_index = batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .position(|field| field.name() == ROW_ADDR)
+            .ok_or_else(|| Error::internal("_rowaddr column not found"))?;
         let returned = batch
-            .column_by_name(ROW_ADDR)
-            .ok_or_else(|| Error::internal("_rowaddr column not found"))?
+            .column(row_addr_index)
             .as_primitive::<UInt64Type>()
             .values();
         let positions: HashMap<u64, u64> = returned
@@ -535,7 +544,13 @@ impl<'a> TableView<'a> {
 
         // Arrow's take kernel does not handle empty structs.
         let reordered = take_struct_array(&batch.into(), &indices)?;
-        Ok(reordered.into())
+        let mut result: RecordBatch = reordered.into();
+        if !row_addr_requested {
+            // Keep the output schema independent of the requested address
+            // order: the sorted and contiguous paths never return _rowaddr.
+            result.remove_column(row_addr_index);
+        }
+        Ok(result)
     }
 
     async fn take_fragment_groups(

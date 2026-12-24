@@ -59,6 +59,7 @@ async fn test_v0_7_5_migration() {
 
     // Assert num rows, deletions, and physical rows are all correct.
     let dataset = Dataset::open(&test_uri).await.unwrap();
+    assert_eq!(dataset.uuid(), None);
     // A v0.7.5 deletion file has no explicit path.
     let deletion_file = dataset.get_fragments()[0]
         .metadata()
@@ -89,11 +90,14 @@ async fn test_v0_7_5_migration() {
     let batches = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
     let write_params = WriteParams {
         mode: WriteMode::Append,
+        enable_table_uuid: true,
         ..Default::default()
     };
     let dataset = Dataset::write(batches, &test_uri, Some(write_params))
         .await
         .unwrap();
+    // The creation option cannot assign an identity to an existing table.
+    assert_eq!(dataset.uuid(), None);
 
     // Assert num rows, deletions, and physical rows are all correct.
     assert_eq!(dataset.count_rows(None).await.unwrap(), 95);
@@ -923,7 +927,7 @@ async fn test_v11_0_0_packed_struct_metadata(
         .unwrap();
         let region = super::dataset_common::column_metadata_region(&file_bytes);
         let data_file_path = dataset.data_dir().join(data_file.path.as_str());
-        let stats = dataset.table_state.object_store.io_stats_incremental();
+        let stats = dataset.table_state.storage.io_stats_incremental();
         assert!(
             stats.requests.iter().any(|request| {
                 request.path == data_file_path
@@ -1507,7 +1511,7 @@ async fn test_memwal_flush_keeps_base_ids_past_the_new_table_limit(
     #[case] supplied_id: i32,
     #[case] add_column: bool,
 ) {
-    use crate::dataset::mem_wal::{DatasetMemWalExt, write::ShardWriterConfig};
+    use crate::dataset::mem_wal::DatasetMemWalExt;
     use std::time::Duration;
 
     let uri = TempStrDir::default();
@@ -1535,10 +1539,9 @@ async fn test_memwal_flush_keeps_base_ids_past_the_new_table_limit(
     dataset.initialize_mem_wal().execute().await.unwrap();
     let shard_id = uuid::Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(
-            shard_id,
-            ShardWriterConfig::new(shard_id).with_max_wal_flush_interval(Duration::from_millis(5)),
-        )
+        .mem_wal_writer_builder(shard_id)
+        .with_max_wal_flush_interval(Duration::from_millis(5))
+        .open()
         .await
         .unwrap();
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));

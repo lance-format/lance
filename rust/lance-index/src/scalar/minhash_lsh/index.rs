@@ -181,7 +181,7 @@ pub struct MinHashLshIndex {
     signatures: Arc<dyn IndexReader>,
     page_rows: usize,
     /// Largest band key of each logical page of `bands.lance`.
-    page_max_keys: Vec<u64>,
+    page_max_keys: Arc<Vec<u64>>,
     num_docs: usize,
     /// Documents per resident signature chunk; see [`RESIDENT_CHUNK_BYTES`].
     signature_chunk_docs: usize,
@@ -417,7 +417,7 @@ impl MinHashLshIndex {
             bands,
             signatures,
             page_rows,
-            page_max_keys,
+            page_max_keys: Arc::new(page_max_keys),
             num_docs,
             signature_chunk_docs,
             candidate_batch,
@@ -426,6 +426,35 @@ impl MinHashLshIndex {
             frag_reuse_index,
             results_are_row_addresses,
         }))
+    }
+
+    /// Share this index's page table with another request, which reads and
+    /// remaps through its own store, remapper and cache handle.
+    pub(super) async fn rebind_for_request(
+        &self,
+        store: &dyn IndexStore,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Self> {
+        let (bands, signatures) = futures::try_join!(
+            store.open_index_file(BANDS_FILENAME),
+            store.open_index_file(SIGNATURES_FILENAME)
+        )?;
+        Ok(Self {
+            params: self.params.clone(),
+            generator: self.generator.clone(),
+            bands,
+            signatures,
+            page_rows: self.page_rows,
+            page_max_keys: self.page_max_keys.clone(),
+            num_docs: self.num_docs,
+            signature_chunk_docs: self.signature_chunk_docs,
+            candidate_batch: self.candidate_batch,
+            window_pages: self.window_pages,
+            cache: WeakLanceCache::from(cache),
+            frag_reuse_index,
+            results_are_row_addresses: self.results_are_row_addresses,
+        })
     }
 
     pub fn params(&self) -> &MinHashLshIndexParams {
@@ -534,6 +563,7 @@ impl MinHashLshIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
         let Some((first, _)) = sources.first() else {
             return Err(Error::invalid_input(
                 "merging MinHash LSH segments requires at least one segment".to_string(),
@@ -1874,6 +1904,7 @@ impl MinHashLshIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH remap")?;
         let files = MinHashLshIndexBuilder::try_new(self.params.clone())?
             .rebuild_from(
                 vec![self.signature_source(RowIdTransform::Remap(mapping))],
@@ -1923,6 +1954,7 @@ impl ScalarIndex for MinHashLshIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH update")?;
         let transform = match &old_data_filter {
             Some(filter) => RowIdTransform::Filter(filter),
             None => RowIdTransform::Keep,
@@ -1958,6 +1990,7 @@ pub async fn merge_minhash_indices(
     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
     MinHashLshIndex::merge_segments(sources, None, dest_store, noop_progress()).await
 }
 
@@ -2207,7 +2240,7 @@ mod selection_tests {
     use arrow_array::StringArray;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::utils::tempfile::TempObjDir;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use std::collections::{BTreeMap, HashSet};
 
@@ -2406,7 +2439,7 @@ mod selection_tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));

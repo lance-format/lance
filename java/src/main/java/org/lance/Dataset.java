@@ -17,6 +17,8 @@ import org.lance.cleanup.CleanupExplanation;
 import org.lance.cleanup.CleanupPolicy;
 import org.lance.cleanup.RemovalStats;
 import org.lance.compaction.CompactionOptions;
+import org.lance.compaction.PackEvacuationMetrics;
+import org.lance.compaction.PackEvacuationOptions;
 import org.lance.delta.DatasetDelta;
 import org.lance.expire.ExpireVersionsPlan;
 import org.lance.expire.ExpireVersionsPolicy;
@@ -32,6 +34,7 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
+import org.lance.index.PrewarmOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
@@ -192,6 +195,40 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, String path, Schema schema, WriteParams params) {
+    return create(allocator, path, schema, params, null, null, false, false);
+  }
+
+  /**
+   * Creates an empty dataset with optional namespace client support for managed versioning and
+   * credential refresh.
+   *
+   * <p>When namespaceClient and tableId are provided and enableNamespaceStorageOptions is true, the
+   * Rust side creates a storage options provider for credential refresh. When
+   * namespaceClientManagedVersioning is true, the commit handler uses the namespace client's
+   * create_table_version method for version tracking.
+   *
+   * @param allocator the buffer allocator
+   * @param path dataset uri
+   * @param schema dataset schema
+   * @param params write params
+   * @param namespaceClient optional namespace client for managed versioning and credential refresh
+   *     (can be null)
+   * @param tableId optional table identifier within the namespace client (can be null)
+   * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
+   *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
+   * @return Dataset
+   */
+  static Dataset create(
+      BufferAllocator allocator,
+      String path,
+      Schema schema,
+      WriteParams params,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
@@ -206,6 +243,7 @@ public class Dataset implements Closeable {
               params.getMaxBytesPerFile(),
               params.getMode(),
               params.getEnableStableRowIds(),
+              params.getEnableTableUUID(),
               params.getDataStorageVersion(),
               params.getEnableV2ManifestPaths(),
               params.getStorageOptions(),
@@ -214,7 +252,11 @@ public class Dataset implements Closeable {
               params.getTargetBases(),
               params.getAllowExternalBlobOutsideBases(),
               params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions());
+              params.getFileWriteOptions(),
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning,
+              enableNamespaceStorageOptions);
       dataset.allocator = allocator;
       return dataset;
     }
@@ -228,24 +270,12 @@ public class Dataset implements Closeable {
    * @param path dataset uri
    * @param params write parameters
    * @return Dataset
-   * @deprecated Use {@link #write()} builder instead. For example: {@code
-   *     Dataset.write().allocator(allocator).stream(stream).uri(path)
-   *     .mode(WriteMode.CREATE).execute()}
-   */
-  /**
-   * Create a dataset with given stream.
-   *
-   * @param allocator buffer allocator
-   * @param stream arrow stream
-   * @param path dataset uri
-   * @param params write parameters
-   * @return Dataset
    * @deprecated Use {@link #write()} builder instead.
    */
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, ArrowArrayStream stream, String path, WriteParams params) {
-    return create(allocator, stream, path, params, null, null, false);
+    return create(allocator, stream, path, params, null, null, false, false);
   }
 
   private static native Dataset createWithFfiSchema(
@@ -256,45 +286,7 @@ public class Dataset implements Closeable {
       Optional<Long> maxBytesPerFile,
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
-      Optional<String> dataStorageVersion,
-      Optional<Boolean> enableV2ManifestPaths,
-      Map<String, String> storageOptions,
-      Map<String, Map<String, String>> baseStoreParams,
-      Optional<List<BasePath>> initialBases,
-      Optional<List<String>> targetBases,
-      Optional<Boolean> allowExternalBlobOutsideBases,
-      Optional<Long> blobPackFileSizeThreshold,
-      FileWriteOptions fileWriteOptions);
-
-  /**
-   * Creates a dataset from an FFI arrow stream.
-   *
-   * @param arrowStreamMemoryAddress memory address of the arrow stream
-   * @param path dataset uri
-   * @param maxRowsPerFile max rows per file
-   * @param maxRowsPerGroup max rows per group
-   * @param maxBytesPerFile max bytes per file
-   * @param mode write mode
-   * @param enableStableRowIds whether to enable stable row ids
-   * @param dataStorageVersion data storage version
-   * @param enableV2ManifestPaths whether to enable v2 manifest paths
-   * @param storageOptions storage options
-   * @param baseStoreParams runtime-only object store parameters keyed by base path URI
-   * @param initialBases initial bases
-   * @param targetBases target bases
-   * @param namespaceClient optional namespace client for managed versioning and credential refresh
-   *     (can be null)
-   * @param tableId optional table identifier within the namespace client (can be null)
-   * @return Dataset
-   */
-  private static native Dataset createWithFfiStream(
-      long arrowStreamMemoryAddress,
-      String path,
-      Optional<Integer> maxRowsPerFile,
-      Optional<Integer> maxRowsPerGroup,
-      Optional<Long> maxBytesPerFile,
-      Optional<String> mode,
-      Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -306,15 +298,65 @@ public class Dataset implements Closeable {
       FileWriteOptions fileWriteOptions,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions);
+
+  /**
+   * Creates a dataset from an FFI arrow stream.
+   *
+   * @param arrowStreamMemoryAddress memory address of the arrow stream
+   * @param path dataset uri
+   * @param maxRowsPerFile max rows per file
+   * @param maxRowsPerGroup max rows per group
+   * @param maxBytesPerFile max bytes per file
+   * @param mode write mode
+   * @param enableStableRowIds whether to enable stable row ids
+   * @param enableTableUUID whether to assign a persistent UUID on creation
+   * @param dataStorageVersion data storage version
+   * @param enableV2ManifestPaths whether to enable v2 manifest paths
+   * @param storageOptions storage options
+   * @param baseStoreParams runtime-only object store parameters keyed by base path URI
+   * @param initialBases initial bases
+   * @param targetBases target bases
+   * @param namespaceClient optional namespace client for managed versioning and credential refresh
+   *     (can be null)
+   * @param tableId optional table identifier within the namespace client (can be null)
+   * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
+   *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
+   * @return Dataset
+   */
+  private static native Dataset createWithFfiStream(
+      long arrowStreamMemoryAddress,
+      String path,
+      Optional<Integer> maxRowsPerFile,
+      Optional<Integer> maxRowsPerGroup,
+      Optional<Long> maxBytesPerFile,
+      Optional<String> mode,
+      Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
+      Optional<String> dataStorageVersion,
+      Optional<Boolean> enableV2ManifestPaths,
+      Map<String, String> storageOptions,
+      Map<String, Map<String, String>> baseStoreParams,
+      Optional<List<BasePath>> initialBases,
+      Optional<List<String>> targetBases,
+      Optional<Boolean> allowExternalBlobOutsideBases,
+      Optional<Long> blobPackFileSizeThreshold,
+      FileWriteOptions fileWriteOptions,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
    *
-   * <p>When namespaceClient and tableId are provided, the Rust side will automatically create a
-   * storage options provider for credential refresh. When namespaceClientManagedVersioning is true,
-   * the commit handler will use the namespace client's create_table_version method for version
-   * tracking.
+   * <p>When namespaceClient and tableId are provided and enableNamespaceStorageOptions is true, the
+   * Rust side will automatically create a storage options provider for credential refresh. When
+   * namespaceClientManagedVersioning is true, the commit handler will use the namespace client's
+   * create_table_version method for version tracking.
    *
    * @param allocator buffer allocator
    * @param stream arrow stream
@@ -325,6 +367,8 @@ public class Dataset implements Closeable {
    * @param tableId optional table identifier within the namespace client (can be null)
    * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
    *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
    * @return Dataset
    */
   static Dataset create(
@@ -334,7 +378,8 @@ public class Dataset implements Closeable {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(path);
@@ -348,6 +393,7 @@ public class Dataset implements Closeable {
             params.getMaxBytesPerFile(),
             params.getMode(),
             params.getEnableStableRowIds(),
+            params.getEnableTableUUID(),
             params.getDataStorageVersion(),
             params.getEnableV2ManifestPaths(),
             params.getStorageOptions(),
@@ -359,7 +405,8 @@ public class Dataset implements Closeable {
             params.getFileWriteOptions(),
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            enableNamespaceStorageOptions);
     dataset.allocator = allocator;
     return dataset;
   }
@@ -738,6 +785,11 @@ public class Dataset implements Closeable {
     ownedAllocator = new OwnedAllocator(allocator);
   }
 
+  void ownAllocator(BufferAllocator allocator, boolean separateDerivedAllocators) {
+    this.separateDerivedAllocators = separateDerivedAllocators;
+    ownAllocator(allocator);
+  }
+
   void shareAllocator(Dataset source) {
     initializeDerivedAllocator(source, false);
   }
@@ -1101,7 +1153,12 @@ public class Dataset implements Closeable {
   /**
    * Drop columns from the dataset.
    *
+   * <p>A field under a column with an Arrow extension type (for example a coordinate of a GeoArrow
+   * point) cannot be dropped while the column stays. Drop the whole column instead.
+   *
    * @param columns The columns to drop
+   * @throws IllegalArgumentException if a column is a field under an Arrow extension type column
+   *     that stays in the dataset
    */
   public void dropColumns(List<String> columns) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1115,7 +1172,13 @@ public class Dataset implements Closeable {
   /**
    * Alter columns in the dataset.
    *
+   * <p>A column cannot be cast to another type while an index depends on it, on a field nested
+   * inside it, or on a column that contains it: the call throws {@code IllegalArgumentException}.
+   * Drop the index, cast the column, then create the index again.
+   *
    * @param columnAlterations The list of columns need to be altered.
+   * @throws IllegalArgumentException if an alteration renames a field under a column with an Arrow
+   *     extension type
    */
   public void alterColumns(List<ColumnAlteration> columnAlterations) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
@@ -1521,6 +1584,50 @@ public class Dataset implements Closeable {
   private native Version nativeGetVersion();
 
   /**
+   * Gets the table UUID from the opened snapshot without accessing storage. Versions and branches
+   * share a UUID. Independent clones have their own UUID.
+   *
+   * <pre>{@code
+   * Optional<UUID> tableUUID = dataset.uuid();
+   * }</pre>
+   *
+   * @return the table UUID, or empty if the table was created without one
+   */
+  public Optional<UUID> uuid() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeGetUUID());
+    }
+  }
+
+  private native UUID nativeGetUUID();
+
+  /**
+   * Identifies the opened version, to pass to {@link CommitBuilder#readSnapshot(ReadSnapshot)}.
+   *
+   * <p>The commit then fails if the table or branch was deleted and recreated under the same name
+   * since it was read. A {@link ReadSnapshot} can be serialized, so one process can read and
+   * another can commit.
+   *
+   * <p>On a branch other than main, this reads the manifest and the branch metadata again, in case
+   * the branch was recreated while it was opened.
+   *
+   * @return the snapshot of the opened version
+   * @throws IllegalArgumentException if the version is detached, or if this is the main branch of a
+   *     table that has neither a table UUID (see {@link #uuid()}) nor a transaction file
+   * @throws RuntimeException if the opened branch was deleted or recreated, or its opened version
+   *     was removed
+   */
+  public ReadSnapshot readSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReadSnapshot();
+    }
+  }
+
+  private native ReadSnapshot nativeReadSnapshot();
+
+  /**
    * Get the version history of the dataset.
    *
    * @return the version history of the dataset
@@ -1567,6 +1674,73 @@ public class Dataset implements Closeable {
 
   private native List<Version> nativeListVersionsWithOptions(
       long offset, long limit, boolean descending);
+
+  /**
+   * Read retained versions strictly below a version number, newest first.
+   *
+   * <p>Pass the last version of a descending page on the same dataset handle. New commits do not
+   * shift the next page. The boundary may have been removed. A number does not identify a branch
+   * across reopens. Concurrent cleanup may remove versions or cause a read error.
+   *
+   * <p>Only selected manifests are read. Each call starts a fresh listing and may revisit newer
+   * entries. V1 and unordered stores list the full history.
+   *
+   * <pre>{@code
+   * List<Version> page = dataset.listVersionsBefore(7, Optional.of(3L));
+   * }</pre>
+   *
+   * @param beforeVersion exclusive upper bound on version numbers
+   * @param limit maximum results, empty for all matches or zero for no I/O
+   * @return a descending page of versions
+   */
+  public List<Version> listVersionsBefore(long beforeVersion, Optional<Long> limit) {
+    Preconditions.checkArgument(
+        beforeVersion >= 0, "beforeVersion must be non-negative, got %s", beforeVersion);
+    Preconditions.checkNotNull(limit, "limit must not be null");
+    limit.ifPresent(
+        value ->
+            Preconditions.checkArgument(value >= 0, "limit must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeListVersionsBefore(beforeVersion, limit.orElse(-1L));
+    }
+  }
+
+  private native List<Version> nativeListVersionsBefore(long beforeVersion, long limit);
+
+  /**
+   * Audit retained transactions on this branch, newest first.
+   *
+   * <p>Start at the checked-out attached version. To continue, pass the last version as the
+   * exclusive bound on the same handle. Gaps cover unlisted numbers below the bound through the
+   * last entry, and down to 1 on a short page. Cleanup can change later pages. Unreadable
+   * references fail the call. Use this for audit only.
+   *
+   * <pre>{@code
+   * TransactionHistoryPage page = dataset.transactionHistory(10, Optional.empty(), List.of());
+   * }</pre>
+   *
+   * @param limit maximum entries, zero for no I/O
+   * @param beforeVersion exclusive bound, at most the checked-out version plus one
+   * @param propertyKeys transaction properties to include, empty for none
+   * @return retained entries and inclusive gaps
+   */
+  public TransactionHistoryPage transactionHistory(
+      long limit, Optional<Long> beforeVersion, List<String> propertyKeys) {
+    Preconditions.checkArgument(limit >= 0, "limit must be non-negative, got %s", limit);
+    Preconditions.checkNotNull(beforeVersion, "beforeVersion must not be null");
+    beforeVersion.ifPresent(
+        value ->
+            Preconditions.checkArgument(
+                value >= 0, "beforeVersion must be non-negative, got %s", value));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeTransactionHistory(limit, beforeVersion.orElse(-1L), List.copyOf(propertyKeys));
+    }
+  }
+
+  private native TransactionHistoryPage nativeTransactionHistory(
+      long limit, long beforeVersion, List<String> propertyKeys);
 
   /**
    * Get the number of versions in the current version history.
@@ -1901,6 +2075,41 @@ public class Dataset implements Closeable {
   private native void nativeDropIndex(String name);
 
   /**
+   * Prewarm an index by name.
+   *
+   * <p>This loads the whole index into memory and caches it, which avoids cold start latency on
+   * index queries. If the index does not fit in the index cache, the extra I/O is wasted.
+   *
+   * @param name the name of the index to prewarm
+   */
+  public void prewarmIndex(String name) {
+    prewarmIndex(name, PrewarmOptions.builder().build());
+  }
+
+  /**
+   * Prewarm an index by name with additional options.
+   *
+   * <pre>{@code
+   * dataset.prewarmIndex(
+   *     "text_idx", PrewarmOptions.builder().withPosition(true).build());
+   * }</pre>
+   *
+   * @param name the name of the index to prewarm
+   * @param options which segments to prewarm and what to load
+   */
+  public void prewarmIndex(String name, PrewarmOptions options) {
+    Preconditions.checkArgument(name != null && !name.isEmpty(), "name cannot be null or empty");
+    Preconditions.checkArgument(options != null, "options cannot be null");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativePrewarmIndex(name, options.isWithPosition(), options.getIndexSegments().orElse(null));
+    }
+  }
+
+  private native void nativePrewarmIndex(
+      String name, boolean withPosition, List<UUID> indexSegments);
+
+  /**
    * @deprecated Call {@link #createIndex(IndexOptions)} with {@link
    *     IndexOptions.Builder#withFragmentIds(List)} to build each uncommitted segment. Optionally
    *     combine segments with {@link #mergeExistingIndexSegments}, then publish them with {@link
@@ -2143,6 +2352,40 @@ public class Dataset implements Closeable {
    * @return the statistics of the dataset
    */
   private native DataStatistics nativeGetDataStatistics();
+
+  /**
+   * Read the I/O counters of this dataset without resetting them.
+   *
+   * <p>This includes the primary store and only base stores already opened through this handle.
+   * Stores shared with other handles include their activity too. For example, {@code
+   * dataset.ioStatsSnapshot().getReadBytes()} is the number of bytes read so far.
+   *
+   * @return the I/O counted so far
+   */
+  public IoStats ioStatsSnapshot() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIoStats(false);
+    }
+  }
+
+  /**
+   * Read and reset the I/O counters that {@link #ioStatsSnapshot()} reads.
+   *
+   * <p>Use this to measure one operation: call it once to clear the counters, run the operation,
+   * and call it again. A reset affects every handle that shares a store with this dataset, and each
+   * store is reset separately.
+   *
+   * @return the I/O counted since the counters were last reset
+   */
+  public IoStats ioStatsIncremental() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeIoStats(true);
+    }
+  }
+
+  private native IoStats nativeIoStats(boolean reset);
 
   /**
    * Count distinct Lance-owned Blob v2 objects referenced by live rows of this snapshot. Each
@@ -2731,6 +2974,41 @@ public class Dataset implements Closeable {
   private native void nativeCompact(CompactionOptions options);
 
   /**
+   * Repack sparse Managed Blob payloads at the current branch head without moving rows.
+   *
+   * <p>Routine mode skips objects protected by tags, branch heads or fork points, detached
+   * snapshots, and version hints. Ordinary unpinned history can expire normally.
+   *
+   * <p>When {@link PackEvacuationOptions#getForce()} is {@code true}, targeted Managed or Packed
+   * payloads are moved and deleted slots are cleared at the current branch head only, ignoring cost
+   * thresholds, {@code maxBytesToRewrite}, and snapshot pins. This may temporarily increase
+   * storage. Physical deletion still requires removing any remaining references, expiring old
+   * snapshots, and running cleanup.
+   *
+   * <p>On Lance file format 2.2, a rewrite that would separate a nested Blob column from its
+   * siblings is rejected before staging to preserve compatibility with older readers (format 2.3
+   * supports nested sibling splits). A concurrent commit rejects evacuation so a retry can reassess
+   * liveness.
+   *
+   * @param options pack evacuation options to control selection and purge mode
+   * @return payload accounting metrics for the committed evacuation
+   */
+  public PackEvacuationMetrics evacuateBlobPacks(PackEvacuationOptions options) {
+    Preconditions.checkNotNull(options, "options cannot be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeEvacuateBlobPacks(options);
+    }
+  }
+
+  /** Repack sparse Managed Blob payloads with default options. */
+  public PackEvacuationMetrics evacuateBlobPacks() {
+    return evacuateBlobPacks(PackEvacuationOptions.builder().build());
+  }
+
+  private native PackEvacuationMetrics nativeEvacuateBlobPacks(PackEvacuationOptions options);
+
+  /**
    * Update the config of the dataset. This operation will only overwrite and NOT delete the
    * existing config.
    *
@@ -2742,7 +3020,7 @@ public class Dataset implements Closeable {
     if (ContextIndexBuildProgress.isActive(this)) {
       throw new IllegalStateException("Dataset is busy in an index progress callback");
     }
-    commitConfigUpdate(UpdateMap.builder().updates(tableConfig).replace(true).build());
+    commitConfigUpdate(UpdateMap.builder().updates(tableConfig).replace(false).build());
   }
 
   /**
@@ -3563,7 +3841,7 @@ public class Dataset implements Closeable {
    * <p>{@link #initializeMemWal} must be called before using this method.
    *
    * @param shardId UUID string identifying the write shard
-   * @param config writer configuration; pass {@code null} to use the Lance default configuration
+   * @param config overrides for this writer. Pass {@code null} to use the table defaults.
    * @return a ShardWriter for the shard
    */
   public ShardWriter memWalWriter(String shardId, ShardWriterConfig config) {
@@ -3573,7 +3851,7 @@ public class Dataset implements Closeable {
     }
   }
 
-  /** Get a {@link ShardWriter} for the specified shard using the Lance default configuration. */
+  /** Get a {@link ShardWriter} for the specified shard using the table defaults. */
   public ShardWriter memWalWriter(String shardId) {
     return memWalWriter(shardId, null);
   }

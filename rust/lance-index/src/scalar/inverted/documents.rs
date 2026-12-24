@@ -23,12 +23,13 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_io::storage::Path;
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use crate::FtsPrewarmDocumentStatus;
+use crate::scalar::lance_format::index_payload_budget;
 use crate::scalar::{IndexReader, IndexStore, OldIndexDataFilter, RowIdRemapper};
 
 use super::index::{
@@ -129,12 +130,22 @@ impl CacheKey for DocRowIdsKey {
 }
 
 /// Exact document lengths plus the optional quantized scoring representation.
-#[derive(Debug)]
 pub(super) struct DocLengths {
     values: ScalarBuffer<u32>,
     total_tokens: u64,
     quantized_scoring: bool,
     norms: OnceLock<Box<[u8]>>,
+    admitted_norms: Option<Box<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for DocLengths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocLengths")
+            .field("num_docs", &self.values.len())
+            .field("total_tokens", &self.total_tokens)
+            .field("quantized_scoring", &self.quantized_scoring)
+            .finish()
+    }
 }
 
 impl DeepSizeOf for DocLengths {
@@ -185,6 +196,7 @@ impl DocLengths {
             total_tokens,
             quantized_scoring,
             norms: OnceLock::new(),
+            admitted_norms: None,
         })
     }
 
@@ -210,7 +222,11 @@ impl DocLengths {
             Arc::as_ptr(self) as usize,
             2 * size_of::<usize>() + size_of::<Self>()
             // This shared slot can be populated by scoring on any clone.
-            + if self.quantized_scoring { self.values.len() } else { 0 },
+            + if self.quantized_scoring && self.admitted_norms.is_none() {
+                self.values.len()
+            } else {
+                0
+            },
         );
         memory.pin_lengths(allocations)
     }
@@ -1185,6 +1201,47 @@ impl ResidentAddressProjection {
         } else {
             Some(self.stored_address(doc_id.as_usize()))
         }
+    }
+
+    /// Fold a native window without building or caching an uncharged reverse
+    /// permutation. The common dense ordered projection uses two binary searches.
+    pub(super) fn visit_address_window(
+        &self,
+        window: Range<u64>,
+        mut visit: impl FnMut(u64, DocId),
+    ) -> Result<()> {
+        if window.is_empty() {
+            return Ok(());
+        }
+        let dense_ordered = match self.try_ordered_row_addresses() {
+            Ok(ordered) => !ordered.has_sparse_live_docs(),
+            Err(RowAddressProjectionOrderError::OutOfOrder { .. }) => false,
+            Err(error @ RowAddressProjectionOrderError::Duplicate { .. }) => {
+                return Err(Error::index(format!(
+                    "invalid FTS row-address projection: {error}"
+                )));
+            }
+        };
+        if dense_ordered {
+            let positions = AddressDocIdLookup::Identity.positions_in_address_range(
+                self,
+                window.start,
+                window.end - 1,
+            );
+            for index in positions {
+                visit(self.stored_address(index), DocId::new(index as u32));
+            }
+        } else {
+            for index in 0..self.len() {
+                let doc_id = DocId::new(index as u32);
+                if let Some(address) = self.address(doc_id)
+                    && window.contains(&address)
+                {
+                    visit(address, doc_id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Add only fragments containing a visible document in this projection.
@@ -2298,13 +2355,24 @@ impl PartitionDocuments {
                 format!("{NUM_TOKEN_COL} contains null values"),
             ));
         }
-        Ok(Arc::new(DocLengths::try_new(
+        let mut lengths = DocLengths::try_new(
             column.values().clone(),
             self.num_docs,
             self.persisted_total_tokens,
             self.quantized_scoring,
             &self.path,
-        )?))
+        )?;
+        if self.quantized_scoring
+            && let Some(budget) = index_payload_budget(self.store.as_ref())
+        {
+            // The lengths cell survives the scoring caller. The quantized
+            // backing stays admitted until the last owner drops the cell.
+            let bytes = (self.num_docs as u64)
+                .checked_mul(2)
+                .ok_or_else(|| Error::backpressure("FTS document norms exceed their size bound"))?;
+            lengths.admitted_norms = Some(budget.reserve(bytes)?);
+        }
+        Ok(Arc::new(lengths))
     }
 
     #[cfg(test)]
@@ -3312,7 +3380,7 @@ mod tests {
     use lance_core::cache::{LanceCache, QuickCacheBackend};
     use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
     use roaring::RoaringTreemap;
     use tokio::sync::Notify;
@@ -3550,7 +3618,7 @@ mod tests {
         cache: Arc<LanceCache>,
     ) -> (TempObjDir, Arc<LanceIndexStore>, Arc<LanceCache>) {
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             directory.clone(),
             cache.clone(),
         ));

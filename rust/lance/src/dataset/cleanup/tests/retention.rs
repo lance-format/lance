@@ -129,7 +129,7 @@ async fn cleanup_retention_policy_ladder(
     let orphan = dataset.data_dir().join("uncommitted.lance");
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&orphan, b"uncommitted")
         .await
         .unwrap();
@@ -202,12 +202,7 @@ async fn cleanup_retention_policy_ladder(
         stats.old_versions * 2 + u64::from(delete_unverified)
     );
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&orphan)
-            .await
-            .unwrap(),
+        dataset.table_state.storage.exists(&orphan).await.unwrap(),
         !delete_unverified
     );
     assert_eq!(
@@ -379,7 +374,7 @@ async fn cleanup_separates_expiration_and_thinning(
     let dataset = fixture.open().await.unwrap();
     if let Some(version) = hinted_version {
         write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             version,
         )
@@ -623,13 +618,8 @@ async fn cleanup_thinning_anchors_to_hint(
         }
     }
     let dataset = fixture.open().await.unwrap();
-    assert!(!dataset.table_state.object_store.list_is_lexically_ordered);
-    write_version_hint(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        7,
-    )
-    .await;
+    assert!(!dataset.table_state.storage.list_is_lexically_ordered);
+    write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 7).await;
     let dataset = if pinned_snapshot {
         Box::new(dataset.checkout_version(6).await.unwrap())
     } else {
@@ -760,7 +750,7 @@ async fn cleanup_thinning_fails_on_invalid_hint(
     if is_malformed {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(
                 &dataset
                     .table_state
@@ -774,7 +764,7 @@ async fn cleanup_thinning_fails_on_invalid_hint(
             .unwrap();
     } else {
         write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             hinted_version,
         )
@@ -785,13 +775,13 @@ async fn cleanup_thinning_fails_on_invalid_hint(
             .resolve_version_location(
                 &dataset.table_state.base,
                 hinted_version,
-                dataset.table_state.object_store.inner.as_ref(),
+                dataset.table_state.storage.as_ref(),
             )
             .await
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&location.path)
             .await
             .unwrap();
@@ -818,25 +808,20 @@ async fn cleanup_thinning_falls_back_when_historical_hint_target_was_expired() {
     fixture.create_some_data().await.unwrap();
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
-    write_version_hint(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        1,
-    )
-    .await;
+    write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 1).await;
     let location = dataset
         .table_state
         .commit_handler
         .resolve_version_location(
             &dataset.table_state.base,
             1,
-            dataset.table_state.object_store.inner.as_ref(),
+            dataset.table_state.storage.as_ref(),
         )
         .await
         .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&location.path)
         .await
         .unwrap();
@@ -862,7 +847,7 @@ async fn cleanup_thinning_without_hint_uses_snapshot() {
     let dataset = fixture.open().await.unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(
             &dataset
                 .table_state
@@ -874,7 +859,7 @@ async fn cleanup_thinning_without_hint_uses_snapshot() {
         .await
         .unwrap();
     assert_eq!(
-        read_version_hint(&dataset.table_state.object_store, &dataset.table_state.base)
+        read_version_hint(&dataset.table_state.storage, &dataset.table_state.base)
             .await
             .unwrap(),
         None
@@ -908,12 +893,7 @@ async fn cleanup_expiration_uses_wall_clock(#[values(false, true)] thinning: boo
     MockClock::set_system_time(Duration::from_secs(3600));
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
-    write_version_hint(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        1,
-    )
-    .await;
+    write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 1).await;
     MockClock::set_system_time(Duration::from_secs(86_400));
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.config.extend([
@@ -984,10 +964,10 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
         }
     }
     let dataset = fixture.open().await.unwrap();
-    assert!(!uses_version_hint(&dataset.table_state.object_store));
+    assert!(!uses_version_hint(&dataset.table_state.storage));
     dataset
         .table_state
-        .object_store
+        .storage
         .put(
             &dataset
                 .table_state
@@ -1034,9 +1014,10 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
 #[case::recent(false, 1, false)]
 #[case::at_threshold(false, 8, false)]
 #[case::aged(false, 9, true)]
-#[case::delete_unverified(true, 1, true)]
+// A day after the debris, past the `_blobs/` upload deadline.
+#[case::delete_unverified(true, 2, true)]
 #[tokio::test]
-async fn cleanup_local_object_store_staging_files(
+async fn cleanup_local_storage_staging_files(
     #[values("file", "file-object-store")] scheme: &str,
     #[case] delete_unverified: bool,
     #[case] cleanup_day: i64,
@@ -1124,7 +1105,7 @@ async fn cleanup_local_object_store_staging_files(
     // object_store hides these files even when delete_unverified is requested.
     let listed = dataset
         .table_state
-        .object_store
+        .storage
         .read_dir_all(&dataset.table_state.base, None)
         .try_collect::<Vec<_>>()
         .await
@@ -1251,7 +1232,7 @@ async fn cleanup_temporary_data_files(
     for path in temporary_paths.iter().chain(&preserved_paths) {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(path, b"debris")
             .await
             .unwrap();
@@ -1289,14 +1270,14 @@ async fn cleanup_temporary_data_files(
     assert_eq!(removed.old_versions, 0);
     for path in &temporary_paths {
         assert_eq!(
-            dataset.table_state.object_store.exists(path).await.unwrap(),
+            dataset.table_state.storage.exists(path).await.unwrap(),
             !should_remove,
             "{path}"
         );
     }
     for path in &preserved_paths {
         assert!(
-            dataset.table_state.object_store.exists(path).await.unwrap(),
+            dataset.table_state.storage.exists(path).await.unwrap(),
             "{path}"
         );
     }
@@ -1579,21 +1560,13 @@ async fn retain_n_versions_does_not_read_manifests() {
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
 
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
     let policy = CleanupPolicyBuilder::default()
         .retain_n_versions(&dataset, 2)
         .await
         .unwrap()
         .build();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
 
     assert_eq!(policy.before_version, Some(2));
     assert_eq!(io_stats.read_bytes, 0);
@@ -1631,7 +1604,7 @@ async fn retain_n_versions_rejects_deleted_dataset(#[case] branch: Option<&str>)
     } else {
         dataset
             .table_state
-            .object_store
+            .storage
             .remove_dir_all(dataset.table_state.base.clone())
             .await
             .unwrap();
@@ -1853,7 +1826,7 @@ async fn clean_old_explicit_path_delete_files() {
     let write = |dataset: &Dataset, rel_path: &str, offsets: &[u32]| {
         let base = dataset.table_state.base.clone();
         let version = dataset.manifest.version;
-        let store = dataset.table_state.object_store.clone();
+        let store = dataset.table_state.storage.clone();
         let deletion_file = DeletionFile {
             read_version: version,
             id: 1,
@@ -1933,7 +1906,7 @@ async fn clean_old_explicit_path_delete_files() {
         assert_eq!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&path_of(deletion_file))
                 .await
                 .unwrap(),

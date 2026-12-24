@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::io::commit::{ManifestLocation, VersionTags, read_version_hint};
-use object_store::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
@@ -41,7 +41,7 @@ type LocalManifestId = (u64, u64);
 #[cfg(not(unix))]
 type LocalManifestId = std::path::PathBuf;
 
-async fn local_manifest_id(store: &ObjectStore, path: &Path) -> Result<Option<LocalManifestId>> {
+async fn local_manifest_id(store: &Storage, path: &Path) -> Result<Option<LocalManifestId>> {
     let Some(physical) = store.canonicalize_local_path(path).await? else {
         return Ok(None);
     };
@@ -77,21 +77,20 @@ impl RetentionTags {
             let manifests = catalog
                 .resolve_version_tags(
                     &dataset.branch_location().find_main()?.uri,
-                    &state.object_store,
+                    &state.storage,
                     &dataset.session().store_registry(),
                     state.store_params.as_deref(),
                     &mut tags.by_branch,
                 )
                 .await?;
-            tags.protect_manifests(&state.object_store, manifests)
-                .await?;
+            tags.protect_manifests(&state.storage, manifests).await?;
         }
         Ok(tags)
     }
 
     async fn protect_manifests(
         &mut self,
-        store: &ObjectStore,
+        store: &Storage,
         manifests: Vec<(String, ManifestLocation)>,
     ) -> Result<()> {
         let is_local = store.is_local() || store.scheme() == "file-object-store";
@@ -128,7 +127,7 @@ impl RetentionTags {
 
     pub(super) async fn protects_file(
         &self,
-        store: &ObjectStore,
+        store: &Storage,
         path: &Path,
         size: Option<u64>,
     ) -> Result<bool> {
@@ -223,21 +222,29 @@ impl ProtectedVersions {
     }
 
     pub(super) async fn from_tags(dataset: &Dataset, tags: &RetentionTags) -> Result<Self> {
+        let branches = dataset.branches().list().await?;
+        Self::from_tags_and_branches(dataset, tags, &branches).await
+    }
+
+    pub(super) async fn from_tags_and_branches(
+        dataset: &Dataset,
+        tags: &RetentionTags,
+        branches: &HashMap<String, lance_table_runtime::refs::BranchContents>,
+    ) -> Result<Self> {
         let tagged = tags
             .on_branch(dataset.manifest.branch.as_deref())
             .map(|(&version, _)| version)
             .collect();
 
         let branch_identifier = dataset.branch_identifier().await?;
-        let branches = dataset.branches().list().await?;
         let branch_referenced = branch_identifier
-            .collect_referenced_versions(&branches)
+            .collect_referenced_versions(branches)
             .into_iter()
             .map(|(_name, version)| version)
             .collect();
 
         let hint_floor =
-            read_version_hint(&dataset.table_state.object_store, &dataset.table_state.base).await?;
+            read_version_hint(&dataset.table_state.storage, &dataset.table_state.base).await?;
 
         Ok(Self {
             latest: dataset.manifest.version,
@@ -316,7 +323,7 @@ mod tests {
     async fn local_manifest_protection_uses_filesystem_identity() {
         let directory = tempfile::tempdir().unwrap();
         let root = Path::from_filesystem_path(directory.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let stored = root.clone().join("Snapshot.manifest");
         let alternate = root.clone().join("SNAPSHOT.manifest");
         let other = root.join("other.manifest");
@@ -345,7 +352,7 @@ mod tests {
     #[cfg(feature = "aws")]
     #[tokio::test]
     async fn opendal_manifest_protection_matches_listed_object_keys() {
-        let store = ObjectStore::opendal_memory_for_test();
+        let store = Storage::opendal_memory_for_test();
         let manifest = ManifestLocation::from_external_path(1, "archive~1/1.manifest").unwrap();
         let pinned = manifest.path.clone();
         let other = Path::parse("archive%257E1/1.manifest").unwrap();

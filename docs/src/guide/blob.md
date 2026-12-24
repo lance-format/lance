@@ -241,6 +241,60 @@ inspect. Such cleanup can delete adopted sidecars that newer snapshots still
 reference, because it treats the original data file as their owner. The table
 flag therefore does not protect against these old maintenance paths.
 
+### Reclaiming sparse packs and forced purge
+
+Deleting rows from a Managed Blob table leaves dead payload ranges inside packed
+`_blobs/*.blob` objects until pack evacuation rewrites surviving payloads into
+new objects. Use `evacuate_blob_packs` (Python and Rust) or `evacuateBlobPacks`
+(Java) to repack sparse objects at the current branch head without moving rows.
+
+Routine mode uses Rust defaults (`min_dead_bytes_ratio=0.3`,
+`min_reclaim_to_rewrite_ratio=0.5`, unlimited `max_bytes_to_rewrite`,
+`force=False`) and skips objects pinned by tags, branch heads or fork points,
+detached snapshots, and version hints. Setting `max_bytes_to_rewrite=0` is valid
+and still evacuates 100%-dead objects with no live bytes.
+
+```python
+# Routine evacuation with default thresholds.
+metrics = ds.optimize.evacuate_blob_packs()
+
+# Forced compliance purge at the current branch head.
+metrics = ds.optimize.evacuate_blob_packs(columns=["blob"], force=True)
+```
+
+```java
+import org.lance.compaction.PackEvacuationMetrics;
+import org.lance.compaction.PackEvacuationOptions;
+
+PackEvacuationMetrics metrics = dataset.evacuateBlobPacks();
+PackEvacuationMetrics forced = dataset.evacuateBlobPacks(
+    PackEvacuationOptions.builder()
+        .withColumns(List.of("blob"))
+        .withForce(true)
+        .build());
+```
+
+```rust
+use lance::dataset::optimize::PackEvacuationOptions;
+
+let metrics = dataset.evacuate_blob_packs(PackEvacuationOptions {
+    columns: vec!["blob".into()],
+    force: true,
+    ..Default::default()
+}).await?;
+```
+
+`force=True` moves targeted Managed or Packed payloads and clears deleted slots
+at the **current branch head only**, ignoring cost thresholds, rewrite budgets,
+and snapshot pins. This may temporarily increase storage. Physical deletion of
+the old payload objects still requires removing tags, branches, or other
+references that pin them, expiring old snapshots, and running cleanup.
+
+On Lance file format 2.2, an evacuation that would separate a nested Blob column
+from its siblings is rejected before staging to preserve compatibility with older
+readers (format 2.3 supports nested sibling splits). A concurrent commit rejects
+evacuation so a retry can reassess liveness.
+
 ### Explicit sharing within a table
 
 Advanced writers can upload a payload once and reuse the returned descriptor
@@ -419,9 +473,9 @@ constructing their shared session:
 ```rust
 use std::sync::Arc;
 use lance::session::{Session, UnregisteredExternalBlobPolicy};
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 
-let registry = ObjectStoreRegistry::default()
+let registry = StorageRegistry::default()
     .without_providers(["file", "file-object-store", "file+uring"])?;
 let session = Session::new(0, 0, Arc::new(registry))
     .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny);
@@ -441,7 +495,7 @@ credentials and deployment restrictions.
 
 Externally owned objects can change independently of table versions. Rust store
 wrappers prepare their external read view through
-`WrappingObjectStore::wrap_external_blob`, reusing the same physical store,
+`BackendWrapper::wrap_external_blob`, reusing the same physical store,
 credentials, endpoint, and connection pool. This hook retains the regular
 wrapper by default. A service's immutable page-cache wrapper should return the
 provided original view to bypass that cache, while retaining authorization and

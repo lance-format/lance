@@ -6,14 +6,14 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::transaction::Operation;
 use lance_table_runtime::Table;
 use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use crate::dataset::cleanup::auto_cleanup_hook;
@@ -27,7 +27,7 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
-use crate::index::vector::ivf::validate_committed_vector_segments;
+use crate::index::vector::ivf::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
 
@@ -37,6 +37,7 @@ pub struct LanceCommitHook {
     transaction_read_version: Option<u64>,
     initial_history_lock: Option<InitialHistoryLock>,
     local_built_indices: Vec<IndexMetadata>,
+    prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
 }
 
 impl LanceCommitHook {
@@ -47,6 +48,7 @@ impl LanceCommitHook {
             transaction_read_version: None,
             initial_history_lock: None,
             local_built_indices: Vec::new(),
+            prevalidated_vector_contracts: None,
         }
     }
 
@@ -67,6 +69,14 @@ impl LanceCommitHook {
 
     pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
         self.local_built_indices = indices;
+        self
+    }
+
+    pub(crate) fn with_prevalidated_vector_contracts(
+        mut self,
+        contracts: Option<PrevalidatedVectorContracts>,
+    ) -> Self {
+        self.prevalidated_vector_contracts = contracts;
         self
     }
 
@@ -153,15 +163,62 @@ impl CommitIndexHook for LanceCommitHook {
                 !lance_table::system_index::is_system_index(index)
                     && new_indices.iter().any(|new| new.uuid == index.uuid)
             }) {
-                if let Some(registered) = &registered {
-                    validate_srid_fri_staged_coverage(
+                if let Some(registered) = &registered
+                    && let Err(error) = validate_srid_fri_staged_coverage(
                         &dataset,
                         index,
                         registered,
                         published_v0,
                         &self.local_built_indices,
                     )
-                    .await?;
+                    .await
+                {
+                    // Concurrent rewrites can retire coverage that was valid
+                    // at the writer's snapshot. Only retry segments that
+                    // passed both coverage checks at that snapshot.
+                    if matches!(error, Error::InvalidInput { .. })
+                        && let Some(read_dataset) = self
+                            .read_dataset
+                            .as_deref()
+                            .filter(|read| rebased_from == Some(read.version_id()))
+                    {
+                        let read_registered = read_dataset
+                            .table_view()
+                            .to_table()
+                            .load_index_metadata()
+                            .await?;
+                        let read_published_v0 = read_registered.iter().find(|index| {
+                            index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 0
+                        });
+                        validate_srid_fri_staged_coverage(
+                            read_dataset,
+                            index,
+                            &read_registered,
+                            read_published_v0,
+                            &self.local_built_indices,
+                        )
+                        .await?;
+                        if unverified_coverage_at_commit(
+                            read_dataset,
+                            index,
+                            Some(read_dataset),
+                            None,
+                            &self.local_built_indices,
+                        )
+                        .await?
+                        .is_empty()
+                        {
+                            return Err(Error::retryable_commit_conflict_source(
+                                table.version_id(),
+                                format!(
+                                    "This CreateIndex transaction was preempted by concurrent changes to index coverage after version {}. Please retry.",
+                                    read_dataset.version_id()
+                                )
+                                .into(),
+                            ));
+                        }
+                    }
+                    return Err(error);
                 }
                 let unverified = unverified_coverage_at_commit(
                     &dataset,
@@ -202,7 +259,14 @@ impl CommitIndexHook for LanceCommitHook {
                 }
             }
         }
-        validate_committed_vector_segments(&dataset, operation, candidate, indices).await
+        validate_committed_vector_segments(
+            &dataset,
+            operation,
+            candidate,
+            indices,
+            self.prevalidated_vector_contracts.as_ref(),
+        )
+        .await
     }
 
     async fn supports_batch_remapping(
@@ -235,7 +299,7 @@ impl CommitLifecycleHook for LanceCommitHook {
     async fn copy_managed_blobs(
         &self,
         source: Table,
-        destination_store: &ObjectStore,
+        destination_store: &Storage,
         destination_base: &Path,
         destination_uri: &str,
         manifest: &mut Manifest,

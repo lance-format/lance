@@ -4,19 +4,19 @@
 use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
+use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch};
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use lance_arrow::FieldExt;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::{StorageParams, StorageRegistry, uri_to_url};
 use roaring::RoaringBitmap;
 use url::Url;
 
 use crate::blob::{blob_v2_shape_error, validate_prepared_blob_array};
 use crate::session::UnregisteredExternalBlobPolicy;
-use lance_core::datatypes::BlobV2Layout;
+use lance_core::datatypes::{BlobKind, BlobV2Layout};
 use lance_core::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub struct ExternalBaseCandidate {
     pub base_id: u32,
     pub store_prefix: String,
     pub base_path: Path,
-    pub store_params: ObjectStoreParams,
+    pub store_params: StorageParams,
 }
 
 #[derive(Debug)]
@@ -40,13 +40,13 @@ pub struct ExternalBaseResolver {
     pub(crate) registered_base_ids: RoaringBitmap,
     pub(crate) nested_managed_bases: std::collections::HashMap<u32, String>,
     pub(crate) unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
-    store_registry: Arc<ObjectStoreRegistry>,
+    store_registry: Arc<StorageRegistry>,
 }
 
 impl ExternalBaseResolver {
     pub(crate) fn new(
         candidates: Vec<ExternalBaseCandidate>,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         Self {
             nested_managed_bases: Default::default(),
@@ -68,20 +68,19 @@ impl ExternalBaseResolver {
         let url = uri_to_url(uri)?;
         // A missing provider cannot resolve any registered base. Let controlled
         // reference writes report the session policy instead of a registry error.
-        if self.unregistered_external_blob_policy == UnregisteredExternalBlobPolicy::Deny
-            && self.store_registry.get_provider(url.scheme()).is_none()
-        {
-            return Ok(None);
-        }
-        let uri_path = ObjectStore::extract_path_from_uri(self.store_registry.clone(), uri)?;
-
+        let Some(provider) = self.store_registry.get_provider(url.scheme()) else {
+            if self.unregistered_external_blob_policy == UnregisteredExternalBlobPolicy::Deny {
+                return Ok(None);
+            }
+            return Err(Error::invalid_input(format!(
+                "Unknown scheme: {}",
+                url.scheme()
+            )));
+        };
+        let uri_path = provider.extract_path(&url)?;
         let mut best_match: Option<(usize, ResolvedExternalBase)> = None;
-        let provider = self
-            .store_registry
-            .get_provider(url.scheme())
-            .ok_or_else(|| Error::invalid_input(format!("Unknown scheme: {}", url.scheme())))?;
         for candidate in &self.candidates {
-            let Some(uri_store_prefix) = provider.calculate_object_store_prefix_for_match(
+            let Some(uri_store_prefix) = provider.calculate_storage_prefix_for_match(
                 &url,
                 candidate.store_params.storage_options(),
             )?
@@ -167,6 +166,7 @@ pub(super) fn collect_external_blob_uris(
     selected_rows: &[bool],
     field_path: &str,
     external_uris: &mut Vec<(String, String)>,
+    mut unregistered_prepared: Option<&mut Vec<(String, String)>>,
 ) -> Result<()> {
     if !arrow_field_contains_blob_v2(field) {
         return Ok(());
@@ -185,6 +185,31 @@ pub(super) fn collect_external_blob_uris(
         match BlobV2Layout::classify(struct_array.fields()) {
             Some(BlobV2Layout::Prepared) => {
                 validate_prepared_blob_array(field, array)?;
+                if let Some(unregistered) = unregistered_prepared.as_deref_mut() {
+                    let kinds = struct_array
+                        .column_by_name("kind")
+                        .expect("validated prepared Blob has kind")
+                        .as_primitive::<UInt8Type>();
+                    let blob_ids = struct_array
+                        .column_by_name("blob_id")
+                        .expect("validated prepared Blob has blob_id")
+                        .as_primitive::<UInt32Type>();
+                    let uris = struct_array
+                        .column_by_name("uri")
+                        .expect("validated prepared Blob has uri")
+                        .as_string::<i32>();
+                    for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
+                        if !is_selected || struct_array.is_null(row_idx) {
+                            continue;
+                        }
+                        if kinds.value(row_idx) == BlobKind::External as u8
+                            && blob_ids.value(row_idx) == 0
+                        {
+                            unregistered
+                                .push((field_path.to_string(), uris.value(row_idx).to_string()));
+                        }
+                    }
+                }
                 return Ok(());
             }
             Some(BlobV2Layout::Logical) => {}
@@ -278,6 +303,7 @@ pub(super) fn collect_external_blob_uris(
                     &child_selection,
                     &child_path,
                     external_uris,
+                    unregistered_prepared.as_deref_mut(),
                 )?;
             }
         }
@@ -294,6 +320,7 @@ pub(super) fn collect_external_blob_uris(
                 &child_selection,
                 &child_path,
                 external_uris,
+                unregistered_prepared,
             )?;
         }
         ArrowDataType::LargeList(child) => {
@@ -309,6 +336,7 @@ pub(super) fn collect_external_blob_uris(
                 &child_selection,
                 &child_path,
                 external_uris,
+                unregistered_prepared,
             )?;
         }
         _ => {}
@@ -350,6 +378,7 @@ pub async fn validate_updated_external_blob_references(
         )));
     }
     let mut external_uris = Vec::new();
+    let mut unregistered_prepared = Vec::new();
     for ((field, array), selected_rows) in batch
         .schema()
         .fields()
@@ -363,7 +392,15 @@ pub async fn validate_updated_external_blob_references(
             selected_rows,
             field.name(),
             &mut external_uris,
+            Some(&mut unregistered_prepared),
         )?;
+    }
+
+    if let Some((field_path, uri)) = unregistered_prepared.into_iter().next() {
+        return Err(Error::invalid_input(format!(
+            "External blob URI '{}' in field '{}' has base_id=0 (outside registered external bases)",
+            uri, field_path
+        )));
     }
 
     let mut validated_uris = HashSet::new();
@@ -422,10 +459,10 @@ mod tests {
     };
     use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::ObjectStoreProvider;
-    #[cfg(feature = "azure")]
-    use lance_io::object_store::StorageOptionsAccessor;
     use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+    #[cfg(feature = "azure")]
+    use lance_io::storage::StorageOptionsAccessor;
+    use lance_io::storage::{Storage, StorageProvider};
     use rstest::rstest;
 
     use crate::blob::{
@@ -438,8 +475,12 @@ mod tests {
     struct ReferenceProbeProvider;
 
     #[async_trait]
-    impl ObjectStoreProvider for ReferenceProbeProvider {
-        async fn new_store(&self, _uri: Url, _params: &ObjectStoreParams) -> Result<ObjectStore> {
+    impl StorageProvider for ReferenceProbeProvider {
+        async fn new_backend(
+            &self,
+            _uri: Url,
+            _params: &StorageParams,
+        ) -> Result<lance_io::storage::BackendConfig> {
             panic!("resolving an external reference must not open a store");
         }
 
@@ -448,7 +489,7 @@ mod tests {
                 .map_err(|error| Error::invalid_input(format!("Invalid source path: {error}")))
         }
 
-        fn calculate_object_store_prefix(
+        fn calculate_storage_prefix(
             &self,
             _uri: &Url,
             _options: Option<&std::collections::HashMap<String, String>>,
@@ -458,8 +499,8 @@ mod tests {
     }
 
     #[cfg(feature = "azure")]
-    fn azure_store_params(account_name: &str) -> ObjectStoreParams {
-        ObjectStoreParams {
+    fn azure_store_params(account_name: &str) -> StorageParams {
+        StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), account_name.to_string()),
@@ -473,7 +514,7 @@ mod tests {
     #[cfg(feature = "azure")]
     #[tokio::test]
     async fn test_external_base_resolver_uses_candidate_store_params() {
-        let store_registry = Arc::new(ObjectStoreRegistry::default());
+        let store_registry = Arc::new(StorageRegistry::default());
         let base_a = BasePath::new(
             1,
             "az://container/path-a".to_string(),
@@ -491,11 +532,11 @@ mod tests {
         let base_b_params = azure_store_params("account-b");
 
         let (store_a, extracted_a) =
-            ObjectStore::from_uri_and_params(store_registry.clone(), &base_a.path, &base_a_params)
+            Storage::from_uri_and_params(store_registry.clone(), &base_a.path, &base_a_params)
                 .await
                 .unwrap();
         let (store_b, extracted_b) =
-            ObjectStore::from_uri_and_params(store_registry.clone(), &base_b.path, &base_b_params)
+            Storage::from_uri_and_params(store_registry.clone(), &base_b.path, &base_b_params)
                 .await
                 .unwrap();
 
@@ -541,15 +582,15 @@ mod tests {
     async fn test_external_reference_matches_local_paths_when_provider_is_enabled(
         #[case] uri: &str,
     ) {
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let path = ObjectStore::extract_path_from_uri(registry.clone(), uri).unwrap();
+        let registry = Arc::new(StorageRegistry::default());
+        let path = Storage::extract_path_from_uri(registry.clone(), uri).unwrap();
         let base = path.parent().unwrap();
         let mut resolver = ExternalBaseResolver::new(
             vec![ExternalBaseCandidate {
                 base_id: 2,
                 store_prefix: "file".to_string(),
                 base_path: base,
-                store_params: ObjectStoreParams::default(),
+                store_params: StorageParams::default(),
             }],
             registry,
         );
@@ -562,7 +603,7 @@ mod tests {
     #[tokio::test]
     async fn test_external_reference_preserves_registered_matches_and_input_errors() {
         let registry = Arc::new(
-            ObjectStoreRegistry::default()
+            StorageRegistry::default()
                 .without_providers(["file", "file-object-store", "file+uring"])
                 .unwrap(),
         );
@@ -572,7 +613,7 @@ mod tests {
                 base_id: 2,
                 store_prefix: "probe".to_string(),
                 base_path: Path::from("base"),
-                store_params: ObjectStoreParams::default(),
+                store_params: StorageParams::default(),
             }],
             registry,
         );

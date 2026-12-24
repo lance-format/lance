@@ -46,11 +46,11 @@ use lance_core::{
     },
     utils::blob::blob_path,
 };
+use lance_io::storage::Path;
 use lance_io::{
-    object_store::ObjectStore,
+    storage::Storage,
     traits::{Reader, WriteExt, Writer},
 };
-use object_store::path::Path;
 use tokio::io::AsyncWriteExt;
 
 use crate::paths::BLOBS_DIR;
@@ -313,6 +313,9 @@ fn prepared_to_logical_blob_lance_field(field: &LanceField) -> Result<LanceField
                     logical_child.parent_id = field.id;
                 }
                 normalized.children = logical_children;
+                normalized
+                    .metadata
+                    .remove(super::managed::ADOPTED_PRIMARY_BASE_META_KEY);
                 return Ok(normalized);
             }
             Some(BlobV2Layout::Logical) => return Ok(field.clone()),
@@ -1034,8 +1037,8 @@ pub(super) struct BlobObjectWriter {
 }
 
 impl BlobObjectWriter {
-    pub(crate) async fn try_new(object_store: ObjectStore, path: Path) -> Result<Self> {
-        let writer = object_store.create(&path).await?;
+    pub(crate) async fn try_new(storage: Storage, path: Path) -> Result<Self> {
+        let writer = storage.create(&path).await?;
         Ok(Self {
             path,
             writer: Some(writer),
@@ -1188,14 +1191,10 @@ pub struct PackedBlobWriter {
 
 impl PackedBlobWriter {
     /// Create a packed blob writer for `data_file_path` and `blob_id`.
-    pub async fn try_new(
-        object_store: ObjectStore,
-        data_file_path: Path,
-        blob_id: u32,
-    ) -> Result<Self> {
+    pub async fn try_new(storage: Storage, data_file_path: Path, blob_id: u32) -> Result<Self> {
         let path = sidecar_path_for_data_file(&data_file_path, blob_id)?;
         Ok(Self {
-            upload: BlobObjectWriter::try_new(object_store, path).await?,
+            upload: BlobObjectWriter::try_new(storage, path).await?,
             blob_id,
             ranges: Vec::new(),
         })
@@ -1283,11 +1282,27 @@ impl ManagedBlobWriter {
         &mut self,
         reader: &dyn Reader,
         range: Range<u64>,
+        max_request_size: usize,
     ) -> Result<BlobDescriptor> {
         let written = self
             .upload
-            .write_blob_from_reader(reader, range, 8 * 1024 * 1024)
+            .write_blob_from_reader(reader, range, max_request_size)
             .await?;
+        Ok(self.location.descriptor(written))
+    }
+
+    pub(super) async fn copy_bytes(&mut self, bytes: &[u8]) -> Result<BlobDescriptor> {
+        let next_offset = self
+            .upload
+            .size()
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::invalid_input("Blob object writer offset overflowed"))?;
+        usize::try_from(next_offset).map_err(|_| {
+            Error::invalid_input(format!(
+                "blob destination size {next_offset} exceeds usize::MAX"
+            ))
+        })?;
+        let written = self.upload.write_blob(bytes).await?;
         Ok(self.location.descriptor(written))
     }
 
@@ -1316,14 +1331,14 @@ impl ManagedBlobWriter {
     /// # use lance_core::Result;
     /// # use lance_table_runtime::blob::{BlobDescriptorArrayBuilder, ManagedBlobWriter};
     /// # use lance_table_runtime::{InsertBuilder, WriteParams};
-    /// # use lance_io::object_store::ObjectStore;
+    /// # use lance_io::storage::Storage;
     /// # use lance_file::version::LanceFileVersion;
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir()?;
     /// # let location = dir.path().to_string_lossy();
     /// # let uri = location.as_ref();
-    /// let (store, root) = ObjectStore::from_uri(uri).await?;
+    /// let (store, root) = Storage::from_uri(uri).await?;
     /// let mut writer = ManagedBlobWriter::try_new((*store).clone(), root, None).await?;
     /// writer.write_blob(b"shared payload").await?;
     /// let references = writer.finish().await?;
@@ -1346,15 +1361,11 @@ impl ManagedBlobWriter {
     /// assert!(rows.iter().all(|row| row.data.as_deref() == Some(b"shared payload")));
     /// # Ok(()) }
     /// ```
-    pub async fn try_new(
-        object_store: ObjectStore,
-        base_path: Path,
-        base_id: Option<u32>,
-    ) -> Result<Self> {
+    pub async fn try_new(storage: Storage, base_path: Path, base_id: Option<u32>) -> Result<Self> {
         let location = ManagedBlobLocation::new(base_id);
         let path = location.path(&base_path);
         Ok(Self {
-            upload: BlobObjectWriter::try_new(object_store, path).await?,
+            upload: BlobObjectWriter::try_new(storage, path).await?,
             location,
             ranges: Vec::new(),
         })
@@ -1412,14 +1423,10 @@ pub struct DedicatedBlobWriter {
 
 impl DedicatedBlobWriter {
     /// Create a dedicated blob writer for `data_file_path` and `blob_id`.
-    pub async fn try_new(
-        object_store: ObjectStore,
-        data_file_path: Path,
-        blob_id: u32,
-    ) -> Result<Self> {
+    pub async fn try_new(storage: Storage, data_file_path: Path, blob_id: u32) -> Result<Self> {
         let path = sidecar_path_for_data_file(&data_file_path, blob_id)?;
         Ok(Self {
-            upload: BlobObjectWriter::try_new(object_store, path).await?,
+            upload: BlobObjectWriter::try_new(storage, path).await?,
             blob_id,
         })
     }
@@ -2102,12 +2109,12 @@ mod tests {
         let data_dir = Path::from_absolute_path(temp_dir.std_path().join("data")).unwrap();
         let data_file_key = "data-file".to_string();
         let data_file_path = data_dir.clone().join(format!("{data_file_key}.lance"));
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
 
         let packed_id = 7;
         let packed_path = blob_path(&data_dir, &data_file_key, packed_id);
         let mut packed =
-            PackedBlobWriter::try_new(object_store.clone(), data_file_path.clone(), packed_id)
+            PackedBlobWriter::try_new(storage.clone(), data_file_path.clone(), packed_id)
                 .await
                 .unwrap();
         assert_eq!(packed.path(), &packed_path);
@@ -2133,7 +2140,7 @@ mod tests {
         let dedicated_id = 8;
         let dedicated_path = blob_path(&data_dir, &data_file_key, dedicated_id);
         let mut dedicated =
-            DedicatedBlobWriter::try_new(object_store.clone(), data_file_path, dedicated_id)
+            DedicatedBlobWriter::try_new(storage.clone(), data_file_path, dedicated_id)
                 .await
                 .unwrap();
         assert_eq!(dedicated.path(), &dedicated_path);
@@ -2167,7 +2174,7 @@ mod tests {
         let temp_dir = TempDir::default();
         let data_dir = Path::from_absolute_path(temp_dir.std_path().join("data")).unwrap();
         let data_file_path = data_dir.join("data-file.lance");
-        let mut writer = PackedBlobWriter::try_new(ObjectStore::local(), data_file_path, 7)
+        let mut writer = PackedBlobWriter::try_new(Storage::local(), data_file_path, 7)
             .await
             .unwrap();
 

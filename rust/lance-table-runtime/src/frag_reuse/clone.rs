@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 use lance_core::Error;
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageRegistry};
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
 use lance_table::system_index::frag_reuse::ledger::Mapping;
 use lance_table::system_index::frag_reuse::stable_partition::MAPPING_FILE;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use crate::Table;
@@ -19,8 +19,8 @@ use crate::paths::{FRAG_REUSE_DIR, INDICES_DIR};
 
 use super::storage::{
     FRAG_REUSE_INLINE_DETAILS_LIMIT, decode_frag_reuse_ledger,
-    decode_frag_reuse_ledger_from_content, encode_length_delimited_field,
-    encode_tagged_frag_reuse_details, extract_raw_frag_reuse_content,
+    decode_frag_reuse_ledger_from_content, encode_frag_reuse_details,
+    encode_length_delimited_field, extract_raw_frag_reuse_content,
 };
 
 /// `InlineContent.Transition.stable_partition` (proto field 4).
@@ -229,13 +229,13 @@ pub enum CloneBaseRemap {
 /// it again.
 #[allow(clippy::too_many_arguments)]
 pub async fn relocate_tagged_entry_for_clone(
-    source_store: &ObjectStore,
+    source_store: &Storage,
     source_base: &Path,
     source_manifest: &Manifest,
-    store_registry: Arc<ObjectStoreRegistry>,
+    store_registry: Arc<StorageRegistry>,
     entry: &IndexMetadata,
     base_remap: CloneBaseRemap,
-    target_store: &ObjectStore,
+    target_store: &Storage,
     target_base: &Path,
 ) -> lance_core::Result<(IndexMetadata, Option<Path>)> {
     let details = entry
@@ -271,12 +271,9 @@ pub async fn relocate_tagged_entry_for_clone(
                 // clone commit path. Documented limitation shared with deep
                 // clone's base reads (see
                 // <https://github.com/lance-format/lance/issues/6093>).
-                let (store, _) = ObjectStore::from_uri_and_params(
-                    registry,
-                    &base_path.path,
-                    &Default::default(),
-                )
-                .await?;
+                let (store, _) =
+                    Storage::from_uri_and_params(registry, &base_path.path, &Default::default())
+                        .await?;
                 (Some(store), dir)
             }
         };
@@ -337,8 +334,7 @@ pub async fn relocate_tagged_entry_for_clone(
             .join(FRAG_REUSE_DETAILS_FILE_NAME)
     });
     let details_value =
-        encode_tagged_frag_reuse_details(target_store, target_indices_dir, index_id, relocated)
-            .await?;
+        encode_frag_reuse_details(target_store, target_indices_dir, index_id, &relocated).await?;
     Ok((
         IndexMetadata {
             uuid: index_id,
@@ -432,7 +428,7 @@ pub async fn collect_tagged_row_map_sources(
             .join(FRAG_REUSE_DIR)
             .join(reference.map_id.as_str());
         let mut mapping_size = None;
-        let store = dataset.object_store(reference.base_id).await?;
+        let store = dataset.storage(reference.base_id).await?;
         let mut stream = store.read_dir_all(&map_dir, None);
         loop {
             match stream.try_next().await {
@@ -458,8 +454,8 @@ pub async fn collect_tagged_row_map_sources(
                     ));
                 }
                 Ok(None) => break,
-                Err(Error::NotFound { .. }) => break,
-                Err(error) => return Err(error),
+                Err(lance_io::storage::Error::NotFound { .. }) => break,
+                Err(error) => return Err(error.into()),
             }
         }
         // The copy must produce a working clone: the map's mapping file has

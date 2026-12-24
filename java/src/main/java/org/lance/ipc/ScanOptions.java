@@ -20,7 +20,6 @@ import org.apache.arrow.util.Preconditions;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -28,6 +27,25 @@ import java.util.UUID;
 
 /** Lance scan options. */
 public class ScanOptions {
+  /** Coverage required for an expression filter. See {@link Builder#scalarIndexPolicy}. */
+  public enum ScalarIndexPolicy {
+    /** Allow fallback scans, subject to the fast search setting. */
+    AUTO("auto"),
+    /** Require an exact index result on all selected fragments. */
+    REQUIRE_FULL("require_full");
+
+    private final String rustValue;
+
+    ScalarIndexPolicy(String rustValue) {
+      this.rustValue = rustValue;
+    }
+
+    /** Returns the name the Rust binding parses. */
+    public String toRustString() {
+      return rustValue;
+    }
+  }
+
   /** Whether a scan may read a B-tree index in key order to serve the column orderings. */
   public enum OrderedIndexMode {
     /** Always sort. */
@@ -52,9 +70,22 @@ public class ScanOptions {
     }
   }
 
+  // JNI reads these arrays directly. The builder copies inputs and never mutates them.
+  static final class RowFilters {
+    private final byte[] physicalRowAddresses;
+    private final byte[] rowIdAllowlist;
+    private final byte[] rowIdBlocklist;
+
+    private RowFilters(byte[] physicalRowAddresses, byte[] rowIdAllowlist, byte[] rowIdBlocklist) {
+      this.physicalRowAddresses = physicalRowAddresses;
+      this.rowIdAllowlist = rowIdAllowlist;
+      this.rowIdBlocklist = rowIdBlocklist;
+    }
+  }
+
   private final Optional<List<Integer>> fragmentIds;
   private final Optional<List<FragmentSlice>> fragmentSlices;
-  private final Optional<byte[]> physicalRowAddresses;
+  private final RowFilters rowFilters;
   private final Optional<List<UUID>> indexSegments;
   private final Optional<Long> batchSize;
   private final Optional<Long> batchSizeBytes;
@@ -76,6 +107,7 @@ public class ScanOptions {
   private final Optional<MaterializationStyle> lateMaterialization;
   private final Optional<List<ColumnOrdering>> columnOrderings;
   private final boolean useScalarIndex;
+  private final ScalarIndexPolicy scalarIndexPolicy;
   private final Optional<List<String>> ignoredScalarIndices;
   private final OrderedIndexMode orderedIndex;
   private final Optional<ByteBuffer> substraitAggregate;
@@ -257,7 +289,7 @@ public class ScanOptions {
     this(
         fragmentIds,
         Optional.empty(),
-        Optional.empty(),
+        new RowFilters(null, null, null),
         indexSegments,
         batchSize,
         Optional.empty(),
@@ -279,6 +311,7 @@ public class ScanOptions {
         Optional.empty(),
         columnOrderings,
         useScalarIndex,
+        ScalarIndexPolicy.AUTO,
         Optional.empty(),
         OrderedIndexMode.AUTO,
         substraitAggregate,
@@ -292,7 +325,7 @@ public class ScanOptions {
   private ScanOptions(
       Optional<List<Integer>> fragmentIds,
       Optional<List<FragmentSlice>> fragmentSlices,
-      Optional<byte[]> physicalRowAddresses,
+      RowFilters rowFilters,
       Optional<List<UUID>> indexSegments,
       Optional<Long> batchSize,
       Optional<Long> batchSizeBytes,
@@ -314,6 +347,7 @@ public class ScanOptions {
       Optional<MaterializationStyle> lateMaterialization,
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
+      ScalarIndexPolicy scalarIndexPolicy,
       Optional<List<String>> ignoredScalarIndices,
       OrderedIndexMode orderedIndex,
       Optional<ByteBuffer> substraitAggregate,
@@ -345,11 +379,11 @@ public class ScanOptions {
         !(strictBatchSize && batchSizeBytes.isPresent()),
         "strictBatchSize=true cannot be combined with batchSizeBytes");
     Preconditions.checkArgument(
-        !(fragmentSlices.isPresent() && physicalRowAddresses.isPresent()),
+        !(fragmentSlices.isPresent() && rowFilters.physicalRowAddresses != null),
         "Cannot set both fragmentSlices and physicalRowAddresses");
     this.fragmentIds = fragmentIds;
     this.fragmentSlices = fragmentSlices;
-    this.physicalRowAddresses = physicalRowAddresses;
+    this.rowFilters = rowFilters;
     this.indexSegments = indexSegments;
     this.batchSize = batchSize;
     this.batchSizeBytes = batchSizeBytes;
@@ -371,6 +405,7 @@ public class ScanOptions {
     this.lateMaterialization = lateMaterialization;
     this.columnOrderings = columnOrderings;
     this.useScalarIndex = useScalarIndex;
+    this.scalarIndexPolicy = scalarIndexPolicy;
     ignoredScalarIndices.ifPresent(
         names -> {
           for (String name : names) {
@@ -422,7 +457,29 @@ public class ScanOptions {
    *     empty.
    */
   public Optional<byte[]> getPhysicalRowAddresses() {
-    return physicalRowAddresses.map(bytes -> Arrays.copyOf(bytes, bytes.length));
+    return Optional.ofNullable(rowFilters.physicalRowAddresses).map(byte[]::clone);
+  }
+
+  /** Returns a copy of the serialized logical row IDs to keep, if specified. */
+  public Optional<byte[]> getRowIdAllowlist() {
+    return Optional.ofNullable(rowFilters.rowIdAllowlist).map(byte[]::clone);
+  }
+
+  /** Returns a copy of the serialized logical row IDs to exclude, if specified. */
+  public Optional<byte[]> getRowIdBlocklist() {
+    return Optional.ofNullable(rowFilters.rowIdBlocklist).map(byte[]::clone);
+  }
+
+  // Share the immutable arrays across split workers, but honor subclasses that supply
+  // their own selection through the public getters.
+  RowFilters getRowFilters() {
+    if (getClass() == ScanOptions.class) {
+      return rowFilters;
+    }
+    return new RowFilters(
+        getPhysicalRowAddresses().map(byte[]::clone).orElse(null),
+        getRowIdAllowlist().map(byte[]::clone).orElse(null),
+        getRowIdBlocklist().map(byte[]::clone).orElse(null));
   }
 
   /**
@@ -611,6 +668,11 @@ public class ScanOptions {
     return useScalarIndex;
   }
 
+  /** Returns the scalar index coverage policy. */
+  public ScalarIndexPolicy getScalarIndexPolicy() {
+    return scalarIndexPolicy;
+  }
+
   /**
    * Get scalar index names ignored during expression-filter planning.
    *
@@ -678,13 +740,18 @@ public class ScanOptions {
     return disableScoringAutoprojection;
   }
 
+  private static String byteCount(byte[] bytes) {
+    return bytes == null ? null : bytes.length + " bytes";
+  }
+
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
         .add("fragmentIds", fragmentIds.orElse(null))
         .add("fragmentSlices", fragmentSlices.orElse(null))
-        .add(
-            "physicalRowAddresses", physicalRowAddresses.map(b -> b.length + " bytes").orElse(null))
+        .add("physicalRowAddresses", byteCount(rowFilters.physicalRowAddresses))
+        .add("rowIdAllowlist", byteCount(rowFilters.rowIdAllowlist))
+        .add("rowIdBlocklist", byteCount(rowFilters.rowIdBlocklist))
         .add("indexSegments", indexSegments.orElse(null))
         .add("batchSize", batchSize.orElse(null))
         .add("batchSizeBytes", batchSizeBytes.orElse(null))
@@ -708,6 +775,7 @@ public class ScanOptions {
         .add("lateMaterialization", lateMaterialization.orElse(null))
         .add("columnOrdering", columnOrderings)
         .add("useScalarIndex", useScalarIndex)
+        .add("scalarIndexPolicy", scalarIndexPolicy)
         .add("ignoredScalarIndices", ignoredScalarIndices.orElse(null))
         .add("orderedIndex", orderedIndex)
         .add("fastSearch", fastSearch)
@@ -725,7 +793,9 @@ public class ScanOptions {
   public static class Builder {
     private Optional<List<Integer>> fragmentIds = Optional.empty();
     private Optional<List<FragmentSlice>> fragmentSlices = Optional.empty();
-    private Optional<byte[]> physicalRowAddresses = Optional.empty();
+    private byte[] physicalRowAddresses;
+    private byte[] rowIdAllowlist;
+    private byte[] rowIdBlocklist;
     private Optional<List<UUID>> indexSegments = Optional.empty();
     private Optional<Long> batchSize = Optional.empty();
     private Optional<Long> batchSizeBytes = Optional.empty();
@@ -747,6 +817,7 @@ public class ScanOptions {
     private Optional<MaterializationStyle> lateMaterialization = Optional.empty();
     private Optional<List<ColumnOrdering>> columnOrderings = Optional.empty();
     private boolean useScalarIndex = true;
+    private ScalarIndexPolicy scalarIndexPolicy = ScalarIndexPolicy.AUTO;
     private Optional<List<String>> ignoredScalarIndices = Optional.empty();
     private OrderedIndexMode orderedIndex = OrderedIndexMode.AUTO;
     private boolean fastSearch = false;
@@ -766,7 +837,10 @@ public class ScanOptions {
     public Builder(ScanOptions options) {
       this.fragmentIds = options.getFragmentIds();
       this.fragmentSlices = options.getFragmentSlices();
-      this.physicalRowAddresses = options.getPhysicalRowAddresses();
+      RowFilters filters = options.getRowFilters();
+      this.physicalRowAddresses = filters.physicalRowAddresses;
+      this.rowIdAllowlist = filters.rowIdAllowlist;
+      this.rowIdBlocklist = filters.rowIdBlocklist;
       this.indexSegments = options.getIndexSegments();
       this.batchSize = options.getBatchSize();
       this.batchSizeBytes = options.getBatchSizeBytes();
@@ -788,6 +862,7 @@ public class ScanOptions {
       this.lateMaterialization = options.getLateMaterialization();
       this.columnOrderings = options.getColumnOrderings();
       this.useScalarIndex = options.isUseScalarIndex();
+      this.scalarIndexPolicy = options.getScalarIndexPolicy();
       this.ignoredScalarIndices = options.getIgnoredScalarIndices();
       this.orderedIndex = options.getOrderedIndex();
       this.fastSearch = options.isFastSearch();
@@ -844,8 +919,42 @@ public class ScanOptions {
      */
     public Builder physicalRowAddresses(byte[] physicalRowAddresses) {
       Preconditions.checkNotNull(physicalRowAddresses, "physicalRowAddresses must not be null");
-      this.physicalRowAddresses =
-          Optional.of(Arrays.copyOf(physicalRowAddresses, physicalRowAddresses.length));
+      this.physicalRowAddresses = physicalRowAddresses.clone();
+      return this;
+    }
+
+    /**
+     * Keep only rows whose {@code _rowid} is in the serialized set. An empty set selects no rows.
+     * Read the IDs from the same dataset snapshot. With stable IDs enabled, {@code _rowid} can
+     * differ from {@code _rowaddr}. The mask intersects with physical selection and filters before
+     * aggregation. Plain scans with a row ID mask require V2 storage and cannot require full scalar
+     * index coverage.
+     *
+     * <p>For split scans, copy these options to every worker with {@link
+     * Builder#Builder(ScanOptions)}. Splits contain only physical slices. A {@link
+     * #rowIdBlocklist(byte[])} takes precedence.
+     *
+     * @param rowIdAllowlist bytes from {@link LanceScanner#serializeRowIds(long[])}
+     * @return this builder
+     */
+    public Builder rowIdAllowlist(byte[] rowIdAllowlist) {
+      Preconditions.checkNotNull(rowIdAllowlist, "rowIdAllowlist must not be null");
+      this.rowIdAllowlist = rowIdAllowlist.clone();
+      return this;
+    }
+
+    /**
+     * Exclude rows whose {@code _rowid} is in the serialized set, even if they also appear in the
+     * {@link #rowIdAllowlist(byte[])}. Without an allowlist, all other eligible rows are kept. An
+     * empty blocklist excludes no rows. The same storage and index restrictions apply to both
+     * lists. Apply the same blocklist on each split worker.
+     *
+     * @param rowIdBlocklist bytes from {@link LanceScanner#serializeRowIds(long[])}
+     * @return this builder
+     */
+    public Builder rowIdBlocklist(byte[] rowIdBlocklist) {
+      Preconditions.checkNotNull(rowIdBlocklist, "rowIdBlocklist must not be null");
+      this.rowIdBlocklist = rowIdBlocklist.clone();
       return this;
     }
 
@@ -1111,6 +1220,21 @@ public class ScanOptions {
     }
 
     /**
+     * Set the scalar index coverage policy. The default is {@link ScalarIndexPolicy#AUTO}.
+     *
+     * <p>For example, {@code filter("id = 42").scalarIndexPolicy(ScalarIndexPolicy.REQUIRE_FULL)}
+     * fails planning if any selected fragment needs a fallback scan, recheck or overlay replay.
+     * Fetching matching rows can still be expensive. Requires an ordinary filtered V2 scan with
+     * scalar indices enabled. Searches, ordering, row masks, fragment slices, deleted-row inclusion
+     * and fast search are incompatible with this mode.
+     */
+    public Builder scalarIndexPolicy(ScalarIndexPolicy policy) {
+      this.scalarIndexPolicy =
+          Preconditions.checkNotNull(policy, "scalarIndexPolicy cannot be null");
+      return this;
+    }
+
+    /**
      * Ignore named scalar indices from expression-filter planning and ordered reads.
      *
      * <p>Other scalar indices remain eligible, and the original filter is still evaluated for rows
@@ -1249,14 +1373,14 @@ public class ScanOptions {
      * @return LanceScanOptions instance with the specified parameters.
      */
     public ScanOptions build() {
-      if (fragmentSlices.isPresent() && physicalRowAddresses.isPresent()) {
+      if (fragmentSlices.isPresent() && physicalRowAddresses != null) {
         throw new IllegalArgumentException(
             "Cannot set both fragmentSlices and physicalRowAddresses");
       }
       return new ScanOptions(
           fragmentIds,
           fragmentSlices,
-          physicalRowAddresses,
+          new RowFilters(physicalRowAddresses, rowIdAllowlist, rowIdBlocklist),
           indexSegments,
           batchSize,
           batchSizeBytes,
@@ -1278,6 +1402,7 @@ public class ScanOptions {
           lateMaterialization,
           columnOrderings,
           useScalarIndex,
+          scalarIndexPolicy,
           ignoredScalarIndices,
           orderedIndex,
           substraitAggregate,

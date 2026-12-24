@@ -12,12 +12,12 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_file::datatypes::Fields;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::strong_etag;
+use lance_io::storage::strong_etag;
 use lance_io::traits::Reader;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+use lance_table::io::commit::ManifestLocation;
 use lance_table::transaction::Transaction;
 
 use crate::Table;
@@ -47,7 +47,7 @@ struct CatchUpTransactionKey<'a> {
     location: &'a ManifestLocation,
     etag: &'a str,
     size: u64,
-    store: Weak<dyn object_store::ObjectStore>,
+    store: lance_io::storage::BackendIdentity,
 }
 
 impl<'a> CatchUpTransactionKey<'a> {
@@ -60,12 +60,12 @@ impl<'a> CatchUpTransactionKey<'a> {
             location,
             etag,
             size: location.size?,
-            store: Arc::downgrade(&dataset.state.object_store.inner),
+            store: dataset.state.storage.backend_identity(),
         })
     }
 
     fn store_address(&self) -> u64 {
-        self.store.as_ptr().cast::<()>() as usize as u64
+        self.store.addr() as u64
     }
 }
 
@@ -102,7 +102,7 @@ impl CacheKey for CatchUpTransactionKey<'_> {
 
 struct CatchUpTransaction {
     // Keep the allocation identity alive without retaining the object store.
-    store: Weak<dyn object_store::ObjectStore>,
+    store: lance_io::storage::BackendIdentity,
     transaction: Arc<Transaction>,
     // The latest snapshot can be held by another catch-up reader or the
     // ordinary caches populated by a confirmed write.
@@ -164,7 +164,7 @@ async fn read_catch_up_manifest(
 ) -> Result<ManifestSections> {
     let state = &dataset.state;
     let sections = Table::load_manifest_from_reader(
-        &state.object_store,
+        &state.storage,
         location,
         &state.uri,
         &state.session,
@@ -172,21 +172,25 @@ async fn read_catch_up_manifest(
         prefetch_indices,
     )
     .await?;
-    if sections.manifest.version != location.version
-        || sections.manifest.branch != dataset.manifest.branch
-    {
+    validate_manifest_location(dataset, location, &sections.manifest)?;
+    Ok(sections)
+}
+
+pub(super) fn validate_manifest_location(
+    dataset: &Table,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+) -> Result<()> {
+    if manifest.version != location.version || manifest.branch != dataset.manifest.branch {
         return Err(Error::corrupt_file(
             location.path.clone(),
             format!(
                 "expected {:?}@{}, found {:?}@{}",
-                dataset.manifest.branch,
-                location.version,
-                sections.manifest.branch,
-                sections.manifest.version
+                dataset.manifest.branch, location.version, manifest.branch, manifest.version
             ),
         ));
     }
-    Ok(sections)
+    Ok(())
 }
 
 /// Read a historical parent from the active commit store, without using the
@@ -198,7 +202,7 @@ pub(super) async fn read_rebase_parent_manifest(
     let state = &dataset.state;
     let location = state
         .commit_handler
-        .resolve_version_location(&state.base, version, &state.object_store.inner)
+        .resolve_version_location(&state.base, version, &state.storage)
         .await?;
     if location.version != version {
         return Err(Error::corrupt_file(
@@ -216,7 +220,7 @@ pub(super) async fn read_rebase_parent_manifest(
     }
 
     let (location, reader) =
-        Table::open_catch_up_snapshot(&state.object_store, &location, &state.session).await?;
+        Table::open_catch_up_snapshot(&state.storage, &location, &state.session).await?;
     let sections = read_catch_up_manifest(dataset, &location, reader.as_ref(), false).await?;
     Ok((sections.manifest, location))
 }
@@ -264,7 +268,7 @@ async fn load_transaction_input(
     {
         let read = async {
             let reader = state
-                .object_store
+                .storage
                 .open_with_expected_generation(&location.path, size, etag)
                 .await?;
             let sections =
@@ -383,8 +387,7 @@ async fn finish_transaction(
             // A later conditional range can fail even if the manifest tail
             // matched. Restart both reads from one coherent storage response.
             let (location, reader) =
-                Table::open_catch_up_snapshot(&state.object_store, location, &state.session)
-                    .await?;
+                Table::open_catch_up_snapshot(&state.storage, location, &state.session).await?;
             let mut sections =
                 read_catch_up_manifest(dataset, &location, reader.as_ref(), is_latest).await?;
             let transaction =
@@ -443,7 +446,7 @@ async fn finish_transaction(
 
 // Schema equality omits schema metadata. File sizes, on the other hand,
 // can be learned by a read without changing the published snapshot.
-fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
+pub fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
     if held.schema.metadata != registered.schema.metadata {
         return false;
     }
@@ -497,7 +500,7 @@ pub(super) async fn prepare_managed_history(
     let version = dataset.manifest.version;
     let locations = state
         .commit_handler
-        .list_manifest_locations_since(&state.base, &state.object_store, version.saturating_sub(1))
+        .list_manifest_locations_since(&state.base, &state.storage, version.saturating_sub(1))
         .try_collect::<Vec<_>>()
         .await?;
     let base = locations
@@ -536,26 +539,18 @@ fn load_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
     registered: Option<Vec<ManifestLocation>>,
+    since_version: u64,
 ) -> NewTransactionResult<'_> {
-    // Include the current V1 version so even an up-to-date writer can observe
-    // migration without a second listing. Only newer transactions are loaded.
-    // On non-lexically-ordered stores the hint still avoids an O(n) listing.
-    let io_parallelism = dataset.state.object_store.as_ref().io_parallelism();
+    let io_parallelism = dataset.state.storage.as_ref().io_parallelism();
     // Both stages must poll their input even when the store permits only one I/O.
     let stage_parallelism = (io_parallelism / 2).max(1);
-    let since_version = if dataset.state.manifest_location.naming_scheme == ManifestNamingScheme::V1
-    {
-        dataset.manifest.version.saturating_sub(1)
-    } else {
-        dataset.manifest.version
-    };
     let (location_tx, location_rx) = tokio::sync::oneshot::channel();
     let mut location_tx = Some(location_tx);
     let locations = match registered {
         Some(locations) => futures::stream::iter(locations.into_iter().map(Ok)).boxed(),
         None => dataset.state.commit_handler.list_manifest_locations_since(
             &dataset.state.base,
-            dataset.state.object_store.as_ref(),
+            dataset.state.storage.as_ref(),
             since_version,
         ),
     }
@@ -564,7 +559,10 @@ fn load_new_transactions(
             let _ = tx.send(location.clone());
         }
     })
-    .try_filter(|location| futures::future::ready(location.version > dataset.manifest.version));
+    // Locations are newest first. Stop at the base without fetching another page.
+    .try_take_while(|location| {
+        futures::future::ready(Ok(location.version > dataset.manifest.version))
+    });
 
     // Will send the latest manifest via a channel.
     let (latest_tx, latest_rx) = tokio::sync::oneshot::channel();
@@ -626,18 +624,23 @@ pub async fn load_and_sort_new_transactions(
 ) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
     let mut dataset = dataset.clone();
     let history = prepare_managed_history(&mut dataset).await?;
-    let (dataset, transactions, _) =
-        load_and_sort_new_transactions_with_location(&dataset, source, history).await?;
+    let (dataset, transactions, _) = load_and_sort_new_transactions_with_location(
+        &dataset,
+        source,
+        history,
+        dataset.version_id(),
+    )
+    .await?;
     Ok((dataset, transactions))
 }
 
 /// Also return the first authoritative location observed by the listing.
-/// It can be the current version after migration; it is absent if no retained
-/// manifest satisfies the listing bound, so a commit must use its resolver.
+/// For an unmanaged listing it is absent if no version exceeds the listing bound.
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
     registered: Option<Vec<ManifestLocation>>,
+    since_version: u64,
 ) -> Result<(
     Table,
     Vec<(u64, Arc<Transaction>)>,
@@ -646,7 +649,7 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     let NewTransactionResult {
         dataset: new_ds,
         new_transactions,
-    } = load_new_transactions(dataset, source, registered);
+    } = load_new_transactions(dataset, source, registered, since_version);
     let new_transactions = new_transactions.try_collect::<Vec<_>>();
     let ((new_ds, location), mut txns) =
         futures::future::try_join(new_ds, new_transactions).await?;

@@ -25,13 +25,13 @@ use lance_file::concat::EncodedFileInput;
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use mock_instant::thread_local::MockClock;
-use object_store::path::Path;
 use rstest::rstest;
 use sha2::{Digest, Sha256};
 
@@ -342,7 +342,7 @@ async fn managed_part_checks_real_file_before_creating_output(
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&dataset.data_dir().join(target.0.file_name()))
             .await
             .unwrap()
@@ -408,7 +408,7 @@ async fn managed_part_rejects_invalid_descriptions_and_duplicate_inputs() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&dataset.data_dir().join(target.0.file_name()))
             .await
             .unwrap()
@@ -473,7 +473,7 @@ async fn abandoned_target_cleanup_includes_failed_writes_and_preserves_other_tar
         .join(assembled.path.as_str());
     assert!(
         dataset
-            .object_store(base_id)
+            .storage(base_id)
             .await
             .unwrap()
             .exists(&assembled_path)
@@ -494,7 +494,7 @@ async fn abandoned_target_cleanup_includes_failed_writes_and_preserves_other_tar
         .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(error.to_string().contains("injected input failure"));
-    let store = dataset.object_store(base_id).await.unwrap();
+    let store = dataset.storage(base_id).await.unwrap();
     let data_dir = dataset.data_file_dir_for_base(base_id).unwrap();
     let staging = data_dir.clone().join("_parts").join(target.0.file_name());
     // Simulate durable objects left when a worker exits without returning a part.
@@ -637,7 +637,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
     assert_eq!(target.0.schema(), dataset.schema());
     assert_eq!(target.0.base_id(), base_id);
     let data_dir = dataset.data_file_dir_for_base(base_id).unwrap();
-    let store = dataset.object_store(base_id).await.unwrap();
+    let store = dataset.storage(base_id).await.unwrap();
     assert!(
         !store
             .exists(&data_dir.clone().join(target.0.file_name()))
@@ -662,7 +662,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
         .checkout_version(snapshot)
         .await
         .unwrap();
-    let store = dataset.object_store(base_id).await.unwrap();
+    let store = dataset.storage(base_id).await.unwrap();
     let blob_dir = data_dir.clone().join(target.data_file_key());
     let blobs_before = store
         .list(Some(blob_dir.clone()))
@@ -747,6 +747,28 @@ async fn blob_part_requires_an_id_lease_before_writing() {
     );
 }
 
+/// A part writes into a target named before its rows, so a prepared Dedicated
+/// row naming an ID in the part's lease is kept.
+#[tokio::test]
+async fn blob_part_keeps_a_prepared_sidecar_reference_in_its_lease() {
+    let schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(b"old").unwrap();
+    let original = RecordBatch::try_new(schema, vec![blobs.finish().unwrap()]).unwrap();
+    let dataset = dataset_of(original, LanceFileVersion::V2_2).await;
+    let target = DataFileTarget::new(
+        None,
+        Arc::new(dataset.schema().clone()),
+        dataset.manifest.data_storage_format.lance_file_format(),
+    )
+    .unwrap();
+    let mut prepared = BlobDescriptorArrayBuilder::new("blob");
+    prepared.push_dedicated(3, 4).unwrap();
+    let (field, array) = prepared.finish().unwrap().into_parts();
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+    write_part(&dataset, &target, Some(1..10), batch).await;
+}
+
 #[tokio::test]
 async fn data_file_part_rejects_non_empty_file_relative_inline_blob() {
     let schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
@@ -757,7 +779,7 @@ async fn data_file_part_rejects_non_empty_file_relative_inline_blob() {
     let fragment = only_fragment(&dataset);
     let data_file = &fragment.metadata().files[0];
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         SchedulerConfig::default_for_testing(),
     );
     let file = scheduler
@@ -929,7 +951,7 @@ async fn blob_parts_write_sidecars_in_final_namespace_and_concat_descriptors() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&dataset.data_dir().join(other_target.0.file_name()))
             .await
             .unwrap()
@@ -969,7 +991,7 @@ async fn managed_part_rejects_changed_physical_size_before_output(#[case] grow: 
         .0
         .parts_dir(&dataset.data_dir())
         .join(part_file_name(&part).as_str());
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let original = store
         .read_object(&path)
         .await
@@ -1090,7 +1112,7 @@ async fn completed_blob_uploads_round_trip_through_nested_columns(
     let empty_relative = Path::from("_blobs/ingest/attempt-1/empty.payload");
     let empty_absolute: Path = root.parts().chain(empty_relative.parts()).collect();
     let payload = Bytes::from(vec![0x6D; 128 * 1024]);
-    let store = dataset.object_store(base_id).await.unwrap();
+    let store = dataset.storage(base_id).await.unwrap();
     store
         .put_payload(&absolute, payload.clone().into())
         .await
@@ -1227,7 +1249,7 @@ async fn fragment_copies_registered_blob_ranges_with_bounded_requests() {
     let mut source_data = vec![0x13; MAX_REQUEST + 64];
     source_data[MAX_REQUEST..].fill(0x71);
     let source_data = Bytes::from(source_data);
-    let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+    let (store, _) = Storage::from_uri("memory://").await.unwrap();
     let path = Path::from("existing-sidecar");
     store.put(&path, &source_data).await.unwrap();
     store.io_stats_incremental();
@@ -1316,7 +1338,7 @@ async fn part_page_count(
         .parts_dir(&dataset.data_file_dir_for_base(target.0.base_id()).unwrap())
         .join(part_file_name(&part).as_str());
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         SchedulerConfig::default_for_testing(),
     );
     let file = scheduler

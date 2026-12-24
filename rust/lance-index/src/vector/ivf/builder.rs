@@ -10,7 +10,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt32Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, UInt32Array, UInt64Array};
 use futures::TryStreamExt;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use lance_core::error::{Error, Result};
 
@@ -133,6 +133,12 @@ pub struct IvfBuildParams {
 
     /// Storage options used to load precomputed partitions or a partition artifact.
     pub storage_options: Option<HashMap<String, String>>,
+
+    /// Number of storage batches whose page writes the merge step may leave pending while the
+    /// next batches are encoded. 0 (the default) writes each batch before starting the next.
+    /// A deeper pipeline holds roughly this many partitions of encoded pages in memory.
+    /// Used by single-node builds only.
+    pub merge_write_pipeline_depth: usize,
 }
 
 impl Default for IvfBuildParams {
@@ -154,6 +160,7 @@ impl Default for IvfBuildParams {
             shuffle_partition_batches: 1024 * 10,
             shuffle_partition_concurrency: 2,
             storage_options: None,
+            merge_write_pipeline_depth: 0,
         }
     }
 }

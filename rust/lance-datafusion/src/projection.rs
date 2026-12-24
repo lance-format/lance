@@ -920,6 +920,55 @@ mod tests {
         assert_eq!(&values, &expected, "{expression}");
     }
 
+    /// A map lookup such as `m['k']` reads the map column. Its key is not a
+    /// field, so the column it is on was not read and the lookup failed.
+    #[test]
+    fn test_map_lookup_projection() {
+        use arrow_array::builder::{Int32Builder, MapBuilder, StringBuilder};
+
+        let mut builder = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        builder.keys().append_value("k");
+        builder.values().append_value(1);
+        builder.append(true).unwrap();
+        builder.keys().append_value("j");
+        builder.values().append_value(3);
+        builder.keys().append_value("k");
+        builder.values().append_value(2);
+        builder.append(true).unwrap();
+        builder.append(false).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("m", Arc::new(builder.finish()) as ArrayRef),
+        ])
+        .unwrap();
+        let base = Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap());
+
+        for (expression, expected) in [
+            ("m['k']", Int32Array::from(vec![Some(1), Some(2), None])),
+            ("m['j']", Int32Array::from(vec![None, Some(3), None])),
+        ] {
+            let plan = ProjectionPlan::from_expressions(base.clone(), &[("y", expression)])
+                .unwrap_or_else(|error| panic!("{expression}: {error}"));
+            assert_eq!(
+                plan.physical_projection.to_arrow_schema().field(0).name(),
+                "m",
+                "{expression}"
+            );
+            let physical_exprs = plan.to_physical_exprs(batch.schema().as_ref()).unwrap();
+            let values = physical_exprs[0]
+                .0
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                values.as_ref(),
+                &expected as &dyn arrow_array::Array,
+                "{expression}"
+            );
+        }
+    }
+
     #[test]
     fn test_stored_scoring_column_is_case_insensitive() {
         for (stored_name, requested_name) in [("_Distance", "_distance"), ("_Score", "_score")] {

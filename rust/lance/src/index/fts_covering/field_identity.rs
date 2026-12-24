@@ -86,8 +86,7 @@ pub(super) async fn field_binding(
     }
     let verify = || verify_lineage(dataset, version, uuid, ids);
     let state = &dataset.table_state;
-    if let Some(landing) =
-        ManifestTransactionKey::new(&state.object_store, dataset.manifest_location())
+    if let Some(landing) = ManifestTransactionKey::new(&state.storage, dataset.manifest_location())
     {
         let key = FieldBindingKey(format!("{}/{source}/{ids:?}", landing.key()));
         if cache_only {

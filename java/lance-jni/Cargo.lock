@@ -2726,7 +2726,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4002,7 +4002,7 @@ checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
 name = "lance"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4057,7 +4057,6 @@ dependencies = [
  "metrics",
  "moka",
  "num-traits",
- "object_store 0.14.3",
  "permutation",
  "pin-project",
  "prost",
@@ -4082,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4107,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -4116,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4136,7 +4135,7 @@ dependencies = [
  "metrics",
  "moka",
  "num_cpus",
- "object_store 0.14.3",
+ "percent-encoding",
  "pin-project",
  "prost",
  "quick_cache",
@@ -4145,16 +4144,18 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
  "twox-hash",
  "url",
+ "uuid",
 ]
 
 [[package]]
 name = "lance-datafusion"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4187,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4216,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4225,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4259,7 +4260,7 @@ dependencies = [
 
 [[package]]
 name = "lance-file"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4280,7 +4281,6 @@ dependencies = [
  "lance-io",
  "log",
  "num-traits",
- "object_store 0.14.3",
  "prost",
  "prost-types",
  "serde",
@@ -4291,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "lance-geo"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4376,7 +4376,6 @@ dependencies = [
  "nalgebra",
  "ndarray",
  "num-traits",
- "object_store 0.14.3",
  "prost",
  "prost-types",
  "rand 0.9.5",
@@ -4397,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index-core"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4417,11 +4416,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "lance-index-utils"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "lance-index-core",
  "lance-select",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "lance-io"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4444,6 +4444,7 @@ dependencies = [
  "futures",
  "goosefs-sdk",
  "http",
+ "http-body-util",
  "io-uring",
  "lance-core",
  "lance-derive",
@@ -4468,6 +4469,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "url",
@@ -4477,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "lance-jni"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4506,7 +4508,6 @@ dependencies = [
  "log",
  "metrics",
  "metrics-util",
- "object_store 0.14.3",
  "prost",
  "prost-types",
  "roaring",
@@ -4519,7 +4520,7 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -4536,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "argminmax",
  "arrow-array",
@@ -4552,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4567,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-impls"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4588,7 +4589,6 @@ dependencies = [
  "lance-namespace",
  "lance-table",
  "log",
- "object_store 0.14.3",
  "rand 0.9.5",
  "reqwest 0.13.5",
  "roaring",
@@ -4617,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "lance-select"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4653,7 +4653,6 @@ dependencies = [
  "lance-select",
  "log",
  "num-traits",
- "object_store 0.14.3",
  "prost",
  "prost-types",
  "rand 0.9.5",
@@ -4672,7 +4671,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4700,7 +4699,7 @@ dependencies = [
  "lance-select",
  "lance-table",
  "log",
- "object_store 0.14.3",
+ "metrics",
  "prost",
  "prost-types",
  "rand 0.9.5",
@@ -4718,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 dependencies = [
  "frostem",
  "icu_properties",

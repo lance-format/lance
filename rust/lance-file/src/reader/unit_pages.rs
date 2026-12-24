@@ -209,12 +209,33 @@ struct PageIo {
 }
 
 impl EncodingsIo for PageIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.inner.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(self.inner.with_decode_budget(bytes)?.map(|inner| {
+            Arc::new(Self {
+                inner,
+                pages: self.pages.clone(),
+            }) as Arc<dyn EncodingsIo>
+        }))
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn IoStatsRecorder>> {
         self.inner.scoped_io_stats()
     }
 
     fn io_buffer_size(&self) -> Option<u64> {
         self.inner.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.inner.max_single_prefetch_size()
     }
 
     fn coalesce_gap(&self) -> u64 {
@@ -239,6 +260,23 @@ impl EncodingsIo for PageIo {
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             inner: self.inner.with_bypass_backpressure()?,
+            pages: self.pages.clone(),
+        }))
+    }
+
+    fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            inner: self.inner.with_io_stats(stats)?,
+            pages: self.pages.clone(),
+        }))
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            inner: self.inner.with_request_planner(planner)?,
             pages: self.pages.clone(),
         }))
     }
@@ -351,5 +389,58 @@ mod tests {
         drop(pending);
         assert_eq!(budget.reserved_bytes(), 0);
         assert_eq!(reads, ["bc", "01", "abcd", "56", "", "bc"]);
+    }
+
+    #[test]
+    fn page_io_forwards_payload_and_decode_budget_capabilities() {
+        #[derive(Debug)]
+        struct ReservationIo(Arc<u64>);
+
+        impl EncodingsIo for ReservationIo {
+            fn has_payload_read_budget(&self) -> bool {
+                true
+            }
+
+            fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+                Some(self.0.clone())
+            }
+
+            fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+                Ok(Some(Arc::new(Self(Arc::new(bytes)))))
+            }
+
+            fn submit_request(
+                &self,
+                _: Vec<Range<u64>>,
+                _: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                unreachable!()
+            }
+        }
+
+        let initial = Arc::new(7u64);
+        let weak_initial = Arc::downgrade(&initial);
+        let page_io: Arc<dyn EncodingsIo> = Arc::new(PageIo {
+            inner: Arc::new(ReservationIo(initial)),
+            pages: Arc::new(Pages {
+                file_io: Arc::new(BufferScheduler::new(Bytes::from_static(b"xxabcd"))),
+                ranges: vec![2..6],
+                data: OnceLock::new(),
+                bytes: 4,
+                charge: Mutex::new(None),
+            }),
+        });
+        assert!(page_io.has_payload_read_budget());
+        let held = page_io.decode_reservation().expect("decode reservation");
+        let scoped = page_io
+            .with_decode_budget(512)
+            .unwrap()
+            .expect("scoped page io");
+        assert!(scoped.has_payload_read_budget());
+        assert!(scoped.decode_reservation().is_some());
+        drop(page_io);
+        assert!(weak_initial.upgrade().is_some());
+        drop(held);
+        assert!(weak_initial.upgrade().is_none());
     }
 }

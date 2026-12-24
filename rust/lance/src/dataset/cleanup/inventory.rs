@@ -8,15 +8,15 @@ use super::{CleanupFile, CleanupFileKind};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{TryStreamExt, stream::BoxStream};
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use std::sync::Mutex;
 use tokio::sync::OnceCell;
 
 // A symlink can leave the table and re-enter it further down the path.
 // Check every component from the owning table, including data/ itself.
 pub(super) async fn is_local_table_entry(
-    store: &ObjectStore,
+    store: &Storage,
     base: &Path,
     path: &Path,
 ) -> Result<bool> {
@@ -91,7 +91,7 @@ impl Inventory {
         age: TimeDelta,
         discovery_start: DateTime<Utc>,
         merge: &mut PayloadMerge,
-    ) -> Result<BoxStream<'static, Result<CleanupFile>>> {
+    ) -> Result<BoxStream<'static, Result<(CleanupFile, Option<DateTime<Utc>>)>>> {
         let mut initialized = false;
         let entries = self
             .entries
@@ -107,24 +107,26 @@ impl Inventory {
                 let mut entries = DescriptorQueue::default();
                 let start = merge.spill_bytes();
                 while let Some(entry) = stream.try_next().await? {
-                    if entry
+                    let Some(last_modified) = entry
                         .last_modified
-                        .is_none_or(|time| time >= threshold || time > watermark)
-                    {
+                        .filter(|&time| time < threshold && time <= watermark)
+                    else {
                         super::telemetry::record_inventory("excluded");
                         continue;
+                    };
+                    let file = CleanupFile {
+                        path: entry.path,
+                        size_bytes: entry.size,
+                        kind: CleanupFileKind::Data,
+                        unverified: false,
+                    };
+                    if file.path.parts().any(|part| part.as_ref() == "_blobs") {
+                        entries
+                            .push_with_modified(file, last_modified, merge)
+                            .await?;
+                    } else {
+                        entries.push(file, merge).await?;
                     }
-                    entries
-                        .push(
-                            CleanupFile {
-                                path: entry.path,
-                                size_bytes: entry.size,
-                                kind: CleanupFileKind::Data,
-                                unverified: false,
-                            },
-                            merge,
-                        )
-                        .await?;
                     super::telemetry::record_inventory("admitted");
                 }
                 initialized = true;
@@ -146,6 +148,6 @@ impl Inventory {
         if !initialized {
             merge.charge_replay(entries.spill_bytes)?;
         }
-        Ok(entries.entries.clone().stream())
+        Ok(entries.entries.clone().stream_with_modified())
     }
 }

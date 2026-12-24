@@ -16,10 +16,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance_core::{Error, Result};
-use lance_io::object_store::strong_etag;
+use lance_io::storage::strong_etag;
+use lance_io::storage::{GetOptions, Path};
 use lance_io::traits::ByteStream;
-use object_store::GetOptions;
-use object_store::path::Path;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
@@ -362,7 +361,7 @@ where
 }
 
 fn can_prefetch(tailer: &WalTailer) -> bool {
-    let store = &tailer.object_store;
+    let store = &tailer.storage;
     // The lazy listing is only available for a current native S3 Standard
     // backend. Check that capability without polling the stream. A wrapper
     // can preserve native pagination while implementing its own HEAD/GET.
@@ -378,9 +377,12 @@ async fn prefetch_entry(
     max_entry_bytes: u64,
     used_prefetch: &AtomicBool,
 ) -> PrefetchedEntry {
-    let store = &tailer.object_store;
+    let store = &tailer.storage;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
-    let options = GetOptions::new().with_range(Some(0..max_entry_bytes));
+    let options = GetOptions {
+        range: Some(0..max_entry_bytes),
+        ..Default::default()
+    };
     used_prefetch.store(true, Ordering::Relaxed);
     let Ok((metadata, range, body)) = store.read_snapshot_stream(&path, options).await else {
         return PrefetchedEntry::Defer;
@@ -426,11 +428,13 @@ async fn read_oversized_tail(
         return TailOutcome::Defer;
     }
 
-    let store = &tailer.object_store;
+    let store = &tailer.storage;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
-    let options = GetOptions::new()
-        .with_if_match(Some(etag.to_string()))
-        .with_range(Some(prefix_end..total_size));
+    let options = GetOptions {
+        if_match: Some(etag.to_string()),
+        range: Some(prefix_end..total_size),
+        ..Default::default()
+    };
     let Ok((metadata, range, body)) = store.read_snapshot_stream(&path, options).await else {
         return TailOutcome::Defer;
     };

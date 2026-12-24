@@ -11,6 +11,7 @@ pub(crate) use selection::{
 
 use std::{
     any::Any,
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     ops::Range,
     sync::Arc,
@@ -27,6 +28,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
+use lance_arrow::json::try_decode_json;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{
@@ -236,6 +238,7 @@ impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentCo
 #[derive(Debug, Clone)]
 enum FtsTraversal {
     Text,
+    Json,
     Struct {
         child_index: usize,
         child: Box<Self>,
@@ -248,7 +251,7 @@ enum FtsTraversal {
 impl FtsTraversal {
     fn list_depth(&self) -> usize {
         match self {
-            Self::Text => 0,
+            Self::Text | Self::Json => 0,
             Self::Struct { child, .. } => child.list_depth(),
             Self::List { child } => 1 + child.list_depth(),
         }
@@ -303,6 +306,12 @@ impl ResolvedFtsField {
             DocumentGranularity::Row => {
                 documents.reserve(num_rows);
                 for row_index in 0..num_rows {
+                    // A NULL JSON value is no document, as the index skips it.
+                    // Empty text would still give some tokenizers an empty token.
+                    if missing_json_value(&self.traversal, column.as_ref(), row_index) == Some(true)
+                    {
+                        continue;
+                    }
                     let mut text = String::new();
                     append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
                     documents.push(FtsDocument {
@@ -363,6 +372,32 @@ fn string_value(array: &dyn Array, index: usize) -> Result<Option<&str>> {
     }
 }
 
+/// JSON text of a value stored as JSONB, or already converted to text.
+fn json_value(array: &dyn Array, index: usize) -> Result<Option<Cow<'_, str>>> {
+    match array.data_type() {
+        DataType::LargeBinary if array.is_null(index) => Ok(None),
+        DataType::LargeBinary => Ok(Some(Cow::Owned(try_decode_json(
+            array.as_binary::<i64>().value(index),
+        )?))),
+        _ => Ok(string_value(array, index)?.map(Cow::Borrowed)),
+    }
+}
+
+/// For a JSON path without lists (a top-level JSON column or JSON inside
+/// structs), whether the row has no JSON value: the value or a struct above it
+/// is NULL. `None` for other paths, whose rows always keep a document.
+fn missing_json_value(traversal: &FtsTraversal, array: &dyn Array, index: usize) -> Option<bool> {
+    match traversal {
+        FtsTraversal::Json => Some(array.is_null(index)),
+        FtsTraversal::Struct { child_index, child } => {
+            let structs = array.as_struct();
+            let missing = missing_json_value(child, structs.column(*child_index).as_ref(), index)?;
+            Some(missing || array.is_null(index))
+        }
+        FtsTraversal::Text | FtsTraversal::List { .. } => None,
+    }
+}
+
 fn append_text(output: &mut String, text: &str) {
     if !output.is_empty() {
         output.push(' ');
@@ -380,6 +415,11 @@ fn append_row_text(
         FtsTraversal::Text => {
             if let Some(text) = string_value(array, index)? {
                 append_text(output, text);
+            }
+        }
+        FtsTraversal::Json => {
+            if let Some(text) = json_value(array, index)? {
+                append_text(output, &text);
             }
         }
         FtsTraversal::Struct { child_index, child } => {
@@ -433,7 +473,7 @@ fn collect_element_documents(
     documents: &mut Vec<FtsDocument>,
 ) -> Result<()> {
     match traversal {
-        FtsTraversal::Text => Err(Error::internal(
+        FtsTraversal::Text | FtsTraversal::Json => Err(Error::internal(
             "ListElement FTS traversal did not encounter its list boundary".to_string(),
         )),
         FtsTraversal::Struct { child_index, child } => {
@@ -587,7 +627,7 @@ fn build_fts_traversal(
             Ok(FtsTraversal::Text)
         }
         _ if field.logical_type == LogicalType::from("json") && remaining_names.is_empty() => {
-            Ok(FtsTraversal::Text)
+            Ok(FtsTraversal::Json)
         }
         data_type if !remaining_names.is_empty() => Err(Error::invalid_input(format!(
             "FTS field '{}' has type {data_type} and cannot contain child '{}'",
@@ -1130,7 +1170,8 @@ fn empty_inverted_update_stream(
         fts_document_schema(resolved.coordinate_rank(), ROW_ADDR)
     } else {
         Arc::new(ArrowSchema::new(vec![
-            ArrowField::new(VALUE_COLUMN_NAME, field.data_type(), true),
+            // document_input needs the extension metadata to distinguish JSON from raw bytes.
+            ArrowField::from(field).with_name(VALUE_COLUMN_NAME),
             ArrowField::new(ROW_ADDR, arrow_schema::DataType::UInt64, false),
         ]))
     };
@@ -1408,7 +1449,7 @@ impl IndexStore for CachedMetadataIndexStore {
         name: &str,
         new_name: &str,
         dest_store: &dyn IndexStore,
-        observer: Option<&dyn lance_io::object_store::CopyObserver>,
+        observer: Option<&dyn lance_io::storage::CopyObserver>,
     ) -> Result<IndexFile> {
         self.inner
             .copy_index_file_to_with_observer(name, new_name, dest_store, observer)
@@ -1678,9 +1719,9 @@ async fn uncached_index_store_for_existing(
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
     let format_version = crate::dataset::index::dataset_format_version(dataset);
-    let object_store = dataset.object_store_for_index(segment).await?;
+    let storage = dataset.storage_for_index(segment).await?;
     let store = LanceIndexStore::with_format_version(
-        object_store,
+        storage,
         index_dir,
         Arc::new(LanceCache::no_cache()),
         format_version,
@@ -2199,7 +2240,7 @@ pub async fn load_segment_params(
 mod tests {
     use super::*;
     use arrow_array::RecordBatchIterator;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     use crate::dataset::WriteParams;
     use crate::session::Session;
@@ -2217,7 +2258,7 @@ mod tests {
         let session = Arc::new(Session::new(
             1024 * 1024,
             cache_bytes,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         ));
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
@@ -2248,17 +2289,9 @@ mod tests {
         dataset.table_state.metadata_cache.clear().await;
         let index_entries_before = dataset.index_cache_entry_count().await;
 
-        let before = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let before = dataset.table_state.storage.io_stats_snapshot().read_iops;
         let first = load_segment_params(&dataset, &old_segment).await.unwrap();
-        let after_first = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let after_first = dataset.table_state.storage.io_stats_snapshot().read_iops;
         assert!(after_first > before);
         assert!(first.same_tokenization(&json_params));
         assert_eq!(
@@ -2268,11 +2301,7 @@ mod tests {
         );
         let repeated = load_segment_params(&dataset, &old_segment).await.unwrap();
         assert_eq!(first, repeated);
-        let after_repeat = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let after_repeat = dataset.table_state.storage.io_stats_snapshot().read_iops;
         if cache_bytes <= 1024 {
             assert!(after_repeat > after_first);
         } else {
@@ -2280,23 +2309,12 @@ mod tests {
         }
 
         dataset.table_state.metadata_cache.clear().await;
-        let before_reload = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_iops;
+        let before_reload = dataset.table_state.storage.io_stats_snapshot().read_iops;
         assert_eq!(
             load_segment_params(&dataset, &old_segment).await.unwrap(),
             first
         );
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_iops
-                > before_reload
-        );
+        assert!(dataset.table_state.storage.io_stats_snapshot().read_iops > before_reload);
 
         // Replacing the index changes its tokenizer but must not invalidate the
         // immutable old snapshot or reuse its cached parameters for the new one.
@@ -2758,7 +2776,7 @@ mod tests {
             .await
             .unwrap();
 
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let writes_before = store.io_stats_snapshot().write_iops;
         let merged = dataset
             .merge_existing_index_segments(vec![segment.clone()])
@@ -2878,7 +2896,7 @@ mod tests {
                 .unwrap();
             let index_dirs = dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(dataset.indices_dir())
                 .await
                 .unwrap()
@@ -3310,10 +3328,9 @@ mod tests {
         //    root `tokens.lance` (copied from part_0_tokens.lance into a sibling
         //    temp store) -> must fall back cleanly to `Ok(None)`.
         let legacy_dir = lance_core::utils::tempfile::TempStrDir::default();
-        let (legacy_obj, legacy_path) =
-            lance_io::object_store::ObjectStore::from_uri(legacy_dir.as_str())
-                .await
-                .unwrap();
+        let (legacy_obj, legacy_path) = lance_io::storage::Storage::from_uri(legacy_dir.as_str())
+            .await
+            .unwrap();
         let legacy_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             legacy_obj,
             legacy_path,

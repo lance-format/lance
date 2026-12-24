@@ -638,10 +638,7 @@ impl ExecutionPlan for PhraseQueryExec {
                 &prefilter_source,
                 ds,
                 &segments,
-                PreFilterMasks {
-                    overlay_block,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(overlay_block, external_mask),
                 &metrics_set,
                 // The whole FTS path is address domain
                 // (`fts_segments_are_address_domain`), so the masks pushed into the

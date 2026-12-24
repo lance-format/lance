@@ -7,15 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
-use lance_io::object_store::{
-    ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
-    StorageOptions, StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri,
-    is_same_registered_base_authority, is_same_storage_authority, parse_base_scoped_key,
-    storage_prefix_match, uri_to_url,
+use lance_io::storage::{BackendWrapper, Path};
+use lance_io::storage::{
+    Storage, StorageOptions, StorageOptionsAccessor, StorageParams, StorageRegistry,
+    is_local_storage_uri, is_same_registered_base_authority, is_same_storage_authority,
+    parse_base_scoped_key, storage_prefix_match, uri_to_url,
 };
 use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
-use object_store::path::Path;
 use tokio::sync::OnceCell;
 
 use crate::caches::DSMetadataCache;
@@ -25,8 +24,7 @@ use crate::{Table, TableState, TableView};
 /// Coalesces concurrent first resolutions into one store build. Keyed by
 /// `(base_id, base_path)` so views rebinding the same `base_id` to a different
 /// URI cannot share an object store.
-pub(crate) type BaseObjectStores =
-    Arc<Mutex<HashMap<(u32, String), Arc<OnceCell<Arc<ObjectStore>>>>>>;
+pub(crate) type BaseStores = Arc<Mutex<HashMap<(u32, String), Arc<OnceCell<Arc<Storage>>>>>>;
 
 /// Storage bindings, base-path store resolution, and file/deletion metadata
 /// cache shared across readers of a table.
@@ -34,21 +32,21 @@ pub(crate) type BaseObjectStores =
 /// Carries no commit authority (`CommitHandler`), branch/tag `Refs`,
 /// `TableSession`, `FileReaderOptions`, or manifest version state.
 pub struct TableStorage {
-    pub object_store: Arc<ObjectStore>,
+    pub storage: Arc<Storage>,
     pub uri: String,
     pub base: Path,
     pub metadata_cache: Arc<DSMetadataCache>,
-    store_registry: Arc<ObjectStoreRegistry>,
-    store_params: Option<Box<ObjectStoreParams>>,
-    base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    store_registry: Arc<StorageRegistry>,
+    store_params: Option<Box<StorageParams>>,
+    base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     allow_external_blob_outside_bases: bool,
-    base_object_stores: BaseObjectStores,
+    base_stores: BaseStores,
 }
 
 impl Clone for TableStorage {
     fn clone(&self) -> Self {
         Self {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             uri: self.uri.clone(),
             base: self.base.clone(),
             metadata_cache: self.metadata_cache.clone(),
@@ -58,7 +56,7 @@ impl Clone for TableStorage {
             allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
             // Copy-on-write clones always isolate resolved base stores so a
             // handle rebinding wrappers or params cannot leak across scopes.
-            base_object_stores: Default::default(),
+            base_stores: Default::default(),
         }
     }
 }
@@ -75,17 +73,17 @@ impl std::fmt::Debug for TableStorage {
 impl TableStorage {
     /// Create standalone storage bindings with a default store registry and
     /// uncached metadata cache, requiring no `TableSession` or `CommitHandler`.
-    pub fn simple(object_store: Arc<ObjectStore>, base: Path, uri: impl Into<String>) -> Self {
+    pub fn simple(storage: Arc<Storage>, base: Path, uri: impl Into<String>) -> Self {
         Self {
-            object_store,
+            storage,
             uri: uri.into(),
             base,
             metadata_cache: Arc::new(DSMetadataCache::no_cache()),
-            store_registry: Arc::new(ObjectStoreRegistry::default()),
+            store_registry: Arc::new(StorageRegistry::default()),
             store_params: None,
             base_store_params: None,
             allow_external_blob_outside_bases: false,
-            base_object_stores: Default::default(),
+            base_stores: Default::default(),
         }
     }
 
@@ -94,35 +92,35 @@ impl TableStorage {
         self
     }
 
-    pub fn with_store_registry(mut self, store_registry: Arc<ObjectStoreRegistry>) -> Self {
+    pub fn with_store_registry(mut self, store_registry: Arc<StorageRegistry>) -> Self {
         self.store_registry = store_registry;
-        self.clear_base_object_stores();
+        self.clear_base_stores();
         self
     }
 
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(Box::new(store_params));
-        self.clear_base_object_stores();
+        self.clear_base_stores();
         self
     }
 
     pub fn with_base_store_params(
         mut self,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Self {
         self.base_store_params = Some(Arc::new(base_store_params));
-        self.clear_base_object_stores();
+        self.clear_base_stores();
         self
     }
 
     pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
         self.allow_external_blob_outside_bases = allow;
-        self.clear_base_object_stores();
+        self.clear_base_stores();
         self
     }
 
-    fn clear_base_object_stores(&mut self) {
-        self.base_object_stores = Default::default();
+    fn clear_base_stores(&mut self) {
+        self.base_stores = Default::default();
     }
 
     fn initial_storage_options(&self) -> Option<&HashMap<String, String>> {
@@ -189,7 +187,7 @@ impl TableStorage {
     ) -> Result<Option<(Path, String)>> {
         // An independent provider need not be installed when a base is registered.
         // Compare schemes before asking the registry to extract its path.
-        let scheme = crate::blob::managed::storage_scheme(self.object_store.scheme());
+        let scheme = crate::blob::managed::storage_scheme(self.storage.scheme());
         let mut url = uri_to_url(&base.path)?;
         if scheme != crate::blob::managed::storage_scheme(url.scheme()) {
             return Ok(None);
@@ -200,7 +198,7 @@ impl TableStorage {
             url.set_scheme("az")
                 .map_err(|_| Error::invalid_input(format!("Invalid Azure base {}", base.path)))?;
         }
-        let path = ObjectStore::extract_path_from_uri(self.store_registry.clone(), url.as_str())?;
+        let path = Storage::extract_path_from_uri(self.store_registry.clone(), url.as_str())?;
         if path == self.base || (!path.prefix_matches(&self.base) && scheme != "file") {
             return Ok(None);
         }
@@ -227,16 +225,10 @@ impl TableStorage {
         let options = scoped.as_ref().and_then(|params| params.storage_options());
         let prefix = self
             .store_registry
-            .calculate_object_store_prefix(url.as_str(), options)?;
-        crate::blob::managed::nested_base_error(
-            &self.object_store,
-            &self.base,
-            base,
-            &prefix,
-            &path,
-        )
-        .await
-        .map(|reason| reason.map(|reason| (path, reason)))
+            .calculate_storage_prefix(url.as_str(), options)?;
+        crate::blob::managed::nested_base_error(&self.storage, &self.base, base, &prefix, &path)
+            .await
+            .map(|reason| reason.map(|reason| (path, reason)))
     }
 
     pub(crate) fn validate_base_paths(&self, base_paths: &HashMap<u32, BasePath>) -> Result<()> {
@@ -271,10 +263,7 @@ impl TableStorage {
         }
     }
 
-    pub(crate) async fn unregistered_blob_target(
-        &self,
-        uri: &str,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
+    pub(crate) async fn unregistered_blob_target(&self, uri: &str) -> Result<(Arc<Storage>, Path)> {
         if !is_local_storage_uri(&self.uri)? && is_local_storage_uri(uri)? {
             return Err(Error::invalid_input(format!(
                 "Remote dataset '{}' cannot read local external blob '{}'",
@@ -289,7 +278,7 @@ impl TableStorage {
             } else {
                 independent_external_store_params(self.store_params.as_deref())
             };
-        let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
+        let (store, path) = Storage::from_uri_and_params_for_authorized_read(
             self.store_registry.clone(),
             uri,
             &params,
@@ -298,21 +287,21 @@ impl TableStorage {
         Ok((store.for_external_blobs(), path))
     }
 
-    async fn base_object_store(
+    async fn base_storage(
         &self,
         base_id: u32,
         base_paths: &HashMap<u32, BasePath>,
-    ) -> Result<Arc<ObjectStore>> {
+    ) -> Result<Arc<Storage>> {
         let base_path = base_paths.get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
         })?;
         let store_params = match self.resolve_base_binding(base_path)? {
-            BaseBinding::Primary => return Ok(self.object_store.clone()),
+            BaseBinding::Primary => return Ok(self.storage.clone()),
             BaseBinding::Open(params) => params,
         };
 
         let cell = {
-            let mut stores = self.base_object_stores.lock().unwrap();
+            let mut stores = self.base_stores.lock().unwrap();
             stores
                 .entry((base_id, base_path.path.clone()))
                 .or_default()
@@ -324,15 +313,15 @@ impl TableStorage {
                 // fully resolved store in this storage handle's OnceCell, but do not
                 // also put it in the global registry: provider-local state
                 // such as GCS AIMD token buckets must not cross that scope.
-                let (store, _) = if store_params.object_store_wrapper.is_some() {
-                    ObjectStore::from_uri_and_params_for_authorized_read_uncached(
+                let (store, _) = if !store_params.backend_wrappers.is_empty() {
+                    Storage::from_uri_and_params_for_authorized_read_uncached(
                         self.store_registry.clone(),
                         &base_path.path,
                         &store_params,
                     )
                     .await?
                 } else {
-                    ObjectStore::from_uri_and_params_for_authorized_read(
+                    Storage::from_uri_and_params_for_authorized_read(
                         self.store_registry.clone(),
                         &base_path.path,
                         &store_params,
@@ -375,9 +364,9 @@ impl TableStorage {
         &self,
         file: &DataFile,
         base_paths: &HashMap<u32, BasePath>,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
+    ) -> Result<(Arc<Storage>, Path)> {
         let directory = self.data_file_dir_for_base(file.base_id, base_paths)?;
-        let store = self.object_store(file.base_id, base_paths).await?;
+        let store = self.storage(file.base_id, base_paths).await?;
         let path = file.path_in(directory, &store);
         Ok((store, path))
     }
@@ -423,35 +412,35 @@ impl TableStorage {
     ///
     /// Pass `None` to get the primary dataset object store. Pass `Some(base_id)`
     /// when resolving a file whose metadata references an additional base.
-    pub async fn object_store(
+    pub async fn storage(
         &self,
         base_id: Option<u32>,
         base_paths: &HashMap<u32, BasePath>,
-    ) -> Result<Arc<ObjectStore>> {
+    ) -> Result<Arc<Storage>> {
         match base_id {
-            Some(base_id) => self.base_object_store(base_id, base_paths).await,
-            None => Ok(self.object_store.clone()),
+            Some(base_id) => self.base_storage(base_id, base_paths).await,
+            None => Ok(self.storage.clone()),
         }
     }
 
     /// Return the current authorized storage binding if it has already been resolved.
     /// The primary store is available immediately. This lookup performs no provider I/O.
-    pub fn resolved_object_store(
+    pub fn resolved_storage(
         &self,
         base_id: Option<u32>,
         base_paths: &HashMap<u32, BasePath>,
-    ) -> Option<Arc<ObjectStore>> {
+    ) -> Option<Arc<Storage>> {
         let Some(base_id) = base_id else {
-            return Some(self.object_store.clone());
+            return Some(self.storage.clone());
         };
         let base_path = base_paths.get(&base_id)?;
         if matches!(
             self.resolve_base_binding(base_path),
             Ok(BaseBinding::Primary)
         ) {
-            return Some(self.object_store.clone());
+            return Some(self.storage.clone());
         }
-        self.base_object_stores
+        self.base_stores
             .lock()
             .ok()?
             .get(&(base_id, base_path.path.clone()))?
@@ -485,17 +474,17 @@ pub(crate) fn deletion_base<'a>(
 }
 pub(crate) enum BaseBinding {
     /// Same storage authority as the primary dataset with no base-specific
-    /// override: reuse `TableState::object_store` directly.
+    /// override: reuse `TableState::storage` directly.
     Primary,
     /// Open an object store for this base using the resolved params.
     /// Cross-store bases never inherit primary credentials.
-    Open(Box<ObjectStoreParams>),
+    Open(Box<StorageParams>),
 }
 
 pub(crate) fn matching_base_params(
     uri: &str,
-    base_store_params: Option<&HashMap<String, ObjectStoreParams>>,
-) -> Result<Option<ObjectStoreParams>> {
+    base_store_params: Option<&HashMap<String, StorageParams>>,
+) -> Result<Option<StorageParams>> {
     let Some(base_store_params) = base_store_params else {
         return Ok(None);
     };
@@ -504,7 +493,7 @@ pub(crate) fn matching_base_params(
     }
     // Aliases can normalize to the same path. Prefer the longer spelling,
     // then lexicographically greater spelling so map iteration cannot pick the grant.
-    let mut best: Option<(usize, usize, &str, &ObjectStoreParams)> = None;
+    let mut best: Option<(usize, usize, &str, &StorageParams)> = None;
     for (prefix, params) in base_store_params {
         if let Some(specificity) = storage_prefix_match(prefix, uri)? {
             let candidate = (specificity, prefix.len(), prefix.as_str(), params);
@@ -523,7 +512,7 @@ impl TableState {
     /// state's resolved base store cache and metadata cache.
     pub fn to_storage(&self) -> TableStorage {
         TableStorage {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             uri: self.uri.clone(),
             base: self.base.clone(),
             metadata_cache: self.metadata_cache.clone(),
@@ -531,7 +520,7 @@ impl TableState {
             store_params: self.store_params.clone(),
             base_store_params: self.base_store_params.clone(),
             allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
-            base_object_stores: self.base_object_stores.clone(),
+            base_stores: self.base_stores.clone(),
         }
     }
 
@@ -541,7 +530,7 @@ impl TableState {
         self.to_storage().validate_base_paths(&manifest.base_paths)
     }
 
-    pub fn store_params_for_base(&self, base_path: Option<&BasePath>) -> ObjectStoreParams {
+    pub fn store_params_for_base(&self, base_path: Option<&BasePath>) -> StorageParams {
         if let Some(bp) = base_path {
             if let Ok(Some(params)) =
                 matching_base_params(&bp.path, self.base_store_params.as_deref())
@@ -582,7 +571,7 @@ impl TableState {
     /// Returns the storage options provider used when opening this dataset, if any.
     pub fn storage_options_provider(
         &self,
-    ) -> Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>> {
+    ) -> Option<Arc<dyn lance_io::storage::StorageOptionsProvider>> {
         self.store_params
             .as_ref()
             .and_then(|params| params.storage_options_accessor.as_ref())
@@ -644,13 +633,9 @@ impl TableState {
     }
 
     /// Replace the primary store and discard base stores derived from the previous binding.
-    pub fn set_object_store(
-        &mut self,
-        object_store: Arc<ObjectStore>,
-        store_params: Option<ObjectStoreParams>,
-    ) {
-        self.object_store = object_store;
-        self.clear_base_object_stores();
+    pub fn set_storage(&mut self, storage: Arc<Storage>, store_params: Option<StorageParams>) {
+        self.storage = storage;
+        self.clear_base_stores();
         self.clear_loaded_index_metadata();
         if let Some(store_params) = store_params {
             self.store_params = Some(Box::new(store_params));
@@ -658,27 +643,24 @@ impl TableState {
     }
 
     /// Discard resolved additional stores when their scope or bindings change.
-    pub fn clear_base_object_stores(&mut self) {
-        self.base_object_stores = Default::default();
+    pub fn clear_base_stores(&mut self) {
+        self.base_stores = Default::default();
     }
 }
 
 impl TableView<'_> {
     /// Extract commit-free, ref-free [`TableStorage`] bindings for this view.
-    pub fn storage(&self) -> TableStorage {
+    pub fn table_storage(&self) -> TableStorage {
         self.state.to_storage()
     }
 
-    pub(crate) async fn unregistered_blob_target(
-        &self,
-        uri: &str,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
-        self.storage().unregistered_blob_target(uri).await
+    pub(crate) async fn unregistered_blob_target(&self, uri: &str) -> Result<(Arc<Storage>, Path)> {
+        self.table_storage().unregistered_blob_target(uri).await
     }
 
     #[doc(hidden)]
     pub fn blob_base_path(&self, base_id: Option<u32>) -> Result<Path> {
-        self.storage()
+        self.table_storage()
             .blob_base_path(base_id, &self.manifest.base_paths)
     }
 
@@ -686,7 +668,7 @@ impl TableView<'_> {
     ///
     /// If `base_id` is `None`, returns the default data directory.
     pub fn data_file_dir_for_base(&self, base_id: Option<u32>) -> Result<Path> {
-        self.storage()
+        self.table_storage()
             .data_file_dir_for_base(base_id, &self.manifest.base_paths)
     }
 
@@ -695,20 +677,20 @@ impl TableView<'_> {
     pub async fn resolve_data_file_location(
         &self,
         file: &DataFile,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
-        self.storage()
+    ) -> Result<(Arc<Storage>, Path)> {
+        self.table_storage()
             .resolve_data_file_location(file, &self.manifest.base_paths)
             .await
     }
 
     pub fn dataset_dir_for_deletion(&self, deletion_file: &DeletionFile) -> Result<Path> {
-        self.storage()
+        self.table_storage()
             .dataset_dir_for_deletion(deletion_file, &self.manifest.base_paths)
     }
 
     /// Get the indices directory for a specific index, considering its base_id
     pub fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
-        self.storage()
+        self.table_storage()
             .indice_files_dir(index, &self.manifest.base_paths)
     }
 
@@ -716,9 +698,9 @@ impl TableView<'_> {
     ///
     /// Pass `None` to get the primary dataset object store. Pass `Some(base_id)`
     /// when resolving a file whose metadata references an additional base.
-    pub async fn object_store(&self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
-        self.storage()
-            .object_store(base_id, &self.manifest.base_paths)
+    pub async fn storage(&self, base_id: Option<u32>) -> Result<Arc<Storage>> {
+        self.table_storage()
+            .storage(base_id, &self.manifest.base_paths)
             .await
     }
 
@@ -728,13 +710,13 @@ impl TableView<'_> {
     /// ```
     /// # use lance_table_runtime::TableView;
     /// # fn inspect(view: &TableView<'_>, base_id: u32) -> Option<usize> {
-    /// let store = view.resolved_object_store(Some(base_id))?;
+    /// let store = view.resolved_storage(Some(base_id))?;
     /// Some(store.io_parallelism())
     /// # }
     /// ```
-    pub fn resolved_object_store(&self, base_id: Option<u32>) -> Option<Arc<ObjectStore>> {
-        self.storage()
-            .resolved_object_store(base_id, &self.manifest.base_paths)
+    pub fn resolved_storage(&self, base_id: Option<u32>) -> Option<Arc<Storage>> {
+        self.table_storage()
+            .resolved_storage(base_id, &self.manifest.base_paths)
     }
 
     /// Clone this dataset with extra object store wrappers applied to all read stores.
@@ -742,9 +724,9 @@ impl TableView<'_> {
     /// The returned dataset uses the wrappers for the already-open primary object
     /// store and appends the same wrappers to the dataset-level and base-specific
     /// object store params used when additional base stores are opened later.
-    pub fn with_object_store_wrappers(
+    pub fn with_backend_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Table {
         let wrappers = wrappers.into_iter().collect::<Vec<_>>();
         if wrappers.is_empty() {
@@ -755,15 +737,15 @@ impl TableView<'_> {
         // Each wrapper application defines a new store lifetime. Keep base
         // stores alive within the derived dataset without sharing stateful
         // provider layers (such as an AIMD throttle) with other scopes.
-        cloned.state.clear_base_object_stores();
+        cloned.state.clear_base_stores();
         cloned.state.clear_loaded_index_metadata();
-        let mut object_store = self.state.object_store.as_ref().clone();
+        let mut storage = self.state.storage.as_ref().clone();
         for wrapper in &wrappers {
-            object_store.apply_wrapper(wrapper.as_ref());
+            storage.apply_wrapper(wrapper.as_ref());
         }
-        cloned.state.object_store = Arc::new(object_store);
+        cloned.state.storage = Arc::new(storage);
         cloned.refs.rebind(
-            cloned.state.object_store.clone(),
+            cloned.state.storage.clone(),
             cloned.state.commit_handler.clone(),
         );
 
@@ -773,10 +755,8 @@ impl TableView<'_> {
             .as_deref()
             .cloned()
             .unwrap_or_default();
-        cloned.state.store_params = Some(Box::new(append_object_store_wrappers(
-            store_params,
-            &wrappers,
-        )));
+        cloned.state.store_params =
+            Some(Box::new(append_backend_wrappers(store_params, &wrappers)));
         cloned.state.base_store_params =
             self.state
                 .base_store_params
@@ -788,7 +768,7 @@ impl TableView<'_> {
                             .map(|(base_path, store_params)| {
                                 (
                                     base_path.clone(),
-                                    append_object_store_wrappers(store_params.clone(), &wrappers),
+                                    append_backend_wrappers(store_params.clone(), &wrappers),
                                 )
                             })
                             .collect(),
@@ -798,31 +778,22 @@ impl TableView<'_> {
     }
 }
 
-fn independent_external_store_params(
-    store_params: Option<&ObjectStoreParams>,
-) -> ObjectStoreParams {
-    ObjectStoreParams {
-        object_store_wrapper: store_params.and_then(|params| params.object_store_wrapper.clone()),
+fn independent_external_store_params(store_params: Option<&StorageParams>) -> StorageParams {
+    StorageParams {
+        backend_wrappers: store_params
+            .map(|params| params.backend_wrappers.clone())
+            .unwrap_or_default(),
         ..Default::default()
     }
 }
 
-fn append_object_store_wrappers(
-    mut store_params: ObjectStoreParams,
-    wrappers: &[Arc<dyn WrappingObjectStore>],
-) -> ObjectStoreParams {
-    let mut all_wrappers = Vec::with_capacity(
-        store_params.object_store_wrapper.as_ref().map_or(0, |_| 1) + wrappers.len(),
-    );
-    if let Some(wrapper) = store_params.object_store_wrapper.take() {
-        all_wrappers.push(wrapper);
-    }
-    all_wrappers.extend(wrappers.iter().cloned());
-    store_params.object_store_wrapper = match all_wrappers.len() {
-        0 => None,
-        1 => all_wrappers.pop(),
-        _ => Some(Arc::new(ChainedWrappingObjectStore::new(all_wrappers))),
-    };
+fn append_backend_wrappers(
+    mut store_params: StorageParams,
+    wrappers: &[Arc<dyn BackendWrapper>],
+) -> StorageParams {
+    store_params
+        .backend_wrappers
+        .extend(wrappers.iter().cloned());
     store_params
 }
 
@@ -833,7 +804,7 @@ fn append_object_store_wrappers(
 /// at warn, since ids are already assigned there and an unmatched id is much
 /// more likely a mistake.
 pub fn log_unregistered_base_scoped_options(
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     base_paths: &HashMap<u32, BasePath>,
     level: log::Level,
 ) {
@@ -859,13 +830,13 @@ pub fn log_unregistered_base_scoped_options(
 
 /// Whether anything at all lives under `prefix`. Stops at the first entry, so this stays
 /// cheap even on a storage root holding millions of objects.
-pub async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<bool> {
-    match object_store.list(Some(prefix.clone())).try_next().await {
+pub async fn has_any_entry(storage: &Storage, prefix: &Path) -> Result<bool> {
+    match storage.list(Some(prefix.clone())).try_next().await {
         Ok(entry) => Ok(entry.is_some()),
         // Local filesystems report a missing directory as an error where object stores
         // return an empty listing. Neither has anything to protect.
-        Err(e) if e.is_not_found() => Ok(false),
-        Err(e) => Err(e),
+        Err(lance_io::storage::Error::NotFound { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -876,7 +847,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_azure_base_ignores_scoped_account_override() {
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".into(), "account-a".into()),
@@ -886,8 +857,8 @@ mod tests {
             ..Default::default()
         };
         let owner = "az://container/orders";
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), owner, &params)
+        let registry = Arc::new(StorageRegistry::default());
+        let (store, root) = Storage::from_uri_and_params(registry.clone(), owner, &params)
             .await
             .unwrap();
         let storage = TableStorage::simple(store, root, owner)
@@ -941,15 +912,15 @@ mod tests {
         if let Some(key) = override_key {
             options.insert(key.into(), "other".into());
         }
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
             ..Default::default()
         };
         let owner = "az://container/orders";
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), owner, &params)
+        let registry = Arc::new(StorageRegistry::default());
+        let (store, root) = Storage::from_uri_and_params(registry.clone(), owner, &params)
             .await
             .unwrap();
         let storage = TableStorage::simple(store, root, owner)

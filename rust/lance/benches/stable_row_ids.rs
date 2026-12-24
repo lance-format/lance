@@ -48,7 +48,7 @@ use lance::index::prefilter::DatasetPreFilter;
 use lance::session::Session;
 use lance_core::ROW_ID;
 use lance_core::utils::tempfile::TempStrDir;
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 use lance_table::format::ManifestBuildConfig;
 use roaring::RoaringBitmap;
 use tokio::runtime::Runtime;
@@ -85,7 +85,7 @@ fn batches(fragments: usize, rows_per_fragment: usize) -> Vec<RecordBatch> {
 /// A fresh session with no caches: every measurement pays the real decode
 /// rather than reading back what the previous one memoized.
 fn cold_session() -> Arc<Session> {
-    Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())))
+    Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())))
 }
 
 async fn open_cold(uri: &str) -> Dataset {
@@ -482,6 +482,107 @@ fn bench_compaction(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_compaction_split(c: &mut Criterion) {
+    let rt = Runtime::new().unwrap();
+    let rows = env_usize("BENCH_SPLIT_ROWS").unwrap_or(1_048_576);
+    let surviving = rows - rows.div_ceil(4);
+    let mut group = c.benchmark_group("stable_row_id_compact_split");
+    group.sample_size(10);
+
+    for k in [1_usize, 8, 64] {
+        let target = (surviving / k).max(1);
+        let label = format!("compact_split/k={k}");
+        group.bench_function(BenchmarkId::new("bitmap_masked", k), |b| {
+            let label = label.clone();
+            b.to_async(&rt).iter_custom(move |iterations| {
+                let label = label.clone();
+                async move {
+                    let mut elapsed = Duration::ZERO;
+                    let mut reported = false;
+                    for _ in 0..iterations {
+                        let dir = TempStrDir::default();
+                        let mut dataset = write_fixture("", dir.as_str(), true, 1, rows, 0).await;
+                        dataset.delete("id % 4 = 0").await.unwrap();
+                        if !reported {
+                            let frags = dataset.get_fragments();
+                            assert_eq!(frags.len(), 1);
+                            assert_eq!(frags[0].metadata().physical_rows, Some(rows));
+                            assert_eq!(
+                                frags[0]
+                                    .metadata()
+                                    .deletion_file
+                                    .as_ref()
+                                    .and_then(|d| d.num_deleted_rows),
+                                Some(rows.div_ceil(4))
+                            );
+                        }
+                        let before = dataset.manifest_location().size.unwrap_or(0);
+                        let options = CompactionOptions {
+                            target_rows_per_fragment: target,
+                            materialize_deletions: true,
+                            materialize_deletions_threshold: 0.0,
+                            ..Default::default()
+                        };
+                        let started = Instant::now();
+                        let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+                        elapsed += started.elapsed();
+                        let expected_frags = (surviving / target).max(1);
+                        assert_eq!(metrics.fragments_removed, 1);
+                        assert_eq!(metrics.fragments_added, expected_frags);
+                        std::hint::black_box(metrics);
+                        if !reported {
+                            let base_rows = surviving / expected_frags;
+                            let rem_rows = surviving % expected_frags;
+                            let actual_rows: Vec<usize> = dataset
+                                .get_fragments()
+                                .iter()
+                                .map(|f| f.metadata().physical_rows.unwrap())
+                                .collect();
+                            assert_eq!(actual_rows.len(), expected_frags);
+                            assert_eq!(actual_rows.iter().sum::<usize>(), surviving);
+                            for (idx, &frag_rows) in actual_rows.iter().enumerate() {
+                                assert_eq!(frag_rows, base_rows + usize::from(idx < rem_rows));
+                            }
+                            report_manifest_delta(&label, before, &dataset);
+                            reported = true;
+                        }
+                    }
+                    elapsed
+                }
+            });
+        });
+    }
+
+    // No-delete end-to-end control: compact multiple small fragments into one.
+    let small_frags = 8_usize;
+    let small_rows = 12_288_usize;
+    group.bench_function("no_delete_merge_8", |b| {
+        b.to_async(&rt).iter_custom(move |iterations| async move {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iterations {
+                let dir = TempStrDir::default();
+                let mut dataset =
+                    write_fixture("", dir.as_str(), true, small_frags, small_rows, 0).await;
+                let options = CompactionOptions {
+                    target_rows_per_fragment: small_frags * small_rows,
+                    materialize_deletions: true,
+                    materialize_deletions_threshold: 0.0,
+                    ..Default::default()
+                };
+                let started = Instant::now();
+                let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+                elapsed += started.elapsed();
+                assert_eq!(metrics.fragments_removed, small_frags);
+                assert_eq!(metrics.fragments_added, 1);
+                std::hint::black_box(metrics);
+            }
+            elapsed
+        });
+    });
+
+    group.finish();
+}
+
 fn bench_assign_row_ids(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let rows_per_fragment =
@@ -553,6 +654,7 @@ criterion_group!(
     bench_prefilter,
     bench_append,
     bench_compaction,
+    bench_compaction_split,
     bench_assign_row_ids
 );
 criterion_main!(benches);

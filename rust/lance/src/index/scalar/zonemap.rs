@@ -25,10 +25,10 @@ use lance_index::scalar::zonemap::{
 use lance_index::scalar::{
     CreatedIndex, IndexStore, SargableQuery, ScalarIndex, TrainingCriteria, TrainingOrdering,
 };
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
@@ -36,7 +36,10 @@ use crate::index::append::SeedHarvester;
 use crate::index::scalar::{
     SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
 };
-use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
+use crate::{
+    Dataset, Error, Result,
+    dataset::index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
+};
 
 /// Recheck only the live fragments whose older staged metadata cannot prove
 /// freshness. Reuse the writer's statistics and null tracking, and compare to
@@ -104,7 +107,7 @@ pub(in crate::index) async fn verify_staged_coverage(
         )
         .await?;
         let expected = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("zonemap"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -318,7 +321,7 @@ const ZONEMAP_HARVEST_CONCURRENCY_CAP: usize = 16;
 pub fn harvest_concurrency(dataset: &Dataset) -> usize {
     dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, ZONEMAP_HARVEST_CONCURRENCY_CAP)
 }
@@ -368,7 +371,7 @@ const ZONEMAP_SCAN_BATCH_FRAGMENTS: usize = 16;
 const ZONEMAP_SCAN_CONCURRENCY_CAP: usize = 2;
 
 fn scan_concurrency(dataset: &Dataset) -> usize {
-    (dataset.table_state.object_store.io_parallelism() / 16).clamp(1, ZONEMAP_SCAN_CONCURRENCY_CAP)
+    (dataset.table_state.storage.io_parallelism() / 16).clamp(1, ZONEMAP_SCAN_CONCURRENCY_CAP)
 }
 
 /// How a fragment's rows are read once its seed is decided.
@@ -720,11 +723,15 @@ pub(in crate::index) async fn build_segment_with_seeds(
 /// Rebuild if older addresses still in the file can translate into the newly
 /// scanned fragments. The manifest coverage may already have withdrawn those
 /// old fragments after a column rewrite.
-pub(in crate::index) async fn refresh_overlaps_remapped_zones(
+pub(in crate::index) fn refresh_overlaps_remapped_zones(
     index: &dyn ScalarIndex,
     reuse: &CompactFragReuseIndex,
     refreshed: &RoaringBitmap,
 ) -> Result<bool> {
+    let index = index
+        .as_any()
+        .downcast_ref::<ZoneMapIndex>()
+        .ok_or_else(|| Error::internal("ZoneMap refresh requires a ZoneMap segment"))?;
     let mut sources = refreshed.clone();
     // Walk backwards through compaction so this also finds sources that
     // reached a refreshed fragment through more than one rewrite.
@@ -741,11 +748,9 @@ pub(in crate::index) async fn refresh_overlaps_remapped_zones(
         }
     }
     sources -= refreshed;
-    Ok(!sources.is_empty()
-        && !index
-            .calculate_included_frags()
-            .await?
-            .is_disjoint(&sources))
+    // Both sets must stay in the stored address domain. Included fragments
+    // are already translated through FRI and would miss these old sources.
+    Ok(!sources.is_empty() && !index.stored_fragment_ids()?.is_disjoint(&sources))
 }
 
 /// Append `unindexed` fragments to the ZoneMap segment `reference_index`,
@@ -804,7 +809,20 @@ pub(in crate::index) async fn stored_merge_parameters(
 /// metadata cache afterwards). `true` unless the index was created with
 /// `store_null_bitmap: false`; an index without the key (legacy or default)
 /// keeps the default.
+#[cfg(test)]
 pub async fn stored_null_bitmap_policy(dataset: &Dataset, index: &IndexMetadata) -> Result<bool> {
     let (_, store_null_bitmap) = stored_merge_parameters(dataset, index).await?;
+    Ok(store_null_bitmap)
+}
+
+/// Like `stored_null_bitmap_policy`, but reuses `shared` so concurrent
+/// lookups against the same backing store respect that store's `io_parallelism`.
+pub async fn stored_null_bitmap_policy_with_schedulers(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: &IndexReadSchedulers,
+) -> Result<bool> {
+    let store = open_index_store(dataset, index, Some(shared)).await?;
+    let (_, store_null_bitmap) = ZoneMapIndex::load_merge_parameters(&store).await?;
     Ok(store_null_bitmap)
 }

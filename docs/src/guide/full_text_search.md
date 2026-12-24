@@ -124,7 +124,7 @@ Common analyzer options include:
 - `lower_case`, `stem`, `remove_stop_words`, `ascii_folding`: control case normalization, stemming, stop-word removal, and accent folding.
 - `language`: selects the language for stemming and default stop words.
 - `max_token_length`: an exclusive UTF-8 byte limit; tokens whose encoded length is at least the limit are removed.
-- `analyzer="code"`: enables the code-analysis profile and its identifier/operator options.
+- `analyzer="code"`: enables the code-analysis profile and its identifier/operator options. Older writers can remove a code index, so [upgrade every writer](migration.md#upgrade-writers-before-using-newer-indices) first.
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
@@ -376,9 +376,54 @@ A column can have several FTS indices with different analyzers or fragment cover
 
 All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
 
-An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage. Java's global statistics cover committed index segments and exclude unindexed rows.
+An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage.
 
 Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
+
+### Search MemWAL tables from Java
+
+For a table with an unenforced primary key, MemWAL initialized, a maintained
+inverted index on `name`, a live writer, and a matching input reader, flush
+before opening a separate reader (in the same or another process):
+
+```java
+writer.put(inputReader);
+writer.flush();
+try (Dataset reader = Dataset.open().allocator(allocator).uri(path).build();
+    LsmScanner scan = LsmScanner.latest(reader);
+    ArrowReader hits =
+        scan.fullTextSearch(FullTextQuery.match("ocean", "name")).scanBatches()) {
+  while (hits.loadNextBatch()) {
+    consume(hits.getVectorSchemaRoot());
+  }
+}
+```
+
+Here `consume` stands for application code. To reuse discovered snapshots
+across multiple scans or planners on the same dataset version, call
+`LsmScanner.fromSnapshots(reader, ShardSnapshot.discover(reader))`.
+
+### Export global BM25 statistics
+
+Unlike ordinary FTS retrieval, global BM25 statistics in Python and Java cover
+only the committed segments of the selected index, not unindexed rows. In
+Python, use a typed query and pass the logical index name explicitly:
+
+```python
+from lance.query import MatchQuery
+
+query = MatchQuery("train Boston", "body")
+exported = {
+    "query": query,
+    "version": dataset.version,
+    "snapshot_identity": dataset.snapshot_identity,
+    "payload": dataset.fts_global_statistics(query, index_name="body_idx"),
+}
+```
+
+The payload is opaque bytes. Keep it associated with the original query,
+dataset version, and snapshot identity when passing it between processes.
+Exporting statistics does not run a distributed search.
 
 ## Phrase Queries
 
@@ -549,6 +594,61 @@ alternative per round, starting with an exact term when one is present. For
 example, `get user name` needs at least three slots to match all three groups.
 Additional spellings of `get` can use slots left over by the other groups.
 
+
+### Minimum optional-clause matches
+
+For catalog search or long keyword queries, requiring all terms may be too
+restrictive, while a single matching term may be too permissive. Require a
+minimum number of the immediate SHOULD clauses of a root Boolean query to match.
+For example, require "headphones" and at least two of "wireless",
+"noise cancelling" and "over ear".
+
+=== "Python"
+
+    ```python
+    from lance.query import BooleanQuery, MatchQuery, Occur, PhraseQuery
+
+    query = BooleanQuery([
+        (Occur.MUST, MatchQuery("headphones", "body")),
+        (Occur.SHOULD, MatchQuery("wireless", "body")),
+        (Occur.SHOULD, PhraseQuery("noise cancelling", "body")),
+        (Occur.SHOULD, PhraseQuery("over ear", "body")),
+    ])
+    result = dataset.to_table(
+        full_text_query={"query": query, "minimum_should_match": 2},
+        limit=10,
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::FullTextSearchQuery;
+    use lance_index::scalar::inverted::query::{
+        BooleanQuery, MatchQuery, Occur, PhraseQuery,
+    };
+
+    let query = BooleanQuery::new([
+        (Occur::Must, MatchQuery::new("headphones".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, MatchQuery::new("wireless".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, PhraseQuery::new("noise cancelling".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, PhraseQuery::new("over ear".into()).with_column(Some("body".into())).into()),
+    ]);
+    let result = dataset.scan()
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+        .with_minimum_should_match(Some(2))
+        .limit(Some(10), None)?
+        .try_into_batch()
+        .await?;
+    ```
+
+Nested SHOULD children contribute one match each, including those with zero
+score. Scores are still summed in Boolean-clause order, and eligibility is
+evaluated before ranking and limiting. This option works with row-level lexical
+searches and ordinary scalar filters. It uses complete child results rather than
+bounded compound top-k scoring. Combined search queries, cursor pagination,
+total-hit metadata and list-element document granularity are not supported.
+
 ## Search Multiple Columns
 
 Use `MultiMatchQuery` when the best score from any column should win:
@@ -656,6 +756,17 @@ Use `CombinedFieldsQuery` (BM25F) when terms may be spread across columns and th
     ```
 
 Columns in a combined-fields query must use the same tokenizer and index configuration.
+
+## Inspect Common Indexed Terms
+
+To see which normalized terms occur in the most indexed documents, without having to guess the terms or tokenize the source text again:
+
+```python
+for entry in dataset.index_top_terms("body_idx", 10):
+    print(entry.term, entry.document_frequency)
+```
+
+Each indexed document contributes once per term, no matter how many times it repeats that term. If the index treats each list element as a document, the counts are per element rather than per row. Results combine all index segments before ranking; ties use ascending term order. These are **stored index counts**, so they can include stale entries and exclude rows not yet indexed. For an exact lookup of terms you already know, use `dataset.index_term_statistics("body_idx", terms)` instead.
 
 ## Maintain Full-Text Indexes
 

@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
+use crate::dataset::scanner::ExprFilter;
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::common::{DataFusionError, ScalarValue};
-use datafusion_expr::{Expr, TableType};
+use datafusion_expr::{Expr, TableType, utils::conjunction};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::ExecutionPlan;
@@ -21,8 +22,10 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-pub(super) mod hybrid;
-pub use hybrid::{HybridQueryUDTF, HybridQueryUDTFBuilder};
+pub(super) mod search;
+pub use search::{
+    HybridQueryUDTF, HybridQueryUDTFBuilder, VectorQueryUDTF, VectorQueryUDTFBuilder,
+};
 
 /// Provide a table based on full text search query.
 ///
@@ -35,16 +38,14 @@ struct FtsTableProvider {
     full_schema: Arc<Schema>,
     ordered: bool,
     index_name: Option<String>,
+    prefilter: Option<Expr>,
 }
 
 impl FtsTableProvider {
     pub fn new(
         dataset: Arc<Dataset>,
         fts_query: FullTextSearchQuery,
-        with_row_id: bool,
-        with_row_addr: bool,
-        ordered: bool,
-        index_name: Option<String>,
+        options: FtsOptions,
     ) -> datafusion::common::Result<Self> {
         let dataset_schema = Schema::from(dataset.schema());
         if dataset_schema.column_with_name(SCORE_COL).is_some() {
@@ -53,19 +54,26 @@ impl FtsTableProvider {
                  of the same name"
             )));
         }
+        // Resolve against the dataset before projection. A predicate can use
+        // unprojected columns, but the search has not produced _score yet.
+        let prefilter = options
+            .filter
+            .map(|sql| ExprFilter::Sql(sql).to_datafusion(dataset.schema(), dataset.schema()))
+            .transpose()?;
         let mut full_schema = dataset_schema.try_with_column(SCORE_FIELD.clone())?;
-        if with_row_id {
+        if options.with_row_id {
             full_schema = full_schema.try_with_column(ROW_ID_FIELD.clone())?;
         }
-        if with_row_addr {
+        if options.with_row_addr {
             full_schema = full_schema.try_with_column(ROW_ADDR_FIELD.clone())?;
         }
         Ok(Self {
             dataset,
             fts_query,
             full_schema: Arc::new(full_schema),
-            ordered,
-            index_name,
+            ordered: options.ordered,
+            index_name: options.index_name,
+            prefilter,
         })
     }
 }
@@ -107,19 +115,8 @@ impl TableProvider for FtsTableProvider {
         scan.disable_scoring_autoprojection();
         scan.project(&columns)?;
 
-        let combined_filter = match filters.len() {
-            0 => None,
-            1 => Some(filters[0].clone()),
-            _ => {
-                let mut expr = filters[0].clone();
-                for filter in &filters[1..] {
-                    expr = Expr::and(expr, filter.clone());
-                }
-                Some(expr)
-            }
-        };
-        if let Some(combined_filter) = combined_filter {
-            scan.filter_expr(combined_filter);
+        if let Some(filter) = conjunction(self.prefilter.iter().chain(filters).cloned()) {
+            scan.prefilter(self.prefilter.is_some()).filter_expr(filter);
         }
         scan.limit(limit.map(|l| l as i64), None)?;
         scan.scan_in_order(self.ordered);
@@ -148,46 +145,35 @@ impl TableProvider for FtsTableProvider {
     }
 }
 
-/// This function creates a virtual table from the input fts query.
+/// Search a registered dataset with `fts(table_name, query_json[, options_json])`.
 ///
-/// It takes 3 parameters:
-/// 1. table_name: the name of the table to be queried.
-/// 2. fts_query: the fts query in json format.
-/// 3. options: the query options in json format. Optional `index_name` selects
-///    one logical FTS index; absent or null preserves unnamed selection.
+/// The optional `filter` is a SQL predicate on dataset columns. It restricts
+/// candidates before the search selects the top hits. Omit it or pass null
+/// to search all rows. Use an outer `WHERE` to filter hits by `_score`.
+/// Set `index_name` to select a logical FTS index, or omit it for automatic
+/// selection.
 ///
-/// ```ignore
-/// use crate::datafusion::LanceTableProvider;
-/// use crate::dataset::udtf::FtsQueryUDTF;
-/// use crate::dataset::udtf::FtsQueryUDTFBuilder;
+/// ```
+/// # use std::sync::Arc;
+/// # use lance::Dataset;
 /// use datafusion::prelude::SessionContext;
+/// use lance::dataset::udtf::FtsQueryUDTFBuilder;
 ///
+/// # async fn example(dataset: Arc<Dataset>) -> datafusion::common::Result<()> {
 /// let ctx = SessionContext::new();
-/// let fts_query_udtf = FtsQueryUDTFBuilder::builder()
-///   .register_table("HarryPotter_Chapter1", data1.clone())
-///   .register_table("HarryPotter_Chapter2", data2.clone())
-///   .build();
-/// ctx.register_udtf("fts", Arc::new(fts_query_udtf));
-///
-/// let fts_query = r#"
-///             {
-///                 "match": {
-///                     "column": "text",
-///                     "terms": "catch fish",
-///                     "operator": "And"
-///                 }
-///             }
-///      "#;
-/// let options = r#"
-///             {
-///                 "with_row_id": true
-///             }
-///      "#;
-/// let df = ctx
-///  .sql(&format!("SELECT * FROM fts('HarryPotter_Chapter1', '{}', '{}') WHERE number > 1",
-///        fts_query, options))
-///  .await
-///  .unwrap();
+/// let fts = FtsQueryUDTFBuilder::builder()
+///     .register_table("docs", dataset)
+///     .build();
+/// ctx.register_udtf("fts", Arc::new(fts));
+/// let hits = ctx.sql(r#"
+///     SELECT text, _score FROM fts(
+///         'docs',
+///         '{"match":{"column":"text","terms":"catch fish","operator":"And"}}',
+///         '{"filter":"number > 1"}'
+///     ) ORDER BY _score DESC LIMIT 10
+/// "#).await?.collect().await?;
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug)]
 pub struct FtsQueryUDTF {
@@ -215,12 +201,12 @@ impl TableFunctionImpl for FtsQueryUDTF {
             ));
         };
 
-        let (with_row_id, with_row_addr, ordered, index_name) =
-            if let Some(Expr::Literal(ScalarValue::Utf8(Some(options)), _)) = expr.get(2) {
-                parse_query_options(options)?
-            } else {
-                (false, false, false, None)
-            };
+        let options = if let Some(Expr::Literal(ScalarValue::Utf8(Some(options)), _)) = expr.get(2)
+        {
+            parse_query_options(options)?
+        } else {
+            FtsOptions::default()
+        };
 
         // Fts query
         let dataset = self
@@ -231,36 +217,42 @@ impl TableFunctionImpl for FtsQueryUDTF {
         let provider = FtsTableProvider::new(
             dataset.clone(),
             FullTextSearchQuery::new_query(from_json(fts_query)?),
-            with_row_id,
-            with_row_addr,
-            ordered,
-            index_name,
+            options,
         )?;
         Ok(Arc::new(provider))
     }
 }
 
-fn parse_query_options(
-    options: &str,
-) -> datafusion::common::Result<(bool, bool, bool, Option<String>)> {
+#[derive(Debug, Default)]
+struct FtsOptions {
+    with_row_id: bool,
+    with_row_addr: bool,
+    ordered: bool,
+    index_name: Option<String>,
+    filter: Option<String>,
+}
+
+fn parse_query_options(options: &str) -> datafusion::common::Result<FtsOptions> {
     let value: Value = serde_json::from_str(options)
         .map_err(|e| Error::invalid_input(format!("invalid json options: {}", e)))?;
-    let index_name = match value.get("index_name") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(name.clone()),
-        Some(value) => {
-            return Err(Error::invalid_input(format!(
-                "invalid fts option 'index_name': expected a string, got {value}"
-            ))
-            .into());
-        }
-    };
-    Ok((
-        parse_bool_option(&value, "with_row_id")?,
-        parse_bool_option(&value, "with_row_addr")?,
-        parse_bool_option(&value, "ordered")?,
-        index_name,
-    ))
+    Ok(FtsOptions {
+        with_row_id: parse_bool_option(&value, "with_row_id")?,
+        with_row_addr: parse_bool_option(&value, "with_row_addr")?,
+        ordered: parse_bool_option(&value, "ordered")?,
+        index_name: parse_string_option(&value, "index_name")?,
+        filter: parse_string_option(&value, "filter")?,
+    })
+}
+
+fn parse_string_option(options: &Value, key: &str) -> datafusion::common::Result<Option<String>> {
+    match options.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(value) => Err(Error::invalid_input(format!(
+            "invalid fts option '{key}': expected a string, got {value}"
+        ))
+        .into()),
+    }
 }
 
 /// Reads a boolean option. An absent or null value is false.
@@ -394,15 +386,20 @@ mod tests {
     #[case::null(r#"{"index_name":null}"#, None)]
     #[case::absent("{}", None)]
     fn test_fts_udtf_index_name_option(#[case] options: &str, #[case] expected: Option<&str>) {
-        assert_eq!(parse_query_options(options).unwrap().3.as_deref(), expected);
+        assert_eq!(
+            parse_query_options(options).unwrap().index_name.as_deref(),
+            expected
+        );
     }
 
-    #[test]
-    fn test_fts_udtf_invalid_index_name_type() {
-        let error = parse_query_options(r#"{"index_name":123}"#).unwrap_err();
+    #[rstest]
+    fn test_fts_udtf_invalid_string_option(#[values("index_name", "filter")] key: &str) {
+        let error = parse_query_options(&format!(r#"{{"{key}":123}}"#)).unwrap_err();
         assert!(matches!(error, DataFusionError::External(_)), "{error}");
         assert!(
-            error.to_string().contains("index_name': expected a string"),
+            error
+                .to_string()
+                .contains(&format!("'{key}': expected a string")),
             "{error}"
         );
     }
@@ -628,7 +625,8 @@ mod tests {
         #[case] options: &str,
         #[case] expected: Option<(bool, bool, bool)>,
     ) {
-        let parsed = parse_query_options(options).map(|(a, b, c, _)| (a, b, c));
+        let parsed =
+            parse_query_options(options).map(|o| (o.with_row_id, o.with_row_addr, o.ordered));
         match expected {
             Some(expected) => assert_eq!(parsed.unwrap(), expected),
             None => {

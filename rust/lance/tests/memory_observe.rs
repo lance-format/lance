@@ -26,7 +26,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::fragment::FileFragment;
 use lance::dataset::index::DatasetIndexRemapperOptions;
 use lance::dataset::mem_wal::scanner::SsTableWarmer;
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use lance::dataset::mem_wal::{DatasetMemWalExt, WriterOptions};
 use lance::dataset::optimize::{
     CompactionOptions, commit_compaction, compact_files, plan_compaction,
 };
@@ -41,14 +41,15 @@ use lance::index::{CreateIndexBuilder, DatasetIndexExt};
 use lance::memory::{
     METRIC_OPERATION_PEAK, METRIC_RSS, METRIC_RSS_PEAK, METRIC_STAGE_PEAK, refresh_metrics,
 };
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::utils::tracing::TRACE_MEMORY;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::storage::StorageParams;
+use lance_io::storage::{BackendWrapper, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
 #[cfg(feature = "metrics")]
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
@@ -1035,19 +1036,21 @@ async fn run_maintenance() {
         .execute()
         .await
         .unwrap();
-    let config = ShardWriterConfig {
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        ..Default::default()
-    };
     let shard_id = Uuid::new_v4();
     let batch = small_fragments().next().unwrap().unwrap();
-    let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: false });
-    let warmed = ShardWriterConfig {
-        warmer: Some(warmer),
-        ..config.clone()
+    let options = WriterOptions {
+        durable_write: Some(true),
+        max_wal_flush_interval: Some(Some(Duration::from_millis(10))),
+        ..Default::default()
     };
-    let writer = base.mem_wal_writer(shard_id, warmed).await.unwrap();
+    let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: false });
+    let writer = base
+        .mem_wal_writer_builder(shard_id)
+        .with_options(options.clone())
+        .with_warmer(warmer)
+        .open()
+        .await
+        .unwrap();
     writer.put(vec![batch.clone()]).await.unwrap();
     writer.close().await.unwrap();
 
@@ -1064,11 +1067,13 @@ async fn run_maintenance() {
         .await
         .unwrap();
     let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: true });
-    let cold = ShardWriterConfig {
-        warmer: Some(warmer),
-        ..config.clone()
-    };
-    let writer = plain.mem_wal_writer(Uuid::new_v4(), cold).await.unwrap();
+    let writer = plain
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_options(options.clone())
+        .with_warmer(warmer)
+        .open()
+        .await
+        .unwrap();
     writer.put(vec![batch.clone()]).await.unwrap();
     writer.close().await.unwrap();
 
@@ -1077,33 +1082,41 @@ async fn run_maintenance() {
     // flushes twice, each time before an entry that no longer fits, and
     // flushes the fifth on close.
     let replayed_shard = Uuid::new_v4();
-    let wal_only = ShardWriterConfig {
-        enable_memtable: false,
-        ..config.clone()
-    };
     let writer = plain
-        .mem_wal_writer(replayed_shard, wal_only)
+        .mem_wal_writer_builder(replayed_shard)
+        .with_options(options.clone())
+        .with_enable_memtable(false)
+        .open()
         .await
         .unwrap();
     for _ in 0..5 {
         writer.put(vec![batch.clone()]).await.unwrap();
     }
     writer.close().await.unwrap();
-    let two_batches = ShardWriterConfig {
-        max_memtable_batches: 2,
-        ..config.clone()
-    };
     let writer = plain
-        .mem_wal_writer(replayed_shard, two_batches)
+        .mem_wal_writer_builder(replayed_shard)
+        .with_options(options.clone())
+        .with_max_memtable_batches(2)
+        .open()
         .await
         .unwrap();
     let manifest = writer.manifest().await.unwrap().unwrap();
     assert_eq!(manifest.sstables.len(), 2, "{manifest:?}");
     writer.close().await.unwrap();
 
-    let fenced = base.mem_wal_writer(shard_id, config.clone()).await.unwrap();
+    let fenced = base
+        .mem_wal_writer_builder(shard_id)
+        .with_options(options.clone())
+        .open()
+        .await
+        .unwrap();
     fenced.put(vec![batch]).await.unwrap();
-    let peer = base.mem_wal_writer(shard_id, config).await.unwrap();
+    let peer = base
+        .mem_wal_writer_builder(shard_id)
+        .with_options(options)
+        .open()
+        .await
+        .unwrap();
     let error = fenced.close().await.unwrap_err();
     assert!(error.fence_reason().is_some(), "{error:?}");
     peer.close().await.unwrap();
@@ -1114,15 +1127,15 @@ async fn run_maintenance() {
 /// around the store, so the write that fails is one the generation's commit
 /// makes.
 #[derive(Debug)]
-struct FailingGenerationWrapper(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct FailingGenerationWrapper(Arc<Mutex<ProxyBackendPolicy>>);
 
 impl FailingGenerationWrapper {
     fn new() -> Self {
         let generation_writes = AtomicUsize::new(0);
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         policy.set_before_policy(
             "fail_first_generation_write",
-            Arc::new(move |method: &str, path: &object_store::path::Path| {
+            Arc::new(move |method: &str, path: &lance_io::storage::Path| {
                 // Below the MemWAL directory, so the temporary directory's
                 // own name cannot match.
                 let in_generation = path
@@ -1142,22 +1155,13 @@ impl FailingGenerationWrapper {
     }
 }
 
-impl WrappingObjectStore for FailingGenerationWrapper {
+impl BackendWrapper for FailingGenerationWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-    }
-
-    // Only writes fail, so listings keep their pushdown.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.0.clone()))
     }
 }
 
@@ -1174,20 +1178,18 @@ async fn run_retried_flush() {
         .await
         .unwrap();
     let failing = DatasetBuilder::from_uri(uri)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(FailingGenerationWrapper::new())),
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![Arc::new(FailingGenerationWrapper::new())],
             ..Default::default()
         })
         .load()
         .await
         .unwrap();
-    let config = ShardWriterConfig {
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        ..Default::default()
-    };
     let writer = failing
-        .mem_wal_writer(Uuid::new_v4(), config)
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_durable_write(true)
+        .with_max_wal_flush_interval(Duration::from_millis(10))
+        .open()
         .await
         .unwrap();
     let batch = small_fragments().next().unwrap().unwrap();

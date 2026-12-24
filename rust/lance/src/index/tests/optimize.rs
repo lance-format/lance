@@ -1135,12 +1135,7 @@ async fn test_optimize_reports_segment_open_errors(
             .indices_dir()
             .join(segment.uuid.to_string())
             .join(file.path.as_str());
-        dataset
-            .table_state
-            .object_store
-            .delete(&path)
-            .await
-            .unwrap();
+        dataset.table_state.storage.delete(&path).await.unwrap();
     }
 
     let result = dataset.optimize_indices(&options).await;

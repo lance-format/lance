@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -423,6 +424,186 @@ def _backfilled(tmp_path: Path):
 
 def _files_per_fragment(dataset):
     return [len(fragment.metadata.files) for fragment in dataset.get_fragments()]
+
+
+def _finish_disjoint_compaction_task(
+    writer, old_result, remaining_task, options, newer_first
+):
+    # Replan only the untouched group after the intervening write.
+    target_ids = {f.id for f in remaining_task.fragments}
+    excluded = [
+        f.fragment_id for f in writer.get_fragments() if f.fragment_id not in target_ids
+    ]
+    (new_task,) = Compaction.plan(
+        writer, {**options, "excluded_fragment_ids": excluded}
+    ).tasks
+    assert {f.id for f in new_task.fragments} == target_ids
+    new_result = new_task.execute(writer)
+    assert old_result.read_version < new_result.read_version
+    return [new_result, old_result] if newer_first else [old_result, new_result]
+
+
+@pytest.mark.parametrize("winner", ["append", "delete", "upsert"])
+@pytest.mark.parametrize(
+    "newer_first", [False, True], ids=["older-first", "newer-first"]
+)
+def test_compaction_results_from_different_versions(
+    tmp_path: Path, winner, newer_first
+):
+    rows = {i: 10 * i for i in range(8)}
+    original = pa.table({"id": list(rows), "value": list(rows.values())})
+    base = lance.write_dataset(original, tmp_path, max_rows_per_file=2)
+    options: CompactionOptions = {"target_rows_per_fragment": 4, "num_threads": 1}
+    # Key 0 is in the first source fragment. Stage its group before the winner.
+    old_task, other_task = sorted(
+        Compaction.plan(base, options).tasks,
+        key=lambda task: min(f.id for f in task.fragments),
+    )
+    old_result = old_task.execute(base)
+
+    writer = lance.dataset(tmp_path)
+    if winner == "append":
+        writer.insert(pa.table({"id": [8], "value": [80]}))
+        rows[8] = 80
+    elif winner == "delete":
+        writer.delete("id = 0")
+        del rows[0]
+    else:
+        (
+            writer.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(pa.table({"id": [0, 8], "value": [-1, 80]}))
+        )
+        rows.update({0: -1, 8: 80})
+
+    fragments = writer.get_fragments()
+    results = _finish_disjoint_compaction_task(
+        writer, old_result, other_task, options, newer_first
+    )
+    coordinator = lance.dataset(tmp_path)
+    if winner == "append":
+        metrics = Compaction.commit(coordinator, results, options)
+        assert (metrics.fragments_removed, metrics.fragments_added) == (4, 2)
+    else:
+        with pytest.raises(CompactionCommitError) as err:
+            Compaction.commit(coordinator, results, options)
+        assert isinstance(err.value.__cause__, CommitConflictError)
+        assert err.value.__cause__.retryable
+        assert err.value.rewrite.status == "not_published"
+    latest = lance.dataset(tmp_path, session=lance.Session())
+    after = latest.get_fragments()
+    if winner == "append":
+        original_ids = {f.fragment_id for f in base.get_fragments()}
+        (appended,) = [
+            f.metadata for f in fragments if f.fragment_id not in original_ids
+        ]
+        assert len(after) == 3
+        assert appended in [f.metadata for f in after]
+    else:
+        assert [f.metadata for f in after] == [f.metadata for f in fragments]
+    expected = pa.table({"id": list(rows), "value": list(rows.values())})
+    assert latest.to_table().sort_by("id") == expected.sort_by("id")
+    assert base.to_table().sort_by("id") == original
+
+
+@pytest.mark.parametrize(
+    ("winner", "newer_first"),
+    [("partial-delete", False), ("column-update", False), ("column-update", True)],
+    ids=["partial-delete", "update-older-first", "update-newer-first"],
+)
+def test_repack_results_from_different_versions(tmp_path: Path, winner, newer_first):
+    base = _backfilled(tmp_path)
+    options: CompactionOptions = {
+        "scope": "repack_columns",
+        "max_data_files_per_fragment": 2,
+    }
+    old_task, other_task = sorted(
+        Compaction.plan(base, options).tasks, key=lambda task: task.fragments[0].id
+    )
+    # The first fragment contains key 1, and its repack moves columns c and d.
+    assert old_task.repack_files == [[2, 3]]
+    old_result = old_task.execute(base)
+    writer = lance.dataset(base.uri)
+    if winner == "partial-delete":
+        writer.delete("a = 1")
+    else:
+        (
+            writer.merge_insert("a")
+            .when_matched_update_all()
+            .write_mode("rewrite_columns")
+            .execute(pa.table({"a": [1], "d": [100]}))
+        )
+
+    results = _finish_disjoint_compaction_task(
+        writer, old_result, other_task, options, newer_first
+    )
+    coordinator = lance.dataset(base.uri)
+    if winner == "partial-delete":
+        Compaction.commit(coordinator, results, options)
+        assert _files_per_fragment(lance.dataset(base.uri)) == [2, 2]
+        keys = [0, 2, 3, 4, 5, 6, 7]
+    else:
+        with pytest.raises(CompactionCommitError) as err:
+            Compaction.commit(coordinator, results, options)
+        assert isinstance(err.value.__cause__, CommitConflictError)
+        assert err.value.__cause__.retryable
+        assert err.value.repack.status == "not_published"
+        assert [f.metadata for f in lance.dataset(base.uri).get_fragments()] == [
+            f.metadata for f in writer.get_fragments()
+        ]
+        keys = list(range(8))
+
+    expected = pa.table(
+        {
+            "a": keys,
+            "b": keys,
+            "c": [k + 1 for k in keys],
+            "d": [100 if k == 1 else k + 2 for k in keys],
+        }
+    )
+    latest = lance.dataset(base.uri, session=lance.Session())
+    assert latest.to_table().sort_by("a") == expected
+
+
+@pytest.mark.parametrize("reset", ["overwrite", "restore"])
+@pytest.mark.parametrize("phase", ["rewrite_fragments", "repack_columns"])
+def test_distributed_compaction_across_reset(tmp_path: Path, reset, phase):
+    dataset = _backfilled(tmp_path)
+    before_index = dataset.version
+    dataset.create_scalar_index("a", "BTREE", name="at_plan")
+    options: CompactionOptions = {
+        "scope": phase,
+        "target_rows_per_fragment": 16,
+        "max_data_files_per_fragment": 2,
+        "num_threads": 1,
+    }
+    tasks = Compaction.plan(dataset, options).tasks
+    assert {task.kind for task in tasks} == {phase}
+    results = [task.execute(dataset) for task in tasks]
+    original = dataset.to_table().sort_by("a")
+    if reset == "overwrite":
+        winning = original.set_column(1, original.schema.field("b"), pa.array([-1] * 8))
+        writer = lance.write_dataset(winning, dataset.uri, mode="overwrite")
+    else:
+        # The restore returns the same source files and values the workers read.
+        writer = lance.dataset(dataset.uri, version=before_index)
+        writer.restore()
+        winning = original
+    tail = pa.table(
+        {name: [100] for name in winning.column_names}, schema=winning.schema
+    )
+    writer.insert(tail)
+    before = [f.metadata for f in writer.get_fragments()]
+    with pytest.raises(CompactionCommitError) as err:
+        Compaction.commit(lance.dataset(dataset.uri), results, options)
+    assert isinstance(err.value.__cause__, CommitConflictError)
+    assert not err.value.__cause__.retryable
+    assert err.value.rewrite.status == err.value.repack.status == "not_published"
+    latest = lance.dataset(dataset.uri, session=lance.Session())
+    assert [f.metadata for f in latest.get_fragments()] == before
+    assert latest.to_table().sort_by("a") == pa.concat_tables([winning, tail])
+    assert dataset.to_table().sort_by("a") == original
 
 
 def test_compact_files_repacks_columns(tmp_path: Path):
@@ -1181,6 +1362,9 @@ def test_defer_index_remap_via_commit_options(
         )
 
 
+VECTOR_ROW_ADDR_DOMAIN = "lance.vector_index.row_addr_domain"
+
+
 def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path,
 ):
@@ -1190,18 +1374,36 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # Every scalar index type now stores row addresses; vector indices still
-    # store stable row IDs.
-    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    # The legacy IVF_PQ writer still stores stable row IDs.
+    legacy_ivf_pq = dict(
+        num_partitions=1, num_sub_vectors=2, index_file_version="legacy"
+    )
+    dataset.create_index("vector", "IVF_PQ", **legacy_ivf_pq)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
     with pytest.raises(OSError, match=r"vector_idx.*stores stable row IDs"):
         dataset.optimize.compact_files(**options)
 
     dataset.drop_index("vector_idx")
+    # Vector builds on stable row IDs store row addresses only once opted in.
+    dataset.update_config({VECTOR_ROW_ADDR_DOMAIN: "true"})
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
-        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
+    # Without the opt-in a new build would store stable row IDs; the IVF_FLAT
+    # already built keeps row addresses.
+    dataset.delete_config_keys([VECTOR_ROW_ADDR_DOMAIN])
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", name="row_id_idx", num_partitions=1)
+    query = vectors[2_500]
+    # Compaction left no fragment the opted-in IVF_FLAT was built on, so only
+    # an index that applies the history can find the row without a flat
+    # fallback.
+    nearest = dataset.to_table(
+        nearest={"column": "vector", "q": query, "k": 5}, fast_search=True
+    )
+    assert nearest["i"].to_pylist()[0] == 2_500
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
@@ -1684,10 +1886,30 @@ def test_remap_row_addrs(tmp_path: Path):
     new = dict(zip(after["id"].to_pylist(), after["_rowaddr"].to_pylist()))
 
     sample = [0, 137, 999]
-    remapped = ds.remap_row_addrs(
-        pa.array([old[i] for i in sample], pa.uint64())
-    ).to_pylist()
-    assert remapped == [new[i] for i in sample]
+    addresses = [old[i] for i in sample]
+    expected = [new[i] for i in sample]
+    assert ds.remap_row_addrs(pa.array(addresses, pa.uint64())).to_pylist() == expected
+    assert ds.remap_row_addrs(pa.array(addresses)).to_pylist() == expected
+    assert ds.remap_row_addrs(addresses).to_pylist() == expected
+    chunks = pa.chunked_array([addresses, [None, addresses[0]]])
+    assert ds.remap_row_addrs(chunks).to_pylist() == expected + [None, expected[0]]
+
+    with pytest.raises(ValueError):
+        ds.remap_row_addrs(pa.array([-1]))
+    with pytest.raises(ValueError):
+        ds.remap_row_addrs([1 << 64])
+    with pytest.raises(TypeError):
+        ds.remap_row_addrs([1.5])
+    with pytest.raises(TypeError):
+        ds.remap_row_addrs(pa.array([1.0]))
+    with pytest.raises(ValueError, match="uint64"):
+        ds._ds.remap_row_addrs(pa.array(addresses))
+    with pytest.raises(ValueError, match="uint64"):
+        ds._ds.remap_row_addrs(pa.array([1.0]))
+
+    no_fri_ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "no_fri")
+    with pytest.raises(ValueError, match="uint64"):
+        no_fri_ds._ds.remap_row_addrs(pa.array([0]))
 
 
 @pytest.mark.parametrize("min_bytes", [None, 1024 * 1024, 0, -1, 1024 * 1024 + 1])
@@ -2204,6 +2426,35 @@ def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
     version_latest = stale.version
     stale.optimize.cleanup_frag_reuse_index()
     assert stale.version == version_latest
+
+
+@pytest.mark.parametrize("operation", ["optimize_indices", "compact_files"])
+def test_maintenance_commit_conflict_is_typed(tmp_path: Path, operation):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(2_000), "c": ["a"] * 2_000}),
+        tmp_path,
+        max_rows_per_file=200,
+        enable_stable_row_ids=True,
+    )
+    dataset.create_scalar_index("id", "BTREE")
+    dataset.delete("id % 3 = 0")
+    dataset.insert(pa.table({"id": range(2_000, 2_100), "c": ["a"] * 100}))
+
+    stale = lance.dataset(tmp_path)
+    options = dict(target_rows_per_fragment=400, num_threads=1)
+    if operation == "optimize_indices":
+        dataset.optimize.compact_files(**options)
+        run = stale.optimize.optimize_indices
+    else:
+        dataset.update({"c": "'b'"}, where="id < 50")
+        run = partial(stale.optimize.compact_files, defer_index_remap=True, **options)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        run()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    run()
 
 
 def test_compaction_commit_message(tmp_path: Path):

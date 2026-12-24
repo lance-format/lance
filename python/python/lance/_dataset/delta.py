@@ -6,12 +6,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, TypedDict
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
     from .transaction import Transaction
+
+
+class DeltaChangeCounts(TypedDict):
+    """Exact row counts for a dataset version range."""
+
+    inserted: int
+    updated: int
+    deleted: int
 
 
 class DatasetDelta:
@@ -30,6 +38,19 @@ class DatasetDelta:
         List transactions in the range from begin_version + 1 to end_version.
         """
         return self._delta.list_transactions()
+
+    def change_counts(self) -> DeltaChangeCounts:
+        """Count row changes without reading user columns.
+
+        Returns counts matching the inserted, updated, and deleted row streams.
+        Counts describe the resolved end state, rather than the number of write
+        operations. Rows inserted and later updated in the range count once as
+        inserted. The range is resolved once, including open-ended date windows.
+        Requires stable row IDs at both nonzero endpoints.
+
+        For example, ``ds.delta(compared_against=1).change_counts()``.
+        """
+        return self._delta.change_counts()
 
     def get_inserted_rows(
         self, columns: list[str] | None = None

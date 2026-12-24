@@ -7,11 +7,16 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::progress::{IndexBuildProgress, noop_progress};
+use crate::resources::IndexBuildOptions;
 
 /// Options for optimizing all indices.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct OptimizeOptions {
+    /// Execution-only memory and scratch limits in bytes for the whole invocation.
+    /// Dataset optimization currently refuses bounded execution.
+    pub index_build_options: IndexBuildOptions,
+
     /// Maximum parallelism of compute-intensive stages during local index optimization.
     ///
     /// Must be greater than zero. `None` preserves the configured defaults.
@@ -131,6 +136,7 @@ pub struct OptimizeOptions {
 impl Default for OptimizeOptions {
     fn default() -> Self {
         Self {
+            index_build_options: IndexBuildOptions::default(),
             num_threads: None,
             num_indices_to_merge: None,
             enable_partition_rebalancing: false,
@@ -148,6 +154,20 @@ impl Default for OptimizeOptions {
 }
 
 impl OptimizeOptions {
+    /// Set limits for the whole invocation, including all segments and merges.
+    ///
+    /// ```
+    /// use lance_index::{optimize::OptimizeOptions, resources::IndexBuildOptions};
+    /// let options = OptimizeOptions::new().with_index_build_options(IndexBuildOptions {
+    ///     memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///     ..Default::default()
+    /// });
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.index_build_options = options;
+        self
+    }
+
     /// Limit compute-stage parallelism for local index optimization.
     ///
     /// See [`Self::num_threads`] for the scope of the limit. Zero is rejected

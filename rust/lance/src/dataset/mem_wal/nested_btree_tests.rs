@@ -17,17 +17,10 @@ use rstest::rstest;
 use uuid::Uuid;
 
 use super::memtable::scanner::{fallback_reads, newest_checks};
-use super::reconcile::Plan;
 use super::scanner::{FreshTierWatermark, SsTable};
 use super::util::sstable_uri;
-use super::wal::WalRetryConfig;
-use super::{
-    DatasetMemWalExt, LsmScanner, MemTableDataTarget, ShardSnapshot, ShardWriter,
-    ShardWriterConfig, WalAppender, arrow_schema_with_field_ids, relax_non_pk_nullability,
-    schema_with_tombstone,
-};
+use super::{DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter};
 use crate::Dataset;
-use crate::dataset::write::InsertBuilder;
 use crate::dataset::{ColumnAlteration, WriteParams};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt};
 
@@ -199,8 +192,7 @@ async fn test_nested_btree_fresh_replay_and_flush() {
         .await
         .unwrap();
     let shard = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard).with_durable_write(true);
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     writer
         .put(vec![rows(&[
             (10, true, Some(7), 90),
@@ -215,7 +207,7 @@ async fn test_nested_btree_fresh_replay_and_flush() {
         .await
         .unwrap();
 
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     assert_eq!(writer.maintained_index_names().await, vec![INDEX]);
     let before = snapshot(&writer).await;
     assert_eq!(before.sstables.len(), 1);
@@ -286,14 +278,14 @@ async fn test_nested_btree_fresh_replay_and_flush() {
     let old_epoch = writer.epoch();
     drop(writer);
 
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     assert!(writer.epoch() > old_epoch);
     assert_eq!(snapshot(&writer).await.sstables.len(), 1);
     assert_in_memory(&writer).await;
     writer.close().await.unwrap();
 
     let mut reopened = Dataset::open(&uri).await.unwrap();
-    let writer = reopened.mem_wal_writer(shard, config).await.unwrap();
+    let writer = reopened.mem_wal_writer_builder(shard).open().await.unwrap();
     let persisted = snapshot(&writer).await;
     assert_eq!(persisted.sstables.len(), 2);
     writer.close().await.unwrap();
@@ -332,7 +324,7 @@ async fn test_nested_btree_fresh_replay_and_flush() {
 }
 
 #[tokio::test]
-async fn test_nested_btree_replay_reuses_unpublished_generation_after_rename() {
+async fn test_nested_btree_replay_flushes_fresh_generation_after_rename() {
     let tmp = tempfile::tempdir().unwrap();
     let uri = format!("{}/base", tmp.path().display());
     let mut dataset =
@@ -351,63 +343,23 @@ async fn test_nested_btree_replay_reuses_unpublished_generation_after_rename() {
         .unwrap();
 
     let shard = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard);
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     let dir_id = writer.config().dir_id.clone();
     let manifest_store = writer.manifest_store();
-    let before = writer.manifest().await.unwrap().unwrap();
     let epoch = writer.epoch();
+    writer
+        .put(vec![rows(&[
+            (20, true, Some(7), 99),
+            (21, false, Some(7), 7),
+            (22, true, Some(7), 7),
+        ])])
+        .await
+        .unwrap();
     writer.abort().await.unwrap();
     drop(writer);
 
-    // Seed the WAL and preassigned data file as they would look after the
-    // former writer persisted the data and stopped before publishing it.
-    let target = MemTableDataTarget::new(before.current_generation, epoch, 8);
-    let appender = WalAppender::with_claimed_epoch(
-        dataset.object_store(None).await.unwrap(),
-        dataset.branch_location().path,
-        &dir_id,
-        shard,
-        manifest_store.clone(),
-        epoch,
-        0,
-        WalRetryConfig::default(),
-    );
-    let pk = vec!["id".to_string()];
-    let stamped = arrow_schema_with_field_ids(dataset.schema());
-    let storage = schema_with_tombstone(&relax_non_pk_nullability(&stamped, &pk));
-    let batch = rows(&[
-        (20, true, Some(7), 99),
-        (21, false, Some(7), 7),
-        (22, true, Some(7), 7),
-    ]);
-    let prepared = Plan::resolve(batch.schema().as_ref(), &storage, &pk)
-        .unwrap()
-        .apply(&batch)
-        .unwrap();
-    let appended = appender
-        .append_for_target(
-            vec![prepared.clone()],
-            Some(&target),
-            Some(target.generation),
-        )
-        .await
-        .unwrap();
-    let generation_uri = sstable_uri(&uri, &dir_id, &shard, &target.generation_dir);
-    let params = WriteParams {
-        data_storage_version: Some(LanceFileVersion::V2_1),
-        ..Default::default()
-    };
-    InsertBuilder::new(generation_uri.as_str())
-        .with_params(&params)
-        .with_inherited_field_ids()
-        .with_preassigned_data_file_name(&target.data_file_name)
-        .execute_stream(RecordBatchIterator::new([Ok(prepared)], storage))
-        .await
-        .unwrap();
     let pending = manifest_store.refresh_latest().await.unwrap().unwrap();
     assert!(pending.sstables.is_empty());
-    assert!(pending.replay_after_wal_entry_position < appended.entry_position);
 
     let id = dataset.schema().field("attrs.code").unwrap().id;
     dataset
@@ -415,34 +367,27 @@ async fn test_nested_btree_replay_reuses_unpublished_generation_after_rename() {
         .await
         .unwrap();
     assert_eq!(dataset.schema().field("attrs.status").unwrap().id, id);
-    let successor = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let successor = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     assert!(successor.epoch() > epoch);
     successor.close().await.unwrap();
 
     let published = manifest_store.refresh_latest().await.unwrap().unwrap();
-    // The successor's claim appends a rowless fence after the data entry.
-    assert_eq!(
-        published.replay_after_wal_entry_position,
-        appended.entry_position + 1
-    );
     assert_eq!(published.sstables.len(), 1);
-    assert_eq!(published.sstables[0].path, target.generation_dir);
+    let sstable = &published.sstables[0];
+    let generation_uri = sstable_uri(&uri, &dir_id, &shard, &sstable.path);
     let generation = Dataset::open(&generation_uri).await.unwrap();
-    assert_eq!(
-        generation.fragments()[0].files[0].path,
-        target.data_file_name
-    );
-    assert_eq!(generation.schema().field("attrs.code").unwrap().id, id);
-    assert!(generation.schema().field("attrs.status").is_none());
+    assert_eq!(generation.schema().field("attrs.status").unwrap().id, id);
+    assert!(generation.schema().field("attrs.code").is_none());
     let indices = generation.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
     assert_eq!(indices[0].name, INDEX);
     assert_eq!(indices[0].keyed_fields(), &[id]);
 
+    let pk = vec!["id".to_string()];
     let snapshot = ShardSnapshot::new(shard)
         .with_spec_id(published.shard_spec_id)
         .with_current_generation(published.current_generation)
-        .with_sstable(target.generation, target.generation_dir);
+        .with_sstable(sstable.generation, sstable.path.clone());
     let scanner = || {
         LsmScanner::new(
             Arc::new(dataset.clone()),
@@ -482,13 +427,13 @@ async fn test_nested_btree_unsupported_rebind_precedes_epoch_claim(
     );
 
     let shard = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard).with_durable_write(true);
-    let writer = dataset.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
     let epoch = writer.epoch();
     dataset.drop_index(INDEX).await.unwrap();
     create_index(&mut dataset, "attrs.code", INDEX).await;
     let error = dataset
-        .mem_wal_writer(shard, config)
+        .mem_wal_writer_builder(shard)
+        .open()
         .await
         .err()
         .expect("older files cannot preserve Struct validity");
@@ -507,5 +452,61 @@ async fn test_nested_btree_unsupported_rebind_precedes_epoch_claim(
         .put(vec![rows(&[(2, true, Some(7), 99)])])
         .await
         .unwrap();
+    writer.close().await.unwrap();
+}
+
+/// Without an index on the nested field, a filter on it reads the child array
+/// of each in-memory batch. A value under a null struct must stay hidden there,
+/// as it does once the row is in a Lance file.
+#[tokio::test]
+async fn test_filter_ignores_values_under_null_struct() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = format!("{}/base", tmp.path().display());
+    let base = rows(&[(1, true, Some(7), 0), (2, false, Some(7), 0)]);
+    let mut dataset = write_base(&uri, base, LanceFileVersion::V2_1).await;
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .maintained_indexes(Vec::<String>::new())
+        .execute()
+        .await
+        .unwrap();
+    let shard = Uuid::new_v4();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
+    let put = rows(&[
+        (10, true, Some(7), 0),
+        (11, false, Some(7), 0),
+        (12, true, None, 0),
+        (13, true, Some(8), 0),
+    ]);
+    writer.put(vec![put]).await.unwrap();
+
+    let assert_filters = async |writer: &ShardWriter, num_sstables: usize| {
+        let snapshot = snapshot(writer).await;
+        assert_eq!(snapshot.sstables.len(), num_sstables);
+        let refs = writer.in_memory_memtable_refs().await.unwrap();
+        let scanner = || {
+            LsmScanner::new(
+                Arc::new(dataset.clone()),
+                vec![snapshot.clone()],
+                vec!["id".into()],
+            )
+            .with_mem_wal_dir_id(&writer.config().dir_id)
+            .with_in_memory_memtables(shard, refs.clone())
+        };
+        scan(scanner(), "attrs.code = 7", false, &[1, 10]).await;
+        scan(scanner(), "attrs.code != 7", false, &[13]).await;
+        scan(scanner(), "attrs.code IS NULL", false, &[2, 11, 12]).await;
+    };
+    assert_filters(&writer, 0).await;
+
+    // The rows replayed from the WAL, then the same rows in an SSTable.
+    writer.abort().await.unwrap();
+    drop(writer);
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
+    assert_filters(&writer, 0).await;
+    writer.close().await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
+    assert_filters(&writer, 1).await;
     writer.close().await.unwrap();
 }

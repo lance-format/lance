@@ -14,6 +14,7 @@ use arrow_buffer::{Buffer, MutableBuffer};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::Schema;
+use lance_index::IndexType;
 use lance_linalg::distance::DistanceType;
 use log::{info, warn};
 use rand::rngs::SmallRng;
@@ -412,7 +413,7 @@ fn infer_vector_dim_impl(data_type: &arrow::datatypes::DataType, in_list: bool) 
 
 /// Checks whether the given column is with a valid vector type
 /// returns the vector type (FixedSizeList for vectors, or List for multivectors),
-/// and element type (Float16/Float32/Float64 or UInt8 for binary vectors).
+/// and element type (Float16/Float32/Float64/Int8 or UInt8 for binary vectors).
 pub fn get_vector_type(
     schema: &Schema,
     column: &str,
@@ -444,6 +445,9 @@ pub fn default_distance_type_for(element_type: &arrow_schema::DataType) -> Dista
 }
 
 /// Validate that the distance type is supported by the vector element type.
+///
+/// This checks distance computation only. It is necessary but not sufficient for
+/// building an index; use [`validate_vector_index`] to check build support.
 pub fn validate_distance_type_for(
     distance_type: DistanceType,
     element_type: &arrow_schema::DataType,
@@ -472,10 +476,79 @@ pub fn validate_distance_type_for(
     }
 }
 
-/// If the data type is a fixed size list or list of fixed size list return the inner element type
-/// and verify it is a type we can create a vector index on.
+/// Validate the column type and distance supported by a vector index build.
 ///
-/// Return an error if the data type is any other type
+/// This schema-only check runs before training and can also be used to validate
+/// requests before queuing them. Pass the concrete index type (for example,
+/// [`IndexType::IvfPq`]), rather than [`IndexType::Vector`]. Other build parameters,
+/// such as dimension divisibility and training data size, are checked separately.
+///
+/// Float16/Float32/Float64 support L2, cosine and dot on all vector index types.
+/// UInt8 supports hamming on IVF_FLAT and IVF_HNSW_FLAT. Int8 supports L2 on
+/// IVF_PQ/IVF_HNSW_PQ and L2/dot on IVF_RQ/IVF_HNSW_RQ. Multivectors require cosine.
+///
+/// ```
+/// use std::sync::Arc;
+/// use arrow_schema::{DataType, Field};
+/// use lance::index::vector::utils::validate_vector_index;
+/// use lance_index::IndexType;
+/// use lance_linalg::distance::DistanceType;
+///
+/// let column_type = DataType::FixedSizeList(
+///     Arc::new(Field::new("item", DataType::Int8, true)), 8,
+/// );
+/// assert!(validate_vector_index(IndexType::IvfPq, DistanceType::L2, &column_type).is_ok());
+/// assert!(validate_vector_index(IndexType::IvfFlat, DistanceType::L2, &column_type).is_err());
+/// ```
+pub fn validate_vector_index(
+    index_type: IndexType,
+    distance_type: DistanceType,
+    data_type: &DataType,
+) -> Result<()> {
+    let element_type = infer_vector_element_type(data_type)?;
+    if !vector_shape_supports_metric(data_type, distance_type) {
+        return Err(Error::invalid_input(format!(
+            "{index_type}: multivector type supports only cosine distance, got {distance_type} for {data_type}"
+        )));
+    }
+
+    let supported = match (&element_type, index_type) {
+        (
+            DataType::Float16 | DataType::Float32 | DataType::Float64,
+            IndexType::IvfFlat
+            | IndexType::IvfPq
+            | IndexType::IvfSq
+            | IndexType::IvfRq
+            | IndexType::IvfHnswFlat
+            | IndexType::IvfHnswPq
+            | IndexType::IvfHnswSq
+            | IndexType::IvfHnswRq,
+        ) => validate_distance_type_for(distance_type, &element_type).is_ok(),
+        (DataType::UInt8, IndexType::IvfFlat | IndexType::IvfHnswFlat) => {
+            distance_type == DistanceType::Hamming
+        }
+        (DataType::Int8, IndexType::IvfPq | IndexType::IvfHnswPq) => {
+            distance_type == DistanceType::L2
+        }
+        (DataType::Int8, IndexType::IvfRq | IndexType::IvfHnswRq) => {
+            matches!(distance_type, DistanceType::L2 | DistanceType::Dot)
+        }
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(Error::invalid_input(format!(
+            "{index_type} does not support the {distance_type} metric for vector column type {data_type}"
+        )))
+    }
+}
+
+/// If the data type is a fixed size list or list of fixed size list return the inner element type
+/// and verify it is a supported vector element type.
+///
+/// Return an error if the data type is any other type. Use [`validate_vector_index`]
+/// to check whether a particular index type and distance can build this column.
 pub fn infer_vector_element_type(
     data_type: &arrow::datatypes::DataType,
 ) -> Result<arrow_schema::DataType> {
@@ -495,7 +568,7 @@ fn infer_vector_element_type_impl(
                 | arrow::datatypes::DataType::UInt8
                 | arrow::datatypes::DataType::Int8 => Ok(element_field.data_type().clone()),
                 _ => Err(Error::index(format!(
-                    "vector element is not expected type (Float16/Float32/Float64 or UInt8): {:?}",
+                    "vector element is not expected type (Float16/Float32/Float64/Int8 or UInt8): {:?}",
                     element_field.data_type()
                 ))),
             }
@@ -787,7 +860,7 @@ pub(crate) async fn sample_unseen_training_data(
         training_sample_readahead(
             sample_size,
             byte_width,
-            dataset.table_state.object_store.io_parallelism(),
+            dataset.table_state.storage.io_parallelism(),
         )?,
         fragment_ids,
         still_needed.clone(),
@@ -1012,7 +1085,7 @@ async fn sample_training_data(
     let batch_readahead = training_sample_readahead(
         sample_size_hint,
         byte_width,
-        dataset.table_state.object_store.io_parallelism(),
+        dataset.table_state.storage.io_parallelism(),
     )?;
 
     if let Some(fragment_ids) = fragment_ids {
@@ -1126,12 +1199,12 @@ fn sample_training_data_scan(
     num_rows: usize,
     byte_width: usize,
 ) -> Result<crate::dataset::scanner::DatasetRecordBatchStream> {
-    let block_size = dataset.table_state.object_store.as_ref().block_size();
+    let block_size = dataset.table_state.storage.as_ref().block_size();
     let ranges = random_ranges(num_rows, sample_size_hint, block_size, byte_width);
     Ok(dataset.take_scan(
         Box::pin(futures::stream::iter(ranges).map(Ok)),
         Arc::new(dataset.schema().project(&[column])?),
-        dataset.table_state.object_store.as_ref().io_parallelism(),
+        dataset.table_state.storage.as_ref().io_parallelism(),
     ))
 }
 
@@ -1459,7 +1532,7 @@ async fn sample_fsl_uniform(
     let batch_readahead = training_sample_readahead(
         sample_size_hint,
         byte_width,
-        dataset.table_state.object_store.io_parallelism(),
+        dataset.table_state.storage.io_parallelism(),
     )?;
     let mut values_buf = MutableBuffer::with_capacity(sample_size_hint * byte_width);
     let mut total_rows: usize = 0;
@@ -1870,6 +1943,72 @@ mod tests {
     use lance_datagen::{ArrayGeneratorExt, Dimension, RowCount, array, gen_batch};
 
     #[rstest::rstest]
+    #[case::flat(IndexType::IvfFlat, &[], &[DistanceType::Hamming])]
+    #[case::pq(IndexType::IvfPq, &[DistanceType::L2], &[])]
+    #[case::sq(IndexType::IvfSq, &[], &[])]
+    #[case::rq(IndexType::IvfRq, &[DistanceType::L2, DistanceType::Dot], &[])]
+    #[case::hnsw_flat(IndexType::IvfHnswFlat, &[], &[DistanceType::Hamming])]
+    #[case::hnsw_pq(IndexType::IvfHnswPq, &[DistanceType::L2], &[])]
+    #[case::hnsw_sq(IndexType::IvfHnswSq, &[], &[])]
+    #[case::hnsw_rq(IndexType::IvfHnswRq, &[DistanceType::L2, DistanceType::Dot], &[])]
+    #[test]
+    fn test_validate_vector_index(
+        #[case] index_type: IndexType,
+        #[case] int8_metrics: &[DistanceType],
+        #[case] binary_metrics: &[DistanceType],
+        #[values(
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Int8,
+            DataType::UInt8
+        )]
+        element_type: DataType,
+        #[values(
+            DistanceType::L2,
+            DistanceType::Cosine,
+            DistanceType::Dot,
+            DistanceType::Hamming
+        )]
+        distance_type: DistanceType,
+        #[values(false, true)] is_multivector: bool,
+    ) {
+        let vector_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", element_type.clone(), true)), 8);
+        let data_type = if is_multivector {
+            DataType::List(Arc::new(Field::new("item", vector_type, true)))
+        } else {
+            vector_type
+        };
+        let expected = match element_type {
+            DataType::Int8 => int8_metrics.contains(&distance_type),
+            DataType::UInt8 => binary_metrics.contains(&distance_type),
+            _ => distance_type != DistanceType::Hamming,
+        } && (!is_multivector || distance_type == DistanceType::Cosine);
+        let result = validate_vector_index(index_type, distance_type, &data_type);
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+        if let Err(err) = result {
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            let message = err.to_string();
+            assert!(message.contains(&index_type.to_string()), "{message}");
+            assert!(message.contains(&distance_type.to_string()), "{message}");
+            assert!(message.contains(&data_type.to_string()), "{message}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::generic(IndexType::Vector)]
+    #[case::scalar(IndexType::BTree)]
+    #[test]
+    fn test_validate_vector_index_requires_concrete_vector_index(#[case] index_type: IndexType) {
+        let data_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 8);
+        let err = validate_vector_index(index_type, DistanceType::L2, &data_type).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains(&index_type.to_string()));
+    }
+
+    #[rstest::rstest]
     #[case::f32_1024(DataType::Float32, 1024, 16_384)]
     #[case::f32_2048(DataType::Float32, 2048, 8192)]
     #[case::f64_2048(DataType::Float64, 2048, 4096)]
@@ -2039,7 +2178,7 @@ mod tests {
 
         // Retain the old range-reader path as an I/O control. With an 8 KiB
         // vector and a 4 KiB local block it returns one row per batch.
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let point_scan =
             sample_training_data_scan(&dataset, "vec", SAMPLE_ROWS, ROWS, 2048 * 4).unwrap();
         let point_sample = sample_nullable_fsl(
@@ -2053,11 +2192,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(point_sample.len(), SAMPLE_ROWS);
-        let point_reads = dataset.table_state.object_store.io_stats_incremental();
+        let point_reads = dataset.table_state.storage.io_stats_incremental();
         let sample = maybe_sample_training_data(&dataset, "vec", SAMPLE_ROWS, None)
             .await
             .unwrap();
-        let reads = dataset.table_state.object_store.io_stats_incremental();
+        let reads = dataset.table_state.storage.io_stats_incremental();
         assert_eq!(sample.len(), SAMPLE_ROWS);
         assert_eq!(sample.null_count(), 0);
         assert!(
@@ -2622,9 +2761,10 @@ mod tests {
         );
     }
 
-    /// A multivector dataset of `lengths.len()` rows in files of two rows: row
-    /// `i` holds `lengths[i]` 4-d vectors whose values are all `i`, or is null.
-    async fn multivector_rows(lengths: &[Option<usize>]) -> Dataset {
+    /// A multivector dataset of `lengths.len()` rows in files of
+    /// `rows_per_file` rows: row `i` holds `lengths[i]` 4-d vectors whose
+    /// values are all `i`, or is null.
+    async fn multivector_rows(lengths: &[Option<usize>], rows_per_file: usize) -> Dataset {
         let total = lengths.iter().flatten().sum::<usize>();
         let mut values = Vec::with_capacity(total * 4);
         for (row, len) in lengths.iter().enumerate() {
@@ -2645,7 +2785,7 @@ mod tests {
         let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
         InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                max_rows_per_file: 2,
+                max_rows_per_file: rows_per_file,
                 ..Default::default()
             })
             .execute(vec![batch])
@@ -2656,7 +2796,7 @@ mod tests {
     #[tokio::test]
     async fn test_estimate_multivector_vectors_per_row_is_the_mean() {
         let lengths: Vec<_> = (1..=10).map(Some).collect();
-        let dataset = multivector_rows(&lengths).await;
+        let dataset = multivector_rows(&lengths, 2).await;
         let n = estimate_multivector_vectors_per_row(&dataset, "mv", lengths.len(), None)
             .await
             .unwrap();
@@ -2674,7 +2814,7 @@ mod tests {
     ) {
         let mut lengths = vec![Some(100); 8];
         lengths.extend([None, Some(0)]);
-        let dataset = multivector_rows(&lengths).await;
+        let dataset = multivector_rows(&lengths, 2).await;
         let rows: Vec<usize> = rows.into_iter().collect();
         let fragment_ids = fragment_ids.as_deref();
         let num_rows = count_rows(&dataset, fragment_ids).await.unwrap();
@@ -2709,7 +2849,7 @@ mod tests {
     #[tokio::test]
     async fn test_maybe_sample_training_data_large_multivector_rows() {
         let vectors_per_row = LARGE_MULTIVECTOR_ROW_BYTES / 16;
-        let dataset = multivector_rows(&[Some(vectors_per_row); 4]).await;
+        let dataset = multivector_rows(&[Some(vectors_per_row); 4], 2).await;
         let sample = maybe_sample_training_data(&dataset, "mv", 1000, None)
             .await
             .unwrap();
@@ -2721,31 +2861,47 @@ mod tests {
     }
 
     /// A column that is mostly null or empty trains on the rows that hold
-    /// vectors, wherever they are.
+    /// vectors, wherever they are. Row size only routes a sample here, so
+    /// small rows stand in for large ones.
     #[rstest::rstest]
     #[case::one_row(1)]
     #[case::three_rows(3)]
     #[tokio::test]
-    async fn test_maybe_sample_training_data_sparse_large_multivector_rows(#[case] full: usize) {
-        let vectors_per_row = LARGE_MULTIVECTOR_ROW_BYTES / 16;
+    async fn test_sample_across_rows_finds_sparse_rows(#[case] full: usize) {
+        const VECTORS_PER_ROW: usize = 64;
         let mut lengths = vec![None; 4000];
         lengths.extend(vec![Some(0); 96 - full]);
-        lengths.extend(vec![Some(vectors_per_row); full]);
-        let dataset = multivector_rows(&lengths).await;
+        lengths.extend(vec![Some(VECTORS_PER_ROW); full]);
+        let dataset = multivector_rows(&lengths, 256).await;
         for _ in 0..4 {
-            let sample = maybe_sample_training_data(&dataset, "mv", vectors_per_row, None)
-                .await
-                .unwrap();
-            assert_eq!(sample.len(), vectors_per_row.div_ceil(full) * full);
+            let sample = sample_across_rows(
+                &dataset,
+                "mv",
+                VECTORS_PER_ROW,
+                LARGE_ROW_SAMPLE_ROWS,
+                lengths.len(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sample.len(), VECTORS_PER_ROW.div_ceil(full) * full);
         }
     }
 
-    /// Rows that hold nothing do not size the estimate.
+    /// Rows that hold nothing do not size the estimate, even when the only
+    /// row with vectors lies past more null rows than the fallback scan reads.
+    #[rstest::rstest]
+    #[case::few_empty(60, vec![Some(0), Some(0), Some(7), Some(7)], 2)]
+    #[case::sparse(1100, [vec![Some(0); 95], vec![Some(7)]].concat(), 256)]
     #[tokio::test]
-    async fn test_estimate_multivector_vectors_per_row_skips_empty_rows() {
-        let mut lengths = vec![None; 60];
-        lengths.extend([Some(0), Some(0), Some(7), Some(7)]);
-        let dataset = multivector_rows(&lengths).await;
+    async fn test_estimate_multivector_vectors_per_row_skips_empty_rows(
+        #[case] null_rows: usize,
+        #[case] tail: Vec<Option<usize>>,
+        #[case] rows_per_file: usize,
+    ) {
+        let mut lengths = vec![None; null_rows];
+        lengths.extend(tail);
+        let dataset = multivector_rows(&lengths, rows_per_file).await;
         for _ in 0..8 {
             let n = estimate_multivector_vectors_per_row(&dataset, "mv", lengths.len(), None)
                 .await

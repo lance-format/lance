@@ -23,18 +23,20 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_datafusion::utils::ExecutionPlanMetricsSetExt;
-use lance_index::metrics::{IndexTimer, IndexTiming};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::Query;
 use lance_table::format::IndexMetadata;
 
 use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
-use super::batch_quantized::{QuantizedBatchOptions, QuantizedBatchSearch};
+use super::batch_quantized::{
+    QuantizedBatchOptions, QuantizedBatchSearch, open_vector_segments_for_batch_with_concurrency,
+    vector_open_concurrency,
+};
 use super::{
-    AnnIndexMetrics, LateSearchBudget, batch_probe, check_segment_contract,
-    explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
-    prefilter_for_segment, segment_ownership_mask,
+    AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
+    batch_probe, check_segment_contract, explicit_target_partitions, knn_empty_result_schema,
+    normalize_batch_query_for_index,
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -171,10 +173,7 @@ impl ANNIvfBatchExec {
             &self.prefilter_source,
             self.dataset.clone(),
             &self.indices,
-            PreFilterMasks {
-                overlay_block: None,
-                external_mask: None,
-            },
+            PreFilterMasks::row_ids(None, None),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them
@@ -213,8 +212,11 @@ impl ANNIvfBatchExec {
                 .metrics
                 .new_count("quantized_probe_cache_misses", partition),
         };
+        // Share one progress exception across all segments and query chunks.
+        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         Ok(stream::once(QuantizedBatchSearch::prepare(
             self.clone(),
+            memory,
             pre_filter,
             options,
             metrics,
@@ -392,7 +394,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
         }
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
-        let indices = self.indices.clone();
+        let indices = Arc::new(self.indices.clone());
         let query = self.query.clone();
         let query_count = self.query_count;
         let metrics = Arc::new(
@@ -421,10 +423,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             ds.clone(),
             &indices,
             // Batch queries have no overlay or external row-address mask.
-            PreFilterMasks {
-                overlay_block: None,
-                external_mask: None,
-            },
+            PreFilterMasks::row_ids(None, None),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them
@@ -432,9 +431,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             address_domain,
         )?;
 
-        // Same per-segment ownership gate as `ANNIvfSubIndexExec`: only restrict
-        // when every segment has a fragment_bitmap.
-        let has_segment_bitmaps = indices.iter().all(|idx| idx.fragment_bitmap.is_some());
+        let restriction = ResultRestriction::for_indices(&indices);
 
         let result_schema = schema.clone();
         let fut = async move {
@@ -445,96 +442,92 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 .collect::<Vec<_>>();
             let mut first_contract = None;
             let mut deltas = Vec::with_capacity(indices.len());
-            // Early search: every delta probes each query's initial budget in one
-            // shared scan, mirroring the single-query initial search.
-            for index_meta in &indices {
-                // A segment's index file may still hold rows for fragments pruned from
-                // its fragment_bitmap (e.g. after an in-place `update_columns`) that a
-                // newer delta now owns. As in the single-query path, search with the
-                // segment's ownership prefilter and drop any unowned row, so the stale
-                // copy is never returned next to the fresh one.
-                let segment_pre_filter =
-                    prefilter_for_segment(ds.clone(), index_meta, pre_filter.clone()).await?;
-                let seg_mask = if has_segment_bitmaps {
-                    segment_ownership_mask(&ds, index_meta).await?
-                } else {
-                    None
-                };
-                let index = {
-                    let _open_timer =
-                        IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                    ds.open_vector_index_for_query(
-                        &column,
-                        &index_meta.uuid,
-                        &metrics.index_metrics,
+            let open_concurrency = vector_open_concurrency(&ds, &indices).await?;
+            let window_size = open_concurrency.max(1);
+            // Open and early-search segments in bounded windows of `window_size`
+            // so completed segments without late work drop before later windows
+            // open, keeping decoded centroid/codebook memory bounded by
+            // `open_concurrency` instead of total segment count.
+            for window in indices.chunks(window_size) {
+                let opened_indices = open_vector_segments_for_batch_with_concurrency(
+                    &ds,
+                    &column,
+                    window,
+                    open_concurrency,
+                    &metrics.index_metrics,
+                )
+                .await?;
+                // Early search: every delta probes each query's initial budget in one
+                // shared scan, mirroring the single-query initial search.
+                for (index_meta, index) in window.iter().zip(opened_indices) {
+                    let filter =
+                        SegmentFilter::load(&ds, index_meta, pre_filter.clone(), restriction)
+                            .await?;
+                    check_segment_contract(
+                        &mut first_contract,
+                        index_meta.uuid,
+                        VectorQueryContract::of_index(index.as_ref()),
+                    )?;
+                    // The scanner's `batch_index_search_supported` gate decides which
+                    // indices reach this node; this check only guards against that
+                    // gate and the index implementation disagreeing (an internal
+                    // invariant, not a user-facing error).
+                    if !index.supports_batch_partition_search() {
+                        return Err(DataFusionError::Internal(format!(
+                            "ANNIvfBatchExec reached for index {} that does not support batch \
+                             partition search",
+                            index_meta.uuid
+                        )));
+                    }
+                    // Normalize each query vector independently (cosine only)
+                    // before ranking; see normalize_batch_query_for_index.
+                    let normalized = normalize_batch_query_for_index(
+                        index.as_ref(),
+                        query.clone(),
+                        query_count,
+                        dim,
+                    )?;
+                    let plans = batch_probe::plan_batch_probes(
+                        index.clone(),
+                        normalized.clone(),
+                        query_count,
+                        dim,
+                        pre_filter.as_ref(),
+                        filter.prefilter.as_ref(),
                     )
-                    .await?
-                };
-                check_segment_contract(
-                    &mut first_contract,
-                    index_meta.uuid,
-                    VectorQueryContract::of_index(index.as_ref()),
-                )?;
-                // The scanner's `batch_index_search_supported` gate decides which
-                // indices reach this node; this check only guards against that
-                // gate and the index implementation disagreeing (an internal
-                // invariant, not a user-facing error).
-                if !index.supports_batch_partition_search() {
-                    return Err(DataFusionError::Internal(format!(
-                        "ANNIvfBatchExec reached for index {} that does not support batch \
-                         partition search",
-                        index_meta.uuid
-                    )));
-                }
-                // Normalize each query vector independently (cosine only)
-                // before ranking; see normalize_batch_query_for_index.
-                let normalized = normalize_batch_query_for_index(
-                    index.as_ref(),
-                    query.clone(),
-                    query_count,
-                    dim,
-                )?;
-                let plans = batch_probe::plan_batch_probes(
-                    index.clone(),
-                    normalized.clone(),
-                    query_count,
-                    dim,
-                    pre_filter.as_ref(),
-                    segment_pre_filter.as_ref(),
-                )
-                .await?;
-                let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
-                    plans.iter().map(|plan| plan.early_partitions()).unzip();
-                let mut delta = batch_probe::BatchDelta {
-                    memory: memory
-                        .clone()
-                        .map(|pool| SegmentSearchMemory::new(pool, &index)),
-                    index,
-                    query: normalized,
-                    plans,
-                    pre_filter: segment_pre_filter,
-                    seg_mask,
-                };
-                let per_query = batch_probe::search_batch(
-                    &delta,
-                    delta.query.clone(),
-                    early_partitions,
-                    early_dists,
-                    &metrics,
-                )
-                .await?;
-                for (query_index, batch) in per_query.iter().enumerate() {
-                    batch_probe::append_candidates(batch, &mut candidates[query_index])?;
-                }
-                // As in the single-query path, a delta whose own prefilter selects
-                // nothing is counted once and kept out of late search.
-                delta.pre_filter.wait_for_ready().await?;
-                if delta.pre_filter.selects_nothing() {
-                    metrics.segments_skipped.add(1);
-                    continue;
-                }
-                if delta.retain_late_work(&candidates, query.k, query.k) {
-                    deltas.push(delta);
+                    .await?;
+                    let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
+                        plans.iter().map(|plan| plan.early_partitions()).unzip();
+                    let mut delta = batch_probe::BatchDelta {
+                        memory: memory
+                            .clone()
+                            .map(|pool| SegmentSearchMemory::new(pool, &index)),
+                        index,
+                        query: normalized,
+                        plans,
+                        filter,
+                    };
+                    let per_query = batch_probe::search_batch(
+                        &delta,
+                        delta.query.clone(),
+                        early_partitions,
+                        early_dists,
+                        &metrics,
+                    )
+                    .await?;
+                    for (query_index, batch) in per_query.iter().enumerate() {
+                        batch_probe::append_candidates(batch, &mut candidates[query_index])?;
+                    }
+                    // As in the single-query path, a delta whose own prefilter selects
+                    // nothing is counted once and kept out of late search.
+                    delta.filter.prefilter.wait_for_ready().await?;
+                    if delta.filter.prefilter.selects_nothing() {
+                        metrics.segments_skipped.add(1);
+                        continue;
+                    }
+                    if delta.retain_late_work(&candidates, query.k, query.k) {
+                        deltas.push(delta);
+                    }
                 }
             }
             // Later deltas' early rows can complete queries an earlier delta was
@@ -550,7 +543,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 pre_filter.clone(),
                 &mut candidates,
                 &metrics,
-                Some((ds.as_ref(), column.as_str(), address_domain)),
+                Some(&UnseenRowSource::new(
+                    ds.clone(),
+                    indices.clone(),
+                    address_domain,
+                )),
             )
             .await?;
             // Per-query top-k merge across deltas, tagged with query_index.

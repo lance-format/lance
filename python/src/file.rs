@@ -21,7 +21,7 @@ use arrow_array::{RecordBatch, RecordBatchReader, UInt32Array};
 use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use futures::stream::StreamExt;
-use lance::io::{ObjectStore, RecordBatchStream};
+use lance::io::{RecordBatchStream, Storage};
 use lance_arrow::json::convert_json_columns;
 use lance_core::cache::LanceCache;
 use lance_core::utils::path::LancePathExt;
@@ -31,14 +31,15 @@ use lance_file::reader::{
 };
 use lance_file::writer::{FileWriter, FileWriterOptions};
 use lance_file::{LanceEncodingsIo, version::LanceFileVersion, versions as file_versions};
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, ObjectStoreParams};
+use lance_io::storage::Path;
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageParams};
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},
     traits::Writer,
     utils::CachedFileSize,
 };
-use object_store::{ObjectStoreExt, path::Path};
+use percent_encoding::percent_decode_str;
 use pyo3::{
     Bound, IntoPyObjectExt, Py, PyErr, PyResult, Python,
     exceptions::{PyIOError, PyRuntimeError, PyValueError},
@@ -264,18 +265,18 @@ impl LanceFileWriter {
         data_cache_bytes: Option<u64>,
         version: Option<String>,
         storage_options: Option<HashMap<String, String>>,
-        storage_options_provider: Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>>,
+        storage_options_provider: Option<Arc<dyn lance_io::storage::StorageOptionsProvider>>,
         keep_original_array: Option<bool>,
         max_page_bytes: Option<u64>,
     ) -> PyResult<Self> {
-        let (object_store, path) = object_store_from_uri_or_path_with_provider(
+        let (storage, path) = storage_from_uri_or_path_with_provider(
             uri_or_path,
             storage_options,
             storage_options_provider,
         )
         .await?;
         Self::open_with_store(
-            object_store,
+            storage,
             path,
             schema,
             data_cache_bytes,
@@ -287,7 +288,7 @@ impl LanceFileWriter {
     }
 
     async fn open_with_store(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         path: Path,
         schema: Option<PyArrowType<ArrowSchema>>,
         data_cache_bytes: Option<u64>,
@@ -295,7 +296,11 @@ impl LanceFileWriter {
         keep_original_array: Option<bool>,
         max_page_bytes: Option<u64>,
     ) -> PyResult<Self> {
-        let object_writer = object_store.create(&path).await.infer_error()?;
+        let object_writer = storage
+            .create(&path)
+            .await
+            .map_err(lance_core::Error::from)
+            .infer_error()?;
         let version = version
             .map(|value| value.parse::<LanceFileVersion>())
             .transpose()
@@ -343,7 +348,7 @@ impl LanceFileWriter {
                 ns_client,
                 tid.clone(),
             ))
-                as Arc<dyn lance_io::object_store::StorageOptionsProvider>)
+                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
         } else {
             None
         };
@@ -415,25 +420,25 @@ impl Drop for LanceFileWriter {
     }
 }
 
-pub async fn object_store_from_uri_or_path_no_options(
+pub async fn storage_from_uri_or_path_no_options(
     uri_or_path: impl AsRef<str>,
-) -> PyResult<(Arc<ObjectStore>, Path)> {
-    object_store_from_uri_or_path(uri_or_path, None).await
+) -> PyResult<(Arc<Storage>, Path)> {
+    storage_from_uri_or_path(uri_or_path, None).await
 }
 
-pub async fn object_store_from_uri_or_path(
+pub async fn storage_from_uri_or_path(
     uri_or_path: impl AsRef<str>,
     storage_options: Option<HashMap<String, String>>,
-) -> PyResult<(Arc<ObjectStore>, Path)> {
-    object_store_from_uri_or_path_with_provider(uri_or_path, storage_options, None).await
+) -> PyResult<(Arc<Storage>, Path)> {
+    storage_from_uri_or_path_with_provider(uri_or_path, storage_options, None).await
 }
 
-pub async fn object_store_from_uri_or_path_with_provider(
+pub async fn storage_from_uri_or_path_with_provider(
     uri_or_path: impl AsRef<str>,
     storage_options: Option<HashMap<String, String>>,
-    storage_options_provider: Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>>,
-) -> PyResult<(Arc<ObjectStore>, Path)> {
-    let object_store_registry = Arc::new(lance::io::ObjectStoreRegistry::default());
+    storage_options_provider: Option<Arc<dyn lance_io::storage::StorageOptionsProvider>>,
+) -> PyResult<(Arc<Storage>, Path)> {
+    let storage_registry = Arc::new(lance::io::StorageRegistry::default());
 
     let accessor = match (storage_options, storage_options_provider) {
         (Some(opts), Some(provider)) => Some(Arc::new(
@@ -448,25 +453,62 @@ pub async fn object_store_from_uri_or_path_with_provider(
         (None, None) => None,
     };
 
-    let object_store_params = ObjectStoreParams {
+    let storage_params = StorageParams {
         storage_options_accessor: accessor,
         ..Default::default()
     };
 
-    let (object_store, path) = ObjectStore::from_uri_and_params(
-        object_store_registry,
-        uri_or_path.as_ref(),
-        &object_store_params,
-    )
-    .await
-    .infer_error()?;
+    let (storage, path) =
+        Storage::from_uri_and_params(storage_registry, uri_or_path.as_ref(), &storage_params)
+            .await
+            .map_err(lance_core::Error::from)
+            .infer_error()?;
 
-    Ok((object_store, path))
+    Ok((storage, path))
+}
+
+/// The path of `location` relative to `base_path`, as the session's methods take it.
+///
+/// The session's methods encode the paths they are given with `Path::from`,
+/// which percent-encodes characters such as `#` and `%` in each part. The
+/// decoded parts are returned only when that encoding maps them back to
+/// `location`. Otherwise, as for a file created outside the session with a
+/// literal escape such as `a%2Fb`, no session path names the object: the
+/// decoded name would address a different file and the stored spelling can be
+/// the name of a sibling the session wrote, so listing it is an error.
+fn relative_display_path(location: &Path, base_path: &Path) -> PyResult<String> {
+    let relative_parts = location
+        .prefix_match(base_path)
+        .ok_or_else(|| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "Path '{}' does not start with base path '{}'",
+                location.as_ref(),
+                base_path.as_ref()
+            ))
+        })?
+        .collect::<Vec<_>>();
+    let decoded = relative_parts
+        .iter()
+        .map(|part| percent_decode_str(part.as_ref()).decode_utf8().ok())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"));
+    if let Some(decoded) = decoded
+        && Path::from(decoded.as_str())
+            .parts()
+            .eq(relative_parts.iter().cloned())
+    {
+        return Ok(decoded);
+    }
+    Err(PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+        "Cannot list '{}': its name has no session path, so a listed name \
+         would address a different file",
+        location.as_ref()
+    )))
 }
 
 #[pyclass]
 pub struct LanceFileSession {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     session: Option<Session>,
 }
@@ -475,17 +517,17 @@ impl LanceFileSession {
     pub async fn try_new(
         uri_or_path: String,
         storage_options: Option<HashMap<String, String>>,
-        storage_options_provider: Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>>,
+        storage_options_provider: Option<Arc<dyn lance_io::storage::StorageOptionsProvider>>,
         session: Option<Session>,
     ) -> PyResult<Self> {
-        let (object_store, base_path) = object_store_from_uri_or_path_with_provider(
+        let (storage, base_path) = storage_from_uri_or_path_with_provider(
             uri_or_path,
             storage_options,
             storage_options_provider,
         )
         .await?;
         Ok(Self {
-            object_store,
+            storage,
             base_path,
             session,
         })
@@ -510,7 +552,7 @@ impl LanceFileSession {
                 ns_client,
                 tid.clone(),
             ))
-                as Arc<dyn lance_io::object_store::StorageOptionsProvider>)
+                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
         } else {
             None
         };
@@ -530,7 +572,7 @@ impl LanceFileSession {
         rt().block_on(
             None,
             LanceFileReader::open_with_store(
-                self.object_store.clone(),
+                self.storage.clone(),
                 path,
                 columns,
                 self.session.clone(),
@@ -559,7 +601,7 @@ impl LanceFileSession {
         rt().block_on(
             None,
             LanceFileWriter::open_with_store(
-                self.object_store.clone(),
+                self.storage.clone(),
                 path,
                 schema,
                 data_cache_bytes,
@@ -584,11 +626,7 @@ impl LanceFileSession {
     pub fn open_managed_blob_writer(&self, base_id: Option<u32>) -> PyResult<PyManagedBlobWriter> {
         rt().block_on(
             None,
-            PyManagedBlobWriter::try_new(
-                self.object_store.clone(),
-                self.base_path.clone(),
-                base_id,
-            ),
+            PyManagedBlobWriter::try_new(self.storage.clone(), self.base_path.clone(), base_id),
         )?
     }
 
@@ -600,7 +638,7 @@ impl LanceFileSession {
         let path = self.base_path.child_path(&Path::from(path));
         rt().block_on(
             None,
-            PyPackedBlobWriter::try_new(self.object_store.clone(), path, blob_id),
+            PyPackedBlobWriter::try_new(self.storage.clone(), path, blob_id),
         )?
     }
 
@@ -612,14 +650,14 @@ impl LanceFileSession {
         let path = self.base_path.child_path(&Path::from(path));
         rt().block_on(
             None,
-            PyDedicatedBlobWriter::try_new(self.object_store.clone(), path, blob_id),
+            PyDedicatedBlobWriter::try_new(self.storage.clone(), path, blob_id),
         )?
     }
 
     pub fn contains(&self, path: String) -> PyResult<bool> {
         let full_path = self.base_path.child_path(&Path::from(path));
         rt().block_on(None, async {
-            self.object_store
+            self.storage
                 .exists(&full_path)
                 .await
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))
@@ -638,7 +676,7 @@ impl LanceFileSession {
             };
 
             // List all files under the specified path
-            let stream = self.object_store.list(Some(list_path));
+            let stream = self.storage.list(Some(list_path));
             let results: Vec<_> = stream.collect().await;
 
             let mut paths: Vec<String> = Vec::new();
@@ -647,19 +685,7 @@ impl LanceFileSession {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e))
                 })?;
 
-                // Strip the base_path prefix to make it relative
-                // Use prefix_match which handles path separators correctly across platforms
-                let relative_parts =
-                    meta.location.prefix_match(&self.base_path).ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "Path '{}' does not start with base path '{}'",
-                            meta.location.as_ref(),
-                            self.base_path.as_ref()
-                        ))
-                    })?;
-                let relative = Path::from_iter(relative_parts).as_ref().to_string();
-
-                paths.push(relative);
+                paths.push(relative_display_path(&meta.location, &self.base_path)?);
             }
 
             Ok(paths)
@@ -684,26 +710,15 @@ impl LanceFileSession {
                 self.base_path.clone()
             };
 
-            // The Python API returns display paths relative to the session.
+            // The outer store restores listed files to the paths that reopen them;
+            // the inner OpenDAL store can return decoded display names instead.
             let result = self
-                .object_store
-                .inner
+                .storage
                 .list_with_delimiter(Some(&list_path))
                 .await
-                .map_err(lance_core::Error::from)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))?;
 
-            // Strip the base_path prefix to make each path relative to the session.
-            let relativize = |location: &Path| -> PyResult<String> {
-                let relative_parts = location.prefix_match(&self.base_path).ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "Path '{}' does not start with base path '{}'",
-                        location.as_ref(),
-                        self.base_path.as_ref()
-                    ))
-                })?;
-                Ok(Path::from_iter(relative_parts).as_ref().to_string())
-            };
+            let relativize = |location: &Path| relative_display_path(location, &self.base_path);
 
             let common_prefixes = result
                 .common_prefixes
@@ -737,7 +752,7 @@ impl LanceFileSession {
             let full_path = self.base_path.child_path(&Path::from(remote_path));
 
             let mut writer =
-                self.object_store.create(&full_path).await.map_err(|e| {
+                self.storage.create(&full_path).await.map_err(|e| {
                     PyIOError::new_err(format!("Failed to create remote file: {}", e))
                 })?;
 
@@ -765,8 +780,7 @@ impl LanceFileSession {
     pub fn delete_file(&self, path: String) -> PyResult<()> {
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(path));
-            self.object_store
-                .inner
+            self.storage
                 .delete(&full_path)
                 .await
                 .map_err(|e| PyIOError::new_err(format!("Failed to delete remote file: {}", e)))?;
@@ -793,7 +807,7 @@ impl LanceFileSession {
     pub fn size(&self, path: String) -> PyResult<u64> {
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(path));
-            self.object_store
+            self.storage
                 .size(&full_path)
                 .await
                 .map_err(|e| PyIOError::new_err(format!("Failed to get remote file size: {}", e)))
@@ -823,7 +837,7 @@ impl LanceFileSession {
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(path));
             let bytes = self
-                .object_store
+                .storage
                 .read_one_range(&full_path, offset..offset + length)
                 .await
                 .map_err(|e| {
@@ -845,9 +859,8 @@ impl LanceFileSession {
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(remote_path));
             let get_result = self
-                .object_store
-                .inner
-                .get(&full_path)
+                .storage
+                .read_object(&full_path)
                 .await
                 .map_err(|e| PyIOError::new_err(format!("Failed to get remote file: {}", e)))?;
 
@@ -890,10 +903,10 @@ static READER_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// mtimes, and reused in-memory store addresses are not stable identities.
 /// Reader-local entries cannot poison a later reader after a concurrent
 /// replacement or version rollback.
-fn metadata_cache_namespace(object_store: &ObjectStore) -> String {
+fn metadata_cache_namespace(storage: &Storage) -> String {
     format!(
         "{}/reader:{}",
-        object_store.store_prefix,
+        storage.store_prefix,
         READER_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
 }
@@ -902,21 +915,21 @@ impl LanceFileReader {
     async fn open(
         uri_or_path: String,
         storage_options: Option<HashMap<String, String>>,
-        storage_options_provider: Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>>,
+        storage_options_provider: Option<Arc<dyn lance_io::storage::StorageOptionsProvider>>,
         columns: Option<Vec<String>>,
         session: Option<Session>,
     ) -> PyResult<Self> {
-        let (object_store, path) = object_store_from_uri_or_path_with_provider(
+        let (storage, path) = storage_from_uri_or_path_with_provider(
             uri_or_path,
             storage_options,
             storage_options_provider,
         )
         .await?;
-        Self::open_with_store(object_store, path, columns, session).await
+        Self::open_with_store(storage, path, columns, session).await
     }
 
     async fn open_with_store(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         path: Path,
         columns: Option<Vec<String>>,
         session: Option<Session>,
@@ -925,7 +938,7 @@ impl LanceFileReader {
         let scoped_cache;
         let cache = match &session {
             Some(session) => {
-                let namespace = metadata_cache_namespace(&object_store);
+                let namespace = metadata_cache_namespace(&storage);
                 scoped_cache = session
                     .inner
                     .file_metadata_cache()
@@ -939,7 +952,7 @@ impl LanceFileReader {
         };
 
         let scheduler = ScanScheduler::new(
-            object_store.clone(),
+            storage.clone(),
             SchedulerConfig::new(2 * 1024 * 1024 * 1024),
         );
         let file = scheduler
@@ -1068,7 +1081,7 @@ impl LanceFileReader {
                 ns_client,
                 tid.clone(),
             ))
-                as Arc<dyn lance_io::object_store::StorageOptionsProvider>)
+                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
         } else {
             None
         };

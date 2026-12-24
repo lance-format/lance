@@ -26,7 +26,9 @@ use crate::scalar::inverted::encoding::{
 };
 use crate::scalar::inverted::impact::{IMPACT_LEVEL1_BLOCKS, ImpactScoreCache, ImpactSkipData};
 use crate::scalar::inverted::index::PositionStreamCodec;
-use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, idf};
+use crate::scalar::inverted::scorer::{
+    BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, finite_doc_weight_upper_bound, idf,
+};
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{
     CompressedPositionStorage, CompressedPostingList, DocInfo, PostingList, RawDocInfo,
@@ -40,6 +42,11 @@ mod member_split;
 pub(in crate::scalar::inverted) use member_split::MemberSplit;
 
 const LINEAR_BLOCK_SKIP_LIMIT: usize = 8;
+
+/// Buckets of the conjunction frequency prune table. Buckets below the last
+/// hold the score bound at that exact frequency; the last covers every larger
+/// frequency.
+pub(super) const FREQ_LUT_BUCKETS: usize = 64;
 
 /// First index in `[pos, end)` where `docs[index] >= target` (scalar).
 #[inline]
@@ -101,6 +108,154 @@ pub(super) unsafe fn find_next_geq_avx2(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_4_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees four readable `u32` values at `docs` and
+    // NEON is enabled by `target_feature`. Each `< target` lane is `u32::MAX`
+    // (`-1` mod 2^32), so `-sum` equals the prefix count in `0..=4` for sorted
+    // inputs without signedness conversion across the full `u32` domain.
+    unsafe { 0u32.wrapping_sub(vaddvq_u32(vcltq_u32(vld1q_u32(docs), target))) as usize }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_8_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees eight readable `u32` values at `docs` and
+    // NEON is enabled by `target_feature`. Summing `-1`/`0` masks across eight
+    // lanes yields `-(count)` in `-8..=0` mod 2^32.
+    unsafe {
+        let lo = vld1q_u32(docs);
+        let hi = vld1q_u32(docs.add(4));
+        let below = vaddq_u32(vcltq_u32(lo, target), vcltq_u32(hi, target));
+        0u32.wrapping_sub(vaddvq_u32(below)) as usize
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_16_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees sixteen readable `u32` values at `docs`
+    // and NEON is enabled by `target_feature`. Summing `-1`/`0` masks across
+    // sixteen lanes yields `-(count)` in `-16..=0` mod 2^32.
+    unsafe {
+        let v0 = vld1q_u32(docs);
+        let v1 = vld1q_u32(docs.add(4));
+        let v2 = vld1q_u32(docs.add(8));
+        let v3 = vld1q_u32(docs.add(12));
+        let b01 = vaddq_u32(vcltq_u32(v0, target), vcltq_u32(v1, target));
+        let b23 = vaddq_u32(vcltq_u32(v2, target), vcltq_u32(v3, target));
+        0u32.wrapping_sub(vaddvq_u32(vaddq_u32(b01, b23))) as usize
+    }
+}
+
+/// NEON `find_next_geq` for sequential cursor sweeps (such as bulk-AND merges):
+/// checks the first four elements with scalar loads to avoid the NEON-to-GP
+/// horizontal reduction latency (`vaddvq_u32`) on tight catch-up steps, then
+/// skips 16-document chunks before counting lanes `< target` with unsigned NEON
+/// comparisons (no sign-bit bias required).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn find_next_geq_neon(
+    docs: *const u32,
+    mut pos: usize,
+    end: usize,
+    target: u32,
+) -> usize {
+    use std::arch::aarch64::vdupq_n_u32;
+    // SAFETY: the caller provides `end` readable values and `pos <= end`, with
+    // `docs[pos..end]` sorted ascending. Every load stays strictly below `end`;
+    // NEON is enabled by `target_feature`.
+    unsafe {
+        for _ in 0..4 {
+            if pos >= end || *docs.add(pos) >= target {
+                return pos;
+            }
+            pos += 1;
+        }
+        let target_lanes = vdupq_n_u32(target);
+        while pos + 16 <= end {
+            if *docs.add(pos + 15) < target {
+                pos += 16;
+                continue;
+            }
+            return pos + count_below_16_neon(docs.add(pos), target_lanes);
+        }
+        if pos + 8 <= end {
+            if *docs.add(pos + 7) < target {
+                pos += 8;
+            } else {
+                return pos + count_below_8_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 4 <= end {
+            if *docs.add(pos + 3) < target {
+                pos += 4;
+            } else {
+                return pos + count_below_4_neon(docs.add(pos), target_lanes);
+            }
+        }
+        find_next_geq_scalar(docs, pos, end, target)
+    }
+}
+
+/// NEON `find_next_geq` for whole-block seeks (up to 256 sorted DocIDs):
+/// skips 32-document chunks before halving to a 16-wide unsigned NEON count.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn find_next_geq_in_block_neon(
+    docs: *const u32,
+    mut pos: usize,
+    end: usize,
+    target: u32,
+) -> usize {
+    use std::arch::aarch64::vdupq_n_u32;
+    // SAFETY: the caller provides `end` readable values and `pos <= end`, with
+    // `docs[pos..end]` sorted ascending. Every load stays strictly below `end`;
+    // NEON is enabled by `target_feature`.
+    unsafe {
+        let target_lanes = vdupq_n_u32(target);
+        while pos + 32 <= end {
+            if *docs.add(pos + 31) < target {
+                pos += 32;
+                continue;
+            }
+            if *docs.add(pos + 15) < target {
+                return pos + 16 + count_below_16_neon(docs.add(pos + 16), target_lanes);
+            }
+            return pos + count_below_16_neon(docs.add(pos), target_lanes);
+        }
+        if pos + 16 <= end {
+            if *docs.add(pos + 15) < target {
+                pos += 16;
+            } else {
+                return pos + count_below_16_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 8 <= end {
+            if *docs.add(pos + 7) < target {
+                pos += 8;
+            } else {
+                return pos + count_below_8_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 4 <= end {
+            if *docs.add(pos + 3) < target {
+                pos += 4;
+            } else {
+                return pos + count_below_4_neon(docs.add(pos), target_lanes);
+            }
+        }
+        find_next_geq_scalar(docs, pos, end, target)
+    }
+}
+
 /// First index in `[pos, docs.len())` where `docs[index] >= target`, or
 /// `docs.len()` if there is none; `docs[pos..]` must be sorted.
 type FindNextGeqFn = unsafe fn(&[u32], usize, u32) -> usize;
@@ -111,7 +266,11 @@ lance_core::dispatch! {
         {
             &[FIND_NEXT_GEQ_LINEAR_AVX2, FIND_NEXT_GEQ_LINEAR]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FIND_NEXT_GEQ_LINEAR_NEON, FIND_NEXT_GEQ_LINEAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FIND_NEXT_GEQ_LINEAR]
         }
@@ -119,14 +278,18 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    /// For a whole posting block. Without AVX2, a binary search beats the
-    /// linear catch-up.
+    /// For a whole posting block. Without AVX2 or NEON, a binary search beats
+    /// the linear catch-up.
     pub(super) static FIND_NEXT_GEQ_IN_BLOCK: Dispatch<FindNextGeqFn> = {
         #[cfg(target_arch = "x86_64")]
         {
             &[FIND_NEXT_GEQ_LINEAR_AVX2, FIND_NEXT_GEQ_BINARY]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FIND_NEXT_GEQ_BLOCK_NEON, FIND_NEXT_GEQ_BINARY]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FIND_NEXT_GEQ_BINARY]
         }
@@ -175,6 +338,38 @@ lance_core::target_kernel! {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FIND_NEXT_GEQ_LINEAR_NEON: FindNextGeqFn)]
+    fn find_next_geq_linear_neon(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
+        // SAFETY: the assertion guarantees `pos <= docs.len()`, and the NEON
+        // search reads only `docs[pos..docs.len()]`.
+        unsafe { find_next_geq_neon(docs.as_ptr(), pos, docs.len(), target) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FIND_NEXT_GEQ_BLOCK_NEON: FindNextGeqFn)]
+    fn find_next_geq_block_neon(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
+        // SAFETY: the assertion guarantees `pos <= docs.len()`, and the NEON
+        // search reads only `docs[pos..docs.len()]`.
+        unsafe { find_next_geq_in_block_neon(docs.as_ptr(), pos, docs.len(), target) }
+    }
+}
+
 /// # Safety
 /// `docs` points at `end` readable values.
 #[inline]
@@ -209,10 +404,9 @@ fn scorer_upper_bound<S: Scorer + ?Sized>(query_weight: f32, scorer: &S) -> f32 
     if query_weight <= 0.0 {
         return 0.0;
     }
-    match scorer.doc_weight_upper_bound() {
-        Some(bound) if bound.is_finite() && bound >= 0.0 => query_weight * bound,
-        _ => f32::INFINITY,
-    }
+    finite_doc_weight_upper_bound(scorer)
+        .map(|bound| query_weight * bound)
+        .unwrap_or(f32::INFINITY)
 }
 
 /// Per-term data retained after same-position postings are unioned.
@@ -336,6 +530,18 @@ pub struct PostingIterator {
     // for compressed posting list
     pub(super) compressed: Option<UnsafeCell<CompressedState>>,
     memory: Option<MemoryReservation>,
+}
+
+/// PackedDelta seek range for one parked posting.
+///
+/// Phrase confirmation copies this from a representative or a wide-window
+/// column and passes it into that call's position cursor. It is not stored on
+/// the iterator.
+#[derive(Clone, Copy)]
+pub(super) struct PackedDeltaSeek {
+    pub(super) delta_start: usize,
+    pub(super) delta_end: usize,
+    pub(super) total_deltas: usize,
 }
 
 #[derive(Clone)]
@@ -466,6 +672,49 @@ impl CompressedState {
             self.frequency_blocks_decoded += 1;
         }
     }
+}
+
+/// Reset PackedDelta seek state when the position cursor enters `block_idx`.
+///
+/// Frequencies and document ids stay in place. Only the lazily built group
+/// index, unpacked group, varint tail and prefix offsets belong to this block.
+fn reset_packed_delta_position_block(
+    compressed: &mut CompressedState,
+    block_idx: usize,
+    memory: Option<&MemoryReservation>,
+) -> Result<()> {
+    if compressed.position_block_idx != Some(block_idx) {
+        compressed.position_group_offsets.clear();
+        reserve_vec(&mut compressed.position_group_offsets, 1, memory)?;
+        compressed.position_group_offsets.push(0);
+        compressed.position_tail.clear();
+        compressed.position_unpacked_group_idx = None;
+        compressed.position_offsets.clear();
+        compressed.position_block_idx = Some(block_idx);
+    }
+    Ok(())
+}
+
+/// Prefix-sum a decoded frequency block into `position_offsets`.
+///
+/// `position_offsets[i]` is the start delta of posting `i`, and the last entry
+/// is the block's delta total. The frequency buffer is only read.
+fn fill_position_offsets(
+    compressed: &mut CompressedState,
+    memory: Option<&MemoryReservation>,
+) -> Result<()> {
+    let offset_count = compressed.freqs.len() + 1;
+    reserve_vec(&mut compressed.position_offsets, offset_count, memory)?;
+    compressed.position_offsets.clear();
+    compressed.position_offsets.reserve(offset_count);
+    compressed.position_offsets.push(0);
+    let mut offset = 0usize;
+    for &freq in &compressed.freqs {
+        offset += freq as usize;
+        compressed.position_offsets.push(offset);
+    }
+    compressed.position_total_deltas = offset;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1023,6 +1272,110 @@ impl PostingIterator {
         self.approximate_upper_bound
     }
 
+    /// [`Self::block_max_score`] for the block at index `block` instead of the
+    /// cursor's block. The wide conjunction window bounds follower blocks by
+    /// index, so the cursor-anchored level0 memo would answer for another block.
+    pub(super) fn block_bound_at<S: Scorer + ?Sized>(&self, block: usize, scorer: &S) -> f32 {
+        let PostingList::Compressed(ref list) = self.list else {
+            return self.block_max_score(scorer);
+        };
+        // Grouped terms have no per-block bound for their exact score.
+        if self.has_grouped_terms() {
+            return self.approximate_upper_bound;
+        }
+        // Callers prune with the answer, so a block past the list must not
+        // read as a finite bound.
+        if block >= list.blocks.len() {
+            return f32::INFINITY;
+        }
+        if let Some(impacts) = list.impacts.as_ref() {
+            // SAFETY: the compressed variant owns this state cell. The cache
+            // mutation is exclusive for this call and no state reference escapes.
+            let compressed = unsafe { &mut *self.compressed_state_ptr() };
+            let level0 = impacts.level0_doc_weight_bounds_cached(
+                scorer,
+                &mut compressed.block_max_window.impact_score_cache,
+            );
+            return match level0.get(block) {
+                Some(_) if self.query_weight <= 0.0 => 0.0,
+                Some(&doc_weight) => self.query_weight * doc_weight,
+                None => f32::INFINITY,
+            };
+        }
+        if self.use_scorer_upper_bound || list.block_size == MAX_POSTING_BLOCK_SIZE {
+            return scorer_upper_bound(self.query_weight, scorer);
+        }
+        list.block_max_score(block)
+    }
+
+    /// Score upper bounds by frequency with the document length dropped: entry
+    /// `f` bounds a posting with frequency `f`, and the last entry bounds every
+    /// larger frequency. Grouped terms ignore the frequency and a negative query
+    /// weight would make the table a lower bound, so neither may prune.
+    pub(super) fn frequency_bound_lut<S: Scorer + ?Sized>(
+        &self,
+        scorer: &S,
+    ) -> [f32; FREQ_LUT_BUCKETS] {
+        let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
+        if self.has_grouped_terms() || self.query_weight < 0.0 {
+            return lut;
+        }
+        for (freq, slot) in lut.iter_mut().enumerate().take(FREQ_LUT_BUCKETS - 1) {
+            *slot = self.score(scorer, freq as u32, 0);
+        }
+        // Impact lists store no frequency clamp; the scorer ceiling still bounds
+        // every frequency.
+        let clamp = self.frequency_clamp_upper_bound(scorer);
+        lut[FREQ_LUT_BUCKETS - 1] = if clamp.is_finite() {
+            clamp
+        } else {
+            scorer_upper_bound(self.query_weight, scorer)
+        };
+        lut
+    }
+
+    /// PackedDelta seek range for the posting this iterator is parked on.
+    ///
+    /// Frequencies must already be decoded on this iterator. The prefix table
+    /// is built once per block from those frequencies and then reused. The
+    /// returned values are copied out; callers must not borrow this state.
+    /// `None` means this list is not PackedDelta, the compressed cell is
+    /// missing, or the current block's frequencies are not decoded.
+    pub(super) fn packed_delta_parked_range(&self) -> Result<Option<PackedDeltaSeek>> {
+        let PostingList::Compressed(ref list) = self.list else {
+            return Ok(None);
+        };
+        let Some(CompressedPositionStorage::SharedStream(stream)) = list.positions.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(stream.codec(), PositionStreamCodec::PackedDelta) {
+            return Ok(None);
+        }
+        if self.compressed.is_none() {
+            return Ok(None);
+        }
+        let block_idx = self.index >> list.block_shift();
+        let block_offset = self.index & list.block_mask();
+        // SAFETY: this iterator owns the live state cell. Frequencies for the
+        // parked block are already decoded; this only writes prefix offsets
+        // and PackedDelta seek fields, and does not touch the frequency buffer.
+        let compressed = unsafe { &mut *self.compressed_state_ptr() };
+        if compressed.frequency_block_idx != Some(block_idx)
+            || block_offset >= compressed.freqs.len()
+        {
+            return Ok(None);
+        }
+        reset_packed_delta_position_block(compressed, block_idx, self.memory.as_ref())?;
+        if compressed.position_offsets.is_empty() {
+            fill_position_offsets(compressed, self.memory.as_ref())?;
+        }
+        Ok(Some(PackedDeltaSeek {
+            delta_start: compressed.position_offsets[block_offset],
+            delta_end: compressed.position_offsets[block_offset + 1],
+            total_deltas: compressed.position_total_deltas,
+        }))
+    }
+
     /// Upper bound for the frequency clamp used by bulk conjunction search.
     /// No-impact postings scored in a corpus-global scorer space cannot reuse
     /// their persisted partition-local maximum. Impact-backed postings retain
@@ -1168,6 +1521,14 @@ impl PostingIterator {
             return members.iter().all(Self::has_impacts);
         }
         matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
+    }
+
+    #[cfg(test)]
+    pub(in crate::scalar::inverted) fn impact_block_size_for_test(&self) -> Option<usize> {
+        match &self.list {
+            PostingList::Compressed(list) if list.impacts.is_some() => Some(list.block_size),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -1325,6 +1686,18 @@ impl PostingIterator {
     }
 
     pub(super) fn position_cursor(&self) -> Result<PositionCursor<'_>> {
+        self.position_cursor_with_seek(None)
+    }
+
+    /// Decode this iterator's positions for the posting it is parked on.
+    ///
+    /// `seek` is used only for this call. A PackedDelta cursor can then skip
+    /// the frequency decode when a phrase check already copied the range.
+    /// Other codecs ignore `seek` and keep the ordinary decode path.
+    pub(super) fn position_cursor_with_seek(
+        &self,
+        seek: Option<PackedDeltaSeek>,
+    ) -> Result<PositionCursor<'_>> {
         #[cfg(test)]
         {
             POSITION_CURSOR_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -1349,7 +1722,7 @@ impl PostingIterator {
                             .map(|value| *value as u32)
                             .collect(),
                     ),
-                    self.position as i32,
+                    self.position,
                 ))
             }
             PostingList::Compressed(ref list) => match list.positions.as_ref().ok_or_else(|| {
@@ -1374,15 +1747,27 @@ impl PostingIterator {
                     } else {
                         PositionValues::Owned(decompress_positions(positions))
                     };
-                    Ok(PositionCursor::new(values, self.position as i32))
+                    Ok(PositionCursor::new(values, self.position))
                 }
                 CompressedPositionStorage::SharedStream(stream) => {
                     let block_idx = self.index >> list.block_shift();
                     let block_offset = self.index & list.block_mask();
-                    let compressed =
-                        // SAFETY: this iterator owns the live state cell and has exclusive
-                        // logical access while preparing positions for the current block.
-                        unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
+                    let seek =
+                        seek.filter(|_| matches!(stream.codec(), PositionStreamCodec::PackedDelta));
+                    // A caller-supplied PackedDelta seek needs neither the doc
+                    // ids nor the frequencies of the block.
+                    let compressed = match seek {
+                        Some(_) => {
+                            // SAFETY: this iterator owns the live state cell and has
+                            // exclusive logical access while seeking with a copied range.
+                            unsafe { &mut *self.compressed_state_ptr() }
+                        }
+                        None => {
+                            // SAFETY: this iterator owns the live state cell and has exclusive
+                            // logical access while preparing positions for the current block.
+                            unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) }
+                        }
+                    };
                     match stream.codec() {
                         PositionStreamCodec::PackedDelta => {
                             // Seekable layout: decode only the candidate doc's
@@ -1390,35 +1775,28 @@ impl PostingIterator {
                             // block cursor moves; the group header index and
                             // varint tail fill in lazily as candidates touch
                             // them.
-                            if compressed.position_block_idx != Some(block_idx) {
-                                compressed.position_group_offsets.clear();
-                                reserve_vec(
-                                    &mut compressed.position_group_offsets,
-                                    1,
-                                    self.memory.as_ref(),
-                                )?;
-                                compressed.position_group_offsets.push(0);
-                                compressed.position_tail.clear();
-                                compressed.position_unpacked_group_idx = None;
-                                compressed.position_offsets.clear();
-                                let offset_count = compressed.freqs.len() + 1;
-                                reserve_vec(
-                                    &mut compressed.position_offsets,
-                                    offset_count,
-                                    self.memory.as_ref(),
-                                )?;
-                                compressed.position_offsets.reserve(offset_count);
-                                compressed.position_offsets.push(0);
-                                let mut offset = 0usize;
-                                for &freq in &compressed.freqs {
-                                    offset += freq as usize;
-                                    compressed.position_offsets.push(offset);
+                            reset_packed_delta_position_block(
+                                compressed,
+                                block_idx,
+                                self.memory.as_ref(),
+                            )?;
+                            let (delta_start, delta_end) = match seek {
+                                Some(seek) => {
+                                    compressed.position_total_deltas = seek.total_deltas;
+                                    (seek.delta_start, seek.delta_end)
                                 }
-                                compressed.position_total_deltas = offset;
-                                compressed.position_block_idx = Some(block_idx);
-                            }
-                            let delta_start = compressed.position_offsets[block_offset];
-                            let delta_end = compressed.position_offsets[block_offset + 1];
+                                None => {
+                                    // A previous seek may have set up this
+                                    // block without its offsets.
+                                    if compressed.position_offsets.is_empty() {
+                                        fill_position_offsets(compressed, self.memory.as_ref())?;
+                                    }
+                                    (
+                                        compressed.position_offsets[block_offset],
+                                        compressed.position_offsets[block_offset + 1],
+                                    )
+                                }
+                            };
                             let mut values = self.recycled_positions();
                             if compressed.position_unpacked_group.is_none() {
                                 reserve_bytes(
@@ -1447,7 +1825,7 @@ impl PostingIterator {
                             })?;
                             Ok(PositionCursor::new(
                                 PositionValues::Recycled(values),
-                                self.position as i32,
+                                self.position,
                             ))
                         }
                         PositionStreamCodec::VarintDocDelta => {
@@ -1474,20 +1852,7 @@ impl PostingIterator {
                                         self.token, self.token_id, self.position
                                     ))
                                 })?;
-                                compressed.position_offsets.clear();
-                                let offset_count = compressed.freqs.len() + 1;
-                                reserve_vec(
-                                    &mut compressed.position_offsets,
-                                    offset_count,
-                                    self.memory.as_ref(),
-                                )?;
-                                compressed.position_offsets.reserve(offset_count);
-                                compressed.position_offsets.push(0);
-                                let mut offset = 0usize;
-                                for &freq in &compressed.freqs {
-                                    offset += freq as usize;
-                                    compressed.position_offsets.push(offset);
-                                }
+                                fill_position_offsets(compressed, self.memory.as_ref())?;
                                 compressed.position_block_idx = Some(block_idx);
                             }
                             let start = compressed.position_offsets[block_offset];
@@ -1500,7 +1865,7 @@ impl PostingIterator {
                                 .extend_from_slice(&compressed.position_values[start..end]);
                             Ok(PositionCursor::new(
                                 PositionValues::Recycled(values),
-                                self.position as i32,
+                                self.position,
                             ))
                         }
                     }
@@ -1550,7 +1915,7 @@ impl PostingIterator {
         values.values.sort_unstable();
         Ok(PositionCursor::new(
             PositionValues::Recycled(values),
-            self.position as i32,
+            self.position,
         ))
     }
 
@@ -2178,12 +2543,12 @@ impl<'a> PositionValues<'a> {
 #[derive(Debug)]
 pub(super) struct PositionCursor<'a> {
     pub(super) positions: PositionValues<'a>,
-    pub position_in_query: i32,
+    pub position_in_query: u32,
     index: usize,
 }
 
 impl<'a> PositionCursor<'a> {
-    fn new(positions: PositionValues<'a>, position_in_query: i32) -> Self {
+    fn new(positions: PositionValues<'a>, position_in_query: u32) -> Self {
         Self {
             positions,
             position_in_query,
@@ -2195,11 +2560,11 @@ impl<'a> PositionCursor<'a> {
         self.positions.len()
     }
 
-    pub(super) fn relative_position(&self) -> Option<i32> {
+    pub(super) fn relative_position(&self) -> Option<i64> {
         self.positions
             .as_slice()
             .get(self.index)
-            .map(|position| *position as i32 - self.position_in_query)
+            .map(|position| i64::from(*position) - i64::from(self.position_in_query))
     }
 
     /// Advance to the first position at or above `target` and return it, or
@@ -2238,13 +2603,12 @@ impl<'a> PositionCursor<'a> {
         values.get(self.index).copied()
     }
 
-    pub(super) fn advance_to_relative(&mut self, least_relative_pos: i32) {
+    pub(super) fn advance_to_relative(&mut self, least_relative_pos: i64) {
         if self.index >= self.len() {
             return;
         }
-        let least_pos = least_relative_pos + self.position_in_query;
-        let least_pos = least_pos.max(0) as u32;
+        let least_pos = least_relative_pos + i64::from(self.position_in_query);
         let values = self.positions.as_slice();
-        self.index += values[self.index..].partition_point(|&pos| pos < least_pos);
+        self.index += values[self.index..].partition_point(|&pos| i64::from(pos) < least_pos);
     }
 }

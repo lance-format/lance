@@ -60,9 +60,9 @@ use crate::{Error, Result};
 use super::aggregate::AggregateExpr;
 use super::vector::VectorRefinement;
 use super::{
-    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, LanceFilter,
-    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexSelection, Scanner,
-    get_default_batch_size,
+    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, FlatKnnPrefilter,
+    LanceFilter, MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy,
+    ScalarIndexSelection, Scanner, get_default_batch_size,
 };
 
 impl Scanner {
@@ -79,6 +79,7 @@ impl Scanner {
             materialization_style: MaterializationStyle::Heuristic,
             filter: LanceFilter::default(),
             full_text_query: None,
+            minimum_should_match: None,
             fts_index_selection: None,
             minhash_query: None,
             batch_size: None,
@@ -95,6 +96,7 @@ impl Scanner {
             use_sort_key_views: true,
             sort_input_batch_bytes: None,
             nearest: None,
+            flat_knn_prefilter: None,
             nearest_refine: None,
             probe_params: ProbeParams::default(),
             quantized_refine_factor: None,
@@ -109,6 +111,7 @@ impl Scanner {
             index_segments: None,
             fast_search: false,
             use_scalar_index: true,
+            scalar_index_policy: ScalarIndexPolicy::default(),
             ignored_scalar_index_names: HashSet::new(),
             ordered_index: OrderedIndexMode::default(),
             include_deleted_rows: false,
@@ -233,8 +236,10 @@ impl Scanner {
     /// selected segments; appended unindexed fragments are not added.
     ///
     /// Segment selection controls index use, not a flat scan when [`Self::use_index`]
-    /// is false. It is independent of SQL [`Self::prefilter`] and can be set before or
-    /// after [`Self::nearest`] and [`Self::with_fragments`].
+    /// is false. SQL and full-text prefilters restrict candidates within this search
+    /// scope. With explicit segments, indexed search of full-text matches honors the
+    /// same probe budget and approximate distances as an ordinary indexed search.
+    /// Segments can be set before or after [`Self::nearest`] and [`Self::with_fragments`].
     ///
     /// # Errors
     ///
@@ -287,7 +292,7 @@ impl Scanner {
         get_default_batch_size().unwrap_or_else(|| {
             self.batch_size.unwrap_or_else(|| {
                 std::cmp::max(
-                    self.dataset.table_state.object_store.as_ref().block_size() / 4,
+                    self.dataset.table_state.storage.as_ref().block_size() / 4,
                     BATCH_SIZE_FALLBACK,
                 )
             })
@@ -402,6 +407,20 @@ impl Scanner {
     pub fn prefilter(&mut self, should_prefilter: bool) -> &mut Self {
         self.prefilter = should_prefilter;
         self
+    }
+
+    /// Read the filter's columns with the vector and apply it before flat KNN.
+    /// Call after `nearest` so disabling the index applies to the vector query.
+    pub(in crate::dataset) fn with_flat_knn_prefilter(
+        &mut self,
+        columns: Vec<String>,
+        filter: impl Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync + 'static,
+    ) {
+        self.flat_knn_prefilter = Some(FlatKnnPrefilter {
+            columns,
+            filter: Arc::new(filter),
+        });
+        self.use_index(false);
     }
 
     /// Set an external [`RowAddrMask`] allow/block prefilter.
@@ -591,6 +610,41 @@ impl Scanner {
         Ok(self)
     }
 
+    /// Require at least `minimum` immediate SHOULD clauses of the root
+    /// Boolean full-text query to match before ranking and applying the limit.
+    ///
+    /// Each clause contributes its ordinary score once, regardless of how many
+    /// of its terms match. Nested clauses count as a single clause. MUST and
+    /// MUST_NOT retain their existing meaning. `None` restores the default;
+    /// without MUST clauses, at least one SHOULD clause must match even if
+    /// `minimum` is zero. The threshold cannot exceed the number of SHOULD clauses.
+    ///
+    /// This option uses complete clause results rather than bounded compound
+    /// scoring. It supports ordinary row-level lexical searches, including
+    /// scalar prefilters and unindexed rows. It does not support vector/query
+    /// filters, cursor pagination, or total-hit metadata.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// use lance_index::scalar::FullTextSearchQuery;
+    /// use lance_index::scalar::inverted::query::{BooleanQuery, MatchQuery, Occur};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let query = BooleanQuery::new(["wireless", "headphones", "over ear"]
+    ///     .into_iter().map(|term| (Occur::Should, MatchQuery::new(term.into())
+    ///         .with_column(Some("description".into())).into())));
+    /// let _results = dataset.scan()
+    ///     .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+    ///     .with_minimum_should_match(Some(2))
+    ///     .limit(Some(10), None)?
+    ///     .try_into_batch().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_minimum_should_match(&mut self, minimum: Option<usize>) -> &mut Self {
+        self.minimum_should_match = minimum;
+        self
+    }
+
     /// Return the rows of `query.column` most similar to `query.text` under
     /// the column's MinHash LSH index.
     ///
@@ -669,6 +723,9 @@ impl Scanner {
     /// These are rows that have been deleted from the dataset but are still present in the
     /// underlying storage.  These rows will have the `_rowid` column set to NULL.  The other columns
     /// (include _rowaddr) will be set to their deleted values.
+    ///
+    /// A cast that rewrites part of a list of structs stores no items for rows that were
+    /// already deleted.  Those rows have an empty list in that column.
     ///
     /// This can be useful for generating aligned fragments or debugging
     ///
@@ -807,6 +864,33 @@ impl Scanner {
     /// This option allows users to disable scalar indices for a query.
     pub fn use_scalar_index(&mut self, use_scalar_index: bool) -> &mut Self {
         self.use_scalar_index = use_scalar_index;
+        self
+    }
+
+    /// Set the scalar index coverage policy for this scan.
+    ///
+    /// [`ScalarIndexPolicy::Auto`] preserves the usual fallback behavior.
+    /// [`ScalarIndexPolicy::RequireFull`] fails planning with [`Error::InvalidInput`]
+    /// unless indices can answer the entire filter on every selected fragment
+    /// without a residual filter, recheck or replay of stale overlay rows.
+    /// Matching rows may still require data reads. This does not bound selectivity.
+    ///
+    /// Requires an ordinary filtered scan on V2 storage with scalar indices enabled.
+    /// Searches, ordering, pagination, row masks, explicit index segments, deleted
+    /// row inclusion and [`Self::fast_search`] are incompatible with this policy.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::ScalarIndexPolicy;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.filter("id = 42")?.scalar_index_policy(ScalarIndexPolicy::RequireFull);
+    /// let rows = scan.try_into_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn scalar_index_policy(&mut self, policy: ScalarIndexPolicy) -> &mut Self {
+        self.scalar_index_policy = policy;
         self
     }
 
@@ -1896,8 +1980,10 @@ mod tests {
         TestVectorDataset, batch_knn_two_queries, limit_offset_equivalency_test,
         make_binary_vector_dataset,
     };
+    use crate::dataset::transaction::{Operation, Transaction};
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
+    use crate::index::vector::details::vector_index_details;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
@@ -2551,14 +2637,32 @@ mod tests {
     async fn test_binary_vectors_default_to_hamming(#[case] has_untrained_index: bool) {
         let (_tmp_dir, mut dataset) = make_binary_vector_dataset().await.unwrap();
         if has_untrained_index {
-            // An untrained index records its metric unchecked, and L2 cannot rank uint8.
-            dataset
+            // Recreate an older definition: new builds reject L2 for UInt8,
+            // but scans must still ignore its incompatible metric.
+            let mut index = dataset
                 .create_index_builder(
                     &["bin"],
                     IndexType::Vector,
-                    &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                    &VectorIndexParams::ivf_flat(1, DistanceType::Hamming),
                 )
                 .train(false)
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            index.index_details = Some(Arc::new(vector_index_details(
+                &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                None,
+            )));
+            let transaction = Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![index],
+                    removed_indices: vec![],
+                },
+                None,
+            );
+            dataset
+                .apply_commit(transaction, &Default::default(), &Default::default())
                 .await
                 .unwrap();
             let indices = dataset.load_indices().await.unwrap();

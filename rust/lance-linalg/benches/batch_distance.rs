@@ -9,7 +9,7 @@ use arrow_array::{Array, FixedSizeListArray, Float16Array, Int8Array, ListArray}
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::Field;
 use criterion::{Criterion, criterion_group, criterion_main};
-use half::f16;
+use half::{bf16, f16};
 use lance_linalg::distance::{Cosine, DistanceType, Dot, L2, norm_l2};
 
 const DIMENSION: usize = 8;
@@ -86,6 +86,46 @@ fn bench_batch_distance(c: &mut Criterion) {
             })
         });
         c.bench_function(&format!("Batch norm_l2 f16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                for (s, r) in out.iter_mut().zip(b.chunks_exact(black_box(dim))) {
+                    *s = norm_l2(black_box(r));
+                }
+                black_box(&mut out);
+            })
+        });
+    }
+
+    for &dim in &[8usize, 16, 32, 128, 768, 1024] {
+        let rows = TOTAL_VALUES / dim;
+        let mk = |n, m, off| {
+            (0..n)
+                .map(|i| bf16::from_f32((i % m) as f32 * 0.03125 + off))
+                .collect::<Vec<_>>()
+        };
+        let (k, b, mut out) = (
+            mk(dim, 29, 0.125),
+            mk(rows * dim, 31, -0.5),
+            vec![0.0f32; rows],
+        );
+        c.bench_function(&format!("Batch distance l2 bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                L2::l2_batch_into(black_box(&k), black_box(&b), black_box(dim), &mut out);
+                black_box(&mut out);
+            })
+        });
+        c.bench_function(&format!("Batch distance dot bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                Dot::dot_batch_into(black_box(&k), black_box(&b), black_box(dim), &mut out);
+                black_box(&mut out);
+            })
+        });
+        c.bench_function(&format!("Batch distance cosine bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                Cosine::cosine_batch_into(black_box(&k), black_box(&b), black_box(dim), &mut out);
+                black_box(&mut out);
+            })
+        });
+        c.bench_function(&format!("Batch norm_l2 bf16 dim {dim}"), |bn| {
             bn.iter(|| {
                 for (s, r) in out.iter_mut().zip(b.chunks_exact(black_box(dim))) {
                     *s = norm_l2(black_box(r));

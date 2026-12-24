@@ -15,6 +15,7 @@ from .lance import OptimizeIndexMerge as OptimizeIndexMerge
 from .lance import OptimizeIndexTask as OptimizeIndexTask
 from .lance import OptimizeIndices as OptimizeIndices
 from .lance import OptimizeIndicesPlan as OptimizeIndicesPlan
+from .lance import PackEvacuationMetrics as PackEvacuationMetrics
 from .lance import RewriteResult as RewriteResult
 
 
@@ -183,6 +184,14 @@ class CompactionOptions(TypedDict, total=False):
     defer_index_remap: Optional[bool]
     """
     Whether to defer index remapping during compaction (default: False).
+
+    On a dataset with stable row IDs, every index must store row addresses,
+    or compaction fails with "Cannot compact with defer_index_remap" and lists
+    the indices it cannot confirm. A vector index built on such a dataset
+    stores stable row IDs by default. The first deferred compaction also makes
+    the dataset unreadable by Lance releases older than 17. See the
+    ``defer_index_remap`` argument of ``DatasetOptimizer.compact_files`` for
+    the details.
     """
     max_source_fragments: Optional[int]
     """

@@ -230,7 +230,7 @@ pub async fn plan_expire_versions(
 
     let listed = dataset.table_state.commit_handler.list_manifest_locations(
         &dataset.table_state.base,
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         false,
     );
     let locations: Vec<ManifestLocation> = tags
@@ -272,11 +272,7 @@ pub async fn plan_expire_versions(
         if policy.is_expirable(&location)
             && !protected.contains(location.version)
             && !tags
-                .protects_file(
-                    &dataset.table_state.object_store,
-                    &location.path,
-                    location.size,
-                )
+                .protects_file(&dataset.table_state.storage, &location.path, location.size)
                 .await?
         {
             expirable.push(location);
@@ -414,7 +410,7 @@ pub async fn expire_versions(
         source.boxed()
     };
 
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     paced
         .map(|location| async move {
             let location = location?;
@@ -422,12 +418,12 @@ pub async fn expire_versions(
                 Ok(()) => Ok(()),
                 // Listed first and deleted after, so a concurrent expiry or cleanup can
                 // remove a manifest in between. Already gone is the outcome we wanted.
-                Err(Error::NotFound { .. }) => Ok(()),
+                Err(lance_io::storage::Error::NotFound { .. }) => Ok(()),
                 Err(error) => Err(error),
             };
             Ok::<_, Error>((location, outcome))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_for_each(|(location, outcome)| {
             let mut stats = stats.lock().unwrap();
             match outcome {
@@ -485,7 +481,7 @@ mod tests {
     use arrow_array::{RecordBatch, RecordBatchIterator, UInt32Array};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
     use super::*;
     use crate::dataset::{CommitBuilder, DeleteBuilder, WriteParams};
@@ -528,7 +524,7 @@ mod tests {
             .commit_handler
             .list_manifest_locations(
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 false,
             )
             .try_collect::<Vec<_>>()
@@ -585,13 +581,13 @@ mod tests {
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let before = version_count(&dataset).await;
         lance_table::io::commit::write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             3,
         )
         .await;
 
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
             "fail_hint_read",
             Arc::new(|method, path| {
@@ -602,9 +598,11 @@ mod tests {
                 }
             }),
         );
-        let original = dataset.table_state.object_store.inner.clone();
-        let object_store = Arc::make_mut(&mut dataset.table_state.object_store);
-        object_store.inner = Arc::new(ProxyObjectStore::new(original, policy));
+        Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(
+            &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
+                Arc::new(ProxyBackend::new(inner, policy.clone()))
+            }),
+        );
 
         let error = expire_versions(
             &dataset,
@@ -696,7 +694,7 @@ mod tests {
             .commit_handler
             .list_manifest_locations(
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 false,
             )
             .map_ok(|l| l.version)
@@ -736,7 +734,7 @@ mod tests {
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let data_before = count_data_files(&dataset).await;
 
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
             "reject_manifest_reads",
             Arc::new(|method, path| {
@@ -753,9 +751,11 @@ mod tests {
                 }
             }),
         );
-        let original = dataset.table_state.object_store.inner.clone();
-        let object_store = Arc::make_mut(&mut dataset.table_state.object_store);
-        object_store.inner = Arc::new(ProxyObjectStore::new(original, policy));
+        Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(
+            &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
+                Arc::new(ProxyBackend::new(inner, policy.clone()))
+            }),
+        );
 
         let stats = expire_versions(
             &dataset,
@@ -777,7 +777,7 @@ mod tests {
     async fn count_data_files(dataset: &Dataset) -> usize {
         dataset
             .table_state
-            .object_store
+            .storage
             .read_dir_all(&dataset.table_state.base.clone().join("data"), None)
             .try_collect::<Vec<_>>()
             .await
@@ -812,7 +812,7 @@ mod tests {
         // Pin the hint below the latest so the guard has something to protect that the
         // ordinary "never remove the latest" rule would not already cover.
         lance_table::io::commit::write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             3,
         )

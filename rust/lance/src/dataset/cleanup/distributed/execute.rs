@@ -114,6 +114,7 @@ pub async fn execute_delete_plan(
         let safety = &summary.owners[&owner.id];
         let mut inspection = CleanupInspection {
             skip_empty_dir_prune: safety.skip_empty_dir_prune,
+            mem_wal_skip_blobs_orphan_gc: safety.skip_mem_wal_blobs_orphan_gc,
             ..Default::default()
         };
         inspection.referenced_files.sidecar_owners = safety
@@ -161,7 +162,8 @@ pub async fn execute_delete_plan(
                     .get_mut(&record.owner)
                     .ok_or_else(|| Error::invalid_input("Unknown cleanup sweep"))?;
                 let path = Path::parse(&record.path)?;
-                let domain = match sweep.task.classify_path(&path).map(|f| f.reference) {
+                let classified = sweep.task.classify_path(&path).map(|f| f.reference);
+                let domain = match &classified {
                     Some(file_verdict::FileReference::RowMapId(_)) => b'r',
                     Some(file_verdict::FileReference::DataFile(_)) => b'd',
                     Some(
@@ -170,7 +172,16 @@ pub async fn execute_delete_plan(
                     ) => b'p',
                     _ => b'f',
                 };
-                if summary.owners[&record.owner].vetoes(domain, stage) {
+                let safety = &summary.owners[&record.owner];
+                let blobs_dir = sweep.task.dataset.table_state.base.clone().join("_blobs");
+                if safety.vetoes(domain, stage)
+                    || (safety.skip_mem_wal_blobs_orphan_gc
+                        && record.unverified
+                        && (matches!(
+                            classified,
+                            Some(file_verdict::FileReference::ManagedBlob(_))
+                        ) || path.prefix_matches(&blobs_dir)))
+                {
                     continue;
                 }
                 if let Some(manifest) = record.manifest {
@@ -187,6 +198,7 @@ pub async fn execute_delete_plan(
                         ExpiredManifest {
                             version: manifest.version,
                             size_bytes: Some(record.size),
+                            cache_location: None,
                         },
                     );
                 }
@@ -226,6 +238,8 @@ pub async fn execute_delete_plan(
         if ensure_storage_cleanup_supported(sweep.task.dataset).is_err() {
             // An empty sweep is allowed in a catalog-managed namespace.
             result.unresolved_local_reference |= summary.owners[&id].unresolved;
+            result.mem_wal_blobs_orphan_gc_skipped |=
+                summary.owners[&id].skip_mem_wal_blobs_orphan_gc;
             continue;
         }
         result.merge(

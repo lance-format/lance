@@ -18,19 +18,23 @@
 //! Python scanner configuration and search filter bindings.
 
 use std::collections::HashMap;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::compute::take;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::*;
 use arrow_array::cast::AsArray;
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
+use arrow_array::{
+    RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array, make_array,
+};
 use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance::dataset::scanner::{
-    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, QueryFilter,
-    RowAddrTreeMap, SplitOptions,
+    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
+    MetadataExecutionError, MetadataRequest, PageRequest, PaginationError, QueryFilter,
+    QueryMetadata, RowAddrTreeMap, SplitOptions, TrackTotalHits,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -45,7 +49,7 @@ use lance_index::vector::{
 };
 use lance_io::stream::reader_to_stream;
 use lance_linalg::distance::MetricType;
-use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
@@ -63,6 +67,37 @@ use crate::utils::PyLance;
 
 import_exception!(pyarrow, ArrowInvalid);
 
+type PyBatchReader = PyArrowType<Box<dyn RecordBatchReader + Send>>;
+
+fn read_with_metadata(
+    py: Python<'_>,
+    scanner: Arc<LanceScanner>,
+    request: MetadataRequest,
+) -> PyResult<(PyBatchReader, QueryMetadata)> {
+    let (schema, batches, metadata) = rt().spawn(Some(py), async move {
+        let mut result = scanner
+            .try_into_stream_with_metadata(request)
+            .await
+            .or_else(|error| match error {
+                MetadataExecutionError::Execution(error) => Err(error).infer_error(),
+                MetadataExecutionError::UnsupportedMetadata(_)
+                | MetadataExecutionError::Pagination(PaginationError::Unsupported { .. }) => {
+                    Err(PyNotImplementedError::new_err(error.to_string()))
+                }
+                _ => Err(PyValueError::new_err(error.to_string())),
+            })?;
+        let schema = result.schema();
+        let batches: Vec<RecordBatch> = result.by_ref().try_collect().await.infer_error()?;
+        let metadata = result
+            .metadata()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+            .clone();
+        Ok::<_, PyErr>((schema, batches, metadata))
+    })??;
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    Ok((PyArrowType(Box::new(reader)), metadata))
+}
+
 pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice> {
     slices
         .into_iter()
@@ -72,6 +107,28 @@ pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice
             row_count,
         })
         .collect()
+}
+
+fn index_split_policy(
+    indexed_max_fragments: Option<u64>,
+    unindexed_max_fragments: Option<u64>,
+    unindexed_max_rows: Option<u64>,
+    unindexed_max_bytes: Option<u64>,
+) -> IndexSplitPolicy {
+    let mut policy = IndexSplitPolicy::default();
+    if let Some(limit) = indexed_max_fragments {
+        policy = policy.with_indexed_max_fragments(limit);
+    }
+    if let Some(limit) = unindexed_max_fragments {
+        policy = policy.with_unindexed_max_fragments(limit);
+    }
+    if let Some(limit) = unindexed_max_rows {
+        policy = policy.with_unindexed_max_rows(limit);
+    }
+    if let Some(limit) = unindexed_max_bytes {
+        policy = policy.with_unindexed_max_bytes(limit);
+    }
+    policy
 }
 
 fn split_tuples(splits: &[Vec<FragmentSlice>]) -> Vec<Vec<(u32, u64, u64)>> {
@@ -304,40 +361,69 @@ impl Scanner {
     }
 
     /// Plan splits as `(fragment_id, row_offset, row_count)` slices.
-    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    #[pyo3(signature = (
+        max_rows=None, max_bytes=None, *,
+        indexed_max_fragments=None, unindexed_max_fragments=None,
+        unindexed_max_rows=None, unindexed_max_bytes=None,
+    ))]
     fn plan_splits(
         self_: PyRef<'_, Self>,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        indexed_max_fragments: Option<u64>,
+        unindexed_max_fragments: Option<u64>,
+        unindexed_max_rows: Option<u64>,
+        unindexed_max_bytes: Option<u64>,
     ) -> PyResult<Vec<Vec<(u32, u64, u64)>>> {
         let scanner = self_.scanner.clone();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
+        let policy = index_split_policy(
+            indexed_max_fragments,
+            unindexed_max_fragments,
+            unindexed_max_rows,
+            unindexed_max_bytes,
+        );
         let splits = rt()
             .spawn(Some(self_.py()), async move {
-                scanner.plan_splits(&options).await
+                scanner.plan_splits_by_index(&options, &policy).await
             })?
             .infer_error()?;
         Ok(split_tuples(&splits))
     }
 
-    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    #[pyo3(signature = (
+        max_rows=None, max_bytes=None, *,
+        indexed_max_fragments=None, unindexed_max_fragments=None,
+        unindexed_max_rows=None, unindexed_max_bytes=None,
+    ))]
     fn plan_aggregate_splits(
-        &self,
-        py: Python<'_>,
+        self_: PyRef<'_, Self>,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        indexed_max_fragments: Option<u64>,
+        unindexed_max_fragments: Option<u64>,
+        unindexed_max_rows: Option<u64>,
+        unindexed_max_bytes: Option<u64>,
     ) -> PyResult<PyAggregateSplitPlan> {
-        let scanner = self.scanner.clone();
+        let scanner = self_.scanner.clone();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
+        let policy = index_split_policy(
+            indexed_max_fragments,
+            unindexed_max_fragments,
+            unindexed_max_rows,
+            unindexed_max_bytes,
+        );
         let plan = rt()
-            .spawn(Some(py), async move {
-                scanner.plan_aggregate_splits(&options).await
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .plan_aggregate_splits_by_index(&options, &policy)
+                    .await
             })?
             .infer_error()?;
         Ok(PyAggregateSplitPlan {
@@ -360,6 +446,44 @@ impl Scanner {
             })?
             .infer_error()?;
         Ok(PyArrowType(Box::new(reader)))
+    }
+
+    #[pyo3(signature = (page_size, page_token=None))]
+    fn _read_page(
+        &self,
+        py: Python<'_>,
+        page_size: usize,
+        page_token: Option<String>,
+    ) -> PyResult<(PyBatchReader, Option<String>)> {
+        let page_size = NonZeroUsize::new(page_size)
+            .ok_or_else(|| PyValueError::new_err("page_size must be positive"))?;
+        let mut request = PageRequest::new(page_size);
+        if let Some(token) = page_token {
+            request = request.with_page_token(token);
+        }
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.paginate(request);
+
+        let (reader, metadata) = read_with_metadata(py, Arc::new(scanner), MetadataRequest::new())?;
+        Ok((reader, metadata.next_page_token))
+    }
+
+    #[pyo3(signature = (up_to=None))]
+    fn _read_with_total_hits(
+        &self,
+        py: Python<'_>,
+        up_to: Option<NonZeroU64>,
+    ) -> PyResult<(PyBatchReader, u64, &'static str)> {
+        let mode = up_to.map_or(TrackTotalHits::Exact, TrackTotalHits::UpTo);
+        let (reader, metadata) = read_with_metadata(
+            py,
+            self.scanner.clone(),
+            MetadataRequest::new().track_total_hits(mode),
+        )?;
+        let hits = metadata.total_hits.ok_or_else(|| {
+            PyRuntimeError::new_err("requested total_hits missing after end of stream")
+        })?;
+        Ok((reader, hits.value, hits.relation.as_str()))
     }
 
     #[pyo3(signature = (output_limit=None))]

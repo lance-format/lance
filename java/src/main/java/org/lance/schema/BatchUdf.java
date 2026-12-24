@@ -21,6 +21,10 @@ import org.apache.arrow.vector.VectorSchemaRoot;
  * <p>The returned batch must have the same number of rows as the input and match the output schema
  * given to {@code Dataset.addColumns}. The input is owned and closed by the caller; the returned
  * root is closed by the caller after its data is handed to Lance.
+ *
+ * <p>Batches from different fragments may arrive out of order. Batches within a fragment stay in
+ * order, and calls never overlap. Do not rely on state that assumes dataset order, such as a
+ * running row counter.
  */
 @FunctionalInterface
 public interface BatchUdf {

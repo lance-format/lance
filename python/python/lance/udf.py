@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import pickle
 import sqlite3
@@ -15,7 +16,7 @@ from .dependencies import (
     _check_for_pandas,
 )
 from .dependencies import pandas as pd
-from .types import _coerce_reader
+from .types import _coerce_reader, _rebase_nested_structs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,6 +39,8 @@ class BatchUDF:
     ) -> None:
         self.func = func
         self.output_schema = output_schema
+        # A schema inferred from a sample only validates the results.
+        self._is_schema_inferred = False
         self.cache: Optional[BatchUDFCheckpoint]
         if checkpoint_file is not None:
             self.cache = BatchUDFCheckpoint(checkpoint_file)
@@ -60,11 +63,82 @@ class BatchUDF:
         if _check_for_pandas(result):
             if isinstance(result, pd.DataFrame):
                 result = pa.RecordBatch.from_pandas(result)
+                if not self._is_schema_inferred:
+                    result = _cast_to_declared_schema(result, self.output_schema)
         assert result.schema == self.output_schema, (
             f"Output schema of function does not match the expected schema. "
             f"Expected:\n{self.output_schema}\nGot:\n{result.schema}"
         )
-        return result
+        return _rebase_nested_structs(result)
+
+
+def _cast_to_declared_schema(
+    batch: pa.RecordBatch, schema: pa.Schema
+) -> pa.RecordBatch:
+    """Cast the types pandas data was inferred as to the ones the user declared.
+
+    They differ when a batch holds nulls, or when pandas stores strings as
+    ``large_string``. A batch with other columns or struct fields, or with a
+    nested value of another kind of container than declared, is returned as it
+    is, because a cast could drop data the schema lacks.
+    """
+    if batch.schema.names != schema.names or any(
+        _cast_may_drop_fields(source, target)
+        for source, target in zip(batch.schema.types, schema.types)
+    ):
+        return batch
+    # Casting from the inferred types, rather than building the arrays with the
+    # declared ones, is what rejects values such as 1.5 for an integer list.
+    arrays = [
+        column.cast(field.type, safe=True) for column, field in zip(batch, schema)
+    ]
+    return pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+
+def _cast_may_drop_fields(source: pa.DataType, target: pa.DataType) -> bool:
+    """Whether casting ``source`` to ``target`` could drop part of the data.
+
+    A struct field that ``target`` lacks would be dropped, and so would a
+    nested value cast to another kind of container (such as a map to a list of
+    structs), so such casts are not attempted.
+    """
+    # A cast converts the storage of an extension type, which may itself be an
+    # extension type, so compare the innermost storage.
+    while isinstance(source, pa.BaseExtensionType):
+        source = source.storage_type
+    while isinstance(target, pa.BaseExtensionType):
+        target = target.storage_type
+    if not pa.types.is_nested(source):
+        return False
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        targets = {field.name: field.type for field in target}
+        return any(
+            field.name not in targets
+            or _cast_may_drop_fields(field.type, targets[field.name])
+            for field in source
+        )
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        return _cast_may_drop_fields(
+            source.key_type, target.key_type
+        ) or _cast_may_drop_fields(source.item_type, target.item_type)
+    if _is_list_like(source) and _is_list_like(target):
+        return _cast_may_drop_fields(source.value_type, target.value_type)
+    return True
+
+
+# PyArrow 14 and 15 lack the list-view predicates.
+_PA_IS_LIST_VIEW = getattr(pa.types, "is_list_view", None)
+_PA_IS_LARGE_LIST_VIEW = getattr(pa.types, "is_large_list_view", None)
+
+
+def _is_list_like(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+        or (_PA_IS_LIST_VIEW is not None and _PA_IS_LIST_VIEW(data_type))
+        or (_PA_IS_LARGE_LIST_VIEW is not None and _PA_IS_LARGE_LIST_VIEW(data_type))
+    )
 
 
 def batch_udf(
@@ -80,12 +154,19 @@ def batch_udf(
     not modify the input batch, but instead create a new batch with the new
     columns added.
 
+    Without a ``checkpoint_file``, batches from different fragments may reach the
+    function out of order. Batches within a fragment stay in order, and calls never
+    overlap. Do not rely on state that assumes dataset order, such as a running row
+    counter. To get batches in dataset order, set ``checkpoint_file``.
+
     Parameters
     ----------
     output_schema : Schema, optional
         The schema of the output RecordBatch. This is used to validate the
         output of the function. If not provided, the schema of the first output
-        RecordBatch will be used.
+        RecordBatch will be used. The columns of a returned pandas DataFrame are
+        converted to the types in this schema, and a value that does not fit its
+        type, such as 1.5 for an integer column, raises an error.
     checkpoint_file : str or Path, optional
         If specified, this file will be used as a cache for unsaved results of
         this UDF. If the process fails, and you call add_columns again with this
@@ -231,7 +312,12 @@ def normalize_transform(
                 sample_batch, pd.DataFrame
             ):
                 sample_batch = pa.RecordBatch.from_pandas(sample_batch)
-            udf_like.output_schema = sample_batch.schema
+            # The inferred schema belongs to this data source, so keep it off
+            # the caller's UDF, which may be applied to another one.
+            inferred = copy.copy(udf_like)
+            inferred.output_schema = sample_batch.schema
+            inferred._is_schema_inferred = True
+            return inferred
 
         return udf_like
     elif isinstance(udf_like, dict):
@@ -262,6 +348,7 @@ def normalize_transform(
             ):
                 sample_batch = pa.RecordBatch.from_pandas(sample_batch)
             udf_like = BatchUDF(udf_like, output_schema=sample_batch.schema)
+            udf_like._is_schema_inferred = True
 
             return udf_like
         except Exception as inner_err:

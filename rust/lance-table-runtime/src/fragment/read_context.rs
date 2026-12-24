@@ -25,9 +25,9 @@ use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_table::format::{BasePath, Fragment, Manifest};
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use crate::base::TableStorage;
@@ -105,7 +105,7 @@ pub struct FragmentReadContext {
 pub struct ScanOptions {
     /// Maximum number of rows per output batch. Defaults to `1024`.
     pub batch_size: u32,
-    /// Maximum number of fragments opened concurrently. Defaults to `storage.object_store.io_parallelism()`.
+    /// Maximum number of fragments opened concurrently. Defaults to `storage.storage.io_parallelism()`.
     pub fragment_readahead: Option<usize>,
     /// Optional zero-based logical row range across the supplied fragments.
     pub range: Option<Range<u64>>,
@@ -367,7 +367,7 @@ impl FragmentReadContext {
                         Ok::<_, Error>((idx, deletion_vector, num_rows))
                     }
                 })
-                .buffer_unordered(self.storage.object_store.io_parallelism());
+                .buffer_unordered(self.storage.storage.io_parallelism());
             while let Some((idx, deletion_vector, num_rows)) = infos.try_next().await? {
                 loaded.insert(idx, (deletion_vector, num_rows));
             }
@@ -564,11 +564,11 @@ pub async fn scan_fragments(
             BaseSchedulers::new(io_buffer_size),
         ),
         None => (
-            SchedulerConfig::max_bandwidth(&ctx.storage().object_store),
+            SchedulerConfig::max_bandwidth(&ctx.storage().storage),
             BaseSchedulers::max_bandwidth(),
         ),
     };
-    let scan_scheduler = ScanScheduler::new(ctx.storage().object_store.clone(), scheduler_config);
+    let scan_scheduler = ScanScheduler::new(ctx.storage().storage.clone(), scheduler_config);
 
     let mut base_read_config = FragReadConfig::default()
         .with_row_id(with_row_id)
@@ -586,7 +586,7 @@ pub async fn scan_fragments(
     let open_cache = Arc::new(FragmentOpenCache::for_context(ctx, data_projection.clone()));
     let frag_readahead = options
         .fragment_readahead
-        .unwrap_or_else(|| ctx.storage().object_store.io_parallelism())
+        .unwrap_or_else(|| ctx.storage().storage.io_parallelism())
         .max(1);
     let batch_size = options.batch_size;
     let io_stats = options.io_stats;
@@ -672,7 +672,7 @@ impl TableView<'_> {
     /// metadata and storage bindings for fragment reads and deferred loads.
     pub fn read_context(&self) -> FragmentReadContext {
         FragmentReadContext {
-            storage: Arc::new(self.storage()),
+            storage: Arc::new(self.table_storage()),
             metadata: ReadMetadata::Manifest(self.manifest.clone()),
             version: self.manifest.version,
             uses_stable_row_ids: self.manifest.uses_stable_row_ids(),
@@ -715,7 +715,7 @@ mod tests {
     };
     use lance_file::version::ConcreteFileVersion;
     use lance_file::versions;
-    use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use lance_io::storage::{Storage, StorageParams, StorageRegistry};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{
         BasePath, DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment,
@@ -732,7 +732,7 @@ mod tests {
     use crate::test_util::{test_commit_table, write_file};
 
     async fn write_lance_file_with_schema(
-        store: &ObjectStore,
+        store: &Storage,
         base: &Path,
         name: &str,
         batch: &RecordBatch,
@@ -772,7 +772,7 @@ mod tests {
     async fn standalone_projected_scan_with_deletions_overlays_lineage_and_range() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
+        let (store, base) = Storage::from_uri(&uri).await.unwrap();
 
         let struct_fields = ArrowFields::from(vec![
             ArrowField::new("x", DataType::Int32, true),
@@ -1133,15 +1133,15 @@ mod tests {
         let primary_dir = root_dir.path().join("primary");
         std::fs::create_dir_all(&primary_dir).unwrap();
 
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let primary_uri = primary_dir.to_str().unwrap().to_string();
         let ext_uri = "memory://ext_base/dir".to_string();
         let (primary_store, primary_base) =
-            ObjectStore::from_uri_and_params(registry.clone(), &primary_uri, &Default::default())
+            Storage::from_uri_and_params(registry.clone(), &primary_uri, &Default::default())
                 .await
                 .unwrap();
         let (ext_store, ext_base) =
-            ObjectStore::from_uri_and_params(registry.clone(), &ext_uri, &Default::default())
+            Storage::from_uri_and_params(registry.clone(), &ext_uri, &Default::default())
                 .await
                 .unwrap();
 
@@ -1249,7 +1249,7 @@ mod tests {
         let authorized_storage = Arc::new(
             TableStorage::simple(primary_store, primary_base, &primary_uri)
                 .with_store_registry(registry)
-                .with_base_store_params(HashMap::from([(ext_uri, ObjectStoreParams::default())])),
+                .with_base_store_params(HashMap::from([(ext_uri, StorageParams::default())])),
         );
         let authorized_ctx = FragmentReadContext::new(
             authorized_storage,
@@ -1351,7 +1351,7 @@ mod tests {
     async fn standalone_open_cache_reuses_layout_across_fragments() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
+        let (store, base) = Storage::from_uri(&uri).await.unwrap();
 
         let b0 = record_batch!(("a", Int32, [1, 2]), ("b", Int32, [10, 20])).unwrap();
         let b1 = record_batch!(("a", Int32, [3, 4]), ("b", Int32, [30, 40])).unwrap();
@@ -1404,7 +1404,7 @@ mod tests {
     async fn standalone_scan_make_deletions_null_and_validation_errors() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
-        let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
+        let (store, base) = Storage::from_uri(&uri).await.unwrap();
 
         let b0 = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
         let f0 = write_file(&store, &base, "0.lance", &b0, ConcreteFileVersion::V2_1).await;

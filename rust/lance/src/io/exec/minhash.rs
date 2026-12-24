@@ -266,10 +266,7 @@ impl ExecutionPlan for MinHashSearchExec {
                 &prefilter_source,
                 dataset,
                 &segments,
-                PreFilterMasks {
-                    overlay_block,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(overlay_block, external_mask),
                 &metrics,
                 // MinHash translates each segment's stored addresses into row
                 // ids as it collects hits, so the mask belongs in row-id
@@ -910,6 +907,62 @@ mod tests {
         })
         .await;
         assert_eq!(fast, vec![0, 3, 1]);
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn test_minhash_search_prunes_disjoint_segments(#[case] stable_row_ids: bool) {
+        let records = batch(0, &[BASE, BASE, BASE]);
+        let reader = RecordBatchIterator::new(vec![Ok(records)], schema());
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let fragments = dataset.fragments().as_ref().clone();
+        assert_eq!(fragments.len(), 3);
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+            .with_params(&serde_json::json!({"num_hashes": 64, "num_bands": 16}));
+        let mut segments = Vec::new();
+        for fragment in &fragments[..2] {
+            segments.push(
+                dataset
+                    .create_index_builder(&["text"], IndexType::MinHashLsh, &params)
+                    .name("text_idx".into())
+                    .fragments(vec![fragment.id as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("text_idx", "text", segments)
+            .await
+            .unwrap();
+
+        let explained = plan(&dataset, |_| {}).await;
+        assert!(explained.contains("limit=4, segments=2"), "{explained}");
+        let scope = vec![fragments[1].clone(), fragments[2].clone()];
+        let explained = plan(&dataset, |scan| {
+            scan.with_fragments(scope.clone());
+        })
+        .await;
+        assert!(explained.contains("limit=4, segments=1"), "{explained}");
+        assert!(explained.contains("MinHashFlatSearch"), "{explained}");
+        let found = hits(&dataset, BASE, 4, |scan| {
+            scan.with_fragments(scope);
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, vec![(1, 0.0), (2, 0.0)]);
     }
 
     #[tokio::test]

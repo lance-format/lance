@@ -64,6 +64,75 @@ use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tracing_mock::{expect, subscriber};
 
+/// `_rowaddr` and row counts come back from a scan that a scalar index serves, on the
+/// fragments the index covers and on the one appended after it was built.
+#[rstest]
+#[tokio::test]
+async fn test_scalar_indexed_scan_row_address(
+    #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)] version: LanceFileVersion,
+    #[values(IndexType::BTree, IndexType::ZoneMap)] index_type: IndexType,
+    #[values(false, true)] enable_stable_row_ids: bool,
+    #[values(false, true)] append: bool,
+) {
+    use arrow::datatypes::UInt64Type;
+    use lance_core::ROW_ADDR;
+    use lance_core::utils::address::RowAddress;
+
+    let batch = record_batch!(("i", Int32, (0..20).collect::<Vec<_>>())).unwrap();
+    let schema = batch.schema();
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        data_storage_version: Some(version),
+        enable_stable_row_ids,
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new([Ok(batch)], schema.clone());
+    let mut dataset = Dataset::write(reader, "memory://", Some(params))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            index_type,
+            None,
+            &ScalarIndexParams::for_builtin(index_type.try_into().unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+    if append {
+        let batch = record_batch!(("i", Int32, (20..30).collect::<Vec<_>>())).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        dataset.append(reader, None).await.unwrap();
+    }
+
+    let filter = "i >= 5";
+    let end = if append { 30 } else { 20 };
+    assert_eq!(
+        dataset.count_rows(Some(filter.to_string())).await.unwrap(),
+        end as usize - 5
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.with_row_address().filter(filter).unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let values = batch["i"].as_primitive::<Int32Type>().values();
+    let addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+    let mut actual = values
+        .iter()
+        .copied()
+        .zip(addrs.iter().copied())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    let expected = (5..end)
+        .map(|i| {
+            let addr = RowAddress::new_from_parts(i as u32 / 10, i as u32 % 10);
+            (i, u64::from(addr))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
 #[rstest]
 #[case::struct_null_check(false, "c IS NOT NULL", vec![0, 1, 2])]
 #[case::struct_value(false, "c.t > 0", vec![1, 2])]
@@ -124,6 +193,61 @@ async fn test_partial_projection_with_filter_on_same_column(
     let result = scan.try_into_batch().await.unwrap();
     assert_eq!(result.schema().as_ref(), &expected_schema, "{filter}");
     assert_eq!(result, expected, "{filter}");
+}
+
+#[rstest]
+#[case::disjoint_lists("x NOT IN (1, 2) OR x NOT IN (3, 4)", vec![1, 2, 3])]
+#[case::negated_disjoint_lists("NOT (x IN (1, 2) AND x IN (3, 4))", vec![1, 2, 3])]
+#[case::column_items("x IN (y, 100) AND x IN (z, 200)", vec![1])]
+#[case::wrapped_equal_true("NOT ((x IN (1, 2) AND x IN (3, 4)) = TRUE)", vec![1, 2, 3])]
+#[case::wrapped_in_true("(x NOT IN (1, 2) OR x NOT IN (3, 4)) IN (TRUE)", vec![1, 2, 3])]
+#[tokio::test]
+async fn test_filter_and_delete_with_two_in_lists(
+    #[case] filter: &str,
+    #[case] matching: Vec<i32>,
+    #[values(false, true)] indexed: bool,
+) {
+    // SQL leaves the row whose `x` is NULL out of every filter.
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3, 4]),
+        ("x", Int32, [Some(1), Some(3), Some(5), None]),
+        ("y", Int32, [1, 3, 9, 9]),
+        ("z", Int32, [1, 9, 5, 9])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["x"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, matching);
+
+    dataset.delete(filter).await.unwrap();
+    let kept = dataset.scan().try_into_batch().await.unwrap();
+    let ids = kept["id"].as_primitive::<Int32Type>().values().to_vec();
+    let expected = (1..=4)
+        .filter(|id| !matching.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
 }
 
 /// A scan reports the most bytes its plan held reserved in DataFusion's memory
@@ -849,6 +973,183 @@ async fn test_fts_filter_vector_search() {
     assert_eq!(batch.num_rows(), 0);
 }
 
+/// A post-filter reads the JSONB a vector search carries, not JSON text.
+#[rstest]
+#[case::without_docs(&["id"])]
+#[case::with_docs(&["id", "docs"])]
+#[tokio::test]
+async fn test_fts_json_postfilter_vector_search(#[case] projection: &[&str]) {
+    let docs_field =
+        ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let docs: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"t":"target"}"#),
+        Some(r#"{"t":"other"}"#),
+        Some(r#"{"t":"other target"}"#),
+        None,
+    ]));
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .lance_tokenizer("json".to_string())
+                .stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for prefilter in [true, false] {
+        let query = MatchQuery::new("t,str,target".to_owned()).with_column(Some("docs".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(projection)
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "prefilter={prefilter}\n{plan}");
+    }
+}
+
+/// A NULL JSON row is no document on either path, also with a tokenizer that
+/// reads the JSON as plain text: it would find `{}` in an empty object, and an
+/// empty token in empty text. Same for JSON inside a struct (`info.docs`).
+#[rstest]
+#[case::json("json", "t,str,x", &[0])]
+#[case::raw_text("text", "{}", &[0])]
+#[case::raw_text_empty_query("text", "", &[])]
+#[tokio::test]
+async fn test_fts_json_postfilter_skips_null_rows(
+    #[case] tokenizer: &str,
+    #[case] text: &str,
+    #[case] expected: &[i32],
+    #[values(false, true)] nested: bool,
+) {
+    let docs_field =
+        ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let docs: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(if tokenizer == "json" {
+            r#"{"t":"x"}"#
+        } else {
+            "{}"
+        }),
+        None,
+        Some(r#"{"t":"y"}"#),
+    ]));
+    let (column, docs_field, docs) = if nested {
+        let fields = Fields::from(vec![docs_field]);
+        let info: ArrayRef = Arc::new(StructArray::new(fields.clone(), vec![docs], None));
+        let info_field = ArrowField::new("info", DataType::Struct(fields), true);
+        ("info.docs", info_field, info)
+    } else {
+        ("docs", docs_field, docs)
+    };
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..3).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..3)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut params = InvertedIndexParams::default()
+        .lance_tokenizer(tokenizer.to_string())
+        .stem(false);
+    if tokenizer == "text" {
+        params = params.base_tokenizer("raw".to_string());
+    }
+    dataset
+        .create_index(&[column], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+
+    // The prefiltered search reads the index, which skips NULL rows; the
+    // post-filter must agree with it.
+    for prefilter in [true, false] {
+        let query = MatchQuery::new(text.to_owned()).with_column(Some(column.to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 3)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(
+            ids, expected,
+            "nested={nested} prefilter={prefilter}\n{plan}"
+        );
+    }
+}
+
 #[rstest]
 #[case::list(false)]
 #[case::large_list(true)]
@@ -1083,6 +1384,93 @@ async fn test_fts_list_postfilter_vector_search(#[case] is_large_list: bool) {
     );
 }
 
+/// The text of a post-filter can sit in a struct the vector search carries
+/// completely, partly, or not at all.
+#[rstest]
+#[case::without_struct(&["id"])]
+#[case::sibling_only(&["id", "docs.title"])]
+#[case::whole_struct(&["id", "docs"])]
+#[tokio::test]
+async fn test_fts_nested_postfilter_vector_search(#[case] projection: &[&str]) {
+    // Only `body` is searched, so a match in `title` must not count.
+    let titles: ArrayRef = Arc::new(StringArray::from(vec!["a", "target", "c", "target"]));
+    let bodies: ArrayRef = Arc::new(StringArray::from(vec![
+        Some("target"),
+        Some("other"),
+        Some("other target"),
+        None,
+    ]));
+    let docs = StructArray::from(vec![
+        (
+            Arc::new(ArrowField::new("title", DataType::Utf8, true)),
+            titles,
+        ),
+        (
+            Arc::new(ArrowField::new("body", DataType::Utf8, true)),
+            bodies,
+        ),
+    ]);
+    let docs_field = ArrowField::new("docs", docs.data_type().clone(), true);
+    let docs: ArrayRef = Arc::new(docs);
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs.body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for prefilter in [true, false] {
+        let query = MatchQuery::new("target".to_owned()).with_column(Some("docs.body".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(projection)
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "prefilter={prefilter}\n{plan}");
+    }
+}
+
 #[tokio::test]
 async fn test_scan_limit_offset_preserves_json_extension_metadata() {
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -1244,8 +1632,8 @@ async fn test_scan_miniblock_dictionary_out_of_line_bitpacking_does_not_panic() 
 
     let file_path = dataset.data_dir().join(data_file.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let file_scheduler = scheduler
         .open_file(&file_path, &CachedFileSize::unknown())
@@ -3187,4 +3575,134 @@ async fn test_stable_flat_fts_scoped_scalar_prefilter() {
         .unwrap();
     scanner.full_text_search(query).unwrap();
     assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 3);
+}
+
+#[rstest]
+#[case::decimal_to_integer("CAST(price AS INT) = 5", vec![1, 2])]
+#[case::arrow_cast("arrow_cast(price, 'Int32') = 5", vec![1, 2])]
+#[case::cast_input_needs_simplifying("CAST(coalesce(price, 0) AS INT) != 5", vec![3])]
+#[case::try_cast_overflow("TRY_CAST(big AS INT) != 5", vec![3])]
+#[tokio::test]
+async fn test_filter_and_delete_with_value_changing_cast(
+    #[case] filter: &str,
+    #[case] matching: Vec<i32>,
+    #[values(
+        (LanceFileVersion::Legacy, false),
+        (LanceFileVersion::V2_1, false),
+        (LanceFileVersion::V2_1, true)
+    )]
+    version_and_indexed: (LanceFileVersion, bool),
+) {
+    let (version, indexed) = version_and_indexed;
+    // 5.30, 5.00 and 6.75; the second value of `big` does not fit an INT.
+    let price = Decimal128Array::from(vec![530, 500, 675])
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("price", Arc::new(price) as ArrayRef),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![5, 3_000_000_000, 7])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if indexed {
+        for column in ["price", "big"] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, matching);
+
+    dataset.delete(filter).await.unwrap();
+    let kept = dataset.scan().try_into_batch().await.unwrap();
+    let ids = kept["id"].as_primitive::<Int32Type>().values().to_vec();
+    let expected = (1..=3)
+        .filter(|id| !matching.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
+#[rstest]
+#[case::not_equal("CAST(big AS INT) != 5")]
+#[case::equal("CAST(big AS INT) = 3000000000")]
+#[case::fewer_digits("CAST(price AS DECIMAL(5, 2)) != 5")]
+#[tokio::test]
+async fn test_filter_and_delete_with_overflowing_cast_fail(
+    #[case] filter: &str,
+    #[values(false, true)] indexed: bool,
+) {
+    // `big` and `price` each hold one value that does not fit the cast type.
+    let price = Decimal128Array::from(vec![530, 500, 1_234_567])
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("price", Arc::new(price) as ArrayRef),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![5, 3_000_000_000, 7])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    // Without simplification the cast reports the overflow.
+    let planner = lance_datafusion::planner::Planner::new(batch.schema());
+    let unsimplified = planner
+        .create_physical_expr(&planner.parse_filter(filter).unwrap())
+        .unwrap();
+    assert!(unsimplified.evaluate(&batch).is_err());
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        for column in ["price", "big"] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await;
+    assert!(result.is_err(), "{result:?}");
+
+    assert!(dataset.delete(filter).await.is_err());
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
 }

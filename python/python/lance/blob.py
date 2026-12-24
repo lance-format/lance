@@ -232,7 +232,9 @@ class BlobArray(pa.ExtensionArray):
                 null_mask.append(False)
                 continue
 
-            if isinstance(v, (bytes, bytearray, memoryview)):
+            if isinstance(v, (bytes, bytearray, memoryview)) or (
+                isinstance(v, pa.Buffer) and v.is_cpu
+            ):
                 data_values.append(bytes(v))
                 uri_values.append(None)
                 position_values.append(None)
@@ -263,7 +265,7 @@ def blob_array(values: list[Any]) -> BlobArray:
     Construct a blob array from Python values.
 
     Each value must be one of:
-    - bytes-like: inline bytes
+    - bytes-like, including a CPU-accessible :class:`pyarrow.Buffer`: inline bytes
     - str: an external URI
     - Blob: explicit inline/uri/empty
     - None: null

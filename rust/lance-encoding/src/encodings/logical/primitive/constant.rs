@@ -3,7 +3,7 @@
 
 use std::{any::Any, collections::VecDeque, ops::Range, sync::Arc};
 
-use arrow_array::{Array, ArrayRef, cast::AsArray, new_empty_array, new_null_array};
+use arrow_array::{Array, ArrayRef, cast::AsArray, make_array, new_empty_array, new_null_array};
 use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::DataType;
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use crate::{
     encoder::EncodedPage,
     encodings::logical::primitive::{
         CachedPageData, PageInitialization, PageInitializationBuffers, PageLoadTask,
+        structure::valid_placeholder,
     },
     format::EncodingUtils,
     repdef::{DefinitionInterpretation, RepDefUnraveler, max_visible_level},
@@ -777,6 +778,10 @@ impl DecodeConstantTask {
     /// level > 0) are materialized as nulls instead of copies of the scalar so that
     /// a large scalar with many null slots does not amplify into an oversized array
     /// (e.g. overflowing i32 offsets for utf8/binary).
+    ///
+    /// When the leaf layer itself is all valid, the hidden items are null only because
+    /// of an ancestor such as a fixed-size list.  Those are materialized as empty or zero
+    /// values.  A null would stay on the leaf, where a non-nullable struct field rejects it.
     fn materialize_values(&self, def: Option<&[u16]>, num_values: u64) -> Result<ArrayRef> {
         if num_values == 0 {
             return Ok(new_empty_array(self.scalar.data_type()));
@@ -795,8 +800,12 @@ impl DecodeConstantTask {
             && self.scalar.null_count() == 0
             && def.iter().any(|d| *d != 0 && *d <= self.max_visible_def)
         {
-            let null_slot = new_null_array(self.scalar.data_type(), 1);
-            let source = arrow_select::concat::concat(&[self.scalar.as_ref(), null_slot.as_ref()])?;
+            let mut hidden_slot = new_null_array(self.scalar.data_type(), 1);
+            if self.def_meaning.first() == Some(&DefinitionInterpretation::AllValidItem) {
+                hidden_slot = make_array(valid_placeholder(hidden_slot.to_data())?);
+            }
+            let source =
+                arrow_select::concat::concat(&[self.scalar.as_ref(), hidden_slot.as_ref()])?;
             let indices = arrow_array::UInt64Array::from(
                 def.iter()
                     .filter(|d| **d <= self.max_visible_def)

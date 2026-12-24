@@ -7,8 +7,8 @@ use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use prost::Message;
 use prost_types::Any;
 
@@ -206,20 +206,20 @@ impl From<versions::v2_3::Writer> for FileWriter {
 
 impl FileWriter {
     /// Spill page metadata to a sidecar file.
-    pub fn with_page_metadata_spill(self, object_store: Arc<ObjectStore>, path: Path) -> Self {
+    pub fn with_page_metadata_spill(self, storage: Arc<Storage>, path: Path) -> Self {
         match self {
-            Self::V2_0(writer) => Self::V2_0(Box::new(
-                (*writer).with_page_metadata_spill(object_store, path),
-            )),
-            Self::V2_1(writer) => Self::V2_1(Box::new(
-                (*writer).with_page_metadata_spill(object_store, path),
-            )),
-            Self::V2_2(writer) => Self::V2_2(Box::new(
-                (*writer).with_page_metadata_spill(object_store, path),
-            )),
-            Self::V2_3(writer) => Self::V2_3(Box::new(
-                (*writer).with_page_metadata_spill(object_store, path),
-            )),
+            Self::V2_0(writer) => {
+                Self::V2_0(Box::new((*writer).with_page_metadata_spill(storage, path)))
+            }
+            Self::V2_1(writer) => {
+                Self::V2_1(Box::new((*writer).with_page_metadata_spill(storage, path)))
+            }
+            Self::V2_2(writer) => {
+                Self::V2_2(Box::new((*writer).with_page_metadata_spill(storage, path)))
+            }
+            Self::V2_3(writer) => {
+                Self::V2_3(Box::new((*writer).with_page_metadata_spill(storage, path)))
+            }
         }
     }
 
@@ -327,13 +327,13 @@ impl FileWriter {
     /// Empty summaries are omitted. Only include fields observed in every batch.
     ///
     /// ```
-    /// # async fn example(writer: &mut lance_file::writer::FileWriter, summary: &lance_file::blob_ref_summary::ManagedBlobRefSummary) -> lance_core::Result<()> {
+    /// # async fn example(writer: &mut lance_file::writer::FileWriter, summary: &lance_file::blob_ref_summary::FieldIdBlobRefSummary) -> lance_core::Result<()> {
     /// let result = writer.finish_with_managed_blob_ref_summary(summary).await?;
     /// # Ok(()) }
     /// ```
     pub async fn finish_with_managed_blob_ref_summary(
         &mut self,
-        summary: &crate::blob_ref_summary::ManagedBlobRefSummary,
+        summary: &crate::blob_ref_summary::FieldIdBlobRefSummary,
     ) -> Result<FileWriteResult> {
         if let Some(bytes) = crate::blob_ref_summary::encode(summary) {
             match self {

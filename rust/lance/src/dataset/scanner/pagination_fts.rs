@@ -51,6 +51,7 @@ use crate::io::exec::fts::search_after::{
 };
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
+use lance_select::MaskDomain;
 
 use super::Scanner;
 use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
@@ -416,7 +417,7 @@ impl Scanner {
             .fragments_covered_by_fts_query(&resolved_fts.query)
             .await?;
         let prefilter_source = base_scanner
-            .prefilter_source(filter_plan, covered_fragments)
+            .prefilter_source(filter_plan, covered_fragments, MaskDomain::RowAddress)
             .await?;
 
         // Fully indexed (or `fast_search` ignoring unindexed fragments): run the
@@ -510,6 +511,7 @@ impl Scanner {
                 .prefilter_source(
                     filter_plan,
                     unindexed_fragments.iter().map(|f| f.id as u32).collect(),
+                    MaskDomain::RowAddress,
                 )
                 .await?;
             base_scanner
@@ -1758,7 +1760,7 @@ mod tests {
         let mut legacy_segs = Vec::with_capacity(segments.len());
         for seg in segments {
             let store = LanceIndexStore::new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir().join(seg.uuid.to_string()),
                 Arc::new(LanceCache::no_cache()),
             );
@@ -2895,7 +2897,7 @@ mod tests {
             manifest.transaction_file = None;
             manifest.transaction_section = None;
             let location = crate::dataset::write_manifest_file(
-                &ds.table_state.object_store,
+                &ds.table_state.storage,
                 ds.table_state.commit_handler.as_ref(),
                 &ds.table_state.base,
                 manifest,
@@ -3154,7 +3156,7 @@ mod tests {
         manifest.transaction_file = Some(format!("{read_version}-{}.txn", uuid::Uuid::new_v4()));
         manifest.transaction_section = None;
         let _location = crate::dataset::write_manifest_file(
-            &ds.table_state.object_store,
+            &ds.table_state.storage,
             ds.table_state.commit_handler.as_ref(),
             &ds.table_state.base,
             &mut manifest,

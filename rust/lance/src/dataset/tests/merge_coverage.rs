@@ -357,12 +357,7 @@ async fn test_create_index_revived_rows(
             .manifest_location()
             .naming_scheme
             .manifest_path(&current.table_state.base, intervening_version);
-        current
-            .table_state
-            .object_store
-            .delete(&path)
-            .await
-            .unwrap();
+        current.table_state.storage.delete(&path).await.unwrap();
         let mut submission = if submit_from_updated_handle {
             current.clone()
         } else {
@@ -883,7 +878,7 @@ async fn test_btree_merge_drops_a_fragment_whose_creation_manifest_was_cleaned_u
         .clone();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&compaction_manifest)
         .await
         .unwrap();
@@ -971,11 +966,7 @@ async fn rtree_merge_history_reads(dir: &TempStrDir, fragments: i32) -> usize {
     let groups = fragments / 2;
     assert_eq!(dataset.get_fragments().len(), groups as usize);
 
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
     assert_eq!(
         merged.fragment_bitmap.as_ref().unwrap().len() as i32,
@@ -984,7 +975,7 @@ async fn rtree_merge_history_reads(dir: &TempStrDir, fragments: i32) -> usize {
     );
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .requests

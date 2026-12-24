@@ -6,12 +6,13 @@
 //! regardless of the order in which manifests and listings arrive.
 
 use super::{CleanupFile, CleanupFileKind, file_verdict::Verdict};
+use chrono::{DateTime, Utc};
 use futures::{
     StreamExt, TryStreamExt,
     stream::{self, BoxStream},
 };
 use lance_core::{Error, Result};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, hash_map::DefaultHasher};
 use std::fs::File;
@@ -64,6 +65,9 @@ pub(super) const LIVE: u8 = 1;
 pub(super) const VERIFIED: u8 = 2;
 pub(super) const LISTED: u8 = 4;
 pub(super) const OLD: u8 = 8;
+/// MemWAL protection keeps the object even if an expired manifest verifies it.
+pub(super) const GUARDED: u8 = 16;
+pub(super) const ALL_FLAGS: u8 = LIVE | VERIFIED | LISTED | OLD | GUARDED;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct Entry {
@@ -74,8 +78,11 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    pub(super) fn listed_flags(unverified: bool, maybe_in_progress: bool) -> u8 {
-        LISTED | if unverified { 0 } else { VERIFIED } | if maybe_in_progress { 0 } else { OLD }
+    pub(super) fn listed_flags(unverified: bool, maybe_in_progress: bool, guarded: bool) -> u8 {
+        LISTED
+            | if unverified { 0 } else { VERIFIED }
+            | if maybe_in_progress { 0 } else { OLD }
+            | if guarded { GUARDED } else { 0 }
     }
 
     fn combine(&mut self, other: &Self) {
@@ -87,7 +94,7 @@ impl Entry {
     }
 
     pub(super) fn candidate(self) -> Option<CleanupFile> {
-        if self.flags & LISTED == 0 {
+        if self.flags & LISTED == 0 || self.flags & GUARDED != 0 {
             return None;
         }
         let Verdict::Delete { unverified } = Verdict::decide(
@@ -161,7 +168,7 @@ pub(super) struct MergeStats {
 // flushes so compaction can use the full descriptor limit, even with a fan-in of two.
 #[derive(Clone, Debug, Default)]
 pub(super) struct DescriptorQueue {
-    buffer: std::sync::Arc<Vec<CleanupFile>>,
+    buffer: std::sync::Arc<Vec<(CleanupFile, Option<DateTime<Utc>>)>>,
     bytes: usize,
     disk: Option<std::sync::Arc<Scratch>>,
     records: usize,
@@ -170,22 +177,44 @@ pub(super) struct DescriptorQueue {
     fds: std::sync::Arc<OpenFiles>,
 }
 
+const DESCRIPTOR_FLAG_UNVERIFIED: u8 = 0x01;
+const DESCRIPTOR_FLAG_HAS_MODIFIED: u8 = 0x02;
+
 impl DescriptorQueue {
     pub(super) async fn push(&mut self, file: CleanupFile, merge: &mut PayloadMerge) -> Result<()> {
-        self.bytes += size_of::<CleanupFile>() + file.path.as_ref().len();
-        std::sync::Arc::make_mut(&mut self.buffer).push(file);
+        self.push_entry(file, None, merge).await
+    }
+
+    pub(super) async fn push_with_modified(
+        &mut self,
+        file: CleanupFile,
+        last_modified: DateTime<Utc>,
+        merge: &mut PayloadMerge,
+    ) -> Result<()> {
+        self.push_entry(file, Some(last_modified), merge).await
+    }
+
+    async fn push_entry(
+        &mut self,
+        file: CleanupFile,
+        last_modified: Option<DateTime<Utc>>,
+        merge: &mut PayloadMerge,
+    ) -> Result<()> {
+        self.bytes += size_of::<(CleanupFile, Option<DateTime<Utc>>)>() + file.path.as_ref().len();
+        std::sync::Arc::make_mut(&mut self.buffer).push((file, last_modified));
         if self.bytes <= merge.config.memory_budget_bytes {
             return Ok(());
         }
         let batch = std::sync::Arc::unwrap_or_clone(std::mem::take(&mut self.buffer));
         self.records += batch.len();
         self.bytes = 0;
-        for file in &batch {
+        for (file, modified) in &batch {
             let len = file.path.as_ref().len();
             if len > MAX_PATH_BYTES {
                 return Err(Error::invalid_input("descriptor path exceeds 1 MiB"));
             }
-            merge.charge(13 + len as u64)?;
+            let ts_bytes = if modified.is_some() { 12 } else { 0 };
+            merge.charge(13 + ts_bytes + len as u64)?;
         }
         self.replay_budget = merge.config.memory_budget_bytes;
         #[cfg(test)]
@@ -208,11 +237,22 @@ impl DescriptorQueue {
                         .append(true)
                         .open(disk.path().join("descriptors"))?,
                 );
-                for file in batch {
+                for (file, modified) in batch {
                     let path = file.path.as_ref().as_bytes();
+                    let mut flags = 0u8;
+                    if file.unverified {
+                        flags |= DESCRIPTOR_FLAG_UNVERIFIED;
+                    }
+                    if modified.is_some() {
+                        flags |= DESCRIPTOR_FLAG_HAS_MODIFIED;
+                    }
                     writer.write_all(&(path.len() as u32).to_le_bytes())?;
-                    writer.write_all(&[u8::from(file.unverified)])?;
+                    writer.write_all(&[flags])?;
                     writer.write_all(&file.size_bytes.to_le_bytes())?;
+                    if let Some(ts) = modified {
+                        writer.write_all(&ts.timestamp().to_le_bytes())?;
+                        writer.write_all(&ts.timestamp_subsec_nanos().to_le_bytes())?;
+                    }
                     writer.write_all(path)?;
                 }
                 writer.flush()?;
@@ -224,6 +264,12 @@ impl DescriptorQueue {
     }
 
     pub(super) fn stream(self) -> BoxStream<'static, Result<CleanupFile>> {
+        self.stream_with_modified().map_ok(|(file, _)| file).boxed()
+    }
+
+    pub(super) fn stream_with_modified(
+        self,
+    ) -> BoxStream<'static, Result<(CleanupFile, Option<DateTime<Utc>>)>> {
         let disk = stream::try_unfold(
             (self.disk, 0u64, self.records),
             move |(disk, offset, remaining)| {
@@ -247,13 +293,29 @@ impl DescriptorQueue {
                             let mut header = [0; 13];
                             reader.read_exact(&mut header)?;
                             let len = u32::from_le_bytes(header[..4].try_into().unwrap());
-                            files.push(Ok(CleanupFile {
-                                path: Path::parse(read_string(&mut reader, len)?)?,
-                                kind: CleanupFileKind::Data,
-                                unverified: header[4] != 0,
-                                size_bytes: u64::from_le_bytes(header[5..].try_into().unwrap()),
-                            }));
-                            bytes += size_of::<CleanupFile>() + len as usize;
+                            let flags = header[4];
+                            let modified = if flags & DESCRIPTOR_FLAG_HAS_MODIFIED != 0 {
+                                let mut ts = [0; 12];
+                                reader.read_exact(&mut ts)?;
+                                let secs = i64::from_le_bytes(ts[..8].try_into().unwrap());
+                                let nanos = u32::from_le_bytes(ts[8..].try_into().unwrap());
+                                Some(DateTime::from_timestamp(secs, nanos).ok_or_else(|| {
+                                    Error::internal("invalid spilled descriptor timestamp")
+                                })?)
+                            } else {
+                                None
+                            };
+                            files.push(Ok((
+                                CleanupFile {
+                                    path: Path::parse(read_string(&mut reader, len)?)?,
+                                    kind: CleanupFileKind::Data,
+                                    unverified: flags & DESCRIPTOR_FLAG_UNVERIFIED != 0,
+                                    size_bytes: u64::from_le_bytes(header[5..].try_into().unwrap()),
+                                },
+                                modified,
+                            )));
+                            bytes +=
+                                size_of::<(CleanupFile, Option<DateTime<Utc>>)>() + len as usize;
                             if bytes >= self.replay_budget {
                                 break;
                             }
@@ -317,8 +379,9 @@ impl PayloadMerge {
         key: String,
         file: CleanupFile,
         maybe_in_progress: bool,
+        guarded: bool,
     ) -> Result<()> {
-        let flags = Entry::listed_flags(file.unverified, maybe_in_progress);
+        let flags = Entry::listed_flags(file.unverified, maybe_in_progress, guarded);
         self.push(Entry {
             key,
             path: file.path,
@@ -713,7 +776,9 @@ mod tests {
         let mut replay = queue.stream();
         while let Some(file) = replay.try_next().await? {
             assert_eq!(merge.fds.live.load(SeqCst), 0);
-            merge.list(file.path.to_string(), file, false).await?;
+            merge
+                .list(file.path.to_string(), file, false, false)
+                .await?;
         }
         assert_eq!(merge.fds.peak.load(SeqCst), 3);
         assert!(merge.spill_bytes() > queue_bytes);
@@ -743,6 +808,88 @@ mod tests {
         assert!(scratch.exists());
         drop(files);
         wait_for_cleanup(scratch).await;
+    }
+
+    #[tokio::test]
+    async fn spilled_descriptors_preserve_mixed_timestamps() -> Result<()> {
+        let mut merge = PayloadMerge {
+            config: PayloadMergeConfig {
+                memory_budget_bytes: 1,
+                max_open_fds: 3,
+                partition_count: 1,
+                max_spill_bytes: 4096,
+            },
+            ..Default::default()
+        };
+        let t1 = DateTime::from_timestamp(1_700_000_100, 123_456_789).unwrap();
+        let t2 = DateTime::from_timestamp(1_700_086_400, 987_654_321).unwrap();
+        let inputs = vec![
+            (
+                CleanupFile {
+                    path: Path::from("_blobs/a.blob"),
+                    size_bytes: 111,
+                    unverified: true,
+                    kind: CleanupFileKind::Data,
+                },
+                Some(t1),
+            ),
+            (
+                CleanupFile {
+                    path: Path::from("data/b.lance"),
+                    size_bytes: 222,
+                    unverified: false,
+                    kind: CleanupFileKind::Data,
+                },
+                None,
+            ),
+            (
+                CleanupFile {
+                    path: Path::from("_blobs/c.blob"),
+                    size_bytes: 333,
+                    unverified: false,
+                    kind: CleanupFileKind::Data,
+                },
+                Some(t2),
+            ),
+            (
+                CleanupFile {
+                    path: Path::from("data/d.lance"),
+                    size_bytes: 444,
+                    unverified: true,
+                    kind: CleanupFileKind::Data,
+                },
+                None,
+            ),
+        ];
+
+        let mut queue = DescriptorQueue::default();
+        let mut expected_bytes = 0u64;
+        for (file, modified) in &inputs {
+            expected_bytes +=
+                13 + if modified.is_some() { 12 } else { 0 } + file.path.as_ref().len() as u64;
+            match modified {
+                Some(ts) => {
+                    queue
+                        .push_with_modified(file.clone(), *ts, &mut merge)
+                        .await?
+                }
+                None => queue.push(file.clone(), &mut merge).await?,
+            }
+        }
+        assert!(queue.disk.is_some(), "descriptor queue must spill to disk");
+        assert_eq!(merge.spill_bytes(), expected_bytes);
+
+        let replayed: Vec<_> = queue.stream_with_modified().try_collect().await?;
+        assert_eq!(replayed.len(), inputs.len());
+        for ((actual_file, actual_ts), (expected_file, expected_ts)) in
+            replayed.into_iter().zip(inputs)
+        {
+            assert_eq!(actual_file.path, expected_file.path);
+            assert_eq!(actual_file.size_bytes, expected_file.size_bytes);
+            assert_eq!(actual_file.unverified, expected_file.unverified);
+            assert_eq!(actual_ts, expected_ts);
+        }
+        Ok(())
     }
 
     #[rstest::rstest]
@@ -818,11 +965,11 @@ mod tests {
             let path = Path::from(format!("{prefix}/{i}.blob"));
             if !producers.contains(&ListedFile::classify(&path).unwrap().reference) {
                 merge
-                    .list(path.to_string(), listed(path.clone(), i), false)
+                    .list(path.to_string(), listed(path.clone(), i), false, false)
                     .await?;
                 if i % 5 == 0 {
                     merge
-                        .list(path.to_string(), listed(path.clone(), i), false)
+                        .list(path.to_string(), listed(path.clone(), i), false, false)
                         .await?;
                 }
             }
@@ -884,7 +1031,7 @@ mod tests {
         };
         for name in ["a", "b"] {
             merge
-                .list(name.into(), listed(Path::from(name), 1), false)
+                .list(name.into(), listed(Path::from(name), 1), false, false)
                 .await?;
         }
         let scratch = merge.scratch.as_ref().unwrap().path().to_owned();
@@ -907,7 +1054,7 @@ mod tests {
         for name in ["live", "expired", "upload"] {
             let path = Path::from(format!("_blobs/{name}.blob"));
             merge
-                .list(path.to_string(), listed(path.clone(), 42), true)
+                .list(path.to_string(), listed(path.clone(), 42), true, false)
                 .await?;
             if name != "upload" {
                 merge.reference(path.to_string(), false).await?;

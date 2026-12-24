@@ -22,12 +22,12 @@ pub use io::LanceEncodingsIo;
 
 use format::MAGIC;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use version::ConcreteFileVersion;
 
 pub async fn determine_file_version(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     known_size: Option<usize>,
 ) -> Result<ConcreteFileVersion> {

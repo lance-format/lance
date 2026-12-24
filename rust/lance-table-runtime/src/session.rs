@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use lance_core::cache::{CacheMetricsKind, LanceCache, QuickCacheBackend, QuickCacheShardPolicy};
-use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::{LocalSpillStore, SpillStore};
+use lance_io::storage::StorageRegistry;
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
+use crate::manifest::loads::ManifestLoads;
 
 /// Access policy for external blob descriptors that do not name a registered base.
 ///
@@ -42,11 +43,12 @@ struct RecentManifestVersions {
 /// metadata and store providers across opened snapshots.
 #[derive(Clone)]
 pub struct TableSession {
+    pub(crate) manifest_loads: ManifestLoads,
     metadata_cache: GlobalMetadataCache,
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
     index_cache: LanceCache,
-    store_registry: Arc<ObjectStoreRegistry>,
+    store_registry: Arc<StorageRegistry>,
     spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
@@ -64,10 +66,11 @@ impl TableSession {
     pub fn with_caches(
         index_cache: LanceCache,
         metadata_cache: LanceCache,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         let initial_epoch = metadata_cache.clear_epoch();
         Self {
+            manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             metadata_cache_is_shared: true,
             recent_manifest_versions: Arc::new(Mutex::new(RecentManifestVersions {
@@ -88,6 +91,7 @@ impl TableSession {
     /// (not externally supplied or shared across independent sessions).
     #[doc(hidden)]
     pub fn with_private_metadata_cache(mut self) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.metadata_cache_is_shared = false;
         self
     }
@@ -198,6 +202,7 @@ impl TableSession {
                 clear_epoch: initial_epoch,
                 ..Default::default()
             })),
+            manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
             ..self.clone()
@@ -211,6 +216,7 @@ impl TableSession {
         mut self,
         observer: fn(&Manifest, &[IndexMetadata]),
     ) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.index_metadata_observer = Some(observer);
         self
     }
@@ -246,7 +252,7 @@ impl TableSession {
     }
 
     /// The registry used to resolve primary and additional object stores.
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    pub fn store_registry(&self) -> Arc<StorageRegistry> {
         self.store_registry.clone()
     }
 
@@ -260,6 +266,7 @@ impl TableSession {
     /// session.set_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 20).unwrap()));
     /// ```
     pub fn set_spill_store(&mut self, store: Arc<dyn SpillStore>) {
+        self.manifest_loads = ManifestLoads::default();
         self.spill_store = store;
     }
 
@@ -268,17 +275,30 @@ impl TableSession {
         self.spill_store.as_ref()
     }
 
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance_table_runtime::session::TableSession) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.spill_store.clone()
+    }
+
     /// Set the policy for external blob descriptors without a registered base.
     pub fn with_unregistered_external_blob_policy(
         mut self,
         policy: UnregisteredExternalBlobPolicy,
     ) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.unregistered_external_blob_policy = policy;
         self
     }
 
     /// Bounds the memory that reads of this session's tables hold.
     pub fn with_read_budget(mut self, budget: Arc<ReadMemoryBudget>) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.read_budget = Some(budget);
         self
     }

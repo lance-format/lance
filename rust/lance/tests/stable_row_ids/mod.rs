@@ -20,9 +20,12 @@ use lance_arrow::RecordBatchExt;
 use lance_core::utils::{address::RowAddress, tempfile::TempStrDir};
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::{
-    IndexType,
+    IndexParams, IndexType,
     optimize::OptimizeOptions,
-    scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
+    scalar::{
+        BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
+        minhash_lsh::MinHashQuery,
+    },
 };
 use lance_linalg::distance::MetricType;
 use lance_select::RowAddrTreeMap;
@@ -210,7 +213,9 @@ fn search_rows(start: i32, end: i32) -> impl RecordBatchReader + Send {
         (
             "text",
             Utf8,
-            (start..end).map(|_| "lance").collect::<Vec<_>>()
+            (start..end)
+                .map(|key| format!("lance token{key}"))
+                .collect::<Vec<_>>()
         )
     )
     .unwrap();
@@ -222,6 +227,117 @@ fn search_rows(start: i32, end: i32) -> impl RecordBatchReader + Send {
     let batch = scalar.try_with_column(field, Arc::new(vectors)).unwrap();
     let schema = batch.schema();
     RecordBatchIterator::new(std::iter::once(Ok(batch)), schema)
+}
+
+// The union of both segments still includes the moved row's stable ID. Each
+// search path must reject the old segment's hit without losing the new one.
+#[rstest]
+#[case::scalar(
+    "payload",
+    IndexType::BTree,
+    ScalarIndexParams::default(),
+    "ScalarIndexQuery:"
+)]
+#[case::fts(
+    "text",
+    IndexType::Inverted,
+    InvertedIndexParams::default(),
+    "MatchQuery:"
+)]
+#[case::minhash(
+    "text",
+    IndexType::MinHashLsh,
+    ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh),
+    "MinHashSearch:"
+)]
+#[case::vector(
+    "vector",
+    IndexType::Vector,
+    VectorIndexParams::ivf_flat(1, MetricType::L2),
+    "ANNSubIndex:"
+)]
+#[tokio::test]
+async fn only_the_owning_segment_answers_for_a_moved_row(
+    #[case] column: &str,
+    #[case] index_type: IndexType,
+    #[case] params: impl IndexParams,
+    #[case] indexed_node: &str,
+) -> Result<()> {
+    let mut dataset = Dataset::write(
+        search_rows(1, 9),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let original = dataset
+        .create_index(&[column], index_type, None, &params, false)
+        .await?;
+    let hits = async |dataset: &Dataset, value: i32| {
+        let mut scan = dataset.scan();
+        scan.project(&["key"])?.with_row_id();
+        match index_type {
+            IndexType::BTree => scan.filter(&format!("payload = {}", value * 10))?,
+            IndexType::Inverted => {
+                scan.full_text_search(FullTextSearchQuery::new(format!("token{value}")))?
+            }
+            IndexType::MinHashLsh => scan
+                .minhash_search(MinHashQuery::new(format!("lance token{value}"), column))?
+                .limit(Some(8), None)?,
+            // One IVF_FLAT partition and a radius below the spacing between vectors
+            // make this an exact lookup, including when there should be no hit.
+            IndexType::Vector => scan
+                .nearest(column, &Float32Array::from(vec![value as f32, 0.0]), 8)?
+                .distance_range(None, Some(0.5)),
+            _ => unreachable!(),
+        };
+        let plan = scan.explain_plan(false).await?;
+        assert!(
+            plan.lines()
+                .any(|line| line.trim_start().starts_with(indexed_node)),
+            "{plan}"
+        );
+        let batch = scan.try_into_batch().await?;
+        Ok::<_, Error>(
+            batch["_rowid"]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec(),
+        )
+    };
+
+    let (id, address) = identities(&dataset).await?[&6];
+    assert_eq!(hits(&dataset, 6).await?, [id]);
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("key = 6")?
+        .set("payload", "600")?
+        .set("text", "'lance token60'")?
+        .set("vector", "array[60.0, 0.0]")?
+        .build()?
+        .execute()
+        .await?;
+    let mut dataset = updated.new_dataset.as_ref().clone();
+    dataset.optimize_indices(&OptimizeOptions::append()).await?;
+
+    let (moved_id, moved_address) = identities(&dataset).await?[&6];
+    assert_eq!(moved_id, id);
+    let from = RowAddress::new_from_u64(address).fragment_id();
+    let to = RowAddress::new_from_u64(moved_address).fragment_id();
+    assert_ne!(from, to);
+    let segments = dataset.load_indices_by_name(&original.name).await?;
+    assert_eq!(segments.len(), 2);
+    assert!(segments.iter().any(|segment| segment.uuid == original.uuid));
+    for segment in segments {
+        let coverage = segment.fragment_bitmap.unwrap();
+        assert_eq!(coverage.contains(from), segment.uuid == original.uuid);
+        assert_eq!(coverage.contains(to), segment.uuid != original.uuid);
+    }
+    assert!(hits(&dataset, 6).await?.is_empty());
+    assert_eq!(hits(&dataset, 60).await?, [id]);
+    Ok(())
 }
 
 #[rstest]
@@ -387,7 +503,7 @@ async fn stable_row_stream_reads_only_matching_deletions() -> Result<()> {
 
     // Reopen with a cold cache. Only the first stage knows the physical address.
     let dataset = Dataset::open(&dir).await?;
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     store.io_stats_incremental();
     let batch = dataset
         .scan()

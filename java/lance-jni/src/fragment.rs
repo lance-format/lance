@@ -24,9 +24,9 @@ use roaring::RoaringBitmap;
 
 use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::{NewColumnTransform, UpdateJoinOptions};
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
@@ -40,7 +40,9 @@ use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
-use crate::traits::{FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec};
+use crate::traits::{
+    FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
+};
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
 use crate::{
     block_on,
@@ -382,7 +384,7 @@ fn create_fragment<'a>(
                 ),
             )
         };
-        write_params.store_params = Some(ObjectStoreParams {
+        write_params.store_params = Some(StorageParams {
             storage_options_accessor: Some(accessor),
             ..Default::default()
         });
@@ -806,7 +808,7 @@ const DELETE_FILE_CLASS: &str = "org/lance/fragment/DeletionFile";
 const DELETE_FILE_CONSTRUCTOR_SIG: &str = "(JJLjava/lang/Long;Lorg/lance/fragment/DeletionFileType;Ljava/lang/Integer;[BLjava/lang/String;)V";
 const DELETE_FILE_TYPE_CLASS: &str = "org/lance/fragment/DeletionFileType";
 const FRAGMENT_METADATA_CLASS: &str = "org/lance/FragmentMetadata";
-const FRAGMENT_METADATA_CONSTRUCTOR_SIG: &str = "(ILjava/util/List;Ljava/lang/Long;Lorg/lance/fragment/DeletionFile;Lorg/lance/fragment/RowIdMeta;Lorg/lance/fragment/VersionMeta;Lorg/lance/fragment/VersionMeta;Ljava/util/List;Ljava/lang/Long;Ljava/util/Map;)V";
+const FRAGMENT_METADATA_CONSTRUCTOR_SIG: &str = "(ILjava/util/List;Ljava/lang/Long;Lorg/lance/fragment/DeletionFile;Lorg/lance/fragment/RowIdMeta;Lorg/lance/fragment/VersionMeta;Lorg/lance/fragment/VersionMeta;Ljava/util/List;Ljava/lang/Long;Ljava/util/Map;Ljava/util/List;)V";
 const ROW_ID_META_CLASS: &str = "org/lance/fragment/RowIdMeta";
 const ROW_ID_META_CONSTRUCTOR_SIG: &str = "(Ljava/lang/String;)V";
 const VERSION_META_CLASS: &str = "org/lance/fragment/VersionMeta";
@@ -990,6 +992,7 @@ impl IntoJava for &Fragment {
             None => JObject::null(),
         };
         let metadata = to_java_map(env, &self.metadata)?;
+        let overlays = export_vec(env, &self.overlays)?;
 
         env.new_object(
             FRAGMENT_METADATA_CLASS,
@@ -1005,6 +1008,7 @@ impl IntoJava for &Fragment {
                 JValueGen::Object(&referenced_data_files),
                 JValueGen::Object(&clustering_id),
                 JValueGen::Object(&metadata),
+                JValueGen::Object(&overlays),
             ],
         )
         .map_err(|e| {
@@ -1085,13 +1089,43 @@ impl FromJObjectWithEnv<Fragment> for JObject<'_> {
             row_id_meta,
             created_at_version_meta,
             last_updated_at_version_meta,
-            // Overlays are not exposed to Java yet, and the reverse conversion
-            // does not export them, so this round-trip is overlay-free.
-            overlays: vec![],
+            overlays: import_vec_from_method(env, self, "getOverlays", |env, overlay| {
+                overlay.extract_object(env)
+            })?,
             clustering_id: extract_clustering_id(env, self, "getClusteringId")?,
             metadata: extract_metadata_map(env, self, "getMetadata")?,
         })
     }
+}
+
+/// Import a source fragment of a compaction task or result, refusing metadata
+/// that lost its overlays. Native exports list overlay files in
+/// `referencedLanceFiles`, so extra files with no overlays mean the metadata
+/// passed through a client that predates overlay transport. Compacting it
+/// would bring back the values the overlays replaced.
+pub(crate) fn import_source_fragment(
+    env: &mut JNIEnv<'_>,
+    source: JObject<'_>,
+) -> Result<Fragment> {
+    let fragment: Fragment = source.extract_object(env)?;
+    let referenced = env
+        .call_method(
+            &source,
+            "getReferencedLanceFiles",
+            "()Ljava/util/List;",
+            &[],
+        )?
+        .l()?;
+    // `import_vec` reads null, possible in an old stream, as empty.
+    let referenced = import_vec(env, &referenced)?.len();
+    if fragment.overlays.is_empty() && referenced > fragment.files.len() {
+        return Err(Error::input_error(format!(
+            "fragment {} references data overlay files but its metadata carries no overlays; \
+             plan the compaction again with a client that supports overlays",
+            fragment.id
+        )));
+    }
+    Ok(fragment)
 }
 
 /// Read a nullable `java.lang.Long` clustering id and check it fits the

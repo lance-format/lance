@@ -279,7 +279,7 @@ pub async fn write_fragment_deletions_with_options(
         fragment_id,
         read_version,
         deletion_vector,
-        view.state.object_store.as_ref(),
+        view.state.storage.as_ref(),
         max_bytes,
     )
     .await?;
@@ -342,7 +342,7 @@ async fn write_deletions_raw(
         })
     });
     let mut outcomes: Vec<(usize, u64, FragmentDeletion)> = stream::iter(writes)
-        .buffer_unordered(view.state.object_store.io_parallelism())
+        .buffer_unordered(view.state.storage.io_parallelism())
         .try_collect()
         .await?;
     outcomes.sort_by_key(|(index, fragment_id, _)| (*fragment_id, *index));
@@ -465,7 +465,7 @@ mod tests {
             (3, 2),
             (99, 0),
         ]);
-        let store = table.object_store(None).await.unwrap();
+        let store = table.storage(None).await.unwrap();
         let _ = store.io_stats_incremental();
         let mut applied = apply_deletions(table.view(), &rows).await.unwrap();
         let io_stats = store.io_stats_incremental();
@@ -499,9 +499,8 @@ mod tests {
 
         let files = table
             .state
-            .object_store
-            .inner
-            .list(Some(&table.deletions_dir()))
+            .storage
+            .list(Some(table.deletions_dir()))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -518,11 +517,7 @@ mod tests {
         let table = test_commit_table(3, 1).await;
         let applied = apply_deletions(table.view(), &rows).await.unwrap();
         assert_eq!(applied, AppliedDeletions::default());
-        let mut files = table
-            .state
-            .object_store
-            .inner
-            .list(Some(&table.deletions_dir()));
+        let mut files = table.state.storage.list(Some(table.deletions_dir()));
         assert!(files.try_next().await.unwrap().is_none());
     }
 
@@ -655,9 +650,8 @@ mod tests {
 
         let files = base_table
             .state
-            .object_store
-            .inner
-            .list(Some(&base_table.deletions_dir()))
+            .storage
+            .list(Some(base_table.deletions_dir()))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();

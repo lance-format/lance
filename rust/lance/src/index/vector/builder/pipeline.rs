@@ -13,7 +13,7 @@ use roaring::RoaringTreemap;
 pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantization> {
     pub dataset: Option<Dataset>,
     pub column: String,
-    pub store: ObjectStore,
+    pub store: Storage,
     pub index_dir: Path,
     pub distance_type: DistanceType,
     /// Automatic updates may omit this until the final partition count is known.
@@ -88,7 +88,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         // a fresh build's domain.
         let address_domain = fresh_vector_build_address_domain(&dataset, ivf_params.as_ref());
         Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.table_state.storage.as_ref().clone(),
             format_version: dataset_format_version(&dataset),
             dataset: Some(dataset),
             column,
@@ -854,6 +854,7 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
         progress: options.progress.clone(),
         shuffle_loss: Some(shuffle_loss),
         write_pipeline_depth: options.merge_write_pipeline_depth,
+        non_colocated_writer_cache_bytes: None,
     };
     let layout = merge_layout::<S, Q>(
         quantizer,
@@ -1448,8 +1449,10 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         )?
     });
 
+    let session = options.dataset.as_ref().map(Dataset::session);
     let shuffle_reader = shuffle_transformed(
         data,
+        session.as_ref().map(|session| session.spill_store()),
         transformer,
         code_column,
         options.ivf_params.as_ref(),
@@ -1561,35 +1564,53 @@ pub(super) async fn load_partition_graphs<S: IvfSubIndex + 'static, Q: Quantizat
         let old_data_filter = source.old_data_filter().await?;
         let storage = existing_index.load_partition_storage(part_id, None).await?;
         let storage_row_ids = UInt64Array::from_iter_values(storage.row_ids().copied());
-        // A stable-row-id update keeps the row id but supersedes the vector,
-        // so the filter's rows must not claim the current copy's position.
         let owned = old_data_filter.map(|filter| filter.filter_row_ids(&storage_row_ids));
-        let row_id_at = |position: usize| {
-            let row_id = storage_row_ids.value(position);
-            (owned.as_ref().is_none_or(|owned| owned.value(position))
-                && !reassign_ids.contains(row_id))
-            .then_some(row_id)
-        };
-        // Deferred compaction drops deleted rows while the storage loads,
-        // but graph nodes keep addressing the stored rows by position.
-        let row_ids = match existing_index
+        let node_positions = existing_index
             .dropped_row_positions(part_id, storage.len(), None)
-            .await?
-        {
-            Some(positions) => positions
-                .iter()
-                .map(|position| position.and_then(|position| row_id_at(position as usize)))
-                .collect(),
-            None => (0..storage_row_ids.len()).map(row_id_at).collect(),
-        };
+            .await?;
         graphs.push(OldPartitionGraph {
-            row_ids,
+            row_ids: old_graph_row_ids(
+                &storage_row_ids,
+                owned.as_ref(),
+                node_positions.as_deref(),
+                reassign_ids,
+            ),
             graph: existing_index
                 .read_sub_index_batch(part_id, None, None)
                 .await?,
         });
     }
     Ok(graphs)
+}
+
+/// The row id each node of an old partition graph keeps, or `None` for a node
+/// the merge must treat as deleted.
+///
+/// Node `i` addresses storage position `node_positions[i]`, or position `i`
+/// when no rows were dropped: deferred compaction drops deleted rows while the
+/// storage loads, but graph nodes keep addressing the stored rows by position.
+/// A stable-row-id update keeps the row id but supersedes the vector, so a
+/// position `owned` marks false must not claim the current copy's row.
+/// Nor may a row in `reassign_ids`: a reindexed multivector row can bring a
+/// different vector into this partition under the same row id.
+fn old_graph_row_ids(
+    storage_row_ids: &UInt64Array,
+    owned: Option<&BooleanArray>,
+    node_positions: Option<&[Option<u32>]>,
+    reassign_ids: &RoaringTreemap,
+) -> Vec<Option<u64>> {
+    let row_id_at = |position: usize| {
+        let row_id = storage_row_ids.value(position);
+        (owned.is_none_or(|owned| owned.value(position)) && !reassign_ids.contains(row_id))
+            .then_some(row_id)
+    };
+    match node_positions {
+        Some(positions) => positions
+            .iter()
+            .map(|position| position.and_then(|position| row_id_at(position as usize)))
+            .collect(),
+        None => (0..storage_row_ids.len()).map(row_id_at).collect(),
+    }
 }
 
 /// Build a partition holding the rows of `batches` from its `old_graphs`.
@@ -1987,7 +2008,7 @@ pub(in crate::index::vector) mod tests {
     ) -> Arc<IVFIndex<S, FlatQuantizer>> {
         Arc::new(
             IVFIndex::try_new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir(),
                 id,
                 None,
@@ -2228,6 +2249,37 @@ pub(in crate::index::vector) mod tests {
         Ok(())
     }
 
+    /// Storage rows 7, 9, 11 and 13: the old index no longer owns row 11 and
+    /// the split reindexes row 9, so their nodes keep no row. In `dropped_rows`,
+    /// node 1 also addresses a row deferred compaction dropped.
+    #[rstest::rstest]
+    #[case::stored_positions(None, vec![Some(7), None, None, Some(13)])]
+    #[case::dropped_rows(
+        Some(vec![Some(3), None, Some(0), Some(1), Some(2)]),
+        vec![Some(13), None, Some(7), None, None],
+    )]
+    fn test_old_graph_row_ids_drop_unowned_reindexed_and_dropped_rows(
+        #[case] node_positions: Option<Vec<Option<u32>>>,
+        #[case] expected: Vec<Option<u64>>,
+    ) {
+        let storage_row_ids = UInt64Array::from(vec![7, 9, 11, 13]);
+        let owned = BooleanArray::from(vec![true, true, false, true]);
+        let reassign_ids: RoaringTreemap = [9].into_iter().collect();
+        assert_eq!(
+            old_graph_row_ids(
+                &storage_row_ids,
+                Some(&owned),
+                node_positions.as_deref(),
+                &reassign_ids,
+            ),
+            expected
+        );
+        assert_eq!(
+            old_graph_row_ids(&storage_row_ids, None, None, &RoaringTreemap::new()),
+            vec![Some(7), Some(9), Some(11), Some(13)]
+        );
+    }
+
     #[rstest::rstest]
     #[case::flat(false)]
     #[case::hnsw(true)]
@@ -2374,6 +2426,87 @@ pub(in crate::index::vector) mod tests {
                 assert_eq!(results[ROW_ID].as_primitive::<UInt64Type>().value(0), *id);
             }
         }
+        Ok(())
+    }
+
+    /// A row reassigned within its partition must be inserted as a new node:
+    /// keeping its old node would keep the edges chosen for its old vector.
+    #[tokio::test]
+    async fn reassigned_row_is_reinserted_into_the_graph() -> Result<()> {
+        let values: Vec<f32> = (0..10).map(|i| i as f32 / 10.0).chain([10.0]).collect();
+        let batch = RecordBatch::try_from_iter([("vec", vectors(values))])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let moved_row = dataset.scan().with_row_id().try_into_batch().await?[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .value(0);
+        let params = HnswBuildParams::default().num_edges(4).ef_construction(16);
+        let quantizer = FlatQuantizer::new(1, DistanceType::L2);
+        let first = Uuid::new_v4();
+        build_ivf_index(
+            &options::<HNSW>(&dataset, first, params.clone()),
+            &mut BuildInput {
+                update: None,
+                ivf: Some(model()),
+                quantizer: Some(quantizer.clone()),
+                vectors: VectorInput::Dataset,
+            },
+            Vec::new(),
+        )
+        .await?;
+        let source = ExistingIndex::unfiltered(open::<HNSW>(&dataset, first).await, true);
+
+        let reassign = RoaringTreemap::from_iter([moved_row]);
+        let supplied = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![moved_row])) as ArrayRef,
+            ),
+            ("vec", vectors(vec![0.95])),
+        ])?;
+        let id = Uuid::new_v4();
+        let options = options::<HNSW>(&dataset, id, params);
+        let selected = select_vectors(
+            Some(&dataset),
+            "vec",
+            stream::iter([Ok(supplied)]).boxed(),
+            reassign.clone(),
+            None,
+            true,
+        )?;
+        let reader = shuffle_and_quantize(
+            &options,
+            &model(),
+            &quantizer,
+            selected,
+            options.shuffler.as_deref().unwrap(),
+            None,
+        )
+        .await?;
+        write_partitions(
+            &options,
+            &model(),
+            &quantizer,
+            PreparedShuffle::ordinary(reader),
+            vec![source],
+            reassign,
+            &[Some(0), Some(1)],
+        )
+        .await?;
+
+        let partition = open::<HNSW>(&dataset, id)
+            .await
+            .load_partition(0, false, &NoOpMetricsCollector)
+            .await?;
+        // Both merge strategies store the rows they insert after the rows they
+        // keep, so the moved row is stored last unless its old node was kept.
+        let row_ids: Vec<u64> = partition.storage.row_ids().copied().collect();
+        assert_eq!(row_ids.len(), 10);
+        assert_eq!(row_ids.last(), Some(&moved_row), "{row_ids:?}");
         Ok(())
     }
 
@@ -2805,7 +2938,7 @@ pub(in crate::index::vector) mod tests {
         .await?;
         let open = |id| {
             IVFIndex::<FlatIndex, ProductQuantizer>::try_new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir(),
                 id,
                 None,
@@ -2978,7 +3111,7 @@ pub(in crate::index::vector) mod tests {
         };
         let open = |id| {
             IVFIndex::<S, Q>::try_new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir(),
                 id,
                 None,
@@ -3677,6 +3810,7 @@ pub(in crate::index::vector) mod tests {
         {
             let shuffle_fut = shuffle_transformed(
                 gated_stream,
+                None,
                 transformer.clone(),
                 quantizer_col,
                 None,

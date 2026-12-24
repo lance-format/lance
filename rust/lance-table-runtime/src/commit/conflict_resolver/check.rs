@@ -124,6 +124,12 @@ impl<'a> TransactionRebase<'a> {
             let pending = Footprint::of(&self.transaction, since);
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
+        if let Operation::Append { fragments } = &self.transaction.operation
+            && let Some((version, readded_by)) =
+                readded_written_field(fragments, since, latest, committed)
+        {
+            return Err(self.retryable_conflict_err(readded_by, version));
+        }
         let is_action_set = |index: usize| {
             matches!(
                 committed[index].1.operation,
@@ -283,11 +289,16 @@ impl<'a> TransactionRebase<'a> {
                         Ok(())
                     }
                 }
-                Operation::DataReplacement { replacements, .. } => {
-                    if replacements
-                        .iter()
-                        .map(|r| r.0)
-                        .any(|id| self.modified_fragment_ids.contains(&id))
+                Operation::DataReplacement {
+                    replacements,
+                    data_change,
+                } => {
+                    // A repack preserves the values read by the delete and
+                    // the physical offsets used by its deletion vector.
+                    if *data_change
+                        && replacements
+                            .iter()
+                            .any(|replacement| self.modified_fragment_ids.contains(&replacement.0))
                     {
                         Err(self.retryable_conflict_err(other_transaction, other_version))
                     } else {
@@ -354,6 +365,13 @@ impl<'a> TransactionRebase<'a> {
         for updated in updated_fragments {
             if !self.modified_fragment_ids.contains(&updated.id) {
                 continue;
+            }
+            if matches!(&self.transaction.operation, Operation::Delete { .. })
+                && !matches!(&other.operation, Operation::Delete { .. })
+            {
+                // The other operation may have moved or changed the rows this
+                // delete targets, so an overlapping row still needs a retry.
+                self.delete_row_overlap_requires_retry = true;
             }
             let Some((original, needs_rewrite)) = self.initial_fragments.get_mut(&updated.id)
             else {
@@ -528,17 +546,20 @@ impl<'a> TransactionRebase<'a> {
                         return Ok(());
                     }
 
-                    // A row-moving update (RewriteRows) relocates the rows it
-                    // touches out to new fragments; only the rows it actually
-                    // moved lose their overlay, so we conflict only when the
-                    // moved rows intersect the overlay's coverage.
-                    let moves_rows = !self_new_fragments.is_empty()
-                        && matches!(self_update_mode, Some(UpdateMode::RewriteRows) | None);
+                    // A row-moving or delete-only update (RewriteRows or None)
+                    // chooses its rows by reading values at its read version,
+                    // and an overlay covering one of those rows may have
+                    // changed the value the operation matched on (and a moved
+                    // row also drops its overlay value). Retry so the operation
+                    // is re-evaluated against the overlaid values; an overlay
+                    // that only covers kept rows is compatible.
+                    //
                     // `affected_rows` holds the physical offsets (per fragment)
-                    // this update moved. The overlay's coverage is in the same
-                    // physical-offset space, so we can intersect the two in
-                    // memory. Without affected rows we cannot be precise, so we
-                    // fall back to a fragment-granular conflict.
+                    // this update removes or moves, the same space as the
+                    // overlay's coverage. Without per-fragment offsets (a
+                    // whole-fragment removal, a full-fragment selection, or a
+                    // commit that did not supply them) we cannot be precise, so
+                    // we fall back to a fragment-granular conflict.
                     for group in groups {
                         if !self.modified_fragment_ids.contains(&group.fragment_id) {
                             continue;
@@ -560,21 +581,15 @@ impl<'a> TransactionRebase<'a> {
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
                         }
-                        if !moves_rows {
-                            continue;
-                        }
-                        let Some(affected_rows) = self.affected_rows else {
-                            return Err(
-                                self.retryable_conflict_err(other_transaction, other_version)
-                            );
-                        };
-                        let Some(moved) =
-                            affected_rows.get_fragment_bitmap(group.fragment_id as u32)
-                        else {
-                            continue;
-                        };
-                        let coverage = overlay_group_coverage(group);
-                        if !(moved & &coverage).is_empty() {
+                        let removed_or_moved = self
+                            .affected_rows
+                            .and_then(|rows| rows.get_fragment_bitmap(group.fragment_id as u32));
+                        let misses_overlay = !self_removed_fragment_ids
+                            .contains(&group.fragment_id)
+                            && removed_or_moved.is_some_and(|rows| {
+                                rows.is_disjoint(&overlay_group_coverage(group))
+                            });
+                        if !misses_overlay {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
@@ -1096,12 +1111,43 @@ impl<'a> TransactionRebase<'a> {
                 self.check_action_txn(other_transaction, other_version)
             }
             // See the MemWAL exception in check_create_index_txn.
+            // A merge that removes a field a concurrently created index
+            // depends on (such as an `alter_columns` cast minting a new field
+            // id) would otherwise drop that index during manifest build,
+            // bypassing the cast-on-indexed-column guard. One that retypes the
+            // field in place would leave the index describing the old type.
+            // So would a cast of a field nested in it, such as the item of an
+            // indexed list: the list keeps its id and logical type, so the
+            // fields nested in it are checked as well.
             Operation::CreateIndex { new_indices, .. } => {
+                let Operation::Merge { schema, .. } = &self.transaction.operation else {
+                    return Err(wrong_operation_err(&self.transaction.operation));
+                };
                 if new_indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
-                } else {
-                    Ok(())
+                    return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
+                if let Some(read_schema) = self.read_schema.as_ref() {
+                    let field_invalidated = |field_id: i32| {
+                        if field_id < 0 {
+                            return false;
+                        }
+                        match read_schema.field_by_id(field_id) {
+                            Some(before) => removed_or_retyped(before, schema),
+                            None => schema.field_by_id(field_id).is_none(),
+                        }
+                    };
+                    if new_indices.iter().any(|index| {
+                        !is_system_index(index)
+                            && index
+                                .dependency_fields()
+                                .iter()
+                                .copied()
+                                .any(field_invalidated)
+                    }) {
+                        return Err(self.retryable_conflict_err(other_transaction, other_version));
+                    }
+                }
+                Ok(())
             }
             Operation::ReserveFragments { .. }
             | Operation::Clone { .. }
@@ -1480,4 +1526,22 @@ impl<'a> TransactionRebase<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `field`, or a field nested in it, is missing from `schema` or has
+/// another logical type there.
+///
+/// Fields are matched by id, so a child added under `field`, a rename and a
+/// nullability change do not count: an index on `field` still fits those.
+fn removed_or_retyped(
+    field: &lance_core::datatypes::Field,
+    schema: &lance_core::datatypes::Schema,
+) -> bool {
+    schema
+        .field_by_id(field.id)
+        .is_none_or(|now| now.logical_type != field.logical_type)
+        || field
+            .children
+            .iter()
+            .any(|child| removed_or_retyped(child, schema))
 }

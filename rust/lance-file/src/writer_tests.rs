@@ -94,7 +94,7 @@ mod tests {
     use lance_encoding::format::{metadata, metadata::compressive_encoding::Compression, pb23};
     use lance_encoding::repdef::RepDefBuilder;
     use lance_io::ReadBatchParams;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_io::traits::Writer;
     use lance_io::utils::CachedFileSize;
     use rstest::rstest;
@@ -137,7 +137,7 @@ mod tests {
         )
         .unwrap();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             schema,
             version,
             FileWriterOptions::default(),
@@ -149,7 +149,7 @@ mod tests {
         assert!(result.metadata_size_bytes().get() >= crate::reader::FOOTER_LEN as u64);
         assert!(result.metadata_size_bytes().get() <= summary.size_bytes);
 
-        fs.object_store.io_stats_incremental();
+        fs.storage.io_stats_incremental();
         let scheduler = fs
             .scheduler
             .open_file(&fs.tmp_path, &CachedFileSize::new(summary.size_bytes))
@@ -158,7 +158,7 @@ mod tests {
             .with_metadata_read_size(result.metadata_size_bytes().get() as usize)
             .unwrap();
         let metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
-        let stats = fs.object_store.io_stats_incremental();
+        let stats = fs.storage.io_stats_incremental();
         assert_eq!(metadata.num_rows, 3);
         assert_eq!(stats.read_iops, 1);
     }
@@ -211,7 +211,7 @@ mod tests {
         batch: &RecordBatch,
         params: CompressionParams,
     ) -> FileReader {
-        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let object_writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let schema = LanceSchema::try_from(batch.schema_ref().as_ref()).unwrap();
         let mut writer = create_minichunk_writer(version, object_writer, schema, params).unwrap();
         writer.write_batch(batch).await.unwrap();
@@ -239,7 +239,7 @@ mod tests {
     ) -> Vec<u32> {
         let (offset, size) = page.buffer_offsets_and_sizes[0];
         let bytes = fs
-            .object_store
+            .storage
             .open(&fs.tmp_path)
             .await
             .unwrap()
@@ -1513,6 +1513,115 @@ mod tests {
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Layer {
+        List,
+        Fsl(i32),
+    }
+
+    /// Fixed-size lists repeat the levels of an empty or null list once per item. A column
+    /// that is mostly such lists has to be split into pages, as it is without them.
+    #[rstest]
+    #[case::list_of_fsl(&[Layer::List, Layer::Fsl(2)])]
+    #[case::fsl_of_list(&[Layer::Fsl(2), Layer::List])]
+    #[case::list_of_fsl_of_list(&[Layer::List, Layer::Fsl(2), Layer::List])]
+    #[case::list_between_fsls(&[Layer::Fsl(2), Layer::List, Layer::Fsl(3)])]
+    #[tokio::test]
+    async fn test_sparse_lists_with_fixed_size_list_layers(
+        #[case] layers: &[Layer],
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+    ) {
+        const NUM_ROWS: usize = 70_000;
+
+        #[derive(Clone, Copy)]
+        enum Slots {
+            Lists(usize),
+            Fixed(usize, i32),
+        }
+
+        // Size every layer from the outside in. Few lists have items, and the others
+        // alternate between null and empty.
+        let has_items = |index: usize| index.is_multiple_of(9_000);
+        let mut num_slots = NUM_ROWS;
+        let mut slots = Vec::new();
+        for layer in layers {
+            match layer {
+                Layer::List => {
+                    slots.push(Slots::Lists(num_slots));
+                    num_slots = 2 * (0..num_slots).filter(|index| has_items(*index)).count();
+                }
+                Layer::Fsl(dimension) => {
+                    slots.push(Slots::Fixed(num_slots, *dimension));
+                    num_slots *= *dimension as usize;
+                }
+            }
+        }
+
+        let wrap = |child: ArrayRef| -> ArrayRef {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("x", child.data_type().clone(), true)].into(),
+                vec![child],
+                None,
+            ))
+        };
+        let mut column = wrap(Arc::new(Int32Array::from_iter_values(0..num_slots as i32)));
+        for slot in slots.into_iter().rev() {
+            let item = Arc::new(ArrowField::new("item", column.data_type().clone(), true));
+            column = wrap(match slot {
+                Slots::Lists(len) => Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths(
+                        (0..len).map(|index| if has_items(index) { 2 } else { 0 }),
+                    ),
+                    column,
+                    Some(NullBuffer::from_iter(
+                        (0..len).map(|index| has_items(index) || index % 2 == 0),
+                    )),
+                )),
+                Slots::Fixed(len, dimension) => {
+                    assert_eq!(column.len(), len * dimension as usize);
+                    Arc::new(FixedSizeListArray::new(item, dimension, column, None))
+                }
+            });
+        }
+        // 2.3 only plans dense pages for these columns when mini-block is requested.
+        let mut metadata = HashMap::new();
+        if version == ConcreteFileVersion::V2_3 {
+            metadata.insert(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            );
+        }
+        let field = ArrowField::new("a", column.data_type().clone(), true).with_metadata(metadata);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![column]).unwrap();
+        assert_eq!(batch.num_rows(), NUM_ROWS);
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert!(pages.len() > 1);
+        // Pages count every fixed-size list item as a row, and must not split a real row.
+        let page_rows_per_row = layers
+            .iter()
+            .map(|layer| match layer {
+                Layer::List => 1,
+                Layer::Fsl(dimension) => *dimension as u64,
+            })
+            .product::<u64>();
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.num_rows.is_multiple_of(page_rows_per_row))
+        );
+        assert_eq!(
+            pages.iter().map(|page| page.num_rows).sum::<u64>(),
+            NUM_ROWS as u64 * page_rows_per_row
+        );
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_stable_miniblock_rejects_all_null_fixed_size_list_children(
@@ -1536,7 +1645,7 @@ mod tests {
         let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
         let batch = RecordBatch::try_new(schema, vec![Arc::new(lists)]).unwrap();
         let fs = FsFixture::default();
-        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let object_writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let mut writer = create_writer(
             object_writer,
             lance_schema,
@@ -1675,7 +1784,7 @@ mod tests {
             },
         );
         let fs = FsFixture::default();
-        let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let result = create_minichunk_writer(version, writer, schema, params);
         let error = result.err().expect("invalid configuration was accepted");
         assert!(
@@ -1742,9 +1851,9 @@ mod tests {
         let expected_sum: f64 = vals.iter().sum();
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut writer = create_v2_3_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema,
             FileWriterOptions::default(),
             CompressionParams::new(),
@@ -1807,7 +1916,7 @@ mod tests {
     #[tokio::test]
     async fn test_basic_write() {
         let tmp_path = TempObjFile::default();
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
 
         let reader = gen_batch()
             .col("score", array::rand::<Float64Type>())
@@ -1908,7 +2017,7 @@ mod tests {
         let input = UInt64Array::new(ScalarBuffer::new(buffer, 0, 4096), None).slice(17, 32);
         let batch = RecordBatch::try_from_iter([("id", Arc::new(input) as ArrayRef)]).unwrap();
         let fs = FsFixture::default();
-        let sink = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let sink = fs.storage.create(&fs.tmp_path).await.unwrap();
         let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
         let mut writer = versions::create_writer(
             ConcreteFileVersion::V2_1,
@@ -2023,7 +2132,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_empty() {
         let tmp_path = TempObjFile::default();
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
 
         let reader = gen_batch()
             .col("score", array::rand::<Float64Type>())
@@ -2104,7 +2213,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             version,
             FileWriterOptions::default(),
@@ -2216,7 +2325,7 @@ mod tests {
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             version,
             FileWriterOptions::default(),
@@ -2397,7 +2506,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             version,
             FileWriterOptions::default(),
@@ -2509,7 +2618,7 @@ mod tests {
         // A lazy-schema writer cannot infer the schema from a single column.
         let fs = FsFixture::default();
         let mut lazy_writer = versions::v2_1::create_lazy_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             FileWriterOptions::default(),
         );
         let err = lazy_writer
@@ -2531,7 +2640,7 @@ mod tests {
         // An out-of-bounds field index is rejected, naming the index and count.
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             ConcreteFileVersion::V2_1,
             FileWriterOptions::default(),
@@ -2615,7 +2724,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             file_schema,
             version,
             FileWriterOptions::default(),
@@ -2669,7 +2778,7 @@ mod tests {
         .unwrap();
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             schema,
             version,
             FileWriterOptions::default(),
@@ -2737,7 +2846,7 @@ mod tests {
             LanceSchema::try_from(&ArrowSchema::new(vec![json_field("j", true)])).unwrap();
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             file_schema,
             version,
             FileWriterOptions::default(),
@@ -2806,7 +2915,7 @@ mod tests {
         let fs = FsFixture::default();
         let result = async {
             let mut writer = create_writer(
-                fs.object_store.create(&fs.tmp_path).await?,
+                fs.storage.create(&fs.tmp_path).await?,
                 LanceSchema::try_from(schema.as_ref())?,
                 version,
                 FileWriterOptions::default(),
@@ -2858,7 +2967,7 @@ mod tests {
         let fs = FsFixture::default();
         let result = async {
             let mut writer = create_writer(
-                fs.object_store.create(&fs.tmp_path).await?,
+                fs.storage.create(&fs.tmp_path).await?,
                 LanceSchema::try_from(schema.as_ref())?,
                 version,
                 FileWriterOptions::default(),
@@ -2901,7 +3010,7 @@ mod tests {
         let fs = FsFixture::default();
         let result = async {
             let mut writer = create_writer(
-                fs.object_store.create(&fs.tmp_path).await?,
+                fs.storage.create(&fs.tmp_path).await?,
                 LanceSchema::try_from(schema.as_ref())?,
                 version,
                 FileWriterOptions::default(),
@@ -2952,7 +3061,7 @@ mod tests {
         let schema = Arc::new(ArrowSchema::new(vec![field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await?,
+            fs.storage.create(&fs.tmp_path).await?,
             LanceSchema::try_from(schema.as_ref())?,
             version,
             FileWriterOptions::default(),
@@ -3095,6 +3204,151 @@ mod tests {
         assert_eq!(actual.column(0), expected.column(0));
     }
 
+    /// One batch per page: lists of the `(a, b)` fields of their packed structs.
+    type PackedListPages = Vec<Vec<Option<Vec<(i32, i64)>>>>;
+
+    /// A list of packed structs round-trips when some pages hold no structs because
+    /// every list in them is empty or null, including the first page of the column.
+    #[rstest]
+    #[case::only_empty_lists(vec![vec![Some(vec![]), None]])]
+    #[case::empty_page_between(vec![
+        vec![Some(vec![(1, 10)])],
+        vec![Some(vec![]), None],
+        vec![Some(vec![(2, 20), (3, 30)])],
+    ])]
+    #[case::empty_first_page(vec![vec![None, Some(vec![])], vec![Some(vec![(1, 10)])]])]
+    #[tokio::test]
+    async fn test_list_of_packed_struct_with_empty_pages_round_trips(
+        #[case] batches: PackedListPages,
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let struct_fields = ArrowFields::from(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int64, false),
+        ]);
+        let item_field = Arc::new(
+            ArrowField::new("item", DataType::Struct(struct_fields.clone()), true)
+                .with_metadata(packed_metadata()),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "boxes",
+            DataType::List(item_field.clone()),
+            true,
+        )]));
+        let batches = batches
+            .into_iter()
+            .map(|rows| {
+                let lengths = rows.iter().map(|row| row.as_ref().map_or(0, Vec::len));
+                let offsets = OffsetBuffer::from_lengths(lengths);
+                let validity =
+                    NullBuffer::from(rows.iter().map(Option::is_some).collect::<Vec<_>>());
+                let values = rows.into_iter().flatten().flatten().collect::<Vec<_>>();
+                let items = StructArray::new(
+                    struct_fields.clone(),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(values.iter().map(|v| v.0))),
+                        Arc::new(Int64Array::from_iter_values(values.iter().map(|v| v.1))),
+                    ],
+                    None,
+                );
+                let list =
+                    ListArray::new(item_field.clone(), offsets, Arc::new(items), Some(validity));
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let expected = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone()),
+            &fs,
+            version,
+            // Flush a page for every batch
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// A packed struct with many fixed-width children round-trips on every version,
+    /// including at row widths where other columns switch to full-zip pages.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_wide_fixed_packed_struct_round_trips(
+        #[case] version: ConcreteFileVersion,
+        // 248 bytes per row is below the full-zip threshold, 256 reaches it, and
+        // 4088 is the widest row that fits twice in a 2.1 mini-block chunk.
+        #[values(31, 32, 511)] num_children: usize,
+        #[values(false, true)] in_list: bool,
+    ) {
+        const NUM_ROWS: usize = 100;
+        let (fields, children): (Vec<_>, Vec<_>) = (0..num_children)
+            .map(|child| {
+                let values = (0..NUM_ROWS).map(|row| (row * 1000 + child) as f64);
+                (
+                    ArrowField::new(format!("c{child}"), DataType::Float64, false),
+                    Arc::new(arrow_array::Float64Array::from_iter_values(values)) as ArrayRef,
+                )
+            })
+            .unzip();
+        let packed = StructArray::new(fields.into(), children, None);
+        let packed_field = ArrowField::new("item", packed.data_type().clone(), true)
+            .with_metadata(packed_metadata());
+        let (field, column): (ArrowField, ArrayRef) = if in_list {
+            let offsets = [0, 0, 1, 40, 100];
+            let list = ListArray::new(
+                Arc::new(packed_field),
+                OffsetBuffer::new(ScalarBuffer::from(offsets.to_vec())),
+                Arc::new(packed),
+                None,
+            );
+            (
+                ArrowField::new("s", list.data_type().clone(), true),
+                Arc::new(list),
+            )
+        } else {
+            (packed_field, Arc::new(packed))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let expected = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     /// Writers only pack structs, so the packed key on a list or map leaves
     /// its children in their own columns. Readers must map columns the same
     /// way, or the full read fails and projected columns read a neighbor's data.
@@ -3198,6 +3452,94 @@ mod tests {
         assert_eq!(batches[0].column(0), expected.column(2));
     }
 
+    /// The slots of a null fixed-size list can hold valid structs. The writer clears
+    /// the lists and maps in those slots, which must also work when they are required.
+    #[rstest]
+    #[case::list(false, false)]
+    #[case::map(true, false)]
+    #[case::nested_fixed_size_list(false, true)]
+    #[tokio::test]
+    async fn test_required_list_under_null_fixed_size_list(
+        #[case] map: bool,
+        #[case] nested: bool,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        fn structs(child: ArrayRef) -> ArrayRef {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("x", child.data_type().clone(), false)].into(),
+                vec![child],
+                None,
+            ))
+        }
+        fn pairs(items: ArrayRef, validity: Option<NullBuffer>) -> ArrayRef {
+            let field = ArrowField::new("item", items.data_type().clone(), true);
+            Arc::new(FixedSizeListArray::new(Arc::new(field), 2, items, validity))
+        }
+
+        let num_rows = 3;
+        let num_lists = if nested { num_rows * 4 } else { num_rows * 2 };
+        let offsets = OffsetBuffer::from_lengths(vec![2; num_lists]);
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..num_lists as i32 * 2));
+        let required: ArrayRef = if map {
+            let entries = StructArray::new(
+                vec![
+                    ArrowField::new("keys", DataType::Int32, false),
+                    ArrowField::new("values", DataType::Int32, true),
+                ]
+                .into(),
+                vec![values.clone(), values],
+                None,
+            );
+            let entries_field = ArrowField::new("entries", entries.data_type().clone(), false);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(entries_field),
+                offsets,
+                entries,
+                None,
+                false,
+            ))
+        } else {
+            let item_field = Arc::new(ArrowField::new("item", DataType::Int32, true));
+            Arc::new(ListArray::new(item_field, offsets, values, None))
+        };
+        let mut items = structs(required);
+        if nested {
+            items = structs(pairs(items, None));
+        }
+
+        let validity = Some(NullBuffer::from(vec![true, false, true]));
+        let column: ArrayRef = if null_parent_struct {
+            let lists = pairs(items, None);
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![lists],
+                validity,
+            ))
+        } else {
+            pairs(items, validity)
+        };
+        let expected = RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     fn struct_array(fields: ArrowFields, nulls: Option<NullBuffer>) -> StructArray {
         StructArray::new(
             fields,
@@ -3243,7 +3585,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             ConcreteFileVersion::V2_0,
             FileWriterOptions::default(),
@@ -3332,7 +3674,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             LanceSchema::try_from(writer_schema.as_ref()).unwrap(),
             version,
             FileWriterOptions::default(),
@@ -3394,7 +3736,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             version,
             FileWriterOptions::default(),
@@ -3462,7 +3804,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             LanceSchema::try_from(writer_schema.as_ref()).unwrap(),
             version,
             FileWriterOptions::default(),
@@ -3529,7 +3871,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema,
             ConcreteFileVersion::V2_0,
             FileWriterOptions::default(),
@@ -3577,7 +3919,7 @@ mod tests {
         let fs = FsFixture::default();
         let result = async {
             let mut writer = create_writer(
-                fs.object_store.create(&fs.tmp_path).await?,
+                fs.storage.create(&fs.tmp_path).await?,
                 lance_schema,
                 ConcreteFileVersion::V2_0,
                 FileWriterOptions::default(),
@@ -3743,7 +4085,7 @@ mod tests {
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema.clone(),
             version,
             FileWriterOptions::default(),
@@ -3830,7 +4172,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema,
             ConcreteFileVersion::V2_1,
             FileWriterOptions::default(),
@@ -3884,9 +4226,9 @@ mod tests {
         };
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut writer = create_writer(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema,
             ConcreteFileVersion::V2_0,
             options,
@@ -4053,7 +4395,7 @@ mod tests {
 
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             lance_schema,
             version,
             options,
@@ -4112,8 +4454,8 @@ mod tests {
     #[tokio::test]
     async fn test_zero_max_page_bytes_rejected(#[case] lazy: bool) {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let object_writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let object_writer = storage.create(&path).await.unwrap();
         let options = FileWriterOptions {
             max_page_bytes: Some(0),
             ..Default::default()
@@ -4143,8 +4485,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2_0_writer_rejects_zero_max_page_bytes() {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let object_writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let object_writer = storage.create(&path).await.unwrap();
         let schema = LanceSchema::try_from(&Schema::new(vec![Field::new(
             "data",
             DataType::UInt64,
@@ -4165,8 +4507,8 @@ mod tests {
     #[tokio::test]
     async fn test_v2_1_lazy_writer_rejects_zero_max_page_bytes() {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let object_writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let object_writer = storage.create(&path).await.unwrap();
         let options = FileWriterOptions {
             max_page_bytes: Some(0),
             ..Default::default()
@@ -4223,9 +4565,9 @@ mod tests {
         };
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut writer = create_writer(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             ConcreteFileVersion::V2_0,
             options,
@@ -4353,10 +4695,10 @@ mod tests {
 
         // Write the file
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
 
         let mut writer = create_v2_1_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             options,
             params,
@@ -4375,7 +4717,7 @@ mod tests {
         };
 
         let mut writer_no_compression = create_writer(
-            object_store.create(&path_no_compression).await.unwrap(),
+            storage.create(&path_no_compression).await.unwrap(),
             lance_schema.clone(),
             ConcreteFileVersion::V2_1,
             default_options,
@@ -4481,13 +4823,13 @@ mod tests {
         .unwrap();
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
 
         // Create encoding strategy that will read from field metadata
         let params = CompressionParams::new();
         let options = FileWriterOptions::default();
         let mut writer = create_v2_1_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             options,
             params,
@@ -4571,13 +4913,13 @@ mod tests {
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(status_array)]).unwrap();
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
 
         // Create encoding strategy that will read from field metadata
         let params = CompressionParams::new();
         let options = FileWriterOptions::default();
         let mut writer = create_v2_1_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             options,
             params,
@@ -4656,9 +4998,9 @@ mod tests {
         .unwrap();
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut writer = create_v2_3_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             FileWriterOptions::default(),
             CompressionParams::new(),
@@ -4793,9 +5135,9 @@ mod tests {
         .unwrap();
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut writer = create_v2_3_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             FileWriterOptions::default(),
             CompressionParams::new(),
@@ -4919,7 +5261,7 @@ mod tests {
         let path = fs.tmp_path;
 
         let mut writer = create_writer(
-            fs.object_store.create(&path).await.unwrap(),
+            fs.storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             ConcreteFileVersion::V2_1,
             options,
@@ -4931,7 +5273,7 @@ mod tests {
         assert_eq!(write_summary.num_rows, 2);
         assert_eq!(
             write_summary.size_bytes,
-            fs.object_store.size(&path).await.unwrap()
+            fs.storage.size(&path).await.unwrap()
         );
 
         // Read back with split configuration
@@ -4986,9 +5328,9 @@ mod tests {
         assert!(read_binary.value(0).iter().all(|&b| b == 42u8));
     }
 
-    fn spill_config() -> (TempObjFile, Arc<ObjectStore>) {
+    fn spill_config() -> (TempObjFile, Arc<Storage>) {
         let spill_path = TempObjFile::default();
-        (spill_path, Arc::new(ObjectStore::local()))
+        (spill_path, Arc::new(Storage::local()))
     }
 
     fn make_batches(num_batches: i32, num_cols: usize, rows_per_batch: i32) -> Vec<RecordBatch> {
@@ -5012,11 +5354,11 @@ mod tests {
 
     async fn write_and_read_batches(
         batches: &[RecordBatch],
-        spill: Option<(Arc<ObjectStore>, object_store::path::Path)>,
+        spill: Option<(Arc<Storage>, lance_io::storage::Path)>,
     ) -> Vec<RecordBatch> {
         let fs = FsFixture::default();
         let lance_schema = LanceSchema::try_from(batches[0].schema().as_ref()).unwrap();
-        let writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let mut file_writer = create_writer(
             writer,
             lance_schema,
@@ -5103,9 +5445,9 @@ mod tests {
         let batch = RecordBatch::try_new(arrow_schema, vec![array.clone()]).unwrap();
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut writer = create_v2_3_writer_with_compression(
-            object_store.create(&path).await.unwrap(),
+            storage.create(&path).await.unwrap(),
             lance_schema.clone(),
             FileWriterOptions::default(),
             params,
@@ -5380,7 +5722,7 @@ mod tests {
             RecordBatch::try_from_iter(vec![("lists", Arc::new(lists) as ArrayRef)]).unwrap();
         let fs = FsFixture::default();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             LanceSchema::try_from(batch.schema().as_ref()).unwrap(),
             version,
             FileWriterOptions::default(),
@@ -5428,6 +5770,287 @@ mod tests {
         assert_eq!(actual, batch);
     }
 
+    /// Every visible value of the required child is equal, so 2.2 stores a constant
+    /// page. The slots of a null fixed-size list hold valid items, which the page
+    /// must not turn into nulls in the required child.
+    #[rstest]
+    #[case::int32(Arc::new(Int32Array::from(vec![0; 6])))]
+    #[case::boolean(Arc::new(arrow_array::BooleanArray::from(vec![false; 6])))]
+    #[case::utf8(Arc::new(StringArray::from(vec![""; 6])))]
+    #[tokio::test]
+    async fn test_constant_required_child_under_null_fixed_size_list(
+        #[case] values: ArrayRef,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(false, true)] null_parent_struct: bool,
+        #[values(false, true)] all_null: bool,
+    ) {
+        let validity = Some(NullBuffer::from(vec![false, !all_null, false]));
+        let items = StructArray::new(
+            vec![ArrowField::new("x", values.data_type().clone(), false)].into(),
+            vec![values],
+            None,
+        );
+        let item_field = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+        let list_validity = validity.clone().filter(|_| !null_parent_struct);
+        let lists = FixedSizeListArray::new(item_field, 2, Arc::new(items), list_validity);
+        let column: ArrayRef = if null_parent_struct {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![Arc::new(lists)],
+                validity,
+            ))
+        } else {
+            Arc::new(lists)
+        };
+        let expected = RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    /// How the items of [`null_list_of_structs`] hold their fields.
+    #[derive(Clone, Copy, Debug)]
+    enum Items {
+        /// The items are nullable and the last one is null.
+        Nullable,
+        /// Like `Nullable`, with the fields in a required struct inside each item.
+        Nested,
+        /// The items are required, so none is null.
+        Required,
+    }
+
+    /// A column of fixed-size lists of two struct items. The first list is null.
+    fn null_list_of_structs(
+        (fields, children): (Vec<ArrowField>, Vec<ArrayRef>),
+        items: Items,
+        null_parent_struct: bool,
+    ) -> RecordBatch {
+        let num_items = children[0].len();
+        let (fields, children) = match items {
+            Items::Nested => {
+                let inner = StructArray::new(fields.into(), children, None);
+                (
+                    vec![ArrowField::new("inner", inner.data_type().clone(), false)],
+                    vec![Arc::new(inner) as ArrayRef],
+                )
+            }
+            _ => (fields, children),
+        };
+        let item_nullable = !matches!(items, Items::Required);
+        let item_validity = item_nullable
+            .then(|| NullBuffer::from_iter((0..num_items).map(|item| item != num_items - 1)));
+        let items = StructArray::new(fields.into(), children, item_validity);
+        let item_field = Arc::new(ArrowField::new(
+            "item",
+            items.data_type().clone(),
+            item_nullable,
+        ));
+        let validity = Some(NullBuffer::from_iter(
+            (0..num_items / 2).map(|row| row != 0),
+        ));
+        let list_validity = validity.clone().filter(|_| !null_parent_struct);
+        let lists = FixedSizeListArray::new(item_field, 2, Arc::new(items), list_validity);
+        let column: ArrayRef = if null_parent_struct {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![Arc::new(lists)],
+                validity,
+            ))
+        } else {
+            Arc::new(lists)
+        };
+        RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap()
+    }
+
+    /// A required `x` beside a nullable `score`, for six items.
+    fn x_and_score(score: ArrayRef) -> (Vec<ArrowField>, Vec<ArrayRef>) {
+        (
+            vec![
+                ArrowField::new("x", DataType::Float32, false),
+                ArrowField::new("score", DataType::Float32, true),
+            ],
+            vec![
+                Arc::new(Float32Array::from(vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5])) as ArrayRef,
+                score,
+            ],
+        )
+    }
+
+    /// `[[{a: 1, l: [[10]]}], null, [null]]` with a required `l`.
+    fn required_nested_list_under_null_item() -> RecordBatch {
+        let inner = ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(Int32Array::from(vec![10])),
+            None,
+        );
+        let l = ListArray::new(
+            Arc::new(ArrowField::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 0]),
+            Arc::new(inner),
+            None,
+        );
+        let items = StructArray::new(
+            vec![
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("l", l.data_type().clone(), false),
+            ]
+            .into(),
+            vec![Arc::new(Int32Array::from(vec![Some(1), None])), Arc::new(l)],
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let lists = ListArray::new(
+            Arc::new(ArrowField::new("item", items.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 0, 1]),
+            Arc::new(items),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        RecordBatch::try_from_iter_with_nullable([("a", Arc::new(lists) as ArrayRef, true)])
+            .unwrap()
+    }
+
+    async fn write_then_read(
+        fs: &FsFixture,
+        batches: Vec<RecordBatch>,
+        version: ConcreteFileVersion,
+        options: FileWriterOptions,
+    ) -> RecordBatch {
+        let schema = batches[0].schema();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone()),
+            fs,
+            version,
+            options,
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        arrow_select::concat::concat_batches(&schema, &output).unwrap()
+    }
+
+    /// Sibling pages can disagree about the slots that a null list hides. The page of
+    /// the required child marks them null once any item is null. The sparse page that
+    /// 2.3 writes for an all-null or constant sibling keeps them valid, and the struct
+    /// takes its validity from that page.
+    #[rstest]
+    #[case::all_null(Arc::new(Float32Array::from(vec![None::<f32>; 6])))]
+    #[case::constant(Arc::new(Float32Array::from(vec![1.0; 6])))]
+    #[tokio::test]
+    async fn test_required_child_beside_sparse_sibling_under_null_fixed_size_list(
+        #[case] score: ArrayRef,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(Items::Nullable, Items::Nested)] items: Items,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        let expected = null_list_of_structs(x_and_score(score), items, null_parent_struct);
+        let fs = FsFixture::default();
+        let options = FileWriterOptions::default();
+        let actual = write_then_read(&fs, vec![expected.clone()], version, options).await;
+        assert_eq!(actual, expected);
+    }
+
+    /// The wide first child is flushed after every batch and the required child is
+    /// written as one page. Only the last batch has a null item, so the first page of
+    /// the wide child keeps the slots of the null list valid, while the page of the
+    /// required child makes them null.
+    #[rstest]
+    #[tokio::test]
+    async fn test_required_child_under_null_fixed_size_list_with_uneven_pages(
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(Items::Nullable, Items::Nested)] items: Items,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        const ROWS: usize = 20;
+        let wide = StringArray::from_iter_values(
+            (0..ROWS * 2).map(|i| format!("{i:04}{}", "v".repeat(600))),
+        );
+        let x = Int32Array::from_iter_values(0..(ROWS * 2) as i32);
+        let children = (
+            vec![
+                ArrowField::new("wide", DataType::Utf8, true),
+                ArrowField::new("x", DataType::Int32, false),
+            ],
+            vec![Arc::new(wide) as ArrayRef, Arc::new(x) as ArrayRef],
+        );
+        let expected = null_list_of_structs(children, items, null_parent_struct);
+
+        let fs = FsFixture::default();
+        let batches = (0..ROWS / 4)
+            .map(|batch| expected.slice(batch * 4, 4))
+            .collect();
+        let options = FileWriterOptions {
+            data_cache_bytes: Some(4096),
+            ..Default::default()
+        };
+        let actual = write_then_read(&fs, batches, version, options).await;
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&file_scheduler)
+            .await
+            .unwrap();
+        let pages: Vec<_> = metadata
+            .column_infos
+            .iter()
+            .map(|column| column.page_infos.len())
+            .collect();
+        assert!(
+            pages.len() == 2 && pages[0] > 1 && pages[1] == 1,
+            "`wide` must have several pages and `x` one page, got {pages:?}"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    /// Shapes close to the failing ones that hold no hidden null in a required child:
+    /// required items under a null list, and a required list of lists under a null item.
+    #[rstest]
+    #[case::required_item(null_list_of_structs(
+        x_and_score(Arc::new(Float32Array::from(vec![None::<f32>; 6]))),
+        Items::Required,
+        false
+    ))]
+    #[case::required_item_under_null_struct(null_list_of_structs(
+        x_and_score(Arc::new(Float32Array::from(vec![None::<f32>; 6]))),
+        Items::Required,
+        true
+    ))]
+    #[case::required_nested_list(required_nested_list_under_null_item())]
+    #[tokio::test]
+    async fn test_required_child_without_hidden_nulls(
+        #[case] expected: RecordBatch,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+    ) {
+        let fs = FsFixture::default();
+        let options = FileWriterOptions::default();
+        let actual = write_then_read(&fs, vec![expected.clone()], version, options).await;
+        assert_eq!(actual, expected);
+    }
+
     fn pq_code_batches(
         arrow_schema: &Arc<Schema>,
         num_batches: u64,
@@ -5458,7 +6081,7 @@ mod tests {
     #[case::v2_3(ConcreteFileVersion::V2_3)]
     #[tokio::test]
     async fn test_deferred_batch_writes_match_inline(#[case] version: ConcreteFileVersion) {
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
         let width = 64_i32;
         let arrow_schema = Arc::new(Schema::new(vec![
             Field::new("_rowid", DataType::UInt64, false),
@@ -5605,7 +6228,7 @@ mod tests {
     /// `add_global_buffer` writes the same bytes as writing everything inline.
     #[tokio::test]
     async fn test_deferred_batch_writes_mixed_with_other_operations() {
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
         let width = 8_i32;
         let arrow_schema = Arc::new(Schema::new(vec![
             Field::new("_rowid", DataType::UInt64, false),
@@ -5656,7 +6279,7 @@ mod tests {
     /// while earlier batches are unwritten, so it is rejected.
     #[tokio::test]
     async fn test_deferred_batch_with_out_of_line_buffers_is_rejected() {
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
         let arrow_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
@@ -5697,7 +6320,7 @@ mod tests {
     }
 
     /// The number of rows stored in the pages of the first column of a finished file.
-    async fn stored_rows(obj_store: &ObjectStore, path: &object_store::path::Path) -> u64 {
+    async fn stored_rows(obj_store: &Storage, path: &lance_io::storage::Path) -> u64 {
         use prost::Message;
         let file = obj_store.read_one_all(path).await.unwrap();
         let footer = &file[file.len() - 40..];
@@ -5720,7 +6343,7 @@ mod tests {
     async fn test_deferred_batch_rejected_by_validation_keeps_accepted_rows(
         #[case] version: ConcreteFileVersion,
     ) {
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
         let good =
             arrow_array::record_batch!(("id", UInt64, (0..2048_u64).collect::<Vec<_>>())).unwrap();
         let bad = arrow_array::record_batch!(("id", Utf8, ["bad"])).unwrap();
@@ -5781,7 +6404,7 @@ mod tests {
     async fn test_decimal32_and_decimal64_files_require_v2_3(#[case] version: ConcreteFileVersion) {
         let batch = decimal32_and_decimal64_batch();
         let fs = FsFixture::default();
-        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let object_writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let schema = LanceSchema::try_from(batch.schema_ref().as_ref()).unwrap();
         let error = create_writer(object_writer, schema, version, FileWriterOptions::default())
             .err()
@@ -5796,7 +6419,7 @@ mod tests {
     async fn test_decimal32_and_decimal64_files_round_trip_on_v2_3() {
         let batch = decimal32_and_decimal64_batch();
         let fs = FsFixture::default();
-        let object_writer = fs.object_store.create(&fs.tmp_path).await.unwrap();
+        let object_writer = fs.storage.create(&fs.tmp_path).await.unwrap();
         let schema = LanceSchema::try_from(batch.schema_ref().as_ref()).unwrap();
         let mut writer = create_writer(
             object_writer,
@@ -5835,7 +6458,7 @@ mod tests {
                 .unwrap();
         let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
         let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            fs.storage.create(&fs.tmp_path).await.unwrap(),
             schema,
             version,
             FileWriterOptions::default(),
@@ -5925,7 +6548,7 @@ mod tests {
             let control_size =
                 write_primitive_fsl(&control, &canonical, version, is_column_write).await;
             let actual = fs
-                .object_store
+                .storage
                 .open(&fs.tmp_path)
                 .await
                 .unwrap()
@@ -5933,7 +6556,7 @@ mod tests {
                 .await
                 .unwrap();
             let expected = control
-                .object_store
+                .storage
                 .open(&control.tmp_path)
                 .await
                 .unwrap()

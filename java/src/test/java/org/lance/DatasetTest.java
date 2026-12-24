@@ -13,6 +13,7 @@
  */
 package org.lance;
 
+import org.lance.cleanup.CleanupPolicy;
 import org.lance.compaction.CompactionOptions;
 import org.lance.file.FileWriteOptions;
 import org.lance.file.LanceFileReader;
@@ -29,7 +30,9 @@ import org.lance.index.IndexParams;
 import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
+import org.lance.index.PrewarmOptions;
 import org.lance.index.scalar.BTreeIndexParams;
+import org.lance.index.scalar.InvertedIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.AggregateSplitPlan;
@@ -603,6 +606,49 @@ public class DatasetTest {
             () -> dataset.listVersions(-1, Optional.empty(), false));
         assertThrows(
             IllegalArgumentException.class, () -> dataset.listVersions(0, Optional.of(-1L), false));
+
+        testDataset.write(5, 5).close();
+        assertEquals(
+            Arrays.asList(all.get(3), all.get(2)), dataset.listVersions(2, Optional.of(2L), true));
+        assertEquals(secondPage, dataset.listVersionsBefore(4, Optional.of(2L)));
+        assertEquals(
+            Collections.singletonList(all.get(0)), dataset.listVersionsBefore(2, Optional.empty()));
+        assertTrue(dataset.listVersionsBefore(4, Optional.of(0L)).isEmpty());
+        assertThrows(
+            IllegalArgumentException.class, () -> dataset.listVersionsBefore(-1, Optional.empty()));
+        assertThrows(
+            IllegalArgumentException.class, () -> dataset.listVersionsBefore(4, Optional.of(-1L)));
+      }
+    }
+  }
+
+  @Test
+  void testTransactionHistory(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset data =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("history").toString());
+      data.createEmptyDataset().close();
+      data.write(1, 2).close();
+      try (Dataset dataset = data.write(2, 2)) {
+        dataset.cleanupWithPolicy(CleanupPolicy.builder().withVersions(List.of(2L)).build());
+        TransactionHistoryPage page =
+            dataset.transactionHistory(1, Optional.empty(), List.of("job"));
+        assertTrue(page.getGaps().isEmpty());
+        assertEquals(1, page.getEntries().size());
+        TransactionHistoryPage.Entry entry = page.getEntries().get(0);
+        assertEquals(3L, entry.getVersion());
+        assertEquals(dataset.getVersion().getDataTime().toInstant(), entry.getTimestamp());
+        assertEquals(Optional.of("Append"), entry.getOperation());
+        assertTrue(entry.getTransactionProperties().isEmpty());
+        TransactionHistoryPage rest =
+            dataset.transactionHistory(2, Optional.of(entry.getVersion()), List.of());
+        assertEquals(1L, rest.getEntries().get(0).getVersion());
+        assertEquals(1, rest.getGaps().size());
+        assertEquals(2L, rest.getGaps().get(0).getStart());
+        assertEquals(2L, rest.getGaps().get(0).getEnd());
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> dataset.transactionHistory(-1, Optional.empty(), List.of()));
       }
     }
   }
@@ -655,6 +701,16 @@ public class DatasetTest {
           assertThrows(IllegalStateException.class, () -> peer.update(Ref.ofMain(1)));
         }
         assertEquals(1, dataset.tags().getVersion("release"));
+        try (TagSnapshot release = dataset.tags().observe("release");
+            TagSnapshot stale = dataset.tags().observe("release");
+            Dataset target = data.write(1, 5)) {
+          release.publish(target, Map.of("qa", "passed"));
+          assertThrows(IllegalStateException.class, () -> release.publish(dataset, Map.of()));
+          assertThrows(RuntimeException.class, () -> stale.publish(dataset, Map.of()));
+          Tag published = dataset.tags().list().get(0);
+          assertEquals(2, published.getVersion());
+          assertEquals(Map.of("qa", "passed"), published.getMetadata());
+        }
       }
     }
   }
@@ -1657,6 +1713,57 @@ public class DatasetTest {
   }
 
   @Test
+  void testIoStats(@TempDir Path tempDir) throws Exception {
+    String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
+    String datasetPath = tempDir.resolve(testMethodName).toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+
+      Dataset closed;
+      try (Dataset dataset2 = testDataset.write(1, 5)) {
+        closed = dataset2;
+        dataset2.ioStatsIncremental();
+        try (LanceScanner scanner = dataset2.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          int rows = 0;
+          while (reader.loadNextBatch()) {
+            rows += reader.getVectorSchemaRoot().getRowCount();
+          }
+          assertEquals(5, rows);
+        }
+
+        IoStats scan = dataset2.ioStatsSnapshot();
+        assertTrue(scan.getReadIops() > 0, scan.toString());
+        assertTrue(scan.getReadBytes() > scan.getReadIops(), scan.toString());
+        assertEquals(0, scan.getWriteIops());
+        assertEquals(0, scan.getWrittenBytes());
+        // A snapshot leaves the counters alone.
+        assertSameIoStats(scan, dataset2.ioStatsSnapshot());
+        // An incremental read returns the same counts, then clears them.
+        assertSameIoStats(scan, dataset2.ioStatsIncremental());
+        assertSameIoStats(new IoStats(0, 0, 0, 0), dataset2.ioStatsSnapshot());
+
+        dataset2.delete("id = 0");
+        IoStats write = dataset2.ioStatsIncremental();
+        assertTrue(write.getWriteIops() > 0, write.toString());
+        assertTrue(write.getWrittenBytes() > write.getWriteIops(), write.toString());
+        assertSameIoStats(new IoStats(0, 0, 0, 0), dataset2.ioStatsSnapshot());
+      }
+      assertThrows(IllegalArgumentException.class, closed::ioStatsSnapshot);
+      assertThrows(IllegalArgumentException.class, closed::ioStatsIncremental);
+    }
+  }
+
+  private static void assertSameIoStats(IoStats expected, IoStats actual) {
+    assertEquals(expected.getReadIops(), actual.getReadIops(), actual.toString());
+    assertEquals(expected.getReadBytes(), actual.getReadBytes(), actual.toString());
+    assertEquals(expected.getWriteIops(), actual.getWriteIops(), actual.toString());
+    assertEquals(expected.getWrittenBytes(), actual.getWrittenBytes(), actual.toString());
+  }
+
+  @Test
   void testDeleteRows(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -1743,6 +1850,34 @@ public class DatasetTest {
   }
 
   @Test
+  @SuppressWarnings("deprecation")
+  void testUpdateConfigMethodKeepsOtherKeys(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testUpdateConfigMethodKeepsOtherKeys").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      try (Dataset created = testDataset.createEmptyDataset()) {
+        Map<String, String> expected = new HashMap<>(created.getConfig());
+
+        created.updateConfig(Map.of("lance.auto_cleanup.interval", "20", "key1", "value1"));
+        expected.put("lance.auto_cleanup.interval", "20");
+        expected.put("key1", "value1");
+        assertEquals(expected, created.getConfig());
+
+        created.updateConfig(Map.of("key1", "value2", "key2", "value3"));
+        expected.put("key1", "value2");
+        expected.put("key2", "value3");
+        assertEquals(expected, created.getConfig());
+      }
+      try (Dataset reopened = Dataset.open(datasetPath, allocator)) {
+        assertEquals("20", reopened.getConfig().get("lance.auto_cleanup.interval"));
+        assertEquals("value2", reopened.getConfig().get("key1"));
+        assertEquals("value3", reopened.getConfig().get("key2"));
+      }
+    }
+  }
+
+  @Test
   void testDeleteConfigKeys(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
@@ -1798,6 +1933,51 @@ public class DatasetTest {
       dataset = testDataset.createEmptyDataset();
       assertEquals(testDataset.getSchema(), dataset.getLanceSchema().asArrowSchema());
     }
+  }
+
+  @Test
+  void testLanceSchemaWithFixedSizeListItems(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testLanceSchemaWithFixedSizeListItems").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                fixedSizeList(
+                    "structs",
+                    new Field(
+                        "item",
+                        FieldType.nullable(ArrowType.Struct.INSTANCE),
+                        Arrays.asList(
+                            Field.nullable("x", new ArrowType.Int(32, true)),
+                            Field.nullable("y", ArrowType.Utf8.INSTANCE)))),
+                fixedSizeList(
+                    "timestamps",
+                    Field.nullable(
+                        "item",
+                        new ArrowType.Timestamp(
+                            org.apache.arrow.vector.types.TimeUnit.MICROSECOND, "UTC"))),
+                fixedSizeList(
+                    "naive_timestamps",
+                    Field.nullable(
+                        "item",
+                        new ArrowType.Timestamp(
+                            org.apache.arrow.vector.types.TimeUnit.MICROSECOND, null))),
+                fixedSizeList(
+                    "binaries", Field.nullable("item", new ArrowType.FixedSizeBinary(4)))),
+            null);
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset created =
+            Dataset.write().allocator(allocator).uri(datasetPath).schema(schema).execute()) {
+      assertEquals(schema, created.getSchema());
+      assertEquals(schema, created.getLanceSchema().asArrowSchema());
+      try (Transaction transaction = created.readTransaction().orElseThrow()) {
+        assertEquals(schema, ((Overwrite) transaction.operation()).schema());
+      }
+    }
+  }
+
+  private static Field fixedSizeList(String name, Field item) {
+    return new Field(
+        name, FieldType.nullable(new ArrowType.FixedSizeList(2)), Collections.singletonList(item));
   }
 
   private static void writeDictionaryDataset(BufferAllocator allocator, String path)
@@ -4465,6 +4645,147 @@ public class DatasetTest {
   }
 
   @Test
+  void testPrewarmIndex(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("prewarm_index").toString();
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      testDataset.write(1, 10).close();
+      UUID textSegment;
+      List<UUID> idSegments = new ArrayList<>();
+      try (Dataset dataset = testDataset.write(2, 10)) {
+        IndexParams textParams =
+            IndexParams.builder()
+                .setScalarIndexParams(InvertedIndexParams.builder().withPosition(true).build())
+                .build();
+        textSegment =
+            dataset
+                .createIndex(
+                    IndexOptions.builder(
+                            Collections.singletonList("name"), IndexType.INVERTED, textParams)
+                        .withIndexName("text_index")
+                        .build())
+                .uuid();
+
+        ScalarIndexParams scalarParams = ScalarIndexParams.create("btree", "{\"zone_size\": 2048}");
+        IndexParams indexParams = IndexParams.builder().setScalarIndexParams(scalarParams).build();
+        List<Index> segments = new ArrayList<>();
+        for (Fragment fragment : dataset.getFragments()) {
+          segments.add(
+              dataset.createIndex(
+                  IndexOptions.builder(
+                          Collections.singletonList("id"), IndexType.BTREE, indexParams)
+                      .withIndexName("id_index")
+                      .withFragmentIds(Collections.singletonList(fragment.getId()))
+                      .build()));
+        }
+        for (Index segment : dataset.commitExistingIndexSegments("id_index", "id", segments)) {
+          idSegments.add(segment.uuid());
+        }
+      }
+      assertEquals(2, idSegments.size());
+
+      // Only a prewarm loads index cache entries with the warm origin, and each call below gets
+      // its own empty session, so the counts show what that call loaded.
+      long oneSegmentLoads =
+          warmLoads(
+              datasetPath,
+              allocator,
+              "id_index",
+              PrewarmOptions.builder().indexSegments(idSegments.subList(0, 1)).build());
+      assertTrue(oneSegmentLoads > 0, "prewarming one segment should load its pages");
+      long allSegmentsLoads = warmLoads(datasetPath, allocator, "id_index", null);
+      assertTrue(
+          allSegmentsLoads > oneSegmentLoads,
+          allSegmentsLoads + " loads for two segments, " + oneSegmentLoads + " for one");
+      assertEquals(
+          0,
+          warmLoads(
+              datasetPath,
+              allocator,
+              "id_index",
+              PrewarmOptions.builder().indexSegments(Collections.emptyList()).build()));
+
+      PrewarmOptions withPosition = PrewarmOptions.builder().withPosition(true).build();
+      assertTrue(warmLoads(datasetPath, allocator, "text_index", withPosition) > 0);
+      PrewarmOptions textSegmentWithPosition =
+          PrewarmOptions.builder()
+              .withPosition(true)
+              .indexSegments(Collections.singletonList(textSegment))
+              .build();
+      assertTrue(warmLoads(datasetPath, allocator, "text_index", textSegmentWithPosition) > 0);
+
+      Dataset dataset = Dataset.open().allocator(allocator).uri(datasetPath).build();
+      try {
+        RuntimeException missingIndex =
+            assertThrows(RuntimeException.class, () -> dataset.prewarmIndex("missing"));
+        assertTrue(missingIndex.getMessage().contains("name=missing"), missingIndex.getMessage());
+
+        UUID unknown = UUID.randomUUID();
+        RuntimeException missingSegment =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    dataset.prewarmIndex(
+                        "id_index",
+                        PrewarmOptions.builder()
+                            .indexSegments(Collections.singletonList(unknown))
+                            .build()));
+        assertTrue(
+            missingSegment.getMessage().contains(unknown.toString()), missingSegment.getMessage());
+
+        // Positions belong to inverted indices, with or without a segment list.
+        PrewarmOptions idSegmentWithPosition =
+            PrewarmOptions.builder()
+                .withPosition(true)
+                .indexSegments(idSegments.subList(0, 1))
+                .build();
+        for (PrewarmOptions options : Arrays.asList(withPosition, idSegmentWithPosition)) {
+          IllegalArgumentException notInverted =
+              assertThrows(
+                  IllegalArgumentException.class, () -> dataset.prewarmIndex("id_index", options));
+          assertTrue(
+              notInverted.getMessage().contains("inverted indices"), notInverted.getMessage());
+        }
+      } finally {
+        dataset.close();
+      }
+      IllegalArgumentException closed =
+          assertThrows(IllegalArgumentException.class, () -> dataset.prewarmIndex("id_index"));
+      assertTrue(closed.getMessage().contains("Dataset is closed"), closed.getMessage());
+    }
+  }
+
+  /**
+   * Prewarms an index through a new session and returns how many index cache entries the prewarm
+   * loaded. A null {@code options} uses the overload without options.
+   */
+  private static long warmLoads(
+      String datasetPath, BufferAllocator allocator, String indexName, PrewarmOptions options) {
+    try (Session session = Session.builder().build();
+        Dataset dataset =
+            Dataset.open().allocator(allocator).uri(datasetPath).session(session).build()) {
+      CacheDiagnostics.WarmActivity before =
+          session.getCacheDiagnostics(true).getIndex().getActivity().getWarm();
+      if (options == null) {
+        dataset.prewarmIndex(indexName);
+      } else {
+        dataset.prewarmIndex(indexName, options);
+      }
+      CacheDiagnostics.WarmActivity after =
+          session.getCacheDiagnostics(true).getIndex().getActivity().getWarm();
+      long loads = after.getLoadsSucceeded() - before.getLoadsSucceeded();
+      assertEquals(
+          loads > 0,
+          after.getLoadBytes() > before.getLoadBytes(),
+          "warm load bytes should grow exactly when entries were loaded");
+      return loads;
+    }
+  }
+
+  @Test
   void testDropIndexNonExistent(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("drop_index_nonexistent").toString();
 
@@ -5861,5 +6182,156 @@ public class DatasetTest {
             dataset.getSchema().getFields().stream().anyMatch(f -> f.getName().equals("copy")));
       }
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"schema", "reader", "stream"})
+  void testWriteDatasetBuilderOwnsAutoCreatedAllocator(String source, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("auto-alloc-" + source).toString();
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (BufferAllocator inputAllocator = new RootAllocator()) {
+      Dataset created;
+      long expectedRows;
+      if ("schema".equals(source)) {
+        created =
+            Dataset.write().schema(schema).uri(path).mode(WriteParams.WriteMode.CREATE).execute();
+        expectedRows = 0;
+      } else {
+        expectedRows = 1;
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, inputAllocator)) {
+          IntVector idVector = (IntVector) root.getVector("id");
+          idVector.allocateNew(1);
+          idVector.set(0, 42);
+          idVector.setValueCount(1);
+          root.setRowCount(1);
+          ArrowReader reader = singleBatchReader(inputAllocator, root);
+          if ("reader".equals(source)) {
+            created =
+                Dataset.write()
+                    .reader(reader)
+                    .uri(path)
+                    .mode(WriteParams.WriteMode.CREATE)
+                    .execute();
+          } else {
+            try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(inputAllocator)) {
+              Data.exportArrayStream(inputAllocator, reader, stream);
+              created =
+                  Dataset.write().stream(stream)
+                      .uri(path)
+                      .mode(WriteParams.WriteMode.CREATE)
+                      .execute();
+            }
+          }
+        }
+      }
+
+      try (Dataset owned = created) {
+        BufferAllocator ownedAllocator = owned.allocator();
+        assertNotNull(ownedAllocator);
+        assertNotSame(inputAllocator, ownedAllocator);
+        ownedAllocator.assertOpen();
+
+        try (Dataset checkout = owned.checkoutVersion(1)) {
+          BufferAllocator checkoutAllocator = checkout.allocator();
+          assertNotSame(ownedAllocator, checkoutAllocator);
+          owned.close();
+          assertThrows(IllegalStateException.class, ownedAllocator::assertOpen);
+          assertEquals(expectedRows, checkout.countRows());
+          checkout.close();
+          assertThrows(IllegalStateException.class, checkoutAllocator::assertOpen);
+        }
+      }
+      inputAllocator.assertOpen();
+    }
+  }
+
+  @Test
+  void testWriteDatasetBuilderBorrowsCallerAllocator(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("borrowed-alloc").toString();
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (BufferAllocator callerAllocator = new RootAllocator()) {
+      try (Dataset ds =
+          Dataset.write()
+              .allocator(callerAllocator)
+              .schema(schema)
+              .uri(path)
+              .mode(WriteParams.WriteMode.CREATE)
+              .execute()) {
+        assertSame(callerAllocator, ds.allocator());
+        assertEquals(0, ds.countRows());
+      }
+      callerAllocator.assertOpen();
+    }
+  }
+
+  @Test
+  void testWriteDatasetBuilderFailureDoesNotLeakOrCorruptBuilder(@TempDir Path tempDir)
+      throws Exception {
+    String path1 = tempDir.resolve("fail-reused").toString();
+    String path2 = tempDir.resolve("fail-second").toString();
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    WriteDatasetBuilder builder = Dataset.write().schema(schema).mode(WriteParams.WriteMode.CREATE);
+    assertThrows(IllegalArgumentException.class, builder::execute);
+
+    BufferAllocator firstAllocator;
+    try (Dataset first = builder.uri(path1).execute()) {
+      firstAllocator = first.allocator();
+      firstAllocator.assertOpen();
+    }
+    assertThrows(IllegalStateException.class, firstAllocator::assertOpen);
+
+    // Repeating CREATE on the existing path fails natively; its auto-created allocator must close
+    // cleanly without suppressed leak errors and leave the builder reusable.
+    DatasetAlreadyExistsException existsError =
+        assertThrows(DatasetAlreadyExistsException.class, builder::execute);
+    assertEquals(0, existsError.getSuppressed().length);
+
+    BufferAllocator secondAllocator;
+    try (Dataset second = builder.uri(path2).execute()) {
+      secondAllocator = second.allocator();
+      assertNotSame(firstAllocator, secondAllocator);
+      secondAllocator.assertOpen();
+    }
+    assertThrows(IllegalStateException.class, secondAllocator::assertOpen);
+  }
+
+  private static ArrowReader singleBatchReader(BufferAllocator allocator, VectorSchemaRoot root) {
+    return new ArrowReader(allocator) {
+      private boolean hasNext = true;
+
+      @Override
+      public boolean loadNextBatch() {
+        if (hasNext) {
+          hasNext = false;
+          return true;
+        }
+        return false;
+      }
+
+      @Override
+      public long bytesRead() {
+        return 0;
+      }
+
+      @Override
+      protected void closeReadSource() {}
+
+      @Override
+      protected Schema readSchema() {
+        return root.getSchema();
+      }
+
+      @Override
+      public VectorSchemaRoot getVectorSchemaRoot() {
+        return root;
+      }
+    };
   }
 }

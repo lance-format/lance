@@ -13,17 +13,29 @@ pub trait Scorer: Send + Sync {
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32;
 
     /// Finite upper bound for every non-negative value returned by
-    /// [`Self::doc_weight`]. Returning `None` disables score-independent
-    /// pruning where the posting format has no stored impact bounds.
+    /// [`Self::doc_weight`]. Used for postings without impact data and as
+    /// the default for [`Self::impact_doc_weight_upper_bound`]. Return `None`
+    /// if the scorer cannot provide a finite bound.
     fn doc_weight_upper_bound(&self) -> Option<f32> {
         None
+    }
+
+    /// Bound all evaluated weights for frequencies up to `max_freq` and
+    /// document lengths of at least `min_doc_tokens`. The default uses
+    /// [`Self::doc_weight_upper_bound`] or disables impact pruning.
+    /// Override this method for tighter bounds. Evaluating `doc_weight` at
+    /// the corner is safe only if the actual floating-point weights never
+    /// decrease with frequency or increase with document length.
+    fn impact_doc_weight_upper_bound(&self, _max_freq: u32, _min_doc_tokens: u32) -> f32 {
+        finite_doc_weight_upper_bound(self).unwrap_or(f32::INFINITY)
     }
 
     /// Stable identity for the corpus-level inputs used by [`Self::doc_weight`].
     ///
     /// Implementations should return `Some` only when equal keys guarantee the
-    /// same document weight for every `(freq, doc_tokens)` pair. Scorers without
-    /// such an identity keep impact bounds in the query-local cache only.
+    /// same document weight and impact bound for every `(freq, doc_tokens)`
+    /// pair. Scorers without such an identity keep impact bounds in the
+    /// query-local cache only.
     fn doc_weight_cache_key(&self) -> Option<u64> {
         None
     }
@@ -39,6 +51,13 @@ pub trait Scorer: Send + Sync {
     }
 }
 
+#[inline]
+pub(super) fn finite_doc_weight_upper_bound<S: Scorer + ?Sized>(scorer: &S) -> Option<f32> {
+    scorer
+        .doc_weight_upper_bound()
+        .filter(|&bound| bound.is_finite() && bound >= 0.0)
+}
+
 impl<T: Scorer + ?Sized> Scorer for Arc<T> {
     fn query_weight(&self, token: &str) -> f32 {
         self.as_ref().query_weight(token)
@@ -50,6 +69,11 @@ impl<T: Scorer + ?Sized> Scorer for Arc<T> {
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
         self.as_ref().doc_weight_upper_bound()
+    }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        self.as_ref()
+            .impact_doc_weight_upper_bound(max_freq, min_doc_tokens)
     }
 
     fn doc_weight_cache_key(&self) -> Option<u64> {
@@ -65,7 +89,13 @@ impl<T: Scorer + ?Sized> Scorer for Arc<T> {
 /// doc-length addend (from [`Scorer::doc_norm`] or a per-norm-code cache).
 #[inline]
 pub(super) fn bm25_doc_weight_with_norm(freq: u32, doc_norm: f32) -> f32 {
-    let freq = freq as f32;
+    bm25_tf_factor(freq as f32, doc_norm)
+}
+
+/// Flat search uses u64 counts and combined fields can have fractional counts.
+/// Keep both on the same f32 evaluation path as indexed BM25.
+#[inline]
+pub(super) fn bm25_tf_factor(freq: f32, doc_norm: f32) -> f32 {
     (K1 + 1.0) * freq / (freq + doc_norm)
 }
 
@@ -80,9 +110,45 @@ pub const B: f32 = 0.75;
 pub(super) const BM25_DOC_WEIGHT_UPPER_BOUND: f32 = f32::from_bits((K1 + 1.0).to_bits() + 2);
 
 #[inline]
-fn bm25_doc_norm(doc_tokens: u32, avg_doc_length: f32) -> f32 {
-    let doc_tokens = doc_tokens as f32;
+pub(super) fn bm25_length_norm(doc_tokens: f32, avg_doc_length: f32) -> f32 {
     K1 * (1.0 - B + B * doc_tokens / avg_doc_length)
+}
+
+/// Bound the existing f32 evaluation for all lower frequencies and greater
+/// norms. For a positive average length each operation in bm25_length_norm is
+/// monotone in length, so its rounded output at the shortest length suffices.
+pub(super) fn bm25_impact_doc_weight_upper_bound(max_freq: u32, min_doc_norm: f32) -> f32 {
+    if !min_doc_norm.is_finite() || min_doc_norm <= 0.0 {
+        return f32::INFINITY;
+    }
+
+    let at_max_freq = bm25_doc_weight_with_norm(max_freq, min_doc_norm);
+    // With r(x) = (K1 + 1) * x / (x + a), the relative gap from x-1 to x
+    // is a / ((x-1) * (x+a)). For 1 < x <= 1024 and a >= 0.3 the gap
+    // exceeds 2.86e-7, above the worst two-sided multiply/add error
+    // ((1+u)/(1-u))^2 - 1 < 2.39e-7, where u = 2^-24. The exact
+    // quotient ordering thus survives the intermediate f32 rounding.
+    if max_freq <= 1 || (max_freq <= 1024 && min_doc_norm >= K1 * (1.0 - B)) {
+        return at_max_freq;
+    }
+
+    let freq = max_freq as f32;
+    // The cast can alias adjacent integers. Those casting to freq are
+    // already bounded by at_max_freq, including when max_freq is u32::MAX.
+    let lower_freq = f64::from(((max_freq - 1) as f32).min(freq.next_down()));
+    let norm = f64::from(min_doc_norm);
+    let numerator = f64::from(K1 + 1.0) * lower_freq;
+    // The f32 numerator and denominator can round in opposite directions,
+    // so multiply the ideal quotient by at least (1+u)/(1-u). The numerator
+    // is exact in f64. The remaining three f64 operations spend less than
+    // four units of f64 roundoff, covered by the excess in 1+2u+4u².
+    const EPSILON: f64 = f32::EPSILON as f64;
+    const ROUNDING_FACTOR: f64 = 1.0 + EPSILON + EPSILON * EPSILON;
+    let lower_freq_bound = (numerator / (lower_freq + norm)) * ROUNDING_FACTOR;
+    // The bound is for the input to the actual f32 division's final rounding.
+    // Round to nearest just as scoring does. Positive query weights are
+    // multiplied identically by the callers, preserving this order.
+    at_max_freq.max(lower_freq_bound as f32)
 }
 
 #[derive(Debug, Clone)]
@@ -146,16 +212,23 @@ impl Scorer for MemBM25Scorer {
     }
 
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32 {
-        let doc_norm = bm25_doc_norm(doc_tokens, self.avg_doc_length());
+        let doc_norm = bm25_length_norm(doc_tokens as f32, self.avg_doc_length());
         bm25_doc_weight_with_norm(freq, doc_norm)
     }
 
     fn doc_norm(&self, doc_tokens: u32) -> Option<f32> {
-        Some(bm25_doc_norm(doc_tokens, self.avg_doc_length()))
+        Some(bm25_length_norm(doc_tokens as f32, self.avg_doc_length()))
     }
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
         Some(BM25_DOC_WEIGHT_UPPER_BOUND)
+    }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        bm25_impact_doc_weight_upper_bound(
+            max_freq,
+            bm25_length_norm(min_doc_tokens as f32, self.avg_doc_length()),
+        )
     }
 
     fn doc_weight_cache_key(&self) -> Option<u64> {
@@ -216,16 +289,23 @@ impl Scorer for IndexBM25Scorer<'_> {
     }
 
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32 {
-        let doc_norm = bm25_doc_norm(doc_tokens, self.avg_doc_length);
+        let doc_norm = bm25_length_norm(doc_tokens as f32, self.avg_doc_length);
         bm25_doc_weight_with_norm(freq, doc_norm)
     }
 
     fn doc_norm(&self, doc_tokens: u32) -> Option<f32> {
-        Some(bm25_doc_norm(doc_tokens, self.avg_doc_length))
+        Some(bm25_length_norm(doc_tokens as f32, self.avg_doc_length))
     }
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
         Some(BM25_DOC_WEIGHT_UPPER_BOUND)
+    }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        bm25_impact_doc_weight_upper_bound(
+            max_freq,
+            bm25_length_norm(min_doc_tokens as f32, self.avg_doc_length),
+        )
     }
 
     fn doc_weight_cache_key(&self) -> Option<u64> {
@@ -328,11 +408,16 @@ impl CombinedFieldsBM25Scorer {
     /// clamp makes the ceiling hold by construction rather than by trusting the
     /// query-level validation of the boosts.
     pub fn doc_weight(&self, tf_prime: f32, dl_prime: f32) -> f32 {
-        if self.avg_doc_length <= 0.0 {
+        Self::doc_weight_at_average(self.avg_doc_length, tf_prime, dl_prime)
+    }
+
+    #[inline]
+    pub(super) fn doc_weight_at_average(average: f32, tf_prime: f32, dl_prime: f32) -> f32 {
+        if average <= 0.0 {
             return 0.0;
         }
-        let doc_norm = K1 * (1.0 - B + B * dl_prime / self.avg_doc_length);
-        let weight = (K1 + 1.0) * tf_prime / (tf_prime + doc_norm);
+        let doc_norm = bm25_length_norm(dl_prime, average);
+        let weight = bm25_tf_factor(tf_prime, doc_norm);
         if weight.is_nan() {
             // `Inf / Inf`, or a `NaN` that came in through `tf'` / `dl'` /
             // `avgdl'`. There is no meaningful weight to report, and `clamp`
@@ -346,6 +431,7 @@ impl CombinedFieldsBM25Scorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{Rng, SeedableRng, rngs::SmallRng};
 
     #[test]
     fn bm25_doc_weight_upper_bound_covers_f32_rounding() {
@@ -355,6 +441,75 @@ mod tests {
         assert_eq!(doc_weight.to_bits(), 0x400c_ccce);
         assert!(doc_weight > K1 + 1.0);
         assert!(scorer.doc_weight_upper_bound().unwrap() >= doc_weight);
+    }
+
+    #[test]
+    fn bm25_impact_bound_covers_dominated_frequencies_and_norms() {
+        let min_norm = K1 * (1.0 - B);
+        let mut rng = SmallRng::seed_from_u64(0x5e20);
+        let frequencies = [
+            1,
+            2,
+            1023,
+            1024,
+            1025,
+            3734,
+            1 << 24,
+            (1 << 24) + 1,
+            u32::MAX,
+        ];
+        let norms = [min_norm, 1.2, 1.0e10, 1.0e29, f32::MAX];
+        for max_freq in frequencies {
+            for norm in norms {
+                let bound = bm25_impact_doc_weight_upper_bound(max_freq, norm);
+                let exact = bm25_doc_weight_with_norm(max_freq, norm);
+                if max_freq <= 1024 {
+                    assert_eq!(bound, exact);
+                }
+                for freq in [1, max_freq / 2 + 1, (max_freq - 1).max(1), max_freq] {
+                    assert!(bound >= bm25_doc_weight_with_norm(freq, norm));
+                }
+            }
+        }
+        // Large frequencies hit f32 conversion collisions, while adjacent
+        // frequencies with equal norms are the hardest to distinguish.
+        for _ in 0..40_000 {
+            let max_freq = if rng.random_bool(0.5) {
+                rng.random_range(1..=16_384)
+            } else {
+                rng.random_range(1..=u32::MAX)
+            };
+            let norm = if rng.random_bool(0.5) {
+                rng.random_range(min_norm..=4.0)
+            } else {
+                f32::from_bits(rng.random_range(min_norm.to_bits()..=f32::MAX.to_bits()))
+            };
+            let bound = bm25_impact_doc_weight_upper_bound(max_freq, norm);
+            let longer_norm = f32::from_bits(rng.random_range(norm.to_bits()..=f32::MAX.to_bits()));
+            let lower_freq = rng.random_range(1..=max_freq);
+            for (freq, doc_norm) in [
+                (max_freq, norm),
+                ((max_freq - 1).max(1), norm),
+                (lower_freq, norm),
+                (lower_freq, longer_norm),
+            ] {
+                let score = bm25_doc_weight_with_norm(freq, doc_norm);
+                assert!(
+                    bound >= score,
+                    "max_freq={max_freq}, min_norm={norm}, freq={freq}, norm={doc_norm}, bound={bound}, score={score}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bm25_impact_bound_disables_pruning_for_invalid_norms() {
+        for norm in [0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(
+                bm25_impact_doc_weight_upper_bound(3734, norm),
+                f32::INFINITY
+            );
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import operator
 import uuid
 from datetime import datetime, timedelta
 from typing import (
@@ -72,6 +73,21 @@ def _check_take_indices(indices, name: str = "indices") -> None:
             )
             if is_integer and i < 0:
                 raise ValueError(f"{name} must be non-negative integers, got {i}")
+
+
+def _check_io_parallelism(io_parallelism) -> Optional[int]:
+    """Return a take's ``io_parallelism`` as an int, or raise if it is invalid."""
+    if io_parallelism is None:
+        return None
+    if isinstance(io_parallelism, bool):
+        raise TypeError("io_parallelism must be an integer, not bool")
+    try:
+        io_parallelism = operator.index(io_parallelism)
+    except TypeError as err:
+        raise TypeError("io_parallelism must be an integer") from err
+    if io_parallelism <= 0:
+        raise ValueError("io_parallelism must be greater than 0")
+    return io_parallelism
 
 
 def _normalize_metric_type(metric_type: str) -> MetricType:
@@ -247,7 +263,10 @@ class KMeans:
     def predict(
         self, data: Union[pa.FixedSizeListArray, "pa.FixedShapeTensorArray", np.ndarray]
     ) -> pa.UInt32Array:
-        """Predict the cluster for each vector in the data."""
+        """Predict the cluster for each vector in the data.
+
+        A null vector or a vector with a null coordinate gets a null cluster ID.
+        """
         arr = self._to_fixed_size_list(data)
         return self._kmeans.predict(arr)
 
@@ -278,7 +297,11 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
-    data = dataset.to_table() if sample_size is None else dataset.sample(sample_size)
+    data = (
+        dataset.to_table(columns=[column])
+        if sample_size is None
+        else dataset.sample(sample_size, columns=[column])
+    )
     vecs = data[column].to_numpy(zero_copy_only=False)
     passes = 0
     total = len(vecs)
@@ -300,7 +323,8 @@ def validate_vector_index(
             # Query the index whose metric the check below expects, when the
             # column has indices with different metrics.
             nearest["metric"] = metric
-        distance = dataset.to_table(nearest=nearest)["_distance"].to_pylist()[0]
+        distances = dataset.to_table(columns=["_distance"], nearest=nearest)
+        distance = distances["_distance"][0].as_py()
         if metric == "dot":
             # The dot distance of a vector to itself is 1 - |v|^2, not 0, and
             # a longer vector may be nearer still. Pass when the result is at

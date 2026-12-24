@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     dataset::{
-        DeleteBuilder, ReadParams, WriteParams,
+        DeleteBuilder, InsertBuilder, ReadParams, WriteParams,
         blob::test_util::{managed_blob_schema, with_legacy_blob_reads},
         builder::DatasetBuilder,
         cleanup::CleanupPolicy,
@@ -22,9 +22,10 @@ use lance_core::{ROW_ADDR, datatypes::BlobHandling, utils::tempfile::TempStrDir}
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
+use lance_table_runtime::blob::evacuation::pinned_paths;
 use lance_table_runtime::{
     blob::{
         BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange, blob_field, locate::StoredBlob,
@@ -33,6 +34,7 @@ use lance_table_runtime::{
     fragment::FragReadConfig,
 };
 use rstest::rstest;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::{fs, sync::Arc};
 
@@ -223,21 +225,18 @@ async fn replacement_rejects_wrong_footer_count() {
     let file = dataset.manifest.fragments[1].files[0].clone();
     // Warm the session at the replacement path with a matching two-row footer
     // from a different store. The actual replacement has just one row.
-    let (other, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (other, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "memory://",
         &Default::default(),
     )
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(
-        &other.inner,
-        &dataset.table_state.object_store.inner
-    ));
+    assert!(!other.same_backend(&dataset.table_state.storage));
     let first = &dataset.manifest.fragments[0].files[0];
     let bytes = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&dataset.data_dir().join(first.path.as_str()))
         .await
         .unwrap();
@@ -245,7 +244,7 @@ async fn replacement_rejects_wrong_footer_count() {
         .put(&dataset.data_dir().join(file.path.as_str()), &bytes)
         .await
         .unwrap();
-    let warm = dataset.with_object_store(other, None);
+    let warm = dataset.with_storage(other, None);
     let mut alternate = first.clone();
     alternate.path = file.path.clone();
     let reader = warm.get_fragments()[0]
@@ -307,7 +306,7 @@ async fn mixed_values_and_shared_ranges() {
         let path =
             sidecar_path_for_data_file(&ds.data_dir().join(original.path.as_str()), id).unwrap();
         ds.table_state
-            .object_store
+            .storage
             .put(&path, data.as_slice())
             .await
             .unwrap();
@@ -482,8 +481,8 @@ async fn failed_second_rewrite_reclaims_staged_files() {
     }
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()
@@ -708,16 +707,18 @@ async fn write_columns(
     let (fields, arrays) = columns.into_iter().unzip();
     let schema = Arc::new(managed_blob_schema(fields));
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    let ds = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
-        dir,
-        Some(WriteParams {
-            data_storage_version: params.data_storage_version.or(Some(LanceFileVersion::V2_2)),
-            ..params
-        }),
-    )
-    .await
-    .unwrap();
+    let write_params = WriteParams {
+        data_storage_version: params.data_storage_version.or(Some(LanceFileVersion::V2_2)),
+        ..params
+    };
+    let mut insert = InsertBuilder::new(dir).with_params(&write_params);
+    if write_params.max_rows_per_file >= batch.num_rows() {
+        insert = insert.with_preassigned_data_file_name(format!("{}.lance", uuid::Uuid::new_v4()));
+    }
+    let ds = insert
+        .execute_stream(RecordBatchIterator::new([Ok(batch)], schema))
+        .await
+        .unwrap();
     let root = std::path::Path::new(dir.as_ref()).join("_blobs");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("shared.blob"), b"0123456789").unwrap();
@@ -1108,11 +1109,31 @@ async fn sibling_blob_producer_liveness(
         WriteParams {
             initial_bases: separate_base
                 .then(|| vec![BasePath::new(7, base.to_string(), None, false)]),
-            target_bases: separate_base.then(|| vec![7]),
             ..Default::default()
         },
     )
     .await;
+    if separate_base {
+        let mut fragments = ds.manifest.fragments.to_vec();
+        let file = &mut fragments[0].files[0];
+        let src = std::path::Path::new(dir.as_ref())
+            .join("data")
+            .join(&file.path);
+        let dst = std::path::Path::new(base.as_ref()).join(&file.path);
+        fs::rename(&src, &dst).unwrap();
+        file.base_id = Some(7);
+        let overwrite = Operation::Overwrite {
+            schema: ds.schema().clone(),
+            fragments,
+            config_upsert_values: None,
+            initial_bases: None,
+        };
+        let version = ds.version_id();
+        ds = CommitBuilder::new(Arc::new(ds))
+            .execute(Transaction::new(version, overwrite, None))
+            .await
+            .unwrap();
+    }
     let file = &ds.manifest.fragments[0].files[0];
     let producer_path = file.path.clone();
     assert_eq!(file.fields.len(), 2);
