@@ -30,7 +30,7 @@ async fn reject_invalid_detached_version(
         .unwrap();
     create_scalar_table(&namespace, "t").await;
     let dataset = open_dataset(&namespace, "t").await;
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let dir = dataset.versions_dir();
     let staging = dir.clone().join("staging");
     let target = dir.clone().join(format!("d{version}.manifest"));
@@ -127,13 +127,9 @@ async fn test_detached_commit_and_checkout_on_directory_namespace() {
         detached.manifest_location().naming_scheme,
         ManifestNamingScheme::V2
     );
-    let store = detached.object_store(None).await.unwrap();
+    let store = detached.storage(None).await.unwrap();
     let versions_dir = detached.versions_dir();
-    let files: Vec<_> = store
-        .list(Some(versions_dir.clone()))
-        .try_collect()
-        .await
-        .unwrap();
+    let files: Vec<_> = store.list(Some(&versions_dir)).try_collect().await.unwrap();
     assert!(
         files.iter().all(|m| {
             m.location

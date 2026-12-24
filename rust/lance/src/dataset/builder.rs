@@ -5,14 +5,12 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use lance_core::cache::CacheBackend;
 use lance_file::reader::FileReaderOptions;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, StorageOptionsProvider,
-};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageOptionsProvider, StorageParams};
 use lance_namespace::LanceNamespace;
 use lance_table::{
     format::Manifest,
-    io::commit::{CommitHandler, ManifestLocation},
+    io::commit::{CommitHandler, ManifestLocation, ManifestNamingScheme},
 };
 use lance_table_runtime::TableBuilder;
 
@@ -204,6 +202,18 @@ impl DatasetBuilder {
         Ok(self)
     }
 
+    /// See [`TableBuilder::with_serialized_manifest_naming_scheme`].
+    pub(crate) fn with_serialized_manifest_naming_scheme(
+        mut self,
+        manifest: &[u8],
+        naming_scheme: ManifestNamingScheme,
+    ) -> Result<Self> {
+        self.table = self
+            .table
+            .with_serialized_manifest_naming_scheme(manifest, naming_scheme)?;
+        Ok(self)
+    }
+
     /// Set options used to initialize storage backend
     ///
     /// Options may be passed in the HashMap or set as environment variables. See documentation of
@@ -258,7 +268,7 @@ impl DatasetBuilder {
     /// use std::sync::Arc;
     /// use std::time::Duration;
     /// use lance_namespace_impls::ConnectBuilder;
-    /// use lance_io::object_store::{StorageOptionsProvider, LanceNamespaceStorageOptionsProvider};
+    /// use lance_io::storage::{StorageOptionsProvider, LanceNamespaceStorageOptionsProvider};
     ///
     /// // Connect to a REST namespace
     /// let namespace_client = ConnectBuilder::new("rest")
@@ -305,7 +315,7 @@ impl DatasetBuilder {
     /// ```ignore
     /// use std::sync::Arc;
     /// use std::time::Duration;
-    /// use lance_io::object_store::StorageOptionsAccessor;
+    /// use lance_io::storage::StorageOptionsAccessor;
     ///
     /// // Create an accessor with a dynamic provider
     /// let accessor = Arc::new(StorageOptionsAccessor::with_provider(
@@ -333,7 +343,7 @@ impl DatasetBuilder {
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.table = self.table.with_base_store_params(base_path, store_params);
         self
@@ -354,7 +364,7 @@ impl DatasetBuilder {
             .with_index_cache_size_bytes(read_params.index_cache_size_bytes)
             .with_metadata_cache_size_bytes(read_params.metadata_cache_size_bytes);
 
-        if let Some(options) = read_params.store_options {
+        if let Some(options) = read_params.store_params {
             self.table = self.table.with_store_params(options);
         }
         if let Some(session) = read_params.session {
@@ -399,16 +409,14 @@ impl DatasetBuilder {
     }
 
     /// Set exact object store params used as the dataset-level default binding.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.table = self.table.with_store_params(store_params);
         self
     }
 
     /// Build a Lance object store and commit handler for the given config.
-    pub async fn build_object_store(
-        self,
-    ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
-        self.table.build_object_store().await
+    pub async fn build_storage(self) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
+        self.table.build_storage().await
     }
 
     /// List manifest locations without reading the manifest contents.
@@ -499,11 +507,11 @@ impl DatasetBuilder {
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         commit_handler: Arc<dyn CommitHandler>,
-        store_params: Option<ObjectStoreParams>,
-        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Result<Dataset> {
         let table = TableBuilder::load_by_uri(
             session.table_session.clone(),
@@ -511,7 +519,7 @@ impl DatasetBuilder {
             file_reader_options,
             table_uri,
             version_number,
-            object_store,
+            storage,
             base_path,
             commit_handler,
             store_params,

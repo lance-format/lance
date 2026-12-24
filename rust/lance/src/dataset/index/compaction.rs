@@ -78,7 +78,7 @@ fn build_merge_groups_cache_key(
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"compaction_merge_groups_v1\0");
-    let store_prefix = dataset.table_state.object_store.store_prefix.as_bytes();
+    let store_prefix = dataset.table_state.storage.store_prefix.as_bytes();
     hasher.update(&(store_prefix.len() as u64).to_le_bytes());
     hasher.update(store_prefix);
     hasher.update(&(column.len() as u64).to_le_bytes());
@@ -242,14 +242,14 @@ async fn vector_segment_merge_groups_for_compaction_with_budget<'a>(
 
     let concurrency = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, COMPACTION_MODEL_MAX_CONCURRENCY);
     let budget_kib = budget_kib.max(1);
     let payload_budget = Arc::new(Semaphore::new(budget_kib));
     let default_scheduler = ScanScheduler::new(
-        Arc::clone(&dataset.table_state.object_store),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        Arc::clone(&dataset.table_state.storage),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
 
     let mut inspected_stream = stream::iter(visible_eligible)
@@ -549,7 +549,7 @@ mod tests {
         for file in template.files.as_ref().unwrap() {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .copy(
                     &dataset
                         .indices_dir()
@@ -905,7 +905,7 @@ mod tests {
         let legacy_short_dir = dataset.indices_dir().join(legacy_short_uuid.to_string());
         dataset
             .table_state
-            .object_store
+            .storage
             .put(
                 &legacy_short_dir.clone().join(INDEX_FILE_NAME),
                 &legacy_short_bytes,
@@ -914,7 +914,7 @@ mod tests {
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&legacy_short_dir.join(INDEX_AUXILIARY_FILE_NAME))
             .await
             .unwrap();
@@ -931,7 +931,7 @@ mod tests {
         let legacy_v02_dir = dataset.indices_dir().join(legacy_v02_uuid.to_string());
         dataset
             .table_state
-            .object_store
+            .storage
             .put(
                 &legacy_v02_dir.clone().join(INDEX_FILE_NAME),
                 &legacy_v02_bytes,
@@ -940,7 +940,7 @@ mod tests {
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&legacy_v02_dir.join(INDEX_AUXILIARY_FILE_NAME))
             .await
             .unwrap();
@@ -950,13 +950,13 @@ mod tests {
         let corrupt_dir = dataset.indices_dir().join(corrupt_uuid.to_string());
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&corrupt_dir.clone().join(INDEX_FILE_NAME), &corrupt_bytes)
             .await
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&corrupt_dir.join(INDEX_AUXILIARY_FILE_NAME))
             .await
             .unwrap();
@@ -964,8 +964,8 @@ mod tests {
         // Also directly exercise known-size < 40 B metadata on both short files.
         let fresh_ds = Dataset::open(test_dir.as_str()).await.unwrap();
         let scheduler = ScanScheduler::new(
-            Arc::clone(&fresh_ds.table_state.object_store),
-            SchedulerConfig::max_bandwidth(&fresh_ds.table_state.object_store),
+            Arc::clone(&fresh_ds.table_state.storage),
+            SchedulerConfig::max_bandwidth(&fresh_ds.table_state.storage),
         );
         let budget = Arc::new(Semaphore::new(COMPACTION_MODEL_BUDGET_KIB));
         let mut legacy_short_known = legacy_short.clone();
@@ -1036,9 +1036,9 @@ mod tests {
         );
 
         // Reset IO stats right before grouping.
-        let _ = fresh_ds.table_state.object_store.io_stats_incremental();
+        let _ = fresh_ds.table_state.storage.io_stats_incremental();
         let groups = vector_segment_merge_groups_for_compaction(&fresh_ds, &refs).await;
-        let io = fresh_ds.table_state.object_store.io_stats_incremental();
+        let io = fresh_ds.table_state.storage.io_stats_incremental();
 
         assert_eq!(
             group_uuids(&groups),
@@ -1354,10 +1354,10 @@ mod tests {
         // strictly `vector_segment_merge_groups_for_compaction`.
         backend.insert_calls.store(0, Ordering::Relaxed);
         backend.disk_get_calls.store(0, Ordering::Relaxed);
-        let _ = cold_ds.table_state.object_store.io_stats_incremental();
+        let _ = cold_ds.table_state.storage.io_stats_incremental();
 
         let groups = vector_segment_merge_groups_for_compaction(&cold_ds, &refs).await;
-        let io = cold_ds.table_state.object_store.io_stats_incremental();
+        let io = cold_ds.table_state.storage.io_stats_incremental();
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].len(), 4);
@@ -1407,10 +1407,10 @@ mod tests {
         let mut reversed_refs = refs.clone();
         reversed_refs.reverse();
         let expected_reversed: Vec<Uuid> = reversed_refs.iter().map(|s| s.uuid).collect();
-        let _ = cold_ds.table_state.object_store.io_stats_incremental();
+        let _ = cold_ds.table_state.storage.io_stats_incremental();
         let groups_repeat =
             vector_segment_merge_groups_for_compaction(&cold_ds, &reversed_refs).await;
-        let repeat_io = cold_ds.table_state.object_store.io_stats_incremental();
+        let repeat_io = cold_ds.table_state.storage.io_stats_incremental();
         assert_eq!(group_uuids(&groups_repeat), vec![expected_reversed]);
         assert_eq!(
             repeat_io.read_iops, 0,
@@ -1482,9 +1482,9 @@ mod tests {
                 .unwrap();
         }
         let refs_warm: Vec<&IndexMetadata> = committed_warm.iter().collect();
-        let _ = warm_ds.table_state.object_store.io_stats_incremental();
+        let _ = warm_ds.table_state.storage.io_stats_incremental();
         let groups_warm = vector_segment_merge_groups_for_compaction(&warm_ds, &refs_warm).await;
-        let warm_io = warm_ds.table_state.object_store.io_stats_incremental();
+        let warm_io = warm_ds.table_state.storage.io_stats_incremental();
         assert_eq!(groups_warm.len(), 1);
         assert_eq!(groups_warm[0].len(), 4);
         assert_eq!(
@@ -1576,13 +1576,13 @@ mod tests {
         let missing_dir = dataset.indices_dir().join(missing_seg.uuid.to_string());
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&missing_dir.clone().join(INDEX_FILE_NAME))
             .await
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&missing_dir.join(INDEX_AUXILIARY_FILE_NAME))
             .await
             .unwrap();
@@ -1595,12 +1595,12 @@ mod tests {
         {
             let orig_aux_schema = {
                 let scheduler = ScanScheduler::new(
-                    dataset.table_state.object_store.clone(),
-                    SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+                    dataset.table_state.storage.clone(),
+                    SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
                 );
                 let reader = dataset
                     .table_state
-                    .object_store
+                    .storage
                     .open_range_reader(&bad_aux_path, None)
                     .await
                     .unwrap();
@@ -1615,7 +1615,7 @@ mod tests {
                 .insert(IVF_METADATA_KEY.to_string(), "999".to_string());
             let writer = dataset
                 .table_state
-                .object_store
+                .storage
                 .create(&bad_aux_path)
                 .await
                 .unwrap();
@@ -1652,9 +1652,9 @@ mod tests {
         );
         // Transient/missing segment failures must NOT be cached in metadata_cache:
         // calling again must still re-attempt inspection against storage.
-        let _ = fresh_ds.table_state.object_store.io_stats_incremental();
+        let _ = fresh_ds.table_state.storage.io_stats_incremental();
         let groups_retry = vector_segment_merge_groups_for_compaction(&fresh_ds, &refs).await;
-        let retry_io = fresh_ds.table_state.object_store.io_stats_incremental();
+        let retry_io = fresh_ds.table_state.storage.io_stats_incremental();
         assert_eq!(group_uuids(&groups_retry), group_uuids(&groups));
         assert!(
             retry_io.read_iops > 0,

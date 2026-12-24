@@ -51,13 +51,13 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 #[cfg(any(feature = "aws", feature = "azure"))]
-use lance_io::object_store::storage_options::StorageOptionsAccessor;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::storage_options::StorageOptionsAccessor;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions,
     PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_io::utils::testing::{DelayConfig, DelayedBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
@@ -110,13 +110,13 @@ mod retention;
 mod rooted_base_paths;
 
 #[derive(Debug)]
-struct MockObjectStore {
+struct MockStorage {
     delete_latency: Duration,
     policy: Arc<Mutex<ProxyBackendPolicy>>,
     last_modified_times: Arc<Mutex<HashMap<Path, DateTime<Utc>>>>,
 }
 
-impl BackendWrapper for MockObjectStore {
+impl BackendWrapper for MockStorage {
     fn wrap(
         &self,
         _storage_prefix: &str,
@@ -137,7 +137,7 @@ impl BackendWrapper for MockObjectStore {
     }
 }
 
-impl MockObjectStore {
+impl MockStorage {
     pub(crate) fn new() -> Self {
         let instance = Self {
             delete_latency: Duration::ZERO,
@@ -412,12 +412,12 @@ struct MockDatasetFixture {
     // is dropped
     tmpdir: TempStrDir,
     dataset_path: String,
-    mock_store: Arc<MockObjectStore>,
+    mock_store: Arc<MockStorage>,
 }
 
 impl MockDatasetFixture {
     fn assert_no_data_lists(&self, dataset: &Dataset) {
-        let stats = dataset.table_state.object_store.io_stats_snapshot();
+        let stats = dataset.table_state.storage.io_stats_snapshot();
         for prefix in [
             dataset.data_dir(),
             dataset.table_state.base.clone().join("_blobs"),
@@ -447,8 +447,8 @@ impl MockDatasetFixture {
     fn try_new() -> Result<Self> {
         let tmpdir = TempStrDir::default();
         let tmpdir_path = tmpdir.as_str();
-        // Use file-object-store:// scheme so that writes go through the ObjectStore
-        // wrapper chain (MockObjectStore) instead of the optimized local writer path.
+        // Use file-object-store:// scheme so that writes go through the Storage
+        // wrapper chain (MockStorage) instead of the optimized local writer path.
         // The path must always start with "/" (three slashes after the scheme) so that
         // on Windows, a drive letter like "C:" isn't parsed as the URL authority.
         let path_prefix = if tmpdir_path.starts_with('/') {
@@ -460,7 +460,7 @@ impl MockDatasetFixture {
         Ok(Self {
             tmpdir,
             dataset_path,
-            mock_store: Arc::new(MockObjectStore::new()),
+            mock_store: Arc::new(MockStorage::new()),
         })
     }
 
@@ -471,8 +471,8 @@ impl MockDatasetFixture {
             .join(uuid.to_string())
     }
 
-    fn os_params(&self) -> ObjectStoreParams {
-        ObjectStoreParams {
+    fn os_params(&self) -> StorageParams {
+        StorageParams {
             backend_wrappers: vec![self.mock_store.clone()],
             ..Default::default()
         }
@@ -633,7 +633,7 @@ impl MockDatasetFixture {
     async fn open(&self) -> Result<Box<Dataset>> {
         let ds = DatasetBuilder::from_uri(&self.dataset_path)
             .with_read_params(ReadParams {
-                store_options: Some(self.os_params()),
+                store_params: Some(self.os_params()),
                 ..Default::default()
             })
             .load()
@@ -650,7 +650,7 @@ impl MockDatasetFixture {
     async fn load_dataset(&self, uri: &str) -> Result<Dataset> {
         DatasetBuilder::from_uri(uri)
             .with_read_params(ReadParams {
-                store_options: Some(self.os_params()),
+                store_params: Some(self.os_params()),
                 ..Default::default()
             })
             .load()
@@ -671,11 +671,10 @@ impl MockDatasetFixture {
     }
 
     async fn count_files(&self) -> Result<FileCounts> {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
-            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
-                .await?;
-        let mut file_stream = os.read_dir_all(&path, None);
+            Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
+        let mut file_stream = os.list(Some(&path));
         let mut file_count = FileCounts {
             num_data_files: 0,
             num_delete_files: 0,
@@ -699,11 +698,10 @@ impl MockDatasetFixture {
     }
 
     async fn count_blob_files(&self) -> Result<usize> {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
-            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
-                .await?;
-        let mut file_stream = os.read_dir_all(&path, None);
+            Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
+        let mut file_stream = os.list(Some(&path));
         let mut blob_count = 0usize;
         while let Some(path) = file_stream.try_next().await? {
             if path.location.extension() == Some("blob") {
@@ -722,7 +720,7 @@ impl MockDatasetFixture {
 
 // Global buffers can precede or follow pages. Locate the actual page bytes
 // before simulating legacy data or checking overlap with cleanup GETs.
-async fn page_ranges(store: &Arc<ObjectStore>, path: &Path) -> Vec<std::ops::Range<u64>> {
+async fn page_ranges(store: &Arc<Storage>, path: &Path) -> Vec<std::ops::Range<u64>> {
     let scheduler = lance_io::scheduler::ScanScheduler::new(
         store.clone(),
         lance_io::scheduler::SchedulerConfig::max_bandwidth(store),
@@ -843,13 +841,16 @@ struct IdentifiedStore {
     catalog_root: Option<Path>,
     rows: Mutex<HashMap<u64, (String, u64, String)>>,
     next_identity: std::sync::atomic::AtomicU64,
+    updates: AtomicUsize,
     /// Whether `list_versions` reports that the store cannot list its records,
     /// so the manifests are listed from the object store.
     is_unlisted: bool,
+    /// Model an external store whose staging records are repaired on checkout.
+    without_identity: bool,
     /// A version whose first lookup moves its record off the recorded copy, as
     /// finalizing the commit does: the copy is copied to the given canonical
     /// path, the record is repointed and the copy is deleted.
-    finalize_on_lookup: Mutex<Option<(u64, Arc<ObjectStore>, Path)>>,
+    finalize_on_lookup: Mutex<Option<(u64, Arc<Storage>, Path)>>,
     /// Whether that lookup answers with the record as it was before the move,
     /// as when the version is finalized between the lookup and the read.
     answers_before_finalizing: bool,
@@ -864,9 +865,9 @@ impl VersionTagResolver for IdentifiedStore {
     async fn resolve_version_tags(
         &self,
         _: &str,
-        _: &ObjectStore,
-        _: &ObjectStoreRegistry,
-        _: Option<&ObjectStoreParams>,
+        _: &Storage,
+        _: &StorageRegistry,
+        _: Option<&StorageParams>,
         _: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>> {
         Ok(vec![])
@@ -918,11 +919,11 @@ impl ExternalManifestStore for IdentifiedStore {
                 .ok_or_else(|| Error::not_found(format!("@{version}")))
         };
         let before = row()?;
-        if let Some((_, object_store, canonical)) = finalize {
+        if let Some((_, storage, canonical)) = finalize {
             let staging = Path::parse(&before.0).unwrap();
-            object_store.copy(&staging, &canonical).await?;
+            storage.copy(&staging, &canonical).await?;
             self.rows.lock().unwrap().get_mut(&version).unwrap().0 = canonical.to_string();
-            object_store.delete(&staging).await?;
+            storage.delete(&staging).await?;
         }
         let row = if self.answers_before_finalizing {
             before
@@ -935,7 +936,7 @@ impl ExternalManifestStore for IdentifiedStore {
             size: Some(row.1),
             naming_scheme: ManifestNamingScheme::V2,
             e_tag: None,
-            identity: Some(row.2),
+            identity: (!self.without_identity).then_some(row.2),
             last_modified: None,
         })
     }
@@ -997,16 +998,20 @@ impl ExternalManifestStore for IdentifiedStore {
         let row = rows
             .get_mut(&version)
             .ok_or_else(|| Error::not_found(format!("@{version}")))?;
+        self.updates.fetch_add(1, Ordering::Relaxed);
         row.0 = path.to_string();
         row.1 = size;
         Ok(())
     }
 
     fn supports_predecessor_condition(&self) -> bool {
-        true
+        !self.without_identity
     }
 
     async fn get_identity(&self, _base_uri: &str, version: u64) -> Result<Option<String>> {
+        if self.without_identity {
+            return Ok(None);
+        }
         Ok(self
             .rows
             .lock()

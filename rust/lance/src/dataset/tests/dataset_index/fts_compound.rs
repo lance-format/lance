@@ -1753,7 +1753,7 @@ async fn test_partial_compound_hybrid_prunes_same_path_different_base_rewrite() 
         .unwrap()
         .join(relative_path.as_str());
     let object_writer = dataset
-        .object_store(Some(2))
+        .storage(Some(2))
         .await
         .unwrap()
         .create(&replacement_path)
@@ -2626,6 +2626,94 @@ async fn test_list_struct_compound_fts_with_unindexed_rows() {
             ])
             .into(),
             vec![1, appended + 1],
+        ),
+    ];
+    for (query, expected) in queries {
+        let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+        assert_contains!(&plan, "HybridCompoundFtsScorer");
+        let mut row_ids = compound_fts_results(&dataset, query, Some(10))
+            .await
+            .into_iter()
+            .map(|(row_id, _)| row_id)
+            .collect::<Vec<_>>();
+        row_ids.sort_unstable();
+        assert_eq!(row_ids, expected, "{plan}");
+    }
+}
+
+/// Compound queries index the rows an append left uncovered at query time; for a
+/// JSON column those rows arrive as JSONB, not text.
+#[rstest]
+#[case::top_level("doc")]
+#[case::nested("info.doc")]
+#[tokio::test]
+async fn test_json_compound_fts_with_unindexed_rows(#[case] column: &str) {
+    fn batch() -> RecordBatch {
+        let field = Field::new("doc", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+        let docs: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"t":"alpha beta"}"#),
+            Some(r#"{"t":"alpha"}"#),
+            Some(r#"{"t":"beta"}"#),
+            None,
+        ]));
+        let info = StructArray::from(vec![(Arc::new(field.clone()), docs.clone())]);
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                field,
+                Field::new("info", info.data_type().clone(), true),
+            ])),
+            vec![docs, Arc::new(info)],
+        )
+        .unwrap()
+    }
+
+    let batch = batch();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &[column],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .lance_tokenizer("json".to_string())
+                .stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await
+        .unwrap();
+
+    let alpha = || compound_match_query("t,str,alpha", column, 1.0);
+    let beta = || compound_match_query("t,str,beta", column, 1.0);
+    let appended = 1_u64 << 32;
+    let with_alpha = vec![0, 1, appended, appended + 1];
+    let queries: [(FtsQuery, Vec<u64>); 3] = [
+        (
+            MultiMatchQuery::try_new("t,str,alpha".to_owned(), vec![column.to_owned()])
+                .unwrap()
+                .into(),
+            with_alpha.clone(),
+        ),
+        (
+            BooleanQuery::new([(Occur::Must, alpha()), (Occur::MustNot, beta())]).into(),
+            vec![1, appended + 1],
+        ),
+        (
+            BoostQuery::new(alpha(), beta(), Some(0.5)).into(),
+            with_alpha,
         ),
     ];
     for (query, expected) in queries {

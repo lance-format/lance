@@ -87,8 +87,8 @@ use lance_core::{
         tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS},
     },
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::{ManifestLocation, ManifestNamingScheme},
@@ -119,14 +119,14 @@ struct ReferencedFiles {
 #[derive(Default)]
 struct BaseDataReferences {
     directories: HashMap<u32, Path>,
-    bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
+    bases_with_different_path_encoding: HashMap<u32, Arc<Storage>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
 }
 
 #[derive(Clone, Debug)]
 struct LocalExternalData {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     paths: HashSet<Path>,
     sidecar_dirs: HashSet<Path>,
 }
@@ -380,23 +380,7 @@ fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
         return None;
     }
 
-    let filename = filename.as_ref();
-    let uuid_start = filename.len().checked_sub(uuid::fmt::Hyphenated::LENGTH)?;
-    if uuid_start == 0 || filename.as_bytes().get(uuid_start - 1) != Some(&b'-') {
-        return None;
-    }
-    let (Some(manifest_filename), Some(uuid_suffix)) =
-        (filename.get(..uuid_start - 1), filename.get(uuid_start..))
-    else {
-        return None;
-    };
-
-    if uuid::Uuid::parse_str(uuid_suffix).is_err() {
-        return None;
-    }
-    ManifestNamingScheme::parse_detached_version(manifest_filename).or_else(|| {
-        ManifestNamingScheme::detect_scheme(manifest_filename)?.parse_version(manifest_filename)
-    })
+    ManifestNamingScheme::parse_staging_version(filename.as_ref())
 }
 
 struct DeleteExecution {
@@ -485,6 +469,7 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Debug, Default)]
 struct CleanupInspection {
+    verified_read_version: bool,
     column_plan: managed_blobs::ColumnPlan,
     file_summaries: managed_blobs::FileSummaries,
     summary_hits: u64,
@@ -557,7 +542,7 @@ impl CleanupInspection {
         }
     }
 
-    /// Retained-manifest floor of the cutoff for `read_dir_all(..., unmodified_since)`.
+    /// Retained-manifest floor of the cutoff for `ListOptions::with_unmodified_since`.
     ///
     /// When every retained version is newer than every deleted one, the files of
     /// deleted versions are all at or below this floor. A tagged old version (or
@@ -917,7 +902,7 @@ impl<'a> CleanupTask<'a> {
         } else if delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
-                .unwrap_or_else(|| operation.dataset.table_state.object_store.io_parallelism());
+                .unwrap_or_else(|| operation.dataset.table_state.storage.io_parallelism());
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
@@ -932,7 +917,7 @@ impl<'a> CleanupTask<'a> {
         }
         let managed_scan_permits = managed_scan_permits.unwrap_or_else(|| {
             Arc::new(Semaphore::new(
-                operation.dataset.table_state.object_store.io_parallelism(),
+                operation.dataset.table_state.storage.io_parallelism(),
             ))
         });
         Ok(Self {

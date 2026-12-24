@@ -6,16 +6,71 @@
 use std::sync::Arc;
 
 use lance_core::ROW_OFFSET;
+use lance_core::datatypes::Schema;
+use lance_core::utils::address::RowAddress;
 use lance_table::format::pb;
+use lance_table::io::commit::ManifestNamingScheme;
+use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use prost::Message;
 use roaring::RoaringBitmap;
 
-use super::{DatasetRecordBatchStream, FragmentSlice};
+use super::{
+    DatasetRecordBatchStream, ExecutionStatsCallback, FragmentSlice, MaterializationStyle,
+};
 use crate::dataset::builder::DatasetBuilder;
 use crate::io::exec::Planner;
 use crate::{Dataset, Error, Result};
 
 const LANCE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Which columns a worker should defer until after filtering.
+/// See [`PartialScanOptions`] for an example.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LateMaterialization {
+    /// Fetch all columns early.
+    None,
+    /// Defer all columns where possible.
+    All,
+    /// Defer only these columns, identified by name in the encoded snapshot.
+    Columns(Vec<String>),
+}
+
+impl LateMaterialization {
+    fn resolve(&self, schema: &Schema) -> Result<MaterializationStyle> {
+        match self {
+            Self::None => Ok(MaterializationStyle::AllEarly),
+            Self::All => Ok(MaterializationStyle::AllLate),
+            Self::Columns(columns) => MaterializationStyle::all_early_except(columns, schema),
+        }
+    }
+}
+
+/// Worker-local settings for [`scan_partial_state_with_options`]. Unset fields
+/// keep the scanner defaults. These settings are never serialized.
+///
+/// ```
+/// use lance::dataset::scanner::{LateMaterialization, PartialScanOptions};
+/// let options = PartialScanOptions {
+///     batch_size: Some(1024),
+///     late_materialization: Some(LateMaterialization::Columns(vec!["image".into()])),
+///     ..Default::default()
+/// };
+/// ```
+#[derive(Clone, Default)]
+pub struct PartialScanOptions {
+    /// Maximum rows per batch. See [`super::Scanner::batch_size`].
+    pub batch_size: Option<usize>,
+    /// Maximum concurrent batch decodes. See [`super::Scanner::batch_readahead`].
+    pub batch_readahead: Option<usize>,
+    /// Maximum concurrent fragment reads. See [`super::Scanner::fragment_readahead`].
+    pub fragment_readahead: Option<usize>,
+    /// Byte budget for the I/O buffer. See [`super::Scanner::io_buffer_size`].
+    pub io_buffer_size: Option<u64>,
+    /// Overrides the scanner's materialization heuristic.
+    pub late_materialization: Option<LateMaterialization>,
+    /// Receives execution statistics for this scan.
+    pub scan_stats_callback: Option<ExecutionStatsCallback>,
+}
 
 #[derive(prost::Message)]
 struct PartialState {
@@ -25,8 +80,11 @@ struct PartialState {
     /// `(fragment_id, row_offset, row_count)` triples.
     #[prost(uint64, repeated, tag = "2")]
     slices: Vec<u64>,
+    /// Whether the manifest file is named by [`ManifestNamingScheme::V2`].
+    #[prost(bool, tag = "3")]
+    v2_manifest_naming: bool,
     /// Encoded last, so any truncation fails decoding or the version check.
-    #[prost(string, tag = "3")]
+    #[prost(string, tag = "4")]
     lance_version: String,
 }
 
@@ -36,6 +94,11 @@ impl Dataset {
     ///
     /// The bytes are opaque and valid only for the same Lance version. See
     /// [`scan_partial_state`] for the limits of this step.
+    ///
+    /// Returns [`Error::InvalidInput`] for a slice whose fragment is not in this
+    /// snapshot, whose end overflows, or that ends past the fragment's trusted
+    /// physical row count, which needs a manifest writer version. Without a
+    /// trusted count, the worker checks the range.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -53,6 +116,34 @@ impl Dataset {
                 "partial table state does not support the legacy (0.1) file format, dataset version {}",
                 self.manifest.version
             )));
+        }
+        let version = self.manifest.version;
+        for &FragmentSlice {
+            fragment_id,
+            row_offset,
+            row_count,
+        } in slices
+        {
+            let error = |reason: &str, physical_rows: Option<usize>| {
+                let physical_row_count =
+                    physical_rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string());
+                Error::invalid_input(format!(
+                    "fragment slice {reason}: fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={version}"
+                ))
+            };
+            let fragment = self
+                .find_fragment(u64::from(fragment_id))
+                .ok_or_else(|| error("references a fragment that is not present", None))?;
+            let physical_rows = trusted_manifest_physical_rows(&self.manifest, fragment);
+            let end = row_offset
+                .checked_add(row_count)
+                .ok_or_else(|| error("end overflow", physical_rows))?;
+            // Without a trusted count, the worker reads one from a data file.
+            if let Some(rows) = physical_rows
+                && (end > rows as u64 || end > RowAddress::FRAGMENT_SIZE)
+            {
+                return Err(error("is outside fragment bounds", physical_rows));
+            }
         }
         let fragment_ids = slices
             .iter()
@@ -73,6 +164,10 @@ impl Dataset {
         manifest.index_section = None;
         let state = PartialState {
             lance_version: LANCE_VERSION.to_string(),
+            v2_manifest_naming: match self.manifest_location().naming_scheme {
+                ManifestNamingScheme::V1 => false,
+                ManifestNamingScheme::V2 => true,
+            },
             manifest: pb::Manifest::from(&manifest).encode_to_vec(),
             slices: slices
                 .iter()
@@ -100,8 +195,6 @@ impl Dataset {
 ///
 /// Known limits:
 ///
-/// - The worker still sends one metadata request to locate the manifest
-///   version. It does not download the manifest.
 /// - Filters do not use scalar indices.
 /// - Nothing is cached between tasks.
 /// - The bytes are valid only for the same Lance version. They are not a
@@ -133,6 +226,45 @@ pub async fn scan_partial_state<T: AsRef<str>>(
     state: &[u8],
     columns: &[T],
     filter: Option<&str>,
+) -> Result<DatasetRecordBatchStream> {
+    scan_partial_state_with_options(
+        builder,
+        state,
+        columns,
+        filter,
+        &PartialScanOptions::default(),
+    )
+    .await
+}
+
+/// Experimental: run [`scan_partial_state`] with worker-local read options.
+/// The same restrictions on the table, Lance version, projection and filter
+/// apply. Column names in [`LateMaterialization::Columns`] are resolved against
+/// the encoded snapshot's schema.
+///
+/// ```
+/// # use lance::Result;
+/// # use lance::dataset::builder::DatasetBuilder;
+/// # use lance::dataset::scanner::{PartialScanOptions, scan_partial_state_with_options};
+/// # async fn example(uri: &str, state: &[u8]) -> Result<()> {
+/// let options = PartialScanOptions { batch_size: Some(1024), ..Default::default() };
+/// let stream = scan_partial_state_with_options(
+///     DatasetBuilder::from_uri(uri),
+///     state,
+///     &["image"],
+///     Some("label = 2"),
+///     &options,
+/// )
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn scan_partial_state_with_options<T: AsRef<str>>(
+    builder: DatasetBuilder,
+    state: &[u8],
+    columns: &[T],
+    filter: Option<&str>,
+    options: &PartialScanOptions,
 ) -> Result<DatasetRecordBatchStream> {
     let state = PartialState::decode(state).map_err(|error| {
         Error::invalid_input(format!(
@@ -177,9 +309,14 @@ pub async fn scan_partial_state<T: AsRef<str>>(
         Some(branch) => builder.with_branch(branch, Some(manifest.version)),
         None => builder.with_version(manifest.version),
     };
+    let naming_scheme = if state.v2_manifest_naming {
+        ManifestNamingScheme::V2
+    } else {
+        ManifestNamingScheme::V1
+    };
     let dataset = builder
         .with_session(Arc::new(session))
-        .with_serialized_manifest(&state.manifest)?
+        .with_serialized_manifest_naming_scheme(&state.manifest, naming_scheme)?
         .load()
         .await?;
     let mut scanner = dataset.scan();
@@ -198,21 +335,44 @@ pub async fn scan_partial_state<T: AsRef<str>>(
             "{ROW_OFFSET} is not supported when scanning a partial table state"
         )));
     }
+    if let Some(batch_size) = options.batch_size {
+        scanner.batch_size(batch_size);
+    }
+    if let Some(batch_readahead) = options.batch_readahead {
+        scanner.batch_readahead(batch_readahead);
+    }
+    if let Some(fragment_readahead) = options.fragment_readahead {
+        scanner.fragment_readahead(fragment_readahead);
+    }
+    if let Some(io_buffer_size) = options.io_buffer_size {
+        scanner.io_buffer_size(io_buffer_size);
+    }
+    if let Some(late_materialization) = &options.late_materialization {
+        scanner.materialization_style(late_materialization.resolve(dataset.schema())?);
+    }
+    if let Some(callback) = &options.scan_stats_callback {
+        scanner.scan_stats_callback(callback.clone());
+    }
     scanner.with_fragment_slices(&slices).await?;
     scanner.try_into_stream().await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use arrow_array::RecordBatch;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
+    use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::local::to_local_path;
+    use lance_io::storage::StorageParams;
+    use lance_io::utils::tracking_store::IOTracker;
     use rstest::rstest;
 
     use super::*;
@@ -321,6 +481,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_scan_applies_worker_read_options() {
+        let (dir, dataset) = fixture(false).await;
+        let state = dataset.serialize_partial_state(&slices(&dataset)).unwrap();
+        let reports = Arc::new(AtomicUsize::new(0));
+        let reported = reports.clone();
+        let options = PartialScanOptions {
+            batch_size: Some(2),
+            batch_readahead: Some(2),
+            fragment_readahead: Some(1),
+            io_buffer_size: Some(1 << 20),
+            late_materialization: Some(LateMaterialization::Columns(vec!["id".into()])),
+            scan_stats_callback: Some(Arc::new(move |_| {
+                reported.fetch_add(1, Ordering::Relaxed);
+            })),
+        };
+        let mut stream = scan_partial_state_with_options(
+            DatasetBuilder::from_uri(&dir),
+            &state,
+            &["id"],
+            Some(FILTER),
+            &options,
+        )
+        .await
+        .unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            assert!(batch.num_rows() <= 2, "{}", batch.num_rows());
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, full_scan_ids(&dataset, Some(FILTER)).await.len());
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn filtered_partial_scan_does_not_read_manifest_file() {
         let (dir, dataset) = fixture(false).await;
         let version = dataset.version().version;
@@ -338,6 +532,78 @@ mod tests {
             let ids = scan_ids(builder, &state, Some(FILTER)).await;
             assert_eq!(ids, (7..25).filter(|id| *id != 12).collect::<Vec<_>>());
         }
+    }
+
+    #[tokio::test]
+    async fn filtered_partial_scan_sends_no_manifest_request() {
+        let (_dir, mut dataset) = fixture(false).await;
+        let version = dataset.version().version;
+        let branch = dataset.create_branch("exp", version, None).await.unwrap();
+        let expected = full_scan_ids(&dataset, Some(FILTER)).await;
+        for source in [&dataset, &branch] {
+            let state = source.serialize_partial_state(&slices(source)).unwrap();
+            let tracker = Arc::new(IOTracker::default());
+            let builder = DatasetBuilder::from_uri(source.uri()).with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
+                ..Default::default()
+            });
+            assert_eq!(scan_ids(builder, &state, Some(FILTER)).await, expected);
+            let requests = tracker.stats().requests;
+            assert!(!requests.is_empty(), "{}", source.uri());
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !request.path.as_ref().contains("_versions/")),
+                "{}: {requests:?}",
+                source.uri()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::v1_manifest_naming(false)]
+    #[case::v2_manifest_naming(true)]
+    #[tokio::test]
+    async fn partial_scan_of_dictionary_column_without_manifest_file(
+        #[case] v2_manifest_naming: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let dataset = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col(
+                "label",
+                array::dict::<Int32Type>(array::cycle_utf8_literals(&["a", "b", "c"])),
+            )
+            .into_dataset_with_params(
+                &dir,
+                FragmentCount::from(3),
+                FragmentRowCount::from(10),
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    enable_v2_manifest_paths: v2_manifest_naming,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(dataset.schema().has_dictionary_types());
+        let expected = dataset.scan().try_into_batch().await.unwrap();
+        let state = dataset.serialize_partial_state(&slices(&dataset)).unwrap();
+        std::fs::remove_file(to_local_path(&dataset.manifest_location().path)).unwrap();
+
+        let stream = scan_partial_state(
+            DatasetBuilder::from_uri(&dir),
+            &state,
+            &["id", "label"],
+            None,
+        )
+        .await
+        .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(
+            concat_batches(&expected.schema(), &batches).unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]
@@ -400,5 +666,90 @@ mod tests {
                 "{len}: {error}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::unknown_fragment(99, 0, 5, "not present", "unknown")]
+    #[case::end_past_fragment(0, 5, 100, "outside fragment bounds", "10")]
+    #[case::offset_past_fragment(0, 50, 5, "outside fragment bounds", "10")]
+    #[case::overflowing_end(0, 1, u64::MAX, "end overflow", "10")]
+    #[tokio::test]
+    async fn serialize_partial_state_rejects_unreadable_slice(
+        #[case] fragment_id: u32,
+        #[case] row_offset: u64,
+        #[case] row_count: u64,
+        #[case] reason: &str,
+        #[case] physical_row_count: &str,
+    ) {
+        let (_dir, dataset) = fixture(false).await;
+        let valid = FragmentSlice {
+            fragment_id: 1,
+            row_offset: 0,
+            row_count: 10,
+        };
+        let unreadable = FragmentSlice {
+            fragment_id,
+            row_offset,
+            row_count,
+        };
+        let error = dataset
+            .serialize_partial_state(&[valid, unreadable])
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(reason), "{message}");
+        let fields = format!(
+            "fragment_id={fragment_id}, row_offset={row_offset}, row_count={row_count}, physical_row_count={physical_row_count}, dataset_version={}",
+            dataset.version().version
+        );
+        assert!(message.contains(&fields), "{message}");
+    }
+
+    #[tokio::test]
+    async fn partial_scan_of_empty_slices_returns_no_rows() {
+        let (dir, dataset) = fixture(false).await;
+        let empty_at_end = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 10,
+            row_count: 0,
+        };
+        for slices in [&[][..], &[empty_at_end]] {
+            let state = dataset.serialize_partial_state(slices).unwrap();
+            let ids = scan_ids(DatasetBuilder::from_uri(&dir), &state, None).await;
+            assert!(ids.is_empty(), "{slices:?}: {ids:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn serialize_partial_state_leaves_bounds_to_worker_without_trusted_count() {
+        let (dir, mut dataset) = fixture(false).await;
+        Arc::make_mut(&mut dataset.manifest).writer_version = None;
+        let past_end = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 5,
+            row_count: 100,
+        };
+        let state = dataset.serialize_partial_state(&[past_end]).unwrap();
+        let error = scan_error(&dir, &state, &["id"], None).await;
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains(
+                "outside fragment bounds: fragment_id=0, row_offset=5, row_count=100, physical_row_count=10"
+            ),
+            "{error}"
+        );
+
+        let overflowing = FragmentSlice {
+            fragment_id: 0,
+            row_offset: 1,
+            row_count: u64::MAX,
+        };
+        let error = dataset.serialize_partial_state(&[overflowing]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let expected = format!(
+            "end overflow: fragment_id=0, row_offset=1, row_count={}, physical_row_count=unknown",
+            u64::MAX
+        );
+        assert!(error.to_string().contains(&expected), "{error}");
     }
 }

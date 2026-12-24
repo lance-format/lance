@@ -22,8 +22,8 @@ use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, FenceReason, Result};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use tracing::instrument;
@@ -1171,16 +1171,16 @@ impl WalEntryData {
     ///
     /// # Arguments
     ///
-    /// * `object_store` - Object store to read from
+    /// * `storage` - Object store to read from
     /// * `path` - Path to the WAL entry (Arrow IPC file)
     ///
     /// # Returns
     ///
     /// The parsed WAL entry data, or an error if reading/parsing fails.
     #[instrument(name = "wal_entry_read", level = "debug", skip_all, fields(path = %path))]
-    pub async fn read(object_store: &ObjectStore, path: &Path) -> Result<Self> {
+    pub async fn read(storage: &Storage, path: &Path) -> Result<Self> {
         // Read the file
-        let data = object_store
+        let data = storage
             .read_object(path)
             .await
             .map_err(|e| Error::io(format!("Failed to read WAL file: {}", e)))?
@@ -1342,7 +1342,7 @@ enum WalAppendPosition {
 /// position after checking for a fence.
 #[derive(Debug)]
 pub struct WalAppender {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     wal_dir: Path,
     manifest_store: Arc<ShardManifestStore>,
     shard_id: Uuid,
@@ -1360,14 +1360,14 @@ pub struct WalAppender {
 impl WalAppender {
     /// Open a WAL appender and claim a new writer epoch.
     pub async fn open(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         dir_id: &str,
         shard_id: Uuid,
         shard_spec_id: u32,
     ) -> Result<Self> {
         let manifest_store = Arc::new(ShardManifestStore::new(
-            object_store.clone(),
+            storage.clone(),
             &base_path,
             dir_id,
             shard_id,
@@ -1379,7 +1379,7 @@ impl WalAppender {
             .max(manifest.replay_after_wal_entry_position)
             .saturating_add(1);
         Ok(Self::with_claimed_epoch(
-            object_store,
+            storage,
             base_path,
             dir_id,
             shard_id,
@@ -1403,7 +1403,7 @@ impl WalAppender {
     /// first append.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_claimed_epoch(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         dir_id: &str,
         shard_id: Uuid,
@@ -1413,7 +1413,7 @@ impl WalAppender {
         retry: WalRetryConfig,
     ) -> Self {
         Self {
-            object_store,
+            storage,
             wal_dir: shard_wal_path(&base_path, dir_id, &shard_id),
             manifest_store,
             shard_id,
@@ -1549,7 +1549,7 @@ impl WalAppender {
                 None => None,
             };
             let path = self.wal_entry_path(pos);
-            let put = atomic_put(self.object_store.as_ref(), &path, wal_data.clone());
+            let put = atomic_put(self.storage.as_ref(), &path, wal_data.clone());
             let outcome = match time_left {
                 Some(left) => tokio::time::timeout(left, put)
                     .await
@@ -1649,7 +1649,7 @@ impl WalAppender {
         loop {
             let path = self.wal_entry_path(pos);
             *position = WalAppendPosition::Unconfirmed(pos);
-            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+            match atomic_put(self.storage.as_ref(), &path, wal_data.clone()).await {
                 Ok(()) => break,
                 Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
                     // The key supplies the sequence. The exact IPC bytes include
@@ -1740,7 +1740,7 @@ impl WalAppender {
         path: &Path,
         mut expected: &[u8],
     ) -> lance_io::storage::Result<bool> {
-        let data = self.object_store.read_object(path).await?;
+        let data = self.storage.read_object(path).await?;
         if data.meta.size != expected.len() as u64 {
             return Ok(false);
         }
@@ -1801,7 +1801,7 @@ impl WalAppender {
             // committed its higher epoch in the manifest.
             self.check_fenced().await?;
             let path = self.wal_entry_path(pos);
-            match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
+            match atomic_put(self.storage.as_ref(), &path, sentinel.clone()).await {
                 Ok(()) => break pos,
                 Err(AtomicPutError::AlreadyExists) => {
                     self.check_fenced().await?;
@@ -1873,7 +1873,7 @@ impl WalAppender {
         let mut highest_existing: Option<u64> = None;
         for p in (gap_pos + 1)..window_end {
             let path = self.wal_entry_path(p);
-            match self.object_store.stat(&path).await {
+            match self.storage.stat(&path).await {
                 Ok(_) => highest_existing = Some(p),
                 Err(lance_io::storage::Error::NotFound { .. }) => {}
                 Err(e) => {
@@ -1900,7 +1900,7 @@ impl WalAppender {
         loop {
             self.check_fenced().await?;
             let path = self.wal_entry_path(p);
-            match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
+            match atomic_put(self.storage.as_ref(), &path, sentinel.clone()).await {
                 Ok(()) => {
                     if p > highest {
                         return Ok(p);
@@ -1942,13 +1942,9 @@ impl WalAppender {
                 .wal_entry_position_last_seen
                 .max(m.replay_after_wal_entry_position);
             if hint > 0
-                && let Some(first_gap) = probe_forward_from(
-                    self.object_store.as_ref(),
-                    &self.wal_dir,
-                    self.shard_id,
-                    hint,
-                )
-                .await?
+                && let Some(first_gap) =
+                    probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint)
+                        .await?
             {
                 return Ok((first_gap, None));
             }
@@ -1960,7 +1956,7 @@ impl WalAppender {
         };
 
         let (first_gap, existing) = scan_first_gap_from(
-            self.object_store.as_ref(),
+            self.storage.as_ref(),
             &self.wal_dir,
             self.shard_id,
             start_position,
@@ -2009,21 +2005,21 @@ impl WalAppender {
 ///
 /// The caller must already have raised the manifest epoch to `writer_epoch`.
 pub async fn fence_shard(
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: &Path,
     dir_id: &str,
     shard_id: Uuid,
     writer_epoch: u64,
 ) -> Result<u64> {
     let manifest_store = Arc::new(ShardManifestStore::new(
-        object_store.clone(),
+        storage.clone(),
         base_path,
         dir_id,
         shard_id,
         2,
     ));
     WalAppender::with_claimed_epoch(
-        object_store,
+        storage,
         base_path.clone(),
         dir_id,
         shard_id,
@@ -2047,7 +2043,7 @@ pub async fn fence_shard(
 /// the epoch holder's job — a tailer holds no claim and writes no manifests.
 #[derive(Debug, Clone)]
 pub struct WalTailer {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     wal_dir: Path,
     manifest_store: Arc<ShardManifestStore>,
     shard_id: Uuid,
@@ -2058,21 +2054,16 @@ pub struct WalTailer {
 
 impl WalTailer {
     /// Create a WAL tailer for a shard.
-    pub fn new(
-        object_store: Arc<ObjectStore>,
-        base_path: Path,
-        dir_id: &str,
-        shard_id: Uuid,
-    ) -> Self {
+    pub fn new(storage: Arc<Storage>, base_path: Path, dir_id: &str, shard_id: Uuid) -> Self {
         let manifest_store = Arc::new(ShardManifestStore::new(
-            object_store.clone(),
+            storage.clone(),
             &base_path,
             dir_id,
             shard_id,
             2,
         ));
         Self {
-            object_store,
+            storage,
             wal_dir: shard_wal_path(&base_path, dir_id, &shard_id),
             manifest_store,
             shard_id,
@@ -2097,7 +2088,7 @@ impl WalTailer {
             .wal_dir
             .clone()
             .join(wal_entry_filename(entry_position));
-        let data = match self.object_store.read_object(&path).await {
+        let data = match self.storage.read_object(&path).await {
             Ok(data) => data,
             Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
             Err(e) => {
@@ -2152,12 +2143,12 @@ impl WalTailer {
         {
             return Ok(tip);
         }
-        scan_next_position(self.object_store.as_ref(), &self.wal_dir, self.shard_id).await
+        scan_next_position(self.storage.as_ref(), &self.wal_dir, self.shard_id).await
     }
 
     /// Find the earliest listed WAL position.
     pub async fn first_position(&self) -> Result<u64> {
-        scan_first_position(self.object_store.as_ref(), &self.wal_dir, self.shard_id).await
+        scan_first_position(self.storage.as_ref(), &self.wal_dir, self.shard_id).await
     }
 
     /// Where to start probing for the WAL tip: what this tailer has already
@@ -2185,7 +2176,7 @@ impl WalTailer {
     ) -> Result<BoundaryEpochAnchor> {
         let mut at_or_below = Vec::new();
         let mut has_higher_excluding_fence = false;
-        let mut stream = self.object_store.list_objects(Some(&self.wal_dir));
+        let mut stream = self.storage.list(Some(&self.wal_dir));
         while let Some(item) = stream.next().await {
             let meta = item.map_err(|e| {
                 Error::io(format!(
@@ -2224,13 +2215,7 @@ impl WalTailer {
     }
 
     async fn probe_forward(&self, hint: u64) -> Result<Option<u64>> {
-        probe_forward_from(
-            self.object_store.as_ref(),
-            &self.wal_dir,
-            self.shard_id,
-            hint,
-        )
-        .await
+        probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint).await
     }
 }
 
@@ -2608,11 +2593,11 @@ enum AtomicPutError {
 }
 
 async fn atomic_put(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &Path,
     bytes: Bytes,
 ) -> std::result::Result<(), AtomicPutError> {
-    object_store
+    storage
         .put_if_absent(path, bytes.into())
         .await
         .map_err(|error| match error {
@@ -2628,13 +2613,13 @@ async fn atomic_put(
 /// Probe forward from a hint position to find the next unwritten position.
 /// Returns `None` if the hint position itself doesn't exist (stale hint).
 async fn probe_forward_from(
-    object_store: &ObjectStore,
+    storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     hint: u64,
 ) -> Result<Option<u64>> {
     let path = wal_dir.clone().join(wal_entry_filename(hint));
-    match object_store.stat(&path).await {
+    match storage.stat(&path).await {
         Ok(_) => {}
         Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
         Err(e) => {
@@ -2647,7 +2632,7 @@ async fn probe_forward_from(
     let mut pos = hint + 1;
     while pos - hint <= MAX_CURSOR_PROBE {
         let p = wal_dir.clone().join(wal_entry_filename(pos));
-        match object_store.stat(&p).await {
+        match storage.stat(&p).await {
             Ok(_) => pos += 1,
             Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
             Err(e) => {
@@ -2664,13 +2649,13 @@ async fn probe_forward_from(
 /// Scan `wal_dir` and return the smallest missing WAL position `>= start_position`
 /// together with the full set of existing WAL positions observed.
 async fn scan_first_gap_from(
-    object_store: &ObjectStore,
+    storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     start_position: u64,
 ) -> Result<(u64, std::collections::HashSet<u64>)> {
     let mut existing = std::collections::HashSet::new();
-    let mut stream = object_store.list_objects(Some(wal_dir));
+    let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
             Error::io(format!(
@@ -2694,13 +2679,9 @@ async fn scan_first_gap_from(
     Ok((pos, existing))
 }
 
-async fn scan_next_position(
-    object_store: &ObjectStore,
-    wal_dir: &Path,
-    shard_id: Uuid,
-) -> Result<u64> {
+async fn scan_next_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -> Result<u64> {
     let mut max_position = None::<u64>;
-    let mut stream = object_store.list_objects(Some(wal_dir));
+    let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
             Error::io(format!(
@@ -2722,13 +2703,9 @@ async fn scan_next_position(
     }
 }
 
-async fn scan_first_position(
-    object_store: &ObjectStore,
-    wal_dir: &Path,
-    shard_id: Uuid,
-) -> Result<u64> {
+async fn scan_first_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -> Result<u64> {
     let mut min_position = None::<u64>;
-    let mut stream = object_store.list_objects(Some(wal_dir));
+    let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
             Error::io(format!(
@@ -2755,10 +2732,10 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    async fn create_local_store() -> (Arc<ObjectStore>, Path, TempDir) {
+    async fn create_local_store() -> (Arc<Storage>, Path, TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();
         let uri = format!("file://{}", temp_dir.path().display());
-        let (store, path) = ObjectStore::from_uri(&uri).await.unwrap();
+        let (store, path) = Storage::from_uri(&uri).await.unwrap();
         (store, path, temp_dir)
     }
 
@@ -2783,7 +2760,7 @@ mod tests {
     }
 
     fn build_test_flusher(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         base_path: &Path,
         shard_id: Uuid,
         writer_epoch: u64,

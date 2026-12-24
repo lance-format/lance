@@ -20,8 +20,8 @@ use lance_index::scalar::{
     zonemap::ZONEMAP_INDEX_FILENAME,
 };
 use lance_index::{INDEX_FILE_NAME, Index, IndexType, metrics::NoOpMetricsCollector};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::overlay::staleness::{
     collect_overlay_stale_rows_for_segment, overlaid_fragments,
@@ -1279,7 +1279,7 @@ async fn resolve_missing_sizes<'a>(
     files: &mut DataFiles<'a>,
     context: &str,
 ) -> Result<()> {
-    type Requests = HashMap<usize, (Arc<ObjectStore>, Vec<(usize, Path)>)>;
+    type Requests = HashMap<usize, (Arc<Storage>, Vec<(usize, Path)>)>;
     let mut groups = Requests::new();
     let mut keys = Vec::new();
     for (&key, (file, size)) in files.iter() {

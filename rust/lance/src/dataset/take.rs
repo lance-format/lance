@@ -799,7 +799,7 @@ mod test {
     use lance_io::storage::{BackendConfig, BackendWrapper};
     use lance_io::stream::RecordBatchStream;
     use lance_io::utils::testing::{
-        DelayConfig, DelayedBackend, TestBackendWrapper, TestObjectStoreProvider, memory_backend,
+        DelayConfig, DelayedBackend, TestBackendWrapper, TestStorageProvider, memory_backend,
     };
     use pretty_assertions::assert_eq;
     use rstest::rstest;
@@ -1035,7 +1035,7 @@ mod test {
             })
             .collect::<Vec<_>>();
         let projection = ProjectionRequest::from_columns(Vec::<&str>::new(), dataset.schema());
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let batch = if by_id {
             dataset.take_rows(&row_ids, projection).await.unwrap()
         } else {
@@ -1046,7 +1046,7 @@ mod test {
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .iter()
@@ -1072,7 +1072,7 @@ mod test {
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .iter()
@@ -1364,7 +1364,7 @@ mod test {
         let session = Arc::new(Session::default());
         session
             .store_registry()
-            .insert("s3", Arc::new(TestObjectStoreProvider(config)));
+            .insert("s3", Arc::new(TestStorageProvider(config)));
         let data = test_batch(0..9);
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(data.clone())], data.schema()),
@@ -1406,14 +1406,15 @@ mod test {
 
     #[tokio::test(flavor = "current_thread")]
     async fn dataset_take_records_cancellation() {
-        let dataset = take_trace_dataset()
-            .await
-            .with_object_store_wrappers([Arc::new(ThrottledStoreWrapper {
-                config: DelayConfig {
-                    wait_get_per_call: Duration::from_millis(200),
-                    ..Default::default()
-                },
-            }) as Arc<dyn BackendWrapper>]);
+        let dataset =
+            take_trace_dataset()
+                .await
+                .with_backend_wrappers([Arc::new(ThrottledStoreWrapper {
+                    config: DelayConfig {
+                        wait_get_per_call: Duration::from_millis(200),
+                        ..Default::default()
+                    },
+                }) as Arc<dyn BackendWrapper>]);
         let capture = TakeSpanCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         let _guard = tracing::subscriber::set_default(subscriber);
@@ -2648,8 +2649,8 @@ mod test {
             }),
         );
         let started_policy = Arc::new(Mutex::new(started_policy));
-        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
-            &TestBackendWrapper::new(|inner| {
+        Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(&TestBackendWrapper::new(
+            |inner| {
                 let completed = Arc::new(ProxyBackend::new(inner, completed_policy.clone()));
                 let delayed = DelayedBackend::new(
                     completed,
@@ -2659,8 +2660,8 @@ mod test {
                     },
                 );
                 Arc::new(ProxyBackend::new(Arc::new(delayed), started_policy.clone()))
-            }),
-        );
+            },
+        ));
 
         let projection = Schema::try_from(data.schema().as_ref()).unwrap();
         // Logical offsets touch all ten fragments in reverse order.
@@ -2670,7 +2671,7 @@ mod test {
             .collect::<Vec<_>>();
         let fragment_fanout = dataset
             .table_state
-            .object_store
+            .storage
             .io_parallelism()
             .min(indices.len());
         let uncapped = dataset.take(&indices, projection.clone()).await.unwrap();
@@ -2786,8 +2787,8 @@ mod test {
             }),
         );
         let started_policy = Arc::new(Mutex::new(started_policy));
-        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
-            &TestBackendWrapper::new(|inner| {
+        Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(&TestBackendWrapper::new(
+            |inner| {
                 let completed = Arc::new(ProxyBackend::new(inner, completed_policy.clone()));
                 let delayed = DelayedBackend::new(
                     completed,
@@ -2797,8 +2798,8 @@ mod test {
                     },
                 );
                 Arc::new(ProxyBackend::new(Arc::new(delayed), started_policy.clone()))
-            }),
-        );
+            },
+        ));
 
         let projection = dataset.schema().clone();
         let indices = [20_u64, 0];
@@ -3054,13 +3055,13 @@ mod test {
         let reads_deletion_file = |dataset: &Dataset| {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .iter()
                 .any(|request| request.path.as_ref().contains("_deletions"))
         };
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
 
         let ignored = dataset
             .take_builder(&[0, 1, 7, 4], dataset.schema().clone())
@@ -3220,7 +3221,7 @@ mod test {
         let dataset = deleted_row_dataset(enable_stable_row_ids).await;
         let rows = [5, 0, 2, 5, 3];
         let ids = rows.map(|i| deleted_row_dataset_id(enable_stable_row_ids, i));
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let take = async |policy| {
             store.io_stats_incremental();
             let batch = dataset

@@ -11,7 +11,7 @@ async fn evacuation_serializes_reference_lists_at_io_limit_one() {
     let probe = PhaseProbe::new(1);
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(1),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
@@ -113,7 +113,7 @@ async fn evacuation_parallel_matches_serial_parity() {
 
         let mut ds = DatasetBuilder::from_uri(dir.as_ref())
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     io_parallelism: Some(io_parallelism),
                     block_size: Some(64 * 1024),
                     ..Default::default()
@@ -187,7 +187,7 @@ async fn mixed_store_prefetch_shares_primary_budget_with_pack_rotation() {
     let base_probe = PhaseProbe::new(1);
     let mut ds = DatasetBuilder::from_uri(primary.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(1),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
@@ -196,7 +196,7 @@ async fn mixed_store_prefetch_shares_primary_budget_with_pack_rotation() {
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(base_probe.clone()))],
                 ..Default::default()

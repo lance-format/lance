@@ -8,8 +8,8 @@ use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::{ObjectStore, strong_etag};
 use lance_io::storage::{Error as StorageError, GetOptions, ObjectMeta, Result as StorageResult};
+use lance_io::storage::{Storage, strong_etag};
 use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
     read_message, read_message_from_buf, read_metadata_offset, read_struct, read_struct_from_buf,
@@ -20,7 +20,10 @@ use lance_table::format::{
     storage_contract::check_manifest_storage_version,
 };
 use lance_table::io::{
-    commit::{ManifestLocation, ManifestSuffixRead, PrefetchedManifestTail, read_manifest_suffix},
+    commit::{
+        ManifestLocation, ManifestNamingScheme, ManifestSuffixRead, PrefetchedManifestTail,
+        read_manifest_suffix,
+    },
     manifest::read_manifest_with_size,
 };
 use lance_table::transaction::Transaction;
@@ -136,13 +139,13 @@ fn is_not_supported_error(err: &Error) -> bool {
 }
 
 async fn read_consistent_manifest_from_offset(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &lance_io::storage::Path,
     hint_offset: u64,
     expected_size: Option<u64>,
 ) -> Result<(ObjectMeta, std::ops::Range<u64>, Bytes, usize)> {
     let mut try_full = false;
-    let first_attempt = object_store
+    let first_attempt = storage
         .read_object_stream(
             path,
             GetOptions {
@@ -236,7 +239,7 @@ async fn read_consistent_manifest_from_offset(
         }
     }
 
-    let (meta, range, stream) = object_store
+    let (meta, range, stream) = storage
         .read_object_stream(path, GetOptions::default())
         .await
         .map_err(|err| match err {
@@ -284,7 +287,7 @@ async fn read_consistent_manifest_from_offset(
 }
 
 pub async fn read_index_section_conditional(
-    object_store: &ObjectStore,
+    storage: &Storage,
     manifest_location: &ManifestLocation,
     pos: usize,
 ) -> Result<Option<pb::IndexSection>> {
@@ -294,8 +297,7 @@ pub async fn read_index_section_conditional(
     };
     let size = usize::try_from(size)
         .map_err(|_| Error::invalid_input(format!("manifest size {size} exceeds usize::MAX")))?;
-    let reader =
-        tagged_reader::TaggedReader::conditional(object_store, manifest_location, size, etag);
+    let reader = tagged_reader::TaggedReader::conditional(storage, manifest_location, size, etag);
     match read_message::<pb::IndexSection>(&reader, pos).await {
         Ok(section) => Ok(Some(section)),
         Err(ref err) if is_not_supported_error(err) => Ok(None),
@@ -313,14 +315,14 @@ impl Table {
     /// Read and validate a manifest, prefetching sections available in its tail block.
     #[doc(hidden)]
     pub async fn load_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_location: &ManifestLocation,
         uri: &str,
         session: &TableSession,
     ) -> Result<Manifest> {
         let mut location = manifest_location.clone();
         Ok(Self::load_manifest_sections(
-            object_store,
+            storage,
             &mut location,
             uri,
             session,
@@ -331,7 +333,7 @@ impl Table {
     }
 
     pub(crate) async fn load_manifest_from_reader(
-        object_store: &ObjectStore,
+        storage: &Storage,
         location: &ManifestLocation,
         uri: &str,
         session: &TableSession,
@@ -340,7 +342,7 @@ impl Table {
     ) -> Result<ManifestSections> {
         let mut location = location.clone();
         Self::load_manifest_sections(
-            object_store,
+            storage,
             &mut location,
             uri,
             session,
@@ -353,20 +355,20 @@ impl Table {
     }
 
     pub(crate) async fn open_catch_up_snapshot(
-        object_store: &ObjectStore,
+        storage: &Storage,
         listed: &ManifestLocation,
         session: &TableSession,
     ) -> Result<(ManifestLocation, Box<dyn Reader>)> {
-        let (meta, _, body) = object_store
+        let (meta, _, body) = storage
             .read_snapshot_stream(&listed.path, Default::default())
             .await?;
         let size = meta.size;
         let (location, expected_lfs_oid) =
-            catch_up_snapshot_location(object_store.scheme(), listed, meta)?;
+            catch_up_snapshot_location(storage.scheme(), listed, meta)?;
         let reader = buffer_catch_up_snapshot(
             &location,
             size,
-            object_store.block_size(),
+            storage.block_size(),
             body,
             session,
             expected_lfs_oid,
@@ -376,7 +378,7 @@ impl Table {
     }
 
     pub(crate) async fn load_tagged_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         location: &mut ManifestLocation,
         uri: &str,
         session: &TableSession,
@@ -388,7 +390,7 @@ impl Table {
                 .metadata_cache()
                 .for_dataset(uri)
                 .with_key_prefix("tagged-manifest")
-                .with_key_prefix(&object_store.store_prefix)
+                .with_key_prefix(&storage.store_prefix)
                 .with_key_prefix(location.path.as_ref())
         });
         if let (Some(cache), Some(etag)) = (&cache, &location.e_tag) {
@@ -403,7 +405,7 @@ impl Table {
             }
         }
         let result = Self::load_manifest_sections(
-            object_store,
+            storage,
             location,
             uri,
             session,
@@ -417,7 +419,7 @@ impl Table {
             // Some providers report an ETag but cannot condition their reads on it.
             location.e_tag = None;
             let sections = Self::load_manifest_sections(
-                object_store,
+                storage,
                 location,
                 uri,
                 session,
@@ -440,7 +442,7 @@ impl Table {
     }
 
     async fn load_manifest_sections(
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_location: &mut ManifestLocation,
         uri: &str,
         session: &TableSession,
@@ -498,17 +500,17 @@ impl Table {
                 reader
             } else {
                 let reader = if let Some(size) = manifest_location.size {
-                    object_store
+                    storage
                         .open_with_size_u64(&manifest_location.path, size)
                         .await
                 } else {
-                    object_store.open(&manifest_location.path).await
+                    storage.open(&manifest_location.path).await
                 }
                 .map_err(|e| match &e {
-                    Error::NotFound { uri, .. } => {
+                    StorageError::NotFound { path: uri, .. } => {
                         Error::dataset_not_found(uri.clone(), box_error(e))
                     }
-                    _ => e,
+                    _ => e.into(),
                 })?;
                 storage_reader = Some(reader);
                 storage_reader.as_deref().unwrap()
@@ -528,7 +530,7 @@ impl Table {
                 if snapshot_reader.is_none() && manifest_location.size.is_some() {
                     manifest_location.size = None;
                     return Box::pin(Self::load_manifest_sections(
-                        object_store,
+                        storage,
                         manifest_location,
                         uri,
                         session,
@@ -549,7 +551,7 @@ impl Table {
             let conditional_reader;
             let tail_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
                 conditional_reader = tagged_reader::TaggedReader::conditional(
-                    object_store,
+                    storage,
                     manifest_location,
                     manifest_size,
                     etag,
@@ -591,7 +593,7 @@ impl Table {
                 if snapshot_reader.is_none() && manifest_location.size.is_some() {
                     manifest_location.size = None;
                     return Box::pin(Self::load_manifest_sections(
-                        object_store,
+                        storage,
                         manifest_location,
                         uri,
                         session,
@@ -651,7 +653,7 @@ impl Table {
                     let mut need_consistent_reread = manifest_location.e_tag.is_none();
                     if let Some(etag) = manifest_location.e_tag.clone() {
                         let reader = tagged_reader::TaggedReader::conditional_with_tail(
-                            object_store,
+                            storage,
                             manifest_location,
                             manifest_size,
                             &etag,
@@ -664,7 +666,7 @@ impl Table {
                             }
                             Err(ref err) if is_precondition_error(err) && attempt == 0 => {
                                 attempt += 1;
-                                match read_manifest_suffix(object_store, &manifest_location.path)
+                                match read_manifest_suffix(storage, &manifest_location.path)
                                     .await?
                                 {
                                     ManifestSuffixRead::Ok { meta, bytes } => {
@@ -737,7 +739,7 @@ impl Table {
 
                     debug_assert!(need_consistent_reread);
                     let (meta2, _range2, bytes2, offset2) = read_consistent_manifest_from_offset(
-                        object_store,
+                        storage,
                         &manifest_location.path,
                         offset as u64,
                         expected_size,
@@ -764,7 +766,7 @@ impl Table {
             .await
         } else if tagged && manifest_location.e_tag.is_none() && snapshot_reader.is_none() {
             let frame = tagged_manifest::read_range(
-                object_store,
+                storage,
                 manifest_location,
                 offset as u64..manifest_size as u64,
                 None,
@@ -785,7 +787,7 @@ impl Table {
             let conditional_reader;
             let body_reader: &dyn Reader = if tagged && let Some(etag) = &manifest_location.e_tag {
                 conditional_reader = tagged_reader::TaggedReader::conditional(
-                    object_store,
+                    storage,
                     manifest_location,
                     manifest_size,
                     etag,
@@ -819,10 +821,9 @@ impl Table {
         };
         let load_dictionary_snapshot = async |loc: &mut ManifestLocation| {
             let snapshot =
-                tagged_reader::dictionary_snapshot(object_store, loc, session.spill_store())
-                    .await?;
+                tagged_reader::dictionary_snapshot(storage, loc, session.spill_store()).await?;
             Box::pin(Self::load_manifest_sections(
-                object_store,
+                storage,
                 loc,
                 uri,
                 session,
@@ -831,17 +832,14 @@ impl Table {
             .await
         };
         let load_ordinary_dictionary_snapshot = async |loc: &mut ManifestLocation| {
-            let (meta, snapshot) = tagged_reader::dictionary_snapshot_with_meta(
-                object_store,
-                loc,
-                session.spill_store(),
-            )
-            .await?;
+            let (meta, snapshot) =
+                tagged_reader::dictionary_snapshot_with_meta(storage, loc, session.spill_store())
+                    .await?;
             check_expected_manifest_size(&loc.path, expected_size, meta.size)?;
             loc.size = Some(meta.size);
             loc.e_tag = meta.e_tag;
             Box::pin(Self::load_manifest_sections(
-                object_store,
+                storage,
                 loc,
                 uri,
                 session,
@@ -866,7 +864,7 @@ impl Table {
                     Ok(None)
                 } else if let Some(etag) = manifest_location.e_tag.clone() {
                     let conditional_reader = tagged_reader::TaggedReader::conditional_with_tail(
-                        object_store,
+                        storage,
                         manifest_location,
                         manifest_size,
                         &etag,
@@ -905,7 +903,7 @@ impl Table {
         let tagged_manifest = if tagged {
             Some(
                 Box::pin(TaggedManifest::capture(
-                    object_store,
+                    storage,
                     manifest_location,
                     &mut manifest,
                     manifest_size,
@@ -939,7 +937,7 @@ impl Table {
             let indices = Arc::new(decode_index_metadata(section, &manifest)?);
             let metadata_key = IndexMetadataKey {
                 version: manifest_location.version,
-                store_identity: &object_store.store_prefix,
+                store_identity: &storage.store_prefix,
                 e_tag: manifest_location.e_tag.as_deref(),
             };
             if catch_up {
@@ -948,7 +946,7 @@ impl Table {
                 session.observe_index_metadata(&manifest, &indices);
                 TaggedManifest::index_cache(
                     &session.index_cache().with_key_prefix(uri),
-                    object_store,
+                    storage,
                     manifest_location,
                     etag,
                 )
@@ -964,7 +962,7 @@ impl Table {
 
         // Ordinary reads prefetch only when the location identifies a generation.
         // Catch-up and tagged reads can keep the transaction with their snapshot.
-        let transaction_key = ManifestTransactionKey::new(object_store, manifest_location);
+        let transaction_key = ManifestTransactionKey::new(storage, manifest_location);
         let mut transaction = None;
         if (catch_up || tagged_manifest.is_some() || transaction_key.is_some())
             && let Some(transaction_offset) = manifest.transaction_section
@@ -986,7 +984,7 @@ impl Table {
                     version: manifest_location.version,
                 };
                 snapshot
-                    .transaction_cache(&metadata_cache, object_store, manifest_location)
+                    .transaction_cache(&metadata_cache, storage, manifest_location)
                     .insert_with_key(&key, transaction)
                     .await;
             } else if let Some(key) = transaction_key {
@@ -1004,7 +1002,7 @@ impl Table {
                 populate_manifest_schema_dictionaries(&mut manifest, &complete_reader).await?;
             } else if tagged && let Some(etag) = &manifest_location.e_tag {
                 let conditional_reader = tagged_reader::TaggedReader::conditional(
-                    object_store,
+                    storage,
                     manifest_location,
                     manifest_size,
                     etag,
@@ -1016,14 +1014,14 @@ impl Table {
                 let reader = if let Some(reader) = storage_reader.as_deref() {
                     reader
                 } else {
-                    let opened = object_store
+                    let opened = storage
                         .open_with_size_u64(&manifest_location.path, manifest_size as u64)
                         .await
                         .map_err(|e| match &e {
-                            Error::NotFound { uri, .. } => {
+                            StorageError::NotFound { path: uri, .. } => {
                                 Error::dataset_not_found(uri.clone(), box_error(e))
                             }
-                            _ => e,
+                            _ => e.into(),
                         })?;
                     storage_reader = Some(opened);
                     storage_reader.as_deref().unwrap()
@@ -1041,7 +1039,7 @@ impl Table {
     }
 
     pub(crate) async fn get_manifest_with_tail(
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_location: &mut ManifestLocation,
         uri: &str,
         session: &TableSession,
@@ -1052,7 +1050,7 @@ impl Table {
         // share a load when resolution identified the physical generation.
         if !manifest_location.e_tag.as_deref().is_some_and(strong_etag) {
             return Self::load_and_cache_manifest(
-                object_store,
+                storage,
                 manifest_location,
                 uri,
                 session,
@@ -1066,7 +1064,7 @@ impl Table {
         let loaded = session
             .manifest_loads
             .load(
-                object_store,
+                storage,
                 manifest_location,
                 uri,
                 prefetched_tail.as_ref(),
@@ -1074,7 +1072,7 @@ impl Table {
                     let prefetched_tail = prefetched_tail.clone();
                     async move {
                         let (manifest, indices) = Box::pin(Self::load_and_cache_manifest(
-                            object_store,
+                            storage,
                             &mut location,
                             uri,
                             session,
@@ -1097,7 +1095,7 @@ impl Table {
     }
 
     async fn load_and_cache_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_location: &mut ManifestLocation,
         uri: &str,
         session: &TableSession,
@@ -1111,11 +1109,54 @@ impl Table {
         ));
         let load = async |location: &mut ManifestLocation, session: &TableSession| {
             on_manifest_open();
-            Self::load_manifest_sections(object_store, location, uri, session, read).await
+            // A numbered V1 lookup returns only a path. For inline-only commits,
+            // pin the generation from the response that actually supplied the bytes.
+            if location.naming_scheme == ManifestNamingScheme::V1
+                && location.size.is_none()
+                && location.e_tag.is_none()
+                && location.identity.is_none()
+                && !has_prefetched_tail
+            {
+                let (range, bytes, etag) =
+                    Box::pin(tagged_manifest::read_record_tail(storage, location, None)).await?;
+                let mut observed = location.clone();
+                observed.size = Some(range.end);
+                observed.e_tag = etag.filter(|tag| strong_etag(tag));
+                let read = ManifestRead::Ordinary(OrdinaryManifestRead::PrefetchedTail(
+                    PrefetchedManifestTail {
+                        bytes,
+                        expected_size: None,
+                    },
+                ));
+                // Path-only V1 reads must not populate the shared transaction cache.
+                let isolated = session.with_cache_identity(None);
+                let sections = Box::pin(Self::load_manifest_sections(
+                    storage,
+                    &mut observed,
+                    uri,
+                    &isolated,
+                    read,
+                ))
+                .await?;
+                // A manifest without a transaction still has the path-only V1
+                // cache contract. Only inline commits need this generation.
+                if sections.manifest.transaction_section.is_some()
+                    && sections.manifest.transaction_file.is_none()
+                    && (sections.manifest.branch.is_some()
+                        || sections.manifest.table_uuid.is_none())
+                    && observed.e_tag.as_deref().is_some_and(strong_etag)
+                {
+                    *location = observed;
+                }
+                return Ok(sections);
+            }
+            Self::load_manifest_sections(storage, location, uri, session, read).await
         };
-        if session.require_manifest_etag && manifest_location.e_tag.is_none() {
-            // A live branch can reuse a deleted version number. Keep the manifest
-            // and its inline transaction and index metadata out of the shared caches.
+        if (session.require_manifest_etag || manifest_location.identity.is_some())
+            && !manifest_location.e_tag.as_deref().is_some_and(strong_etag)
+        {
+            // Branch recreation and catalog re-registration can both reuse a version.
+            // The shared manifest key does not include the registration identity.
             let isolated = session.with_cache_identity(None);
             let sections = load(manifest_location, &isolated).await?;
             return Ok((Arc::new(sections.manifest), None));
@@ -1156,13 +1197,13 @@ impl Table {
     /// cache, loading and caching it on a miss.
     #[doc(hidden)]
     pub async fn get_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_location: &ManifestLocation,
         uri: &str,
         session: &TableSession,
     ) -> Result<Arc<Manifest>> {
         let mut location = manifest_location.clone();
-        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None, || {})
+        Self::get_manifest_with_tail(storage, &mut location, uri, session, None, || {})
             .await
             .map(|(manifest, _)| manifest)
     }
@@ -1193,8 +1234,7 @@ impl TableView<'_> {
         }
         let state = self.state;
         if state.manifest_location.version == self.manifest.version
-            && let Some(key) =
-                ManifestTransactionKey::new(&state.object_store, &state.manifest_location)
+            && let Some(key) = ManifestTransactionKey::new(&state.storage, &state.manifest_location)
             && let Some(transaction) = state.metadata_cache.get_with_key(&key).await
         {
             return Ok(Some((*transaction).clone()));
@@ -1215,7 +1255,7 @@ impl TableView<'_> {
         // publication of the same version. Cache using the location read.
         if let Some(transaction) = &transaction
             && location.version == record.version
-            && let Some(key) = ManifestTransactionKey::new(&state.object_store, &location)
+            && let Some(key) = ManifestTransactionKey::new(&state.storage, &location)
         {
             state
                 .metadata_cache
@@ -1278,7 +1318,7 @@ impl TableView<'_> {
         let mut manifest_location = self
             .state
             .commit_handler
-            .resolve_version_location(&self.state.base, version, &self.state.object_store)
+            .resolve_version_location(&self.state.base, version, &self.state.storage)
             .await?;
 
         let cached_manifest = if manifest_location.size.is_some()
@@ -1299,7 +1339,7 @@ impl TableView<'_> {
                 // Keep the DatasetNotFound variant callers expect for a missing
                 // version.
                 let (manifest, file_size) = read_manifest_with_size(
-                    &self.state.object_store,
+                    &self.state.storage,
                     &manifest_location.path,
                     manifest_location.size,
                 )
@@ -1396,19 +1436,20 @@ impl TableState {
         if Arc::ptr_eq(&self.session, &session) {
             return;
         }
+        let session = self.session.preserve_storage_scope(session);
         if let Some(snapshot) = self.selected_manifest(manifest) {
             let key = TransactionKey {
                 version: manifest.version,
             };
             let previous = snapshot.transaction_cache(
                 &self.metadata_cache,
-                &self.object_store,
+                &self.storage,
                 &self.manifest_location,
             );
             if let Some(value) = previous.get_with_key(&key).await {
                 let next = session.metadata_cache().for_dataset(&self.uri);
                 snapshot
-                    .transaction_cache(&next, &self.object_store, &self.manifest_location)
+                    .transaction_cache(&next, &self.storage, &self.manifest_location)
                     .insert_with_key(&key, value)
                     .await;
             }
@@ -1428,11 +1469,11 @@ impl TableState {
         if let Some(pos) = manifest.transaction_section {
             let reader = match manifest_location.size {
                 Some(size) => {
-                    self.object_store
+                    self.storage
                         .open_with_size_u64(&manifest_location.path, size)
                         .await?
                 }
-                None => self.object_store.open(&manifest_location.path).await?,
+                None => self.storage.open(&manifest_location.path).await?,
             };
 
             // A concurrent overwrite can leave the listed size too small; retry
@@ -1442,7 +1483,7 @@ impl TableState {
                     if manifest_location.size.is_some()
                         && e.to_string().contains("file size is too small") =>
                 {
-                    let reader = self.object_store.open(&manifest_location.path).await?;
+                    let reader = self.storage.open(&manifest_location.path).await?;
                     read_message(reader.as_ref(), pos).await?
                 }
                 other => other?,
@@ -1458,7 +1499,7 @@ impl TableState {
 
     async fn read_transaction_file(&self, file: &str) -> Result<Transaction> {
         let path = self.transactions_dir().join(file);
-        let data = self.object_store.read_object(&path).await?.bytes().await?;
+        let data = self.storage.read_object(&path).await?.bytes().await?;
         Transaction::try_from(pb::Transaction::decode(data)?)
     }
 }
@@ -1488,15 +1529,19 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
-fn unquote_etag(etag: &str) -> &str {
-    etag.strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .unwrap_or(etag)
+pub fn normalized_etag<'a>(scheme: &str, etag: &'a str) -> &'a str {
+    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
+    if matches!(scheme, "az" | "abfss") {
+        etag.strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(etag)
+    } else {
+        etag
+    }
 }
 
 pub fn etags_match(scheme: &str, left: &str, right: &str) -> bool {
-    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
-    left == right || (matches!(scheme, "az" | "abfss") && unquote_etag(left) == unquote_etag(right))
+    normalized_etag(scheme, left) == normalized_etag(scheme, right)
 }
 
 fn catch_up_snapshot_location<'a>(

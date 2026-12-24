@@ -124,6 +124,12 @@ impl<'a> TransactionRebase<'a> {
             let pending = Footprint::of(&self.transaction, since);
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
+        if let Operation::Append { fragments } = &self.transaction.operation
+            && let Some((version, readded_by)) =
+                readded_written_field(fragments, since, latest, committed)
+        {
+            return Err(self.retryable_conflict_err(readded_by, version));
+        }
         let is_action_set = |index: usize| {
             matches!(
                 committed[index].1.operation,
@@ -1105,12 +1111,43 @@ impl<'a> TransactionRebase<'a> {
                 self.check_action_txn(other_transaction, other_version)
             }
             // See the MemWAL exception in check_create_index_txn.
+            // A merge that removes a field a concurrently created index
+            // depends on (such as an `alter_columns` cast minting a new field
+            // id) would otherwise drop that index during manifest build,
+            // bypassing the cast-on-indexed-column guard. One that retypes the
+            // field in place would leave the index describing the old type.
+            // So would a cast of a field nested in it, such as the item of an
+            // indexed list: the list keeps its id and logical type, so the
+            // fields nested in it are checked as well.
             Operation::CreateIndex { new_indices, .. } => {
+                let Operation::Merge { schema, .. } = &self.transaction.operation else {
+                    return Err(wrong_operation_err(&self.transaction.operation));
+                };
                 if new_indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
-                } else {
-                    Ok(())
+                    return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
+                if let Some(read_schema) = self.read_schema.as_ref() {
+                    let field_invalidated = |field_id: i32| {
+                        if field_id < 0 {
+                            return false;
+                        }
+                        match read_schema.field_by_id(field_id) {
+                            Some(before) => removed_or_retyped(before, schema),
+                            None => schema.field_by_id(field_id).is_none(),
+                        }
+                    };
+                    if new_indices.iter().any(|index| {
+                        !is_system_index(index)
+                            && index
+                                .dependency_fields()
+                                .iter()
+                                .copied()
+                                .any(field_invalidated)
+                    }) {
+                        return Err(self.retryable_conflict_err(other_transaction, other_version));
+                    }
+                }
+                Ok(())
             }
             Operation::ReserveFragments { .. }
             | Operation::Clone { .. }
@@ -1489,4 +1526,22 @@ impl<'a> TransactionRebase<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `field`, or a field nested in it, is missing from `schema` or has
+/// another logical type there.
+///
+/// Fields are matched by id, so a child added under `field`, a rename and a
+/// nullability change do not count: an index on `field` still fits those.
+fn removed_or_retyped(
+    field: &lance_core::datatypes::Field,
+    schema: &lance_core::datatypes::Schema,
+) -> bool {
+    schema
+        .field_by_id(field.id)
+        .is_none_or(|now| now.logical_type != field.logical_type)
+        || field
+            .children
+            .iter()
+            .any(|child| removed_or_retyped(child, schema))
 }

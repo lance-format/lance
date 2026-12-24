@@ -3,7 +3,7 @@
 
 use super::*;
 
-use lance_io::object_store::ObjectStoreProvider;
+use lance_io::storage::StorageProvider;
 
 mod table_stats;
 mod transaction_lookup;
@@ -43,6 +43,58 @@ async fn test_create_table_without_data() {
             .unwrap_err()
             .to_string()
             .contains("Arrow IPC stream) is required")
+    );
+}
+
+/// A stream that holds a schema and no batches creates an empty table.
+#[rstest]
+#[case::directory_only(false, vec!["t"])]
+#[case::manifest_root(true, vec!["t"])]
+#[case::manifest_child(true, vec!["n", "t"])]
+#[tokio::test]
+async fn test_create_table_from_stream_without_batches(
+    #[case] manifest_enabled: bool,
+    #[case] id: Vec<&str>,
+    #[values(false, true)] overwrite: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id: Vec<String> = id.into_iter().map(String::from).collect();
+    if id.len() > 1 {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id[..id.len() - 1].to_vec());
+        namespace.create_namespace(request).await.unwrap();
+    }
+
+    let mut request = CreateTableRequest::new();
+    request.id = Some(id);
+    if overwrite {
+        namespace
+            .create_table(
+                request.clone(),
+                Bytes::from(create_non_empty_test_ipc_data()),
+            )
+            .await
+            .unwrap();
+        request.mode = Some("overwrite".to_string());
+    }
+
+    let schema = Arc::new(convert_json_arrow_schema(&create_test_schema()).unwrap());
+    let ipc_data = create_ipc_data_from_batches(schema.clone(), vec![]);
+    let response = namespace
+        .create_table(request, Bytes::from(ipc_data))
+        .await
+        .unwrap();
+
+    let dataset = Dataset::open(&response.location.unwrap()).await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
+    assert_eq!(
+        &arrow_schema::Schema::from(dataset.schema()),
+        schema.as_ref()
     );
 }
 
@@ -1032,13 +1084,13 @@ struct ChdirOnFirstExtractProvider {
 }
 
 #[async_trait]
-impl ObjectStoreProvider for ChdirOnFirstExtractProvider {
-    async fn new_backend(&self, url: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
-        ObjectStoreProvider::new_backend(&FileStoreProvider, url, params).await
+impl StorageProvider for ChdirOnFirstExtractProvider {
+    async fn new_backend(&self, url: Url, params: &StorageParams) -> Result<BackendConfig> {
+        StorageProvider::new_backend(&FileStoreProvider, url, params).await
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
-        let path = ObjectStoreProvider::extract_path(&FileStoreProvider, url)?;
+        let path = StorageProvider::extract_path(&FileStoreProvider, url)?;
         if self.armed.swap(false, Ordering::SeqCst) {
             std::env::set_current_dir(&self.next_dir).unwrap();
         }

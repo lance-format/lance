@@ -24,7 +24,7 @@ use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
@@ -290,7 +290,7 @@ async fn load_cold(
     DatasetBuilder::from_uri(uri)
         .with_session(Arc::new(Session::default()))
         .with_version(version)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size,
             io_parallelism: Some(io_parallelism),
             backend_wrappers: vec![Arc::new(ZoneMapReadWrapper(probe))],
@@ -409,13 +409,13 @@ async fn test_zonemap_statistics_respects_registered_remote_base_cap() {
         async move {
             DatasetBuilder::from_uri(clone_uri)
                 .with_session(Arc::new(Session::default()))
-                .with_store_params(ObjectStoreParams {
+                .with_store_params(StorageParams {
                     io_parallelism: Some(8),
                     ..Default::default()
                 })
                 .with_base_store_params(
                     base_uri,
-                    ObjectStoreParams {
+                    StorageParams {
                         io_parallelism: Some(2),
                         backend_wrappers: vec![Arc::new(ZoneMapReadWrapper(probe))],
                         ..Default::default()
@@ -471,7 +471,7 @@ async fn test_zonemap_statistics_first_error_order_is_deterministic() {
             .join(ZONEMAP_INDEX_FILENAME)
     };
     let [first, second] = [path(&segments[0]), path(&segments[1])];
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     store.delete(&first).await.unwrap();
     store.delete(&second).await.unwrap();
 
@@ -684,7 +684,7 @@ async fn test_zonemap_statistics_v1_manifest_no_etag_respects_io_cap(
     assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
     assert!(location.e_tag.is_none());
     let manifest_size = dataset
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
         .size(&location.path)

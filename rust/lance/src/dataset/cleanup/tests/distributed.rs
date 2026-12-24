@@ -182,10 +182,10 @@ async fn parity(
     no_lists: Option<&MockDatasetFixture>,
 ) -> Result<CleanupReport> {
     let dataset = op.dataset;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let files = || {
         store
-            .read_dir_all(&dataset.table_state.base, None)
+            .list(Some(&dataset.table_state.base))
             .map_ok(|m| m.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -226,7 +226,7 @@ async fn multi_fragment_and_auxiliary_files() -> Result<()> {
     f.delete_data("_rowid < 20").await?;
     f.overwrite_some_data().await?;
     let ds = f.load().await?;
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     for path in [
         ds.data_dir().join("orphan.lance"),
         ds.indices_dir().join("expired").join("index.idx"),
@@ -272,7 +272,7 @@ async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<
     let mut captured = ds
         .table_state
         .commit_handler
-        .list_manifest_locations(&ds.table_state.base, &ds.table_state.object_store, false)
+        .list_manifest_locations(&ds.table_state.base, &ds.table_state.storage, false)
         .try_collect::<Vec<_>>()
         .await?;
     captured.sort_by_key(|loc| std::cmp::Reverse(loc.version));
@@ -362,7 +362,7 @@ async fn managed_summary_and_fallback(#[values(false, true)] corrupt: bool) -> R
     let path = ds
         .data_dir()
         .join(ds.manifest.fragments[0].files[0].path.as_str());
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     if corrupt {
         let mut bytes = store.read_one_all(&path).await?.to_vec();
         invalidate_summary(&mut bytes);
@@ -373,10 +373,10 @@ async fn managed_summary_and_fallback(#[values(false, true)] corrupt: bool) -> R
     let op = ds
         .cleanup(expire_below(ds.version_id(), false))
         .fast_path(true);
-    let pages = page_ranges(&ds.table_state.object_store, &path).await;
-    ds.table_state.object_store.io_stats_incremental();
+    let pages = page_ranges(&ds.table_state.storage, &path).await;
+    ds.table_state.storage.io_stats_incremental();
     prepare(&op, None).await?;
-    let reads = ds.table_state.object_store.io_stats_incremental();
+    let reads = ds.table_state.storage.io_stats_incremental();
     let ranges = reads
         .requests
         .iter()
@@ -438,7 +438,7 @@ async fn producer_and_managed_references_cross_workers(
     let base = ds.table_state.base.clone();
     let path = |uri: &str| Path::parse(format!("{base}/{uri}")).unwrap();
     for uri in [shared, exclusive, &sidecar] {
-        ds.table_state.object_store.put(&path(uri), b"abc").await?;
+        ds.table_state.storage.put(&path(uri), b"abc").await?;
     }
     ds.append(managed(1, &[shared, exclusive, &sidecar])?, None)
         .await?;
@@ -449,7 +449,7 @@ async fn producer_and_managed_references_cross_workers(
         .with_payload_merge_config(tight())?;
     let report = parity(op, None, fast.then_some(&f)).await?;
     assert_eq!(report.stats.data_files_removed, 2);
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     assert!(store.exists(&path(shared)).await? && store.exists(&path(&sidecar)).await?);
     assert!(!store.exists(&path(exclusive)).await?);
     Ok(())
@@ -471,7 +471,7 @@ async fn sharded_inventory(#[values(false, true)] fail: bool) -> Result<()> {
         ("future", Some(-1)),
     ] {
         let path = ds.data_dir().join(format!("{name}.lance"));
-        ds.table_state.object_store.put(&path, b"old").await?;
+        ds.table_state.storage.put(&path, b"old").await?;
         entries.push(InventoryEntry {
             path,
             size: 3,
@@ -497,7 +497,7 @@ async fn sharded_inventory(#[values(false, true)] fail: bool) -> Result<()> {
         assert_eq!(report.stats.data_files_removed, 1);
         assert!(
             !ds.table_state
-                .object_store
+                .storage
                 .exists(&ds.data_dir().join("old.lance"))
                 .await?
         );
@@ -568,7 +568,7 @@ async fn changed_protection_aborts_before_dispatch(#[case] change: u8) -> Result
         }
         _ => {
             ds.table_state
-                .object_store
+                .storage
                 .put(
                     &ds.versions_dir()
                         .join(format!("1.manifest-{}", Uuid::new_v4())),
@@ -624,7 +624,7 @@ async fn fence_error_is_never_a_payload_outcome(
         .clone()
         .join("_blobs")
         .join("unused.blob");
-    ds.table_state.object_store.put(&payload, b"abc").await?;
+    ds.table_state.storage.put(&payload, b"abc").await?;
     age_past_blob_upload_deadline(&f);
     let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert_eq!(ready.deletes.payloads.len(), 1);
@@ -633,10 +633,7 @@ async fn fence_error_is_never_a_payload_outcome(
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert_contains!(error.to_string(), "authority revoked");
     assert_eq!(deletes.load(Ordering::Relaxed), removed);
-    assert_eq!(
-        ds.table_state.object_store.exists(&payload).await?,
-        removed == 0
-    );
+    assert_eq!(ds.table_state.storage.exists(&payload).await?, removed == 0);
     assert_eq!(ds.count_versions().await?, 2);
     Ok(())
 }
@@ -651,7 +648,7 @@ async fn fatal_payload_error_preserves_every_owner() -> Result<()> {
         &ds.checkout_branch("first").await?,
         &ds.checkout_branch("second").await?,
     ] {
-        let store = &owner.table_state.object_store;
+        let store = &owner.table_state.storage;
         let descriptor = owner.data_dir().join("dead.lance");
         let payload = owner.data_dir().join("dead").join("x.blob");
         store.put(&descriptor, b"data").await?;
@@ -694,7 +691,7 @@ async fn fatal_payload_error_preserves_every_owner() -> Result<()> {
     assert!(matches!(error, Error::Cleanup { .. }));
     assert_contains!(error.to_string(), "payload request failed");
     for path in protected {
-        assert!(ds.table_state.object_store.exists(&path).await?);
+        assert!(ds.table_state.storage.exists(&path).await?);
     }
     Ok(())
 }
@@ -733,7 +730,7 @@ async fn retirement_is_fenced_after_manifest_removal(
     } else {
         assert_eq!(result?.stats.old_versions, 1);
     }
-    assert!(!ds.table_state.object_store.exists(&path).await?);
+    assert!(!ds.table_state.storage.exists(&path).await?);
     assert_eq!(
         store.rows.lock().unwrap().contains_key(&1),
         revoke_before_forget
@@ -741,14 +738,33 @@ async fn retirement_is_fenced_after_manifest_removal(
     Ok(())
 }
 
+enum StagingCase {
+    MissingAuthority,
+    DistributedCopies,
+    LocalHint,
+    LocalCopies,
+    FinalizeDuringListing,
+}
+
 #[rstest]
-#[case::missing_authority_during_listing(false)]
-#[case::keep_one_with_canonical_copy(true)]
+#[case::missing_authority_during_listing(StagingCase::MissingAuthority)]
+#[case::keep_one_with_canonical_copy(StagingCase::DistributedCopies)]
+#[case::local_unlisted_hint(StagingCase::LocalHint)]
+#[case::local_keep_one_with_both_copies(StagingCase::LocalCopies)]
+#[case::local_finalized_during_listing(StagingCase::FinalizeDuringListing)]
 #[tokio::test]
-async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: bool) -> Result<()> {
+async fn unlisted_attached_staging_manifest_keeps_older_data(
+    #[case] case: StagingCase,
+) -> Result<()> {
+    let local_hint = matches!(case, StagingCase::LocalHint);
+    let both = matches!(
+        case,
+        StagingCase::LocalCopies | StagingCase::DistributedCopies
+    );
     MockClock::set_system_time(Duration::ZERO);
     let store = Arc::new(IdentifiedStore {
         is_unlisted: true,
+        without_identity: local_hint,
         ..Default::default()
     });
     let handler = Arc::new(ExternalManifestCommitHandler {
@@ -769,41 +785,84 @@ async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: b
         .await?;
     let rows = ds.count_rows(None).await?;
     MockClock::advance_system_time(Duration::from_secs(4 * 86400));
-    let ds = Dataset::write(
+    let mut ds = Dataset::write(
         some_batch(),
         Arc::new(ds),
         Some(params(WriteMode::Overwrite)),
     )
     .await?;
-    let objects = &ds.table_state.object_store;
+    if local_hint {
+        Arc::make_mut(&mut ds.table_state.storage).list_is_lexically_ordered = false;
+        ds.table_state
+            .storage
+            .put(
+                &ds.table_state
+                    .base
+                    .clone()
+                    .join("_versions")
+                    .join("latest_version_hint.json"),
+                br#"{"version":2}"#,
+            )
+            .await?;
+    }
+    let objects = &ds.table_state.storage;
     let canonical = Path::parse(store.get("", 2).await?)?;
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
     objects.copy(&canonical, &staging).await?;
-    if !keep_one {
+    if !both {
         objects.delete(&canonical).await?;
     }
     store
         .put_if_exists("", 2, staging.as_ref(), objects.size(&staging).await?, None)
         .await?;
-    let ready = if keep_one {
-        let op = ds
-            .cleanup(expire_below(3, true))
-            .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
-        prepare(&op, None).await?
-    } else {
-        let op = ds.cleanup(expire_below(2, true));
-        let plan = op.plan_distributed(partitions(), None).await?;
-        // Only the listing worker sees NotFound. Both protection snapshots agree.
-        let row = store.rows.lock().unwrap().remove(&2).unwrap();
-        let ready = prepare_scans(&op, None, &plan).await?;
-        store.rows.lock().unwrap().insert(2, row);
-        ready
+    let writes = store.updates.load(Ordering::Relaxed);
+    let stats = match case {
+        StagingCase::LocalHint => {
+            let stats = ds
+                .cleanup(expire_below(2, true))
+                .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?
+                .execute()
+                .await?;
+            assert_eq!(store.updates.load(Ordering::Relaxed), writes);
+            stats
+        }
+        StagingCase::FinalizeDuringListing => {
+            *store.finalize_on_lookup.lock().unwrap() =
+                Some((2, objects.clone(), canonical.clone()));
+            ds.cleanup(expire_below(2, true)).execute().await?
+        }
+        StagingCase::DistributedCopies | StagingCase::LocalCopies => {
+            let op = ds
+                .cleanup(expire_below(3, true))
+                .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+            if matches!(case, StagingCase::LocalCopies) {
+                op.execute().await?
+            } else {
+                prepare(&op, None)
+                    .await?
+                    .execute(&ds, Arc::new(Fence))
+                    .await?
+                    .stats
+            }
+        }
+        StagingCase::MissingAuthority => {
+            let op = ds.cleanup(expire_below(2, true));
+            let plan = op.plan_distributed(partitions(), None).await?;
+            // Only the listing worker sees NotFound. Both protection snapshots agree.
+            let row = store.rows.lock().unwrap().remove(&2).unwrap();
+            let ready = prepare_scans(&op, None, &plan).await?;
+            store.rows.lock().unwrap().insert(2, row);
+            ready.execute(&ds, Arc::new(Fence)).await?.stats
+        }
     };
-    let report = ready.execute(&ds, Arc::new(Fence)).await?;
-    assert!(objects.exists(&staging).await?);
-    assert_eq!(store.get("", 2).await?, staging.as_ref());
-    assert_eq!(objects.exists(&canonical).await?, keep_one);
-    assert_eq!(report.stats.old_versions, 1);
+    let finalized = matches!(case, StagingCase::FinalizeDuringListing);
+    assert_eq!(objects.exists(&staging).await?, !finalized);
+    assert_eq!(objects.exists(&canonical).await?, both || finalized);
+    let selected = if finalized { &canonical } else { &staging };
+    assert_eq!(store.get("", 2).await?, selected.as_ref());
+    if !local_hint {
+        assert_eq!(stats.old_versions, 1);
+    }
     assert!(objects.exists(&older_data).await?);
     let retained = ds.checkout_version(2).await?;
     assert_eq!(retained.scan().try_into_batch().await?.num_rows(), rows);
@@ -938,7 +997,7 @@ async fn invalid_reducer_output_precedes_every_delete(
     f.overwrite_some_data().await?;
     let ds = f.load().await?;
     let payload = ds.table_state.base.clone().join("_blobs").join("dead.blob");
-    ds.table_state.object_store.put(&payload, b"dead").await?;
+    ds.table_state.storage.put(&payload, b"dead").await?;
     for n in 0..PARTITIONS {
         let extra = ds
             .table_state
@@ -946,7 +1005,7 @@ async fn invalid_reducer_output_precedes_every_delete(
             .clone()
             .join("_blobs")
             .join(format!("{n}.blob"));
-        ds.table_state.object_store.put(&extra, b"dead").await?;
+        ds.table_state.storage.put(&extra, b"dead").await?;
     }
     age_past_blob_upload_deadline(&f);
     let mut ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
@@ -961,7 +1020,7 @@ async fn invalid_reducer_output_precedes_every_delete(
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert_contains!(error.to_string(), expected);
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
-    assert!(ds.table_state.object_store.exists(&payload).await?);
+    assert!(ds.table_state.storage.exists(&payload).await?);
     Ok(())
 }
 
@@ -973,7 +1032,7 @@ async fn delete_timing_counts_stages_including_empty_and_multi_batch() -> Result
     let ds = f.load().await?;
     for i in 0..=BULK_DELETE_BATCH_FILES {
         ds.table_state
-            .object_store
+            .storage
             .put(&ds.data_dir().join(format!("{i}.lance")), b"dead")
             .await?;
     }
@@ -1081,7 +1140,7 @@ async fn recheck_after_waiting_for_rate_limit() -> Result<()> {
     let ds = f.load().await?;
     for name in ["one.blob", "two.blob"] {
         ds.table_state
-            .object_store
+            .storage
             .put(
                 &ds.table_state.base.clone().join("_blobs").join(name),
                 b"abc",
@@ -1199,17 +1258,373 @@ async fn row_map_and_scalar_index_survive_cross_worker_join() -> Result<()> {
     let (ds, map) = frag_reuse_map_gc::make_tagged(&fixture).await;
     let root = ds.table_state.base.clone().join("_fri");
     let orphan = root.clone().join("unused").join("part.lance");
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     store.put(&orphan, b"old").await?;
     let report = parity(ds.cleanup(expire_below(ds.version_id(), true)), None, None).await?;
     assert!(report.stats.index_files_removed > 0);
     assert!(!store.exists(&orphan).await?);
     assert!(
         store
-            .read_dir_all(&root.join(map), None)
+            .list(Some(&root.join(map)))
             .try_next()
             .await?
             .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_follows_migrated_external_manifests() -> Result<()> {
+    let uri = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        without_identity: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: catalog.clone(),
+    });
+    let mut ds = Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_v2_manifest_paths: false,
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    ds.migrate_manifest_paths_v2().await?;
+    let ds = DatasetBuilder::from_uri(uri.as_str())
+        .with_commit_handler(handler)
+        .load()
+        .await?;
+    let state = &ds.table_state;
+    let original = ManifestNamingScheme::V1.manifest_path(&state.base, 1);
+    let migrated = ManifestNamingScheme::V2.manifest_path(&state.base, 1);
+    assert_eq!(ds.manifest_location().path, migrated);
+    assert_eq!(catalog.get("", 1).await?, original.as_ref());
+    let report = parity(ds.cleanup(expire_below(1, false)), None, None).await?;
+    assert_eq!(report.stats, RemovalStats::default());
+    assert_eq!(catalog.get("", 1).await?, original.as_ref());
+
+    let backup = ds.versions_dir().join("backup").join("1.manifest");
+    state.storage.copy(&migrated, &backup).await?;
+    let mut alias = ds.manifest_location().clone();
+    alias.path = backup;
+    assert!(
+        state
+            .commit_handler
+            .cleanup_manifest(&state.base, &alias, &state.storage)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn retention_uses_the_current_record_when_listing_storage(
+    #[values(false, true)] disable_transaction_file: bool,
+) -> Result<()> {
+    let uri = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: catalog.clone(),
+    });
+    Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_table_uuid: false,
+            disable_transaction_file,
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let ds = DatasetBuilder::from_uri(uri.as_str())
+        .with_commit_handler(handler)
+        .load()
+        .await?;
+    let loc = ds.manifest_location();
+    let identity = loc.identity.as_deref().unwrap();
+    let op = ds.cleanup(expire_below(1, false));
+    assert_eq!(op.execute().await?, RemovalStats::default());
+
+    // Same path and bytes, but a different reservation for this version.
+    catalog.forget_version("", 1, identity).await?;
+    catalog
+        .put_if_not_exists("", 1, loc.path.as_ref(), loc.size.unwrap(), None)
+        .await?;
+    assert_ne!(
+        catalog.get_identity("", 1).await?.as_deref(),
+        Some(identity)
+    );
+    assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    if disable_transaction_file {
+        use prost::Message;
+
+        let saved = lance_table::format::pb::Manifest::from(ds.manifest.as_ref()).encode_to_vec();
+        let reader =
+            DatasetBuilder::from_uri(uri.as_str()).with_commit_handler(ds.commit_handler());
+        let supplied = reader
+            .clone()
+            .with_serialized_manifest(&saved)?
+            .load()
+            .await?;
+        let current = reader.load().await?;
+        assert_eq!(
+            supplied.manifest_location().identity,
+            current.manifest_location().identity
+        );
+        let stale = supplied.cleanup(expire_below(1, false));
+        assert!(matches!(
+            prepare(&stale, None).await,
+            Err(Error::Cleanup { .. })
+        ));
+        assert_eq!(
+            current.cleanup(expire_below(1, false)).execute().await?,
+            RemovalStats::default()
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn retention_must_not_finalize_a_staged_commit(
+    #[values(false, true)] is_unlisted: bool,
+) -> Result<()> {
+    use crate::dataset::expire::{ExpireVersionsPolicyBuilder, explain_expire_versions};
+
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    let catalog = Arc::new(IdentifiedStore {
+        catalog_root: (!is_unlisted).then(|| Path::from("my_db")),
+        is_unlisted,
+        without_identity: true,
+        ..Default::default()
+    });
+    let params = || WriteParams {
+        commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: catalog.clone(),
+        })),
+        store_params: Some(f.os_params()),
+        ..Default::default()
+    };
+    let mut stale = Dataset::write(some_batch(), &f.dataset_path, Some(params())).await?;
+    stale
+        .table_state
+        .storage
+        .remove_dir_all(stale.table_state.base.clone())
+        .await?;
+    catalog.rows.lock().unwrap().clear();
+    let mut ds = Dataset::write(some_batch(), &f.dataset_path, Some(params())).await?;
+
+    // Model an unordered store with a durable hint, even with hint writes disabled.
+    Arc::make_mut(&mut stale.table_state.storage).list_is_lexically_ordered = false;
+    Arc::make_mut(&mut ds.table_state.storage).list_is_lexically_ordered = false;
+    ds.table_state
+        .storage
+        .put(
+            &ds.table_state
+                .base
+                .clone()
+                .join("_versions")
+                .join("latest_version_hint.json"),
+            br#"{"version":1}"#,
+        )
+        .await?;
+    // COPY succeeded but the external index still points to staging.
+    let objects = &ds.table_state.storage;
+    let canonical = &ds.manifest_location().path;
+    let staged = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
+    objects.copy(canonical, &staged).await?;
+    catalog
+        .put_if_exists("", 1, staged.as_ref(), objects.size(&staged).await?, None)
+        .await?;
+    f.mock_store.policy.lock().unwrap().set_before_policy(
+        "no_repair",
+        Arc::new(|op, _| {
+            assert_ne!(op, "copy");
+            Ok(())
+        }),
+    );
+    let deletes = base_paths::count_deletes(&f);
+    let writes = catalog.updates.load(Ordering::Relaxed);
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(1)
+        .build();
+    assert!(
+        explain_expire_versions(&ds, &policy)
+            .await?
+            .versions
+            .is_empty()
+    );
+    let stale_op = stale
+        .cleanup(expire_below(1, false))
+        .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+    assert!(matches!(
+        stale_op.explain().await,
+        Err(Error::Cleanup { .. })
+    ));
+    let op = ds
+        .cleanup(expire_below(1, false))
+        .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+    assert_eq!(op.explain().await?.stats, RemovalStats::default());
+    let tip = super::super::branches::checkout(&ds, "main").await?;
+    assert_eq!(tip.manifest_location().path, staged);
+    if is_unlisted {
+        assert_eq!(op.execute().await?, RemovalStats::default());
+    }
+    let ready = prepare(&op, None).await?;
+    let report = ready.execute(&ds, Arc::new(Fence)).await?;
+    assert_eq!(report.stats, RemovalStats::default());
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(catalog.updates.load(Ordering::Relaxed), writes);
+    assert_eq!(catalog.get("", 1).await?, staged.as_ref());
+    assert!(objects.exists(&staged).await?);
+    Ok(())
+}
+
+async fn write_inline_table(
+    uri: &str,
+    id: i32,
+    handler: Option<Arc<dyn lance_table::io::commit::CommitHandler>>,
+) -> Result<Dataset> {
+    let params = || WriteParams {
+        enable_table_uuid: false,
+        disable_transaction_file: true,
+        commit_handler: handler.clone(),
+        ..Default::default()
+    };
+    let rows = arrow_array::record_batch!(("id", Int32, [id]))?;
+    let batch = || RecordBatchIterator::new([Ok(rows.clone())], rows.schema());
+    let mut ds = Dataset::write(batch(), uri, Some(params())).await?;
+    ds.append(batch(), Some(params())).await?;
+    Ok(ds)
+}
+
+#[rstest]
+#[tokio::test]
+async fn retention_generation_is_local_to_the_backend(
+    #[values(false, true)] reconfigure: bool,
+    #[values(false, true)] redirect: bool,
+) -> Result<()> {
+    use lance_io::storage::{BackendWrapper, StorageBackend};
+
+    #[derive(Debug, Default)]
+    struct Redirect(std::sync::OnceLock<Arc<dyn StorageBackend>>);
+
+    impl BackendWrapper for Redirect {
+        fn wrap(&self, _: &str, backend: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.get_or_init(|| backend).clone()
+        }
+    }
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let first = format!("shared-memory://{}/table", Uuid::new_v4());
+    let second = format!("shared-memory://{}/table", Uuid::new_v4());
+    let _first = write_inline_table(&first, 1, None).await?;
+    let _second = write_inline_table(&second, 2, None).await?;
+    let a = Dataset::open(&first).await?;
+    let b = Dataset::open(&second).await?;
+    assert_ne!(
+        a.scan().try_into_batch().await?,
+        b.scan().try_into_batch().await?
+    );
+    assert_eq!(a.manifest_location().path, b.manifest_location().path);
+    assert!(a.manifest_location().e_tag.is_some());
+    assert_eq!(a.manifest_location().e_tag, b.manifest_location().e_tag);
+
+    let mut rebound = if redirect {
+        let wrapper: Arc<dyn BackendWrapper> = Arc::new(Redirect::default());
+        let _ = b.with_backend_wrappers([wrapper.clone()]);
+        a.with_backend_wrappers([wrapper])
+    } else {
+        a.with_storage(b.table_state.storage.clone(), None)
+    };
+    if reconfigure {
+        rebound = rebound
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                session: Some(a.session()),
+                ..Default::default()
+            })
+            .await?;
+    }
+    assert!(matches!(
+        rebound.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(b.count_versions().await?, 2);
+    let numbered = rebound.checkout_version(2).await?;
+    let mut latest = rebound.clone();
+    latest.checkout_latest().await?;
+    for reopened in [numbered, latest] {
+        assert_eq!(reopened.manifest.fragments, b.manifest.fragments);
+        assert_eq!(
+            reopened.scan().try_into_batch().await?,
+            b.scan().try_into_batch().await?
+        );
+    }
+    let same = b.with_storage(Arc::new(b.table_state.storage.as_ref().clone()), None);
+    assert_eq!(
+        same.cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_generation_cannot_borrow_a_new_registration() -> Result<()> {
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let dir = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: catalog.clone(),
+    });
+    let reader = DatasetBuilder::from_uri(dir.as_str())
+        .with_commit_handler(handler.clone())
+        .with_session(Arc::new(crate::session::Session::default()));
+    write_inline_table(dir.as_str(), 1, Some(handler.clone())).await?;
+    let old = reader.clone().load().await?;
+    assert!(old.manifest_location().e_tag.is_none());
+    old.table_state
+        .storage
+        .remove_dir_all(old.table_state.base.clone())
+        .await?;
+    catalog.rows.lock().unwrap().clear();
+    let replacement = write_inline_table(dir.as_str(), 2, Some(handler)).await?;
+    let fresh = reader.load().await?;
+    assert_ne!(
+        old.manifest_location().identity,
+        fresh.manifest_location().identity
+    );
+    assert!(matches!(
+        old.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(replacement.count_versions().await?, 2);
+    assert_eq!(fresh.manifest.fragments, replacement.manifest.fragments);
+    assert_eq!(
+        fresh.scan().try_into_batch().await?,
+        replacement.scan().try_into_batch().await?
+    );
+    assert_eq!(
+        fresh
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
     );
     Ok(())
 }
@@ -1239,13 +1654,13 @@ async fn managed_namespace_allows_only_an_empty_sweep() -> Result<()> {
         .await?;
     assert_eq!(report.stats, RemovalStats::default());
     let orphan = ds.data_dir().join("unused.lance");
-    ds.table_state.object_store.put(&orphan, b"old").await?;
+    ds.table_state.storage.put(&orphan, b"old").await?;
     let error = prepare(&op, None)
         .await?
         .execute(&ds, Arc::new(Fence))
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "namespace-managed maintenance");
-    assert!(ds.table_state.object_store.exists(&orphan).await?);
+    assert!(ds.table_state.storage.exists(&orphan).await?);
     Ok(())
 }

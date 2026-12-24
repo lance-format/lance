@@ -6,8 +6,8 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -24,7 +24,9 @@ use crate::index::frag_reuse_with_stable_row_ids::{
     has_frag_reuse_with_stable_row_ids, validate_stable_row_id_user_indices,
 };
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
+use crate::index::provenance::{
+    StagedCoverageMode, unverified_coverage_at_commit, validate_srid_fri_staged_coverage,
+};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::{PrevalidatedVectorContracts, validate_committed_vector_segments};
@@ -170,6 +172,7 @@ impl CommitIndexHook for LanceCommitHook {
                         registered,
                         published_v0,
                         &self.local_built_indices,
+                        StagedCoverageMode::Commit,
                     )
                     .await
                 {
@@ -196,6 +199,7 @@ impl CommitIndexHook for LanceCommitHook {
                             &read_registered,
                             read_published_v0,
                             &self.local_built_indices,
+                            StagedCoverageMode::Commit,
                         )
                         .await?;
                         if unverified_coverage_at_commit(
@@ -299,7 +303,7 @@ impl CommitLifecycleHook for LanceCommitHook {
     async fn copy_managed_blobs(
         &self,
         source: Table,
-        destination_store: &ObjectStore,
+        destination_store: &Storage,
         destination_base: &Path,
         destination_uri: &str,
         manifest: &mut Manifest,

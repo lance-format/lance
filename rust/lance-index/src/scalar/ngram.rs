@@ -52,8 +52,8 @@ use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, limit_comp
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::SchedulerConfig;
+use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_tokenizer::{
@@ -670,6 +670,7 @@ impl NGramIndex {
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram merge segments")?;
         let frag_reuse_index = frag_reuse_index
             .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
         let remappers = vec![frag_reuse_index; segment_stores.len()];
@@ -694,6 +695,9 @@ impl NGramIndex {
         remappers: &[Option<Arc<dyn RowIdRemapper>>],
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build(
+            "n-gram merge segments with remapper",
+        )?;
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         // Pure consolidation has no new rows, so skip `train` (and its
         // worker-per-partition tokenization pipeline) entirely.
@@ -821,6 +825,7 @@ impl NGramIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram remap")?;
         let reader = self.store.open_index_file(POSTINGS_FILENAME).await?;
         let mut writer = dest_store
             .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
@@ -970,6 +975,7 @@ impl ScalarIndex for NGramIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram update")?;
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         let spill_files = builder.train(new_data).await?;
 
@@ -1406,7 +1412,7 @@ impl NGramIndexBuilder {
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(
             LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 tmpdir.obj_path(),
                 Arc::new(LanceCache::no_cache()),
             )
@@ -1561,6 +1567,7 @@ impl NGramIndexBuilder {
     }
 
     pub async fn train(&mut self, data: SendableRecordBatchStream) -> Result<Vec<usize>> {
+        crate::resources::admission::check_unscoped_index_build("ngram build")?;
         let schema = data.schema();
         Self::validate_schema(schema.as_ref())?;
 
@@ -1990,6 +1997,7 @@ impl NGramIndexBuilder {
         spill_files: Vec<usize>,
         old_index: Option<Arc<dyn IndexStore>>,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("n-gram index write")?;
         let mut writer = store
             .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
             .await?;
@@ -2235,6 +2243,7 @@ impl NGramIndexPlugin {
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("n-gram train ngram index")?;
         Self::train_ngram_index_with_progress(
             batches_source,
             index_store,
@@ -2292,6 +2301,7 @@ impl BasicTrainer for NGramIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ngram trainer")?;
         // `fragment_ids` only scopes the rows scanned into `data`; the builder
         // always writes one canonical file, so a per-fragment build is a segment.
         let file =
@@ -2489,7 +2499,7 @@ mod tests {
     use lance_datagen::{BatchCount, ByteCount, RowCount};
     use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_io::stream::{
         RecordBatchStream, RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter,
     };
@@ -2685,7 +2695,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let test_store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2879,7 +2889,7 @@ mod tests {
         let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let (_index, _merges, tmpdir) = do_train(builder, data).await;
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2936,9 +2946,9 @@ mod tests {
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let spill_files = builder.train(data).await.unwrap();
         let tmpdir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2952,9 +2962,9 @@ mod tests {
         let num_lists = index.tokens.len();
         assert_eq!(num_lists, values.len());
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         index.prewarm().await.unwrap();
-        let prewarm_iops = object_store.io_stats_incremental().read_iops;
+        let prewarm_iops = storage.io_stats_incremental().read_iops;
         assert!(
             prewarm_iops < num_lists as u64 / 4,
             "prewarm issued {prewarm_iops} requests for {num_lists} posting lists"
@@ -3047,9 +3057,9 @@ mod tests {
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let spill_files = builder.train(data).await.unwrap();
         let tmpdir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3063,9 +3073,9 @@ mod tests {
         let num_lists = index.tokens.len();
         assert_eq!(num_lists, values.len());
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let frags = index.calculate_included_frags().await.unwrap();
-        let iops = object_store.io_stats_incremental().read_iops;
+        let iops = storage.io_stats_incremental().read_iops;
 
         assert_eq!(frags, RoaringBitmap::from_iter(0..16u32));
         assert!(
@@ -3428,7 +3438,7 @@ mod tests {
 
         let tmpdir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3495,7 +3505,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3532,7 +3542,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3594,7 +3604,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3660,7 +3670,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3814,7 +3824,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4099,7 +4109,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -4162,7 +4172,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -4227,7 +4237,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

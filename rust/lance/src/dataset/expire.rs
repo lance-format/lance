@@ -7,7 +7,8 @@
 //! live data files, which is what makes it cheap: on a table taking thousands of commits
 //! an hour, [`cleanup_old_versions`](super::cleanup::cleanup_old_versions) must read
 //! every retained manifest before it can delete anything, and those manifests can total
-//! terabytes.
+//! terabytes. Expiry reads just the checked-out manifest to verify that the
+//! handle still belongs to this table before using its version for retention.
 //!
 //! The data files that only an expired version referenced are left behind as garbage.
 //! That is deliberate — the next `cleanup_old_versions` reclaims them, and it now has far
@@ -45,6 +46,7 @@ use super::Dataset;
 use super::cleanup::calculate_duration;
 use super::version_retention::{
     ProtectedVersions, RetentionTags, ensure_storage_cleanup_supported, thin_to_one_per,
+    verify_cleanup_snapshot,
 };
 use crate::{Error, Result};
 
@@ -230,7 +232,7 @@ pub async fn plan_expire_versions(
 
     let listed = dataset.table_state.commit_handler.list_manifest_locations(
         &dataset.table_state.base,
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         false,
     );
     let locations: Vec<ManifestLocation> = tags
@@ -258,6 +260,8 @@ pub async fn plan_expire_versions(
         ));
     }
 
+    verify_cleanup_snapshot(dataset, &locations).await?;
+
     // The dataset's own version can lag a concurrent writer, so protect whatever the
     // listing says is newest too. Deleting the newest manifest destroys the dataset.
     let newest_listed = locations.iter().map(|l| l.version).max().unwrap_or(0);
@@ -272,11 +276,7 @@ pub async fn plan_expire_versions(
         if policy.is_expirable(&location)
             && !protected.contains(location.version)
             && !tags
-                .protects_file(
-                    &dataset.table_state.object_store,
-                    &location.path,
-                    location.size,
-                )
+                .protects_file(&dataset.table_state.storage, &location.path, location.size)
                 .await?
         {
             expirable.push(location);
@@ -374,7 +374,8 @@ pub async fn explain_expire_versions(
 /// them.
 ///
 /// Never removes the newest version, a tagged version on the current branch, or a version
-/// a branch is rooted at.
+/// a branch is rooted at. The snapshot identity and same-path drop restrictions
+/// of [`Dataset::cleanup`] also apply to expiry.
 ///
 /// If the namespace cannot guarantee that deleting a manifest retires the
 /// version, nonempty plans return `NotSupported`. See [`explain_expire_versions`].
@@ -414,7 +415,7 @@ pub async fn expire_versions(
         source.boxed()
     };
 
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     paced
         .map(|location| async move {
             let location = location?;
@@ -422,12 +423,12 @@ pub async fn expire_versions(
                 Ok(()) => Ok(()),
                 // Listed first and deleted after, so a concurrent expiry or cleanup can
                 // remove a manifest in between. Already gone is the outcome we wanted.
-                Err(Error::NotFound { .. }) => Ok(()),
+                Err(lance_io::storage::Error::NotFound { .. }) => Ok(()),
                 Err(error) => Err(error),
             };
             Ok::<_, Error>((location, outcome))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_for_each(|(location, outcome)| {
             let mut stats = stats.lock().unwrap();
             match outcome {
@@ -528,7 +529,7 @@ mod tests {
             .commit_handler
             .list_manifest_locations(
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 false,
             )
             .try_collect::<Vec<_>>()
@@ -585,7 +586,7 @@ mod tests {
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let before = version_count(&dataset).await;
         lance_table::io::commit::write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             3,
         )
@@ -602,7 +603,7 @@ mod tests {
                 }
             }),
         );
-        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
+        Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(
             &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
                 Arc::new(ProxyBackend::new(inner, policy.clone()))
             }),
@@ -698,7 +699,7 @@ mod tests {
             .commit_handler
             .list_manifest_locations(
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 false,
             )
             .map_ok(|l| l.version)
@@ -737,12 +738,14 @@ mod tests {
         let uri = TempStrDir::default();
         let mut dataset = dataset_with_versions(&uri, 4).await;
         let data_before = count_data_files(&dataset).await;
+        let anchor = dataset.manifest_location().path.clone();
 
         let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         policy.lock().unwrap().set_before_policy(
-            "reject_manifest_reads",
-            Arc::new(|method, path| {
+            "reject_history_reads",
+            Arc::new(move |method, path| {
                 if method == "get_opts"
+                    && path != &anchor
                     && path
                         .filename()
                         .is_some_and(|filename| filename.ends_with(".manifest"))
@@ -755,7 +758,7 @@ mod tests {
                 }
             }),
         );
-        Arc::make_mut(&mut dataset.table_state.object_store).apply_wrapper(
+        Arc::make_mut(&mut dataset.table_state.storage).apply_wrapper(
             &lance_io::utils::testing::TestBackendWrapper::new(|inner| {
                 Arc::new(ProxyBackend::new(inner, policy.clone()))
             }),
@@ -781,8 +784,8 @@ mod tests {
     async fn count_data_files(dataset: &Dataset) -> usize {
         dataset
             .table_state
-            .object_store
-            .read_dir_all(&dataset.table_state.base.clone().join("data"), None)
+            .storage
+            .list(Some(&dataset.table_state.base.clone().join("data")))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -816,7 +819,7 @@ mod tests {
         // Pin the hint below the latest so the guard has something to protect that the
         // ordinary "never remove the latest" rule would not already cover.
         lance_table::io::commit::write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             3,
         )

@@ -58,6 +58,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
+use lance_select::MaskDomain;
 use tracing::instrument;
 
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
@@ -504,7 +505,7 @@ impl Scanner {
                 }
 
                 let byte_width = field.data_type().byte_width_opt();
-                let is_cloud = self.dataset.table_state.object_store.as_ref().is_cloud();
+                let is_cloud = self.dataset.table_state.storage.as_ref().is_cloud();
                 if is_cloud {
                     byte_width.is_some_and(|bw| bw < 1000)
                 } else {
@@ -814,6 +815,30 @@ impl Scanner {
     }
 
     pub(super) fn validate_options(&self) -> Result<()> {
+        if let Some(minimum) = self.minimum_should_match {
+            let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
+                self.full_text_query.as_ref().map(|q| &q.query)
+            else {
+                return Err(Error::invalid_input(
+                    "minimum_should_match requires a root Boolean full-text query",
+                ));
+            };
+            if minimum > query.should.len() {
+                return Err(Error::invalid_input(format!(
+                    "minimum_should_match {minimum} exceeds the {} SHOULD clauses",
+                    query.should.len()
+                )));
+            }
+            if self.pagination.is_some()
+                || self.nearest.is_some()
+                || self.minhash_query.is_some()
+                || self.filter.query_filter.is_some()
+            {
+                return Err(Error::not_supported(
+                    "minimum_should_match does not support cursor pagination or combined search queries",
+                ));
+            }
+        }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
         }
@@ -1350,14 +1375,26 @@ impl Scanner {
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         let mut prefix_fetch = None;
+        // Exported FTS plans expose their overlay block as row IDs to codecs.
+        // A local scan can keep the physical addresses from overlay coverage.
+        let fts_overlay_domain = match target {
+            PlanTarget::Native => MaskDomain::RowAddress,
+            PlanTarget::External | PlanTarget::AggregateSplit => MaskDomain::RowId,
+        };
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
             &full_text_query,
             &self.minhash_query,
         ) {
-            (Some(_), None, None) => self.vector_search_source(&mut filter_plan).await?,
-            (None, Some(query), None) => self.fts_search_source(&mut filter_plan, query).await?,
+            (Some(_), None, None) => {
+                self.vector_search_source(&mut filter_plan, fts_overlay_domain)
+                    .await?
+            }
+            (None, Some(query), None) => {
+                self.fts_search_source(&mut filter_plan, query, fts_overlay_domain)
+                    .await?
+            }
             (None, None, Some(query)) => {
                 self.minhash_search_source(&mut filter_plan, query).await?
             }
@@ -1864,7 +1901,7 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
     use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
@@ -2384,7 +2421,7 @@ mod tests {
             .await?;
         let tracker = Arc::new(IOTracker::default());
         let dataset = DatasetBuilder::from_uri(dir.as_str())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
@@ -2951,7 +2988,7 @@ mod tests {
             .unwrap();
         let tracker = Arc::new(IOTracker::default());
         let dataset = crate::dataset::builder::DatasetBuilder::from_uri(data_dir.as_str())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })

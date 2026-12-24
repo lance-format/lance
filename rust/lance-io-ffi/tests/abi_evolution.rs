@@ -12,7 +12,7 @@ use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_io_ffi::abi::{
     ABI_MAJOR, ABI_MINOR, FfiError, FfiListCompletion, FfiListRequest, FfiOpenStoreCompletion,
     FfiOpenStoreRequest, FfiOperation, FfiProvider, FfiStore, FfiStr,
@@ -49,16 +49,13 @@ async fn exported() -> ExportedProvider {
     ExportedProvider::new("memory", MemoryProvider(backend), runtime).unwrap()
 }
 
-async fn open(provider: ForeignProvider) -> Arc<ObjectStore> {
-    let registry = Arc::new(ObjectStoreRegistry::default());
+async fn open(provider: ForeignProvider) -> Arc<Storage> {
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("versioned", Arc::new(provider));
-    let (store, _) = ObjectStore::from_uri_and_params(
-        registry,
-        "versioned://bucket",
-        &ObjectStoreParams::default(),
-    )
-    .await
-    .unwrap();
+    let (store, _) =
+        Storage::from_uri_and_params(registry, "versioned://bucket", &StorageParams::default())
+            .await
+            .unwrap();
     store
 }
 

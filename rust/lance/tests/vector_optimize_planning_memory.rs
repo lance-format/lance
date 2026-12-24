@@ -39,8 +39,8 @@ use lance_index::{
         storage::STORAGE_METADATA_KEY,
     },
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path as ObjectPath;
+use lance_io::storage::Storage;
 use lance_linalg::distance::MetricType;
 use lance_table::transaction::{Operation, Transaction};
 use lance_testing::datagen::generate_random_array_with_seed;
@@ -352,7 +352,7 @@ async fn build_inline_pq_in_schema_dataset(
         .encode_to_vec(),
     );
 
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let old_indices: Vec<_> = ds.load_indices().await.unwrap().to_vec();
     assert_eq!(old_indices.len(), num_segments);
     let mut new_indices = Vec::with_capacity(num_segments);

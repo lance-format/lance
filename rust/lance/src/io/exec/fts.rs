@@ -18,6 +18,7 @@ mod flat_combined_fields;
 mod flat_match;
 mod match_query;
 pub(crate) mod matches;
+mod minimum_should_match;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
@@ -40,6 +41,7 @@ pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
 pub use match_query::MatchQueryExec;
+pub(crate) use minimum_should_match::MinimumShouldMatchExec;
 pub use phrase::PhraseQueryExec;
 pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
 
@@ -2443,7 +2445,7 @@ mod tests {
         .await
         .unwrap();
         let stored = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2513,7 +2515,7 @@ mod tests {
             .await
             .unwrap();
         let raw = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2557,7 +2559,7 @@ mod tests {
         // postings. Warm the index while the original FRI mapping still exists.
         dataset.delete("false").await.unwrap();
         let stored = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )

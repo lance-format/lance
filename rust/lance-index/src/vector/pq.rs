@@ -689,42 +689,41 @@ impl Quantization for ProductQuantizer {
         distance_type: DistanceType,
         params: &Self::BuildParams,
     ) -> Result<Self> {
+        let Some(codebook) = params.codebook.as_ref() else {
+            return params.build(data, distance_type);
+        };
         assert_eq!(data.null_count(), 0);
         let fsl = data.as_fixed_size_list_opt().ok_or(Error::index(format!(
             "PQ builder: input is not a FixedSizeList: {}",
             data.data_type()
         )))?;
 
-        if let Some(codebook) = params.codebook.as_ref() {
-            let dimension = fsl.value_length() as usize;
-            validate_codebook_value_type(codebook.data_type(), &fsl.value_type())?;
-            validate_supplied_codebook(
-                codebook.len(),
-                dimension,
-                params.num_sub_vectors,
-                params.num_bits,
-            )?;
-            return Ok(Self::new(
-                params.num_sub_vectors,
-                params.num_bits as u32,
-                dimension,
-                FixedSizeListArray::try_new_from_values(codebook.clone(), fsl.value_length())?,
-                distance_type,
-            ));
-        }
-
-        params.build(data, distance_type)
+        let dimension = fsl.value_length() as usize;
+        validate_codebook_value_type(codebook.data_type(), &fsl.value_type())?;
+        validate_supplied_codebook(
+            codebook.len(),
+            dimension,
+            params.num_sub_vectors,
+            params.num_bits,
+        )?;
+        Ok(Self::new(
+            params.num_sub_vectors,
+            params.num_bits as u32,
+            dimension,
+            FixedSizeListArray::try_new_from_values(codebook.clone(), fsl.value_length())?,
+            distance_type,
+        ))
     }
 
     fn retrain(&mut self, data: &dyn Array) -> Result<()> {
-        assert_eq!(data.null_count(), 0);
         let params = PQBuildParams::with_codebook(
             self.num_sub_vectors,
             self.num_bits as usize,
             Arc::new(self.codebook.clone()),
         );
 
-        *self = params.build(data, self.distance_type)?;
+        let replacement = params.build(data, self.distance_type)?;
+        *self = replacement;
         Ok(())
     }
 

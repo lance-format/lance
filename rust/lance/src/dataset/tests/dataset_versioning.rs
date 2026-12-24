@@ -42,9 +42,9 @@ use lance_core::utils::tempfile::{TempDir, TempStdDir, TempStrDir};
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_io::local::to_local_path;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreProvider};
+use lance_io::storage::{Storage, StorageParams, StorageProvider};
 use lance_io::utils::testing::{
-    ProxyBackend, ProxyBackendPolicy, TestBackendWrapper, TestObjectStoreProvider,
+    ProxyBackend, ProxyBackendPolicy, TestBackendWrapper, TestStorageProvider,
 };
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
 use lance_table::format::{DETACHED_VERSION_MASK, is_detached_version};
@@ -290,7 +290,7 @@ async fn initial_mount_inspection_error_worker() {
             &mut manifest,
             None,
             &winner.table_state.base,
-            &winner.table_state.object_store,
+            &winner.table_state.storage,
             |store, manifest, indices, path, transaction| {
                 Box::pin(async move {
                     let result =
@@ -848,32 +848,20 @@ async fn test_versions_with_options(
         );
     }
 
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let full = dataset.versions().await.unwrap();
-    let full_reads = dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .read_iops;
+    let full_reads = dataset.table_state.storage.io_stats_incremental().read_iops;
     dataset
         .versions_with_options(0, Some(2), true)
         .await
         .unwrap();
-    let page_reads = dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .read_iops;
+    let page_reads = dataset.table_state.storage.io_stats_incremental().read_iops;
     assert_eq!(full_reads - page_reads, 3);
 
     let page = dataset.versions_before(4, Some(2)).await.unwrap();
     assert_eq!(version_ids(&page), vec![3, 2]);
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_iops,
+        dataset.table_state.storage.io_stats_incremental().read_iops,
         page_reads
     );
     assert_eq!(page[0].manifest_size, full[2].manifest_size);
@@ -976,7 +964,7 @@ async fn test_versions_before_rejects_sibling_manifest() {
     let right = root.create_branch("right", 1, None).await.unwrap();
     assert_eq!(left.uuid(), right.uuid());
     root.table_state
-        .object_store
+        .storage
         .copy(
             &right.manifest_location().path,
             &left.manifest_location().path,
@@ -1001,7 +989,7 @@ async fn test_versions_before_ignores_noncanonical_manifests() {
         let dest = Path::parse(format!("{base}/_versions/{alias}")).unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .copy(&path, &dest)
             .await
             .unwrap();
@@ -1923,7 +1911,7 @@ async fn test_tag(
         let mut before = dataset.tags().get("tag1").await.unwrap();
         before.updated_at = Some(chrono::DateTime::UNIX_EPOCH);
         dataset
-            .object_store(None)
+            .storage(None)
             .await
             .unwrap()
             .put(&tag_path, &serde_json::to_vec(&before).unwrap())
@@ -1954,7 +1942,7 @@ impl CommitHandler for PublishDuringTagResolution {
         &self,
         base: &Path,
         version: u64,
-        store: &ObjectStore,
+        store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1981,7 +1969,7 @@ impl CommitHandler for PublishDuringTagResolution {
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
         base: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2074,7 +2062,7 @@ async fn test_tag_retarget_observes_concurrent_writer(#[case] mutation: &'static
         inner: first.commit_handler(),
     };
     first.refs = Refs::new(
-        first.table_state.object_store.clone(),
+        first.table_state.storage.clone(),
         Arc::new(peer),
         first.branch_location(),
     );
@@ -2165,7 +2153,7 @@ async fn test_create_ref_metadata_without_overwrite() {
             Ok(())
         }),
     );
-    let mut store = dataset.table_state.object_store.as_ref().clone();
+    let mut store = dataset.table_state.storage.as_ref().clone();
     store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
@@ -2779,6 +2767,26 @@ async fn test_create_branch_and_shallow_clone_from_other_branch() {
     );
 }
 
+/// A branch reads the files it inherits through its parent's registered base.
+/// On `memory://` that base must resolve to the store the table was written
+/// to, which holds the only copy of the files.
+#[rstest]
+#[case::root("memory://")]
+#[case::path("memory://table")]
+#[tokio::test]
+async fn test_memory_branch_reads_inherited_data(#[case] uri: &str) {
+    let mut root = Dataset::write(id_rows(0, 2), uri, None).await.unwrap();
+    root.append(id_rows(2, 2), None).await.unwrap();
+    let mut branch = root.create_branch("exp", 2, None).await.unwrap();
+
+    let ids = branch.scan().try_into_batch().await.unwrap();
+    let ids = ids["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, vec![0, 1, 2, 3]);
+
+    branch.delete("id = 0").await.unwrap();
+    assert_eq!(branch.count_rows(None).await.unwrap(), 3);
+}
+
 #[tokio::test]
 async fn test_main_branch_management() {
     let tempdir = TempDir::default();
@@ -2979,7 +2987,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         .naming_scheme
         .manifest_path(&root.table_state.base, future.version);
     lance_table::io::commit::write_manifest_file_to_path(
-        &root.table_state.object_store,
+        &root.table_state.storage,
         &mut future,
         None,
         &path,
@@ -3010,7 +3018,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     shadow.version = 3;
     branch
         .table_state
-        .object_store
+        .storage
         .put(
             &tag_path(&branch.table_state.base, "snapshot"),
             &serde_json::to_vec(&shadow).unwrap(),
@@ -3029,7 +3037,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     shadow.version = 999;
     branch
         .table_state
-        .object_store
+        .storage
         .put(
             &tag_path(&branch.table_state.base, "snapshot"),
             &serde_json::to_vec(&shadow).unwrap(),
@@ -3050,7 +3058,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     let mut unreadable = exact.manifest().clone();
     unreadable.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
     lance_table::io::commit::write_manifest_file_to_path(
-        &branch.table_state.object_store,
+        &branch.table_state.storage,
         &mut unreadable,
         None,
         &target,
@@ -3068,7 +3076,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
 
     let mut wrong = branch.manifest().clone();
     lance_table::io::commit::write_manifest_file_to_path(
-        &branch.table_state.object_store,
+        &branch.table_state.storage,
         &mut wrong,
         None,
         &target,
@@ -3083,12 +3091,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         .unwrap_err();
     assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
     assert!(error.to_string().contains("team/dev@2"), "{error}");
-    branch
-        .table_state
-        .object_store
-        .delete(&target)
-        .await
-        .unwrap();
+    branch.table_state.storage.delete(&target).await.unwrap();
     let error = DatasetBuilder::from_uri(root.uri())
         .with_tag("snapshot")
         .load()
@@ -3163,7 +3166,7 @@ async fn test_tag_checkout_branch_replacement(#[case] warm: bool, #[case] has_et
             Ok(())
         }),
     );
-    let options = ObjectStoreParams {
+    let options = StorageParams {
         backend_wrappers: vec![Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))],
         ..Default::default()
     };
@@ -3290,7 +3293,7 @@ async fn test_tag_checkout_branch_replacement_dictionary(
         .unwrap()
         .values = Some(Arc::new(StringArray::from(vec!["after!"])));
     lance_table::io::commit::write_manifest_file_to_path(
-        &dev.table_state.object_store,
+        &dev.table_state.storage,
         &mut manifest,
         None,
         &replacement,
@@ -3337,7 +3340,7 @@ async fn test_tag_checkout_branch_replacement_dictionary(
     let opened = DatasetBuilder::from_uri(&uri)
         .with_session(Arc::new(session))
         .with_tag("pin")
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(block_size),
             backend_wrappers: vec![Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))],
             ..Default::default()
@@ -3418,7 +3421,7 @@ async fn test_explicit_version_open_replacement_dictionary(
         .unwrap()
         .values = Some(Arc::new(StringArray::from(vec!["after!".repeat(repeats)])));
     lance_table::io::commit::write_manifest_file_to_path(
-        &root.table_state.object_store,
+        &root.table_state.storage,
         &mut manifest,
         None,
         &replacement,
@@ -3476,7 +3479,7 @@ async fn test_explicit_version_open_replacement_dictionary(
     let opened = DatasetBuilder::from_uri(&uri)
         .with_session(session)
         .with_version(1)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(block_size),
             backend_wrappers: vec![wrapper],
             ..Default::default()
@@ -3583,7 +3586,7 @@ async fn test_tag_checkout_branch_replacement_inline(
     let policy = Arc::new(Mutex::new(policy));
     let reader = DatasetBuilder::from_uri(&uri)
         .with_metadata_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(if payload_size > 2048 { 128 } else { 2048 }),
             backend_wrappers: vec![Arc::new(BranchTagReadPolicy(policy.clone()))],
             ..Default::default()
@@ -3771,7 +3774,7 @@ async fn test_tag_checkout_branch_replacement_index_section(
         .with_tag("pin")
         .with_metadata_cache_size_bytes(if prefetched.is_some() { 1 << 20 } else { 0 })
         .with_index_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(block_size),
             backend_wrappers: vec![Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))],
             ..Default::default()
@@ -3787,12 +3790,7 @@ async fn test_tag_checkout_branch_replacement_index_section(
             .table_state
             .transactions_dir()
             .join(first.manifest.transaction_file.as_deref().unwrap());
-        first
-            .table_state
-            .object_store
-            .delete(&sidecar)
-            .await
-            .unwrap();
+        first.table_state.storage.delete(&sidecar).await.unwrap();
         assert_eq!(
             retained.read_transaction().await.unwrap().unwrap().uuid,
             selected
@@ -3823,7 +3821,7 @@ async fn test_tag_checkout_branch_replacement_index_section(
         assert!(
             !first
                 .table_state
-                .object_store
+                .storage
                 .exists(&old_sidecar)
                 .await
                 .unwrap()
@@ -3914,11 +3912,7 @@ async fn test_deleted_branch_cannot_checkout_retained_manifests() {
     root.tags().create("snapshot", ("exp", 1)).await.unwrap();
     // Model an interrupted cleanup or an in-flight writer leaving manifests.
     let metadata = branch_contents_path(&root.table_state.base, "exp");
-    root.table_state
-        .object_store
-        .delete(&metadata)
-        .await
-        .unwrap();
+    root.table_state.storage.delete(&metadata).await.unwrap();
 
     for version in [None, Some(1)] {
         let error = root.checkout_version(("exp", version)).await.unwrap_err();
@@ -3958,7 +3952,7 @@ impl CommitHandler for DeleteBranchOnCommit {
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
         base_path: &Path,
-        object_store: &lance_io::object_store::ObjectStore,
+        storage: &lance_io::storage::Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -3976,7 +3970,7 @@ impl CommitHandler for DeleteBranchOnCommit {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -4043,7 +4037,7 @@ async fn test_deleted_branch_cleanup_failure_keeps_ref_authoritative(
     root.append(id_rows(2, 1), None).await.unwrap();
     let mut deleted = root.create_branch("a", 2, None).await.unwrap();
     root.create_branch("a/b", 1, None).await.unwrap();
-    let mut store = root.table_state.object_store.as_ref().clone();
+    let mut store = root.table_state.storage.as_ref().clone();
     store.apply_wrapper(&TestBackendWrapper::new(|inner| {
         Arc::new(DirectoryMarkerStore {
             inner,
@@ -4069,7 +4063,7 @@ async fn test_deleted_branch_cleanup_failure_keeps_ref_authoritative(
     assert!(
         deleted
             .table_state
-            .object_store
+            .storage
             .exists(&deleted.table_state.manifest_location.path)
             .await
             .unwrap()
@@ -4086,7 +4080,7 @@ async fn test_deleted_branch_cleanup_failure_keeps_ref_authoritative(
 
     // Finish the failed cleanup before reusing the name for a different history.
     root.refs = Refs::new(
-        root.table_state.object_store.clone(),
+        root.table_state.storage.clone(),
         root.commit_handler(),
         root.branch_location(),
     );
@@ -4284,14 +4278,14 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup(
     }
 
     // The test owns the only writer and now knows its outcome.
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let directory = dataset
         .table_state
         .base
         .clone()
         .join("_refs")
         .join("intents");
-    let mut intents = store.list(Some(directory));
+    let mut intents = store.list(Some(&directory));
     let marker = intents.try_next().await.unwrap().unwrap().location;
     assert!(intents.try_next().await.unwrap().is_none());
     store.delete(&marker).await.unwrap();
@@ -4393,7 +4387,7 @@ async fn test_branch_clone_preserves_landed_commit(
 }
 
 #[tokio::test]
-async fn test_branch_reservation_uses_replaced_object_store() {
+async fn test_branch_reservation_uses_replaced_storage() {
     let original = Dataset::write(
         id_rows(0, 2),
         "memory:///table",
@@ -4404,9 +4398,9 @@ async fn test_branch_reservation_uses_replaced_object_store() {
     )
     .await
     .unwrap();
-    let source = &original.table_state.object_store;
-    let replacement = Arc::new(ObjectStore::memory());
-    let mut files = source.list(Some(original.table_state.base.clone()));
+    let source = &original.table_state.storage;
+    let replacement = Arc::new(Storage::memory());
+    let mut files = source.list(Some(&original.table_state.base));
     while let Some(file) = files.try_next().await.unwrap() {
         let bytes = source.read_one_all(&file.location).await.unwrap();
         replacement.put(&file.location, &bytes).await.unwrap();
@@ -4421,7 +4415,7 @@ async fn test_branch_reservation_uses_replaced_object_store() {
         .join("_versions")
         .join("1.manifest");
     replacement.put(&leftover, b"leftover").await.unwrap();
-    let rebound = original.with_object_store(replacement.clone(), None);
+    let rebound = original.with_storage(replacement.clone(), None);
     let error = rebound.reserve_branch("candidate", 1).await.unwrap_err();
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("leftover version data"));
@@ -4471,8 +4465,8 @@ async fn test_reserve_branch_pins_source_until_completion() {
     assert!(
         dataset
             .table_state
-            .object_store
-            .list(Some(branch_path))
+            .storage
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -4506,9 +4500,9 @@ async fn test_reserve_branch_pins_source_until_completion() {
 #[case::local(false)]
 #[case::file_object_store(true)]
 #[tokio::test]
-async fn test_delete_with_pending_reservation(#[case] use_object_store: bool) {
+async fn test_delete_with_pending_reservation(#[case] use_storage: bool) {
     let dir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{prefix}{}", dir.path_str())
     } else {
@@ -4621,10 +4615,10 @@ async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] wit
 #[tokio::test]
 async fn test_delete_with_pending_reservation_and_unresolved_storage(
     #[case] on_branch: bool,
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
 ) {
     let dir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", dir.path_str())
     } else {
         dir.path_str()
@@ -4757,8 +4751,8 @@ async fn test_complete_branch_rejects_a_removed_or_replaced_reservation() {
     assert!(
         dataset
             .table_state
-            .object_store
-            .list(Some(branch_path.clone()))
+            .storage
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -4773,8 +4767,8 @@ async fn test_complete_branch_rejects_a_removed_or_replaced_reservation() {
     assert!(
         dataset
             .table_state
-            .object_store
-            .list(Some(branch_path))
+            .storage
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -4858,7 +4852,7 @@ async fn test_create_branch_rejects_orphaned_versions(
     dataset.branches().create("exp", 1, None).await.unwrap();
     // Choose the branch's naming scheme independently of create_branch's default.
     let mut orphan = CommitBuilder::new(branch_location.uri.as_str())
-        .with_object_store(dataset.table_state.object_store.clone())
+        .with_storage(dataset.table_state.storage.clone())
         .with_commit_handler(dataset.table_state.commit_handler.clone())
         .enable_v2_manifest_paths(enable_v2_manifest_paths)
         .execute(Transaction::new(
@@ -4880,14 +4874,14 @@ async fn test_create_branch_rejects_orphaned_versions(
     // depending on whether writes through deleted handles are permitted.
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&branch_contents_path(&dataset.table_state.base, "exp"))
         .await
         .unwrap();
     if remove_first_manifest {
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&first_manifest)
             .await
             .unwrap();
@@ -4915,7 +4909,7 @@ async fn test_create_branch_rejects_orphaned_versions(
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&orphan.table_state.manifest_location.path)
                 .await
                 .unwrap()
@@ -4923,7 +4917,7 @@ async fn test_create_branch_rejects_orphaned_versions(
         assert_eq!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&first_manifest)
                 .await
                 .unwrap(),
@@ -4980,8 +4974,10 @@ async fn test_create_branch_name_storage_limits(
         assert!(
             dataset
                 .table_state
-                .object_store
-                .list(Some(base_branches_contents_path(&dataset.table_state.base)))
+                .storage
+                .list(Some(&base_branches_contents_path(
+                    &dataset.table_state.base
+                )))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -5011,18 +5007,15 @@ async fn test_create_branch_name_storage_limits(
 }
 
 pub(super) async fn memory_config() -> storage::BackendConfig {
-    lance_io::object_store::providers::memory::MemoryStoreProvider
-        .new_backend(
-            Url::parse("memory:///").unwrap(),
-            &ObjectStoreParams::default(),
-        )
+    lance_io::storage::providers::memory::MemoryStoreProvider
+        .new_backend(Url::parse("memory:///").unwrap(), &StorageParams::default())
         .await
         .unwrap()
 }
 
 #[rstest]
 #[case::released_local("é".repeat(22), false)]
-#[case::object_store("x".repeat(300), true)]
+#[case::storage("x".repeat(300), true)]
 #[tokio::test]
 async fn test_existing_branch_above_creation_limit(
     #[case] branch_name: String,
@@ -5035,7 +5028,7 @@ async fn test_existing_branch_above_creation_limit(
         let session = Arc::new(Session::default());
         session.store_registry().insert(
             "memory",
-            Arc::new(TestObjectStoreProvider(memory_config().await)),
+            Arc::new(TestStorageProvider(memory_config().await)),
         );
         let dataset = Dataset::write(
             id_rows(0, 2),
@@ -5108,8 +5101,8 @@ async fn test_existing_branch_above_creation_limit(
     assert!(
         dataset
             .table_state
-            .object_store
-            .list(Some(branch_path))
+            .storage
+            .list(Some(&branch_path))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5124,8 +5117,8 @@ async fn test_opendal_hierarchical_branch_lifecycle() {
     let session = Arc::new(Session::default());
     session.store_registry().insert(
         "memory",
-        Arc::new(TestObjectStoreProvider(
-            ObjectStore::opendal_memory_backend_for_test(),
+        Arc::new(TestStorageProvider(
+            Storage::opendal_memory_backend_for_test(),
         )),
     );
     let uri = "memory:///table";
@@ -5134,7 +5127,7 @@ async fn test_opendal_hierarchical_branch_lifecycle() {
         uri,
         Some(WriteParams {
             session: Some(session.clone()),
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![Arc::new(
                     lance_io::utils::tracking_store::IOTracker::default(),
                 )],
@@ -5150,7 +5143,7 @@ async fn test_opendal_hierarchical_branch_lifecycle() {
     // that key directly, independently of the new branch reservation code.
     let parent = "features/nested";
     let parent_ref = Path::from("table/_refs/branches/features/nested.json");
-    let store = main.table_state.object_store.clone();
+    let store = main.table_state.storage.clone();
     let manifest_size = store.size(&main.manifest_location().path).await.unwrap();
     let bytes = serde_json::to_vec(&serde_json::json!({
         "parentBranch": null,
@@ -5235,13 +5228,13 @@ async fn test_list_hierarchical_branches() {
     .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .copy(&encoded_path, &nested_path)
         .await
         .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&encoded_path)
         .await
         .unwrap();
@@ -5298,7 +5291,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
             Ok(())
         }),
     );
-    let mut store = dataset.table_state.object_store.as_ref().clone();
+    let mut store = dataset.table_state.storage.as_ref().clone();
     store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
@@ -5330,9 +5323,9 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .list(Some(
-                    dataset
+                    &dataset
                         .table_state
                         .base
                         .clone()
@@ -5355,7 +5348,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&branch_contents_path(&dataset.table_state.base, "retained"))
                 .await
                 .unwrap()
@@ -5365,11 +5358,11 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
 
 #[rstest]
 #[case::local(false)]
-#[case::object_store(true)]
+#[case::storage(true)]
 #[tokio::test]
-async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_store: bool) {
+async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_storage: bool) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{path_prefix}{}", tempdir.path_str())
     } else {
@@ -5421,7 +5414,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
                     concurrent_ref_reads_for_policy.fetch_add(1, AtomicOrdering::SeqCst) + 1;
                 // Local file reads bypass the proxy. Object-store refs are read once
                 // during the cleanup list before the existence recheck.
-                let recheck_read = if use_object_store { 2 } else { 1 };
+                let recheck_read = if use_storage { 2 } else { 1 };
                 if reads == recheck_read {
                     std::fs::remove_file(to_local_path(&concurrent_ref_for_policy)).unwrap();
                     has_removed_concurrent_ref_for_policy.store(true, AtomicOrdering::SeqCst);
@@ -5430,7 +5423,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
             Ok(())
         }),
     );
-    let mut store = dataset.table_state.object_store.as_ref().clone();
+    let mut store = dataset.table_state.storage.as_ref().clone();
     store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
@@ -5441,7 +5434,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .exists(&branch.table_state.manifest_location.path)
             .await
             .unwrap()
@@ -5449,8 +5442,8 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     assert!(
         !dataset
             .table_state
-            .object_store
-            .list(Some(branch.table_state.base.clone()))
+            .storage
+            .list(Some(&branch.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5462,7 +5455,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&branch.table_state.manifest_location.path)
             .await
             .unwrap()
@@ -5470,7 +5463,7 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&concurrent_ref)
             .await
             .unwrap()
@@ -5479,8 +5472,8 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     assert!(
         dataset
             .table_state
-            .object_store
-            .list(Some(branch.table_state.base.clone()))
+            .storage
+            .list(Some(&branch.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5489,8 +5482,8 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
     assert!(
         dataset
             .table_state
-            .object_store
-            .list(Some(concurrent.table_state.base.clone()))
+            .storage
+            .list(Some(&concurrent.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()
@@ -5505,11 +5498,11 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
 async fn test_delete_preserves_branch_created_during_cleanup(
     #[case] deleted: &'static str,
     #[case] created: &'static str,
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
     #[values(false, true)] after_cleanup_listing: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{path_prefix}{}", tempdir.path_str())
     } else {
@@ -5581,7 +5574,7 @@ async fn test_delete_preserves_branch_created_during_cleanup(
             {
                 // Rechecking the pending ref happens after cleanup has collected the names.
                 // Only file-object-store also opens this ref through the proxy while listing.
-                pending_reads.fetch_add(1, AtomicOrdering::SeqCst) == usize::from(use_object_store)
+                pending_reads.fetch_add(1, AtomicOrdering::SeqCst) == usize::from(use_storage)
             } else {
                 false
             };
@@ -5596,7 +5589,7 @@ async fn test_delete_preserves_branch_created_during_cleanup(
             Ok(())
         }),
     );
-    let mut store = dataset.table_state.object_store.as_ref().clone();
+    let mut store = dataset.table_state.storage.as_ref().clone();
     store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
     dataset.refs = Refs::new(
         Arc::new(store),
@@ -5624,13 +5617,196 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     );
 }
 
+/// On a store without directories, deleting `a/b` must not remove a sibling
+/// `a/c` created while the delete runs. A sibling created before cleanup's
+/// final listing survives the cleanup. A sibling created during removal is
+/// refused by the delete's subtree intent and succeeds on retry.
+#[rstest]
+#[case::before_final_listing(false)]
+#[case::during_removal(true)]
+#[tokio::test]
+async fn test_delete_preserves_sibling_created_during_cleanup(#[case] during_removal: bool) {
+    let mut dataset = Dataset::write(id_rows(0, 2), "memory://", None)
+        .await
+        .unwrap();
+    dataset.create_branch("a/b", 1, None).await.unwrap();
+
+    let mut creator = dataset.clone();
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    // The proxy hook is synchronous, so keep the other client on a separate
+    // runtime and OS thread rather than blocking the async or CPU pools.
+    let creator_thread = std::thread::spawn(move || {
+        start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let result = creator.create_branch("a/c", 1, None).await.map(|_| ());
+                done_tx.send(()).unwrap();
+                result
+            })
+    });
+
+    let target = branch_contents_path(&dataset.table_state.base, "a/b");
+    let tree = dataset.table_state.base.clone().join("tree");
+    let unlinked = AtomicBool::new(false);
+    let done_rx = Mutex::new(done_rx);
+    let has_created_sibling = Arc::new(AtomicBool::new(false));
+    let paused = has_created_sibling.clone();
+    let mut policy = ProxyBackendPolicy::new();
+    // The pause points assume that `delete` unlinks the ref, then registers
+    // its subtree intent before the final listing, then removes storage
+    // under `tree/` with a `list` or `delete`. `list_with_delimiter` does not
+    // reach this hook. The assertion after the delete catches a cleanup that
+    // never pauses.
+    policy.set_before_policy(
+        "create_during_cleanup",
+        Arc::new(move |method, path| {
+            if method == "delete" && path == &target {
+                unlinked.store(true, AtomicOrdering::SeqCst);
+                return Ok(());
+            }
+            let is_pause_point = if during_removal {
+                matches!(method, "list" | "delete") && path.prefix_matches(&tree)
+            } else {
+                method == "put"
+                    && path
+                        .filename()
+                        .is_some_and(|name| name.starts_with("delete-"))
+            };
+            if unlinked.load(AtomicOrdering::SeqCst)
+                && is_pause_point
+                && !paused.swap(true, AtomicOrdering::SeqCst)
+            {
+                start_tx.send(()).unwrap();
+                done_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let mut store = dataset.table_state.storage.as_ref().clone();
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
+    dataset.refs = Refs::new(
+        Arc::new(store),
+        dataset.commit_handler(),
+        dataset.branch_location(),
+    );
+
+    dataset.delete_branch("a/b").await.unwrap();
+    assert!(
+        has_created_sibling.load(AtomicOrdering::SeqCst),
+        "cleanup never paused after the ref was unlinked"
+    );
+    let created = creator_thread.join().unwrap();
+    if during_removal {
+        let error = created.unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+        dataset.create_branch("a/c", 1, None).await.unwrap();
+    } else {
+        created.unwrap();
+    }
+    let branches = dataset.list_branches().await.unwrap();
+    assert_eq!(branches.keys().collect::<Vec<_>>(), vec!["a/c"]);
+    let sibling = dataset.checkout_branch("a/c").await.unwrap();
+    assert_eq!(sibling.count_rows(None).await.unwrap(), 2);
+}
+
+/// Deleting a nested branch removes everything stored under its directory,
+/// including every dataset directory, while its sibling keeps its data.
+#[rstest]
+#[case::memory("memory")]
+#[case::local("local")]
+#[case::file_object_store("file-object-store")]
+#[tokio::test]
+async fn test_delete_branch_removes_all_of_its_storage(#[case] store: &str) {
+    use crate::index::DatasetIndexExt;
+    use lance_index::{IndexType, scalar::ScalarIndexParams};
+
+    let tempdir = TempDir::default();
+    let uri = match store {
+        "memory" => "memory://".to_string(),
+        "local" => tempdir.path_str(),
+        _ => {
+            let path_prefix = if cfg!(windows) { "/" } else { "" };
+            format!("file-object-store://{path_prefix}{}", tempdir.path_str())
+        }
+    };
+    let mut root = Dataset::write(id_rows(0, 4), &uri, None).await.unwrap();
+    root.create_branch("a/c", 1, None).await.unwrap();
+    let mut deleted = root.create_branch("a/b", 1, None).await.unwrap();
+    deleted.append(id_rows(4, 2), None).await.unwrap();
+    deleted.delete("id = 0").await.unwrap();
+    deleted
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    // Directories the steps above do not write.
+    let base = deleted.table_state.base.clone();
+    for directory in ["_blobs", "_fri", "_a1b2c3d4_mem_wal"] {
+        root.table_state
+            .storage
+            .put(&base.clone().join(directory).join("file"), b"x")
+            .await
+            .unwrap();
+    }
+    let object_store = root.table_state.storage.clone();
+    let list = |prefix: Path| {
+        let store = object_store.clone();
+        async move {
+            store
+                .list(Some(&prefix))
+                .map_ok(|file| file.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        }
+    };
+    let written = list(base.clone()).await;
+    for directory in [
+        "data",
+        "_versions",
+        "_transactions",
+        "_deletions",
+        "_indices",
+    ] {
+        let prefix = format!("{base}/{directory}/");
+        assert!(
+            written.iter().any(|file| file.starts_with(&prefix)),
+            "branch a/b should have written {directory}: {written:?}"
+        );
+    }
+
+    root.delete_branch("a/b").await.unwrap();
+
+    let remaining = list(base.clone()).await;
+    assert!(remaining.is_empty(), "a/b left {remaining:?}");
+    if store != "memory" {
+        let directory = tempdir.std_path().join("tree/a/b");
+        assert!(!directory.exists(), "{} remains", directory.display());
+    }
+    let sibling = root.checkout_branch("a/c").await.unwrap();
+    assert_eq!(sibling.count_rows(None).await.unwrap(), 4);
+}
+
 #[rstest]
 #[case::local(false)]
-#[case::object_store(true)]
+#[case::storage(true)]
 #[tokio::test]
-async fn test_concurrent_branch_deletes_and_listing(#[case] use_object_store: bool) {
+async fn test_concurrent_branch_deletes_and_listing(#[case] use_storage: bool) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{path_prefix}{}", tempdir.path_str())
     } else {
@@ -5677,8 +5853,8 @@ async fn test_concurrent_branch_deletes_and_listing(#[case] use_object_store: bo
     assert!(dataset.list_branches().await.unwrap().is_empty());
     let files = dataset
         .table_state
-        .object_store
-        .list(Some(dataset.table_state.base.clone().join("tree")))
+        .storage
+        .list(Some(&dataset.table_state.base.clone().join("tree")))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -5804,11 +5980,11 @@ async fn test_delete_branch_with_shared_directory(
     #[case] remaining_branch: &str,
     #[case] force: bool,
     #[case] use_legacy_branch_creation: bool,
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
     #[values(false, true)] has_directory_marker: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{path_prefix}{}", tempdir.path_str())
     } else {
@@ -5839,7 +6015,7 @@ async fn test_delete_branch_with_shared_directory(
     remaining.append(data(20), Some(params())).await.unwrap();
 
     let marker_listings = has_directory_marker.then(|| {
-        let mut store = dataset.table_state.object_store.as_ref().clone();
+        let mut store = dataset.table_state.storage.as_ref().clone();
         let listings = Arc::new(AtomicUsize::new(0));
         store.apply_wrapper(&TestBackendWrapper::new(|inner| {
             Arc::new(DirectoryMarkerStore {
@@ -5849,27 +6025,20 @@ async fn test_delete_branch_with_shared_directory(
             })
         }));
         let store = Arc::new(store);
-        dataset.table_state.object_store = store.clone();
+        dataset.table_state.storage = store.clone();
         dataset.refs = Refs::new(store, dataset.commit_handler(), dataset.branch_location());
         listings
     });
     if force {
         let metadata = branch_contents_path(&dataset.table_state.base, "a");
-        dataset
-            .table_state
-            .object_store
-            .delete(&metadata)
-            .await
-            .unwrap();
+        dataset.table_state.storage.delete(&metadata).await.unwrap();
         dataset.force_delete_branch("a").await.unwrap();
     } else {
         dataset.delete_branch("a").await.unwrap();
     }
     if let Some(listings) = marker_listings {
-        assert_eq!(
-            listings.load(AtomicOrdering::SeqCst),
-            usize::from(remaining_branch.starts_with("a/"))
-        );
+        // Cleanup always lists the deleted branch's own directory, once.
+        assert_eq!(listings.load(AtomicOrdering::SeqCst), 1);
     }
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1);
@@ -5881,8 +6050,8 @@ async fn test_delete_branch_with_shared_directory(
     }
     let files = dataset
         .table_state
-        .object_store
-        .list(Some(deleted.table_state.base.clone()))
+        .storage
+        .list(Some(&deleted.table_state.base))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -5908,15 +6077,15 @@ async fn test_delete_branch_with_shared_directory(
 
 #[rstest]
 #[case::direct(false, false)]
-#[case::object_store(true, false)]
+#[case::storage(true, false)]
 #[case::rooted(false, true)]
 #[tokio::test]
 async fn test_delete_branch_preserves_case_aliased_shared_directories(
-    #[case] use_object_store: bool,
+    #[case] use_storage: bool,
     #[case] is_rooted_store: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{path_prefix}{}", tempdir.path_str())
     } else {
@@ -5940,11 +6109,11 @@ async fn test_delete_branch_preserves_case_aliased_shared_directories(
     case_child.append(id_rows(30, 1), None).await.unwrap();
     if is_rooted_store {
         // A provider without native path resolution must preserve ambiguous subtrees.
-        let mut store = root.table_state.object_store.as_ref().clone();
+        let mut store = root.table_state.storage.as_ref().clone();
         store.store_prefix = "file$rooted-test".to_owned();
         assert!(!store.has_direct_local_paths());
         let store = Arc::new(store);
-        root.table_state.object_store = store.clone();
+        root.table_state.storage = store.clone();
         root.refs = Refs::new(store, root.commit_handler(), root.branch_location());
     }
 
@@ -5987,14 +6156,14 @@ async fn test_delete_branch_preserves_case_aliased_shared_directories(
 #[rstest]
 #[case::same_name(false, false)]
 #[case::alias(true, false)]
-#[case::alias_object_store(true, true)]
+#[case::alias_storage(true, true)]
 #[tokio::test]
 async fn test_delete_branch_preserves_aliased_parent_data(
     #[case] has_alias: bool,
-    #[case] use_object_store: bool,
+    #[case] use_storage: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         let path_prefix = if cfg!(windows) { "/" } else { "" };
         format!("file-object-store://{path_prefix}{}", tempdir.path_str())
     } else {
@@ -6088,12 +6257,12 @@ async fn test_delete_branch_preserves_unicode_aliased_parent_data() {
 async fn test_delete_branch_preserves_relocated_parent_data(
     #[case] dataset_dir: &str,
     #[case] alias: &str,
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
     #[values(false, true)] has_child: bool,
     #[values(false, true)] has_sibling: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", tempdir.path_str())
     } else {
         tempdir.path_str()
@@ -6173,18 +6342,18 @@ async fn test_delete_branch_preserves_relocated_parent_data(
 #[cfg(unix)]
 #[rstest]
 #[case::direct_nested(false, true)]
-#[case::object_store_nested(true, true)]
+#[case::storage_nested(true, true)]
 #[case::direct_alias(false, false)]
-#[case::object_store_alias(true, false)]
+#[case::storage_alias(true, false)]
 #[tokio::test]
 async fn test_delete_branch_preserves_nested_dataset_data(
-    #[case] use_object_store: bool,
+    #[case] use_storage: bool,
     #[case] relocate_into_deleted: bool,
     #[values(false, true)] deep_alias: bool,
     #[values(false, true)] has_child: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", tempdir.path_str())
     } else {
         tempdir.path_str()
@@ -6258,11 +6427,11 @@ async fn test_delete_branch_preserves_nested_dataset_data(
 #[tokio::test]
 async fn test_delete_branch_preserves_aliased_main_dataset(
     #[case] dataset_dir: &str,
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
     #[values(false, true)] has_child: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", tempdir.path_str())
     } else {
         tempdir.path_str()
@@ -6412,12 +6581,12 @@ impl StorageBackend for GateSpelledRefsStore {
 #[rstest]
 #[tokio::test]
 async fn test_delete_branch_preserves_shared_refs(
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
     #[values(false, true)] deep_alias: bool,
     #[values(false, true)] has_child: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", tempdir.path_str())
     } else {
         tempdir.path_str()
@@ -6489,10 +6658,10 @@ async fn test_delete_branch_preserves_shared_refs(
 #[tokio::test]
 async fn test_gatekeeper_case_spelled_shared_refs(
     #[case] spelling: &'static str,
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", tempdir.path_str())
     } else {
         tempdir.path_str()
@@ -6528,7 +6697,7 @@ async fn test_gatekeeper_case_spelled_shared_refs(
         &[0, 10],
     );
 
-    let mut store = root.table_state.object_store.as_ref().clone();
+    let mut store = root.table_state.storage.as_ref().clone();
     store.apply_wrapper(&TestBackendWrapper::new(|inner| {
         Arc::new(GateSpelledRefsStore {
             inner,
@@ -6537,7 +6706,7 @@ async fn test_gatekeeper_case_spelled_shared_refs(
         })
     }));
     let store = Arc::new(store);
-    root.table_state.object_store = store.clone();
+    root.table_state.storage = store.clone();
     root.refs = Refs::new(store, root.commit_handler(), root.branch_location());
     assert!(root.list_branches().await.unwrap().contains_key("retained"));
     root.delete_branch("a").await.unwrap();
@@ -6561,13 +6730,13 @@ async fn test_gatekeeper_case_spelled_shared_refs(
 #[rstest]
 #[tokio::test]
 async fn test_delete_branch_preserves_nested_blob_target(
-    #[values(false, true)] use_object_store: bool,
+    #[values(false, true)] use_storage: bool,
     #[values(false, true)] relocate_owned_child: bool,
     #[values(false, true)] is_file_alias: bool,
     #[values(false, true)] has_child: bool,
 ) {
     let tempdir = TempDir::default();
-    let uri = if use_object_store {
+    let uri = if use_storage {
         format!("file-object-store://{}", tempdir.path_str())
     } else {
         tempdir.path_str()
@@ -6851,13 +7020,13 @@ async fn test_branch() {
     assert_eq!(updated_branch1.version().version, 2);
     let _ = updated_branch1
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental();
     let branch1_versions = updated_branch1.version_refs().await.unwrap();
     let io_stats = updated_branch1
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental();
     assert_eq!(io_stats.read_bytes, 0);
@@ -7084,7 +7253,7 @@ async fn test_branch() {
     .unwrap();
     main_dataset
         .table_state
-        .object_store
+        .storage
         .copy(&staged_manifest, &staged_copy)
         .await
         .unwrap();
@@ -7101,13 +7270,13 @@ async fn test_branch() {
     );
     main_dataset
         .table_state
-        .object_store
+        .storage
         .remove_dir_all(Path::parse(format!("{}/tree/ghost", test_uri)).unwrap())
         .await
         .unwrap();
     main_dataset
         .table_state
-        .object_store
+        .storage
         .delete(&branch_contents_path(
             &main_dataset.table_state.base,
             "ghost",
@@ -7126,7 +7295,7 @@ async fn test_branch() {
     let branch_file = branch_contents_path(&root_location.path, "feature/nathan/branch3");
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&branch_file)
         .await
         .unwrap();
@@ -7140,7 +7309,7 @@ async fn test_branch() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&cleaned_path)
             .await
             .unwrap()
@@ -7159,7 +7328,7 @@ async fn test_branch() {
     let test_path = tempdir.obj_path();
     let branches = dataset
         .table_state
-        .object_store
+        .storage
         .read_dir(test_path.clone().join("tree"))
         .await
         .unwrap();
@@ -7497,11 +7666,9 @@ async fn test_catch_up_fallback_after_table_recreation(
     let mut original = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
     original.append(id_rows(1, 1), None).await.unwrap();
     let old_transaction = original.read_transaction().await.unwrap().unwrap();
-    let old_key = ManifestTransactionKey::new(
-        &original.table_state.object_store,
-        original.manifest_location(),
-    )
-    .unwrap();
+    let old_key =
+        ManifestTransactionKey::new(&original.table_state.storage, original.manifest_location())
+            .unwrap();
     let session = original.session.clone();
     std::fs::remove_dir_all(dir.std_path()).unwrap();
 
@@ -7516,14 +7683,14 @@ async fn test_catch_up_fallback_after_table_recreation(
         .load()
         .await
         .unwrap()
-        .with_object_store_wrappers([Arc::new(ManifestReadProbe {
+        .with_backend_wrappers([Arc::new(ManifestReadProbe {
             reject_if_match: true,
             omit_listing_etag,
             omit_body_etag,
             ..Default::default()
         }) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let new_key = ManifestTransactionKey::new(
-        &recreated.table_state.object_store,
+        &recreated.table_state.storage,
         recreated.manifest_location(),
     )
     .unwrap();
@@ -7587,7 +7754,7 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
     let mut transaction = dev.read_transaction().await.unwrap().unwrap();
     transaction.uuid = uuid::Uuid::new_v4().to_string();
     let replacement_write = lance_table::io::commit::write_manifest_file_to_path(
-        &dev.table_state.object_store,
+        &dev.table_state.storage,
         &mut manifest,
         None,
         &replacement,
@@ -7610,7 +7777,7 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
 
     let base = DatasetBuilder::from_uri(&uri)
         .with_metadata_cache_size_bytes(if cache_disabled { 0 } else { 1 << 20 })
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(BLOCK_SIZE),
             ..Default::default()
         })
@@ -7624,11 +7791,10 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
         replace_at,
         guarded_reads: AtomicUsize::new(0),
     });
-    let base = base.with_object_store_wrappers([Arc::new(ManifestReadProbe {
+    let base = base.with_backend_wrappers([Arc::new(ManifestReadProbe {
         replacement: Some(replacement.clone()),
         ..Default::default()
-    })
-        as Arc<dyn lance_io::storage::BackendWrapper>]);
+    }) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let error = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
         .await
         .unwrap_err();
@@ -7638,7 +7804,7 @@ async fn test_catch_up_refuses_replaced_manifest_generation(
     );
     assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
     assert!(error.to_string().contains("changed during commit catch-up"));
-    let key = ManifestTransactionKey::new(&base.table_state.object_store, &listed).unwrap();
+    let key = ManifestTransactionKey::new(&base.table_state.storage, &listed).unwrap();
     assert!(
         base.table_state
             .metadata_cache
@@ -7664,8 +7830,8 @@ async fn test_catch_up_cache_hit_pins_latest_transaction() {
     stale.uuid = uuid::Uuid::new_v4().to_string();
     let stale = Arc::new(stale);
     let cache = &base.table_state.metadata_cache;
-    let key = ManifestTransactionKey::new(&held.table_state.object_store, held.manifest_location())
-        .unwrap();
+    let key =
+        ManifestTransactionKey::new(&held.table_state.storage, held.manifest_location()).unwrap();
     cache.insert_with_key(&key, stale.clone()).await;
 
     let (latest, transactions) =
@@ -7712,7 +7878,7 @@ async fn test_catch_up_pins_index_section(#[case] block_size: usize, #[case] tok
     replacement_index.uuid = uuid::Uuid::new_v4();
     let replacement_uuid = replacement_index.uuid;
     lance_table::io::commit::write_manifest_file_to_path(
-        &writer.table_state.object_store,
+        &writer.table_state.storage,
         &mut manifest,
         Some(vec![replacement_index]),
         &replacement,
@@ -7731,7 +7897,7 @@ async fn test_catch_up_pins_index_section(#[case] block_size: usize, #[case] tok
         .load()
         .await
         .unwrap()
-        .with_object_store_wrappers([Arc::new(ManifestReadProbe {
+        .with_backend_wrappers([Arc::new(ManifestReadProbe {
             reject_if_match: tokenless,
             omit_body_etag: tokenless,
             ..Default::default()
@@ -7788,7 +7954,7 @@ async fn test_catch_up_append_without_conditional_get_or_index_cache() {
     )
     .await
     .unwrap()
-    .with_object_store_wrappers([Arc::new(ManifestReadProbe {
+    .with_backend_wrappers([Arc::new(ManifestReadProbe {
         reject_if_match: true,
         ..Default::default()
     }) as Arc<dyn lance_io::storage::BackendWrapper>]);
@@ -7846,7 +8012,7 @@ async fn test_tag_checkout_branch_replacement_conditional_read(#[case] unsupport
         interrupt_if_match: interrupted.clone(),
         ..Default::default()
     };
-    let wrapped = root.with_object_store_wrappers(vec![
+    let wrapped = root.with_backend_wrappers(vec![
         Arc::new(probe) as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     let pinned = wrapped.checkout_version("pin").await.unwrap();
@@ -7870,12 +8036,12 @@ async fn test_versions_reads_manifests_concurrently() {
     }
 
     let probe = Arc::new(ManifestReadProbe::default());
-    let dataset = dataset.with_object_store_wrappers(vec![
+    let dataset = dataset.with_backend_wrappers(vec![
         probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     // LANCE_IO_THREADS can legitimately reduce the window to one, so overlap is
     // only required when the effective window permits it.
-    let effective_window = dataset.table_state.object_store.io_parallelism();
+    let effective_window = dataset.table_state.storage.io_parallelism();
     let versions = dataset.versions().await.unwrap();
 
     let ids: Vec<u64> = versions.iter().map(|v| v.version).collect();
@@ -7907,7 +8073,7 @@ async fn test_versions_reads_manifests_concurrently() {
 async fn test_versions_descending_page_stops_listing_early() {
     let dataset = write_versions("memory://", 5, true).await;
     let probe = Arc::new(ManifestReadProbe::default());
-    let dataset = dataset.with_object_store_wrappers(vec![
+    let dataset = dataset.with_backend_wrappers(vec![
         probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
 
@@ -7983,7 +8149,7 @@ async fn test_versions_descending_page_enumerates_all_when_it_cannot_stop_early(
     };
     let dataset = write_versions(&uri, 5, enable_v2_manifest_paths).await;
     let probe = Arc::new(ManifestReadProbe::default());
-    let dataset = dataset.with_object_store_wrappers(vec![
+    let dataset = dataset.with_backend_wrappers(vec![
         probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     let context =
@@ -8013,7 +8179,7 @@ async fn write_timestamped_manifests(versions: impl IntoIterator<Item = (u64, u6
         "memory://",
         Some(WriteParams {
             enable_v2_manifest_paths: true,
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(64),
                 ..Default::default()
             }),
@@ -8027,7 +8193,7 @@ async fn write_timestamped_manifests(versions: impl IntoIterator<Item = (u64, u6
         manifest.version = version;
         manifest.timestamp_nanos = u128::from(seconds) * 1_000_000_000;
         write_manifest_file_to_path(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &mut manifest,
             None,
             &history_manifest_path(&dataset, version),
@@ -8068,7 +8234,7 @@ async fn test_version_as_of_orders_by_version(#[case] cutoff: i64, #[case] expec
         ..Default::default()
     });
     let dataset = dataset
-        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
+        .with_backend_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(cutoff, 0).unwrap();
     let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
         .await
@@ -8120,7 +8286,7 @@ async fn test_version_as_of_drops_prefetched_reads() {
         ..Default::default()
     });
     let dataset = dataset
-        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
+        .with_backend_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(3, 0).unwrap();
     let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
         .await
@@ -8176,12 +8342,12 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
         ..Default::default()
     });
     let wrapped = dataset
-        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
+        .with_backend_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
     let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(wrapped.version_as_of(cutoff), async {
             gate.started.notified().await;
-            let store = &dataset.table_state.object_store;
+            let store = &dataset.table_state.storage;
             match race {
                 ManifestReadRace::CleanupRecent => {
                     for version in 25..=30 {
@@ -8251,7 +8417,7 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
 #[tokio::test]
 async fn test_version_as_of_propagates_listing_not_found() {
     let dataset = write_timestamped_manifests([(1, 1)]).await;
-    let dataset = dataset.with_object_store_wrappers([Arc::new(ManifestReadProbe {
+    let dataset = dataset.with_backend_wrappers([Arc::new(ManifestReadProbe {
         fail_manifest_list: true,
         ..Default::default()
     })
@@ -8277,8 +8443,8 @@ async fn test_version_as_of_manifest_io(#[case] rank: Option<u64>) {
         write_timestamped_manifests((1..=VERSIONS).map(|version| (version, version))).await;
     let probe = Arc::new(ManifestReadProbe::default());
     let dataset = dataset
-        .with_object_store_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
-    assert_eq!(dataset.table_state.object_store.io_parallelism(), WINDOW);
+        .with_backend_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
+    assert_eq!(dataset.table_state.storage.io_parallelism(), WINDOW);
     let expected = rank.map(|rank| VERSIONS + 1 - rank);
     let cutoff = DateTime::<Utc>::from_timestamp(expected.unwrap_or(0) as i64 + 1, 0).unwrap();
     let page = dataset
@@ -8417,8 +8583,8 @@ async fn clone_branch_tree(source: &Dataset, branch: &str) {
                 .cloned()
                 .unwrap_or_default(),
         )
-        .with_object_store(source.table_state.object_store.clone())
-        .with_source_store(source.table_state.object_store.clone())
+        .with_storage(source.table_state.storage.clone())
+        .with_source_store(source.table_state.storage.clone())
         .with_commit_handler(source.table_state.commit_handler.clone())
         .with_exact_storage_format(source.manifest.data_storage_format.lance_file_format())
         .execute(Transaction::new(version, clone, None))

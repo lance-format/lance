@@ -1016,6 +1016,7 @@ impl InvertedIndexPlugin {
         progress: Arc<dyn IndexBuildProgress>,
         index_version: u32,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FTS training")?;
         params.validate_format_version()?;
         let legacy_version = Self::legacy_index_version(&params);
         if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
@@ -1169,6 +1170,7 @@ impl BasicTrainer for InvertedIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<InvertedIndexTrainingRequest>()
             .map_err(|_| {
@@ -1534,7 +1536,7 @@ mod tests {
     };
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::{ROW_ID, utils::tempfile::TempDir};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
 
     #[test]
@@ -1661,7 +1663,7 @@ mod tests {
             let cache = Arc::new(LanceCache::no_cache());
             let directory = TempDir::default();
             let store = Arc::new(LanceIndexStore::new(
-                ObjectStore::local().into(),
+                Storage::local().into(),
                 directory.obj_path(),
                 cache.clone(),
             ));

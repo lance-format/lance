@@ -5,17 +5,16 @@
 #![cfg(feature = "tos-test")]
 
 use futures::TryStreamExt;
-use lance_io::object_store::ObjectStore;
-use lance_io::storage::Path;
+use lance_io::storage::{Path, Storage};
 use tokio::io::AsyncWriteExt;
 
 fn tos_bucket() -> String {
     std::env::var("TOS_BUCKET").expect("TOS_BUCKET must be set")
 }
 
-async fn delete_prefix(store: &ObjectStore, prefix: &Path) {
+async fn delete_prefix(store: &Storage, prefix: &Path) {
     let locations = store
-        .list_objects(Some(prefix))
+        .list(Some(prefix))
         .map_ok(|meta| meta.location)
         .try_collect::<Vec<_>>()
         .await
@@ -31,7 +30,7 @@ async fn delete_prefix(store: &ObjectStore, prefix: &Path) {
 async fn test_tos_write_read_list_delete() {
     let prefix = format!("lance-tos-{}-{}", std::process::id(), rand::random::<u64>());
     let bucket = tos_bucket();
-    let (store, base_path) = ObjectStore::from_uri(&format!("tos://{bucket}/{prefix}"))
+    let (store, base_path) = Storage::from_uri(&format!("tos://{bucket}/{prefix}"))
         .await
         .unwrap();
     assert_eq!(base_path, Path::from(prefix.as_str()));
@@ -55,10 +54,7 @@ async fn test_tos_write_read_list_delete() {
             return Err("downloaded TOS object content did not match".into());
         }
 
-        let listed = store
-            .list_objects(Some(&base_path))
-            .try_collect::<Vec<_>>()
-            .await?;
+        let listed = store.list(Some(&base_path)).try_collect::<Vec<_>>().await?;
         if !listed.iter().any(|meta| meta.location == path) {
             return Err("uploaded TOS object was not returned by list".into());
         }

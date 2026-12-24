@@ -11,7 +11,6 @@ pub const DICT_INDICES_BITS_PER_VALUE: u64 = 32;
 use arrow_array::{
     Array, DictionaryArray, PrimitiveArray, UInt64Array,
     cast::AsArray,
-    make_array,
     types::{
         ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
         UInt32Type, UInt64Type,
@@ -170,6 +169,31 @@ pub(super) fn clear_out_of_range_null_keys(array: Arc<dyn Array>) -> Result<Arc<
     }
 }
 
+fn encoded_dictionary_values_impl<K: ArrowDictionaryKeyType>(
+    array: Arc<dyn Array>,
+) -> Result<Arc<dyn Array>> {
+    let dictionary = array.as_dictionary_opt::<K>().expect_ok()?;
+    let values = dictionary.values();
+    if values.is_empty() {
+        return Ok(values.clone());
+    }
+    // The physical key of every slot, null or not.  A key that is negative or out of range
+    // is skipped.
+    let mut is_selected = vec![false; values.len()];
+    is_selected[0] = true;
+    for &key in dictionary.keys().values().iter() {
+        if let Some(selected) = key.to_usize().and_then(|key| is_selected.get_mut(key)) {
+            *selected = true;
+        }
+    }
+    let indices = is_selected
+        .iter()
+        .enumerate()
+        .filter_map(|(index, is_selected)| is_selected.then_some(index as u64))
+        .collect::<UInt64Array>();
+    Ok(arrow_select::take::take(values, &indices, None)?)
+}
+
 /// Returns the values the structural encoder can store for any slice of one dictionary
 /// chunk.
 ///
@@ -181,38 +205,25 @@ pub(super) fn clear_out_of_range_null_keys(array: Arc<dyn Array>) -> Result<Arc<
 /// without values points its keys.  A chunk without values yields an empty array.
 pub fn encoded_dictionary_values(array: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
     let array = normalize_dict_nulls(array)?;
-    let dictionary = array.as_any_dictionary_opt().expect_ok()?;
-    let values = dictionary.values();
-    if values.is_empty() {
-        return Ok(values.clone());
+    match array.data_type() {
+        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
+            DataType::UInt8 => encoded_dictionary_values_impl::<UInt8Type>(array),
+            DataType::UInt16 => encoded_dictionary_values_impl::<UInt16Type>(array),
+            DataType::UInt32 => encoded_dictionary_values_impl::<UInt32Type>(array),
+            DataType::UInt64 => encoded_dictionary_values_impl::<UInt64Type>(array),
+            DataType::Int8 => encoded_dictionary_values_impl::<Int8Type>(array),
+            DataType::Int16 => encoded_dictionary_values_impl::<Int16Type>(array),
+            DataType::Int32 => encoded_dictionary_values_impl::<Int32Type>(array),
+            DataType::Int64 => encoded_dictionary_values_impl::<Int64Type>(array),
+            _ => Err(Error::not_supported_source(
+                format!("Unsupported dictionary key type: {}", key_type).into(),
+            )),
+        },
+        _ => Err(Error::internal(format!(
+            "Data type is not a dictionary: {}",
+            array.data_type()
+        ))),
     }
-    // The physical key of every slot, null or not.  A key that is negative or does not fit
-    // `i64` is out of range.
-    let physical_keys = make_array(
-        dictionary
-            .keys()
-            .to_data()
-            .into_builder()
-            .nulls(None)
-            .build()?,
-    );
-    let physical_keys = arrow_cast::cast(&physical_keys, &DataType::Int64)?;
-    let mut is_selected = vec![false; values.len()];
-    is_selected[0] = true;
-    for key in physical_keys.as_primitive::<Int64Type>().iter().flatten() {
-        if let Some(is_selected) = usize::try_from(key)
-            .ok()
-            .and_then(|key| is_selected.get_mut(key))
-        {
-            *is_selected = true;
-        }
-    }
-    let indices = is_selected
-        .iter()
-        .enumerate()
-        .filter_map(|(index, is_selected)| is_selected.then_some(index as u64))
-        .collect::<UInt64Array>();
-    Ok(arrow_select::take::take(values, &indices, None)?)
 }
 
 const EMPTY_INTERNER_SLOT: u32 = u32::MAX;
@@ -686,10 +697,210 @@ mod tests {
         buffer::LanceBuffer,
         data::{BlockInfo, FixedWidthDataBlock},
     };
-    use arrow_array::{Array, Int8Array, StringArray};
+    use arrow_array::{Array, Int8Array, StringArray, make_array};
     use arrow_buffer::{NullBuffer, ScalarBuffer};
     use rstest::rstest;
     use std::sync::Arc;
+
+    // Pre-change oracle using full-column Int64 cast.
+    fn reference_encoded_dictionary_values(array: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+        let array = normalize_dict_nulls(array)?;
+        let dictionary = array.as_any_dictionary_opt().expect_ok()?;
+        let values = dictionary.values();
+        if values.is_empty() {
+            return Ok(values.clone());
+        }
+        let physical_keys = make_array(
+            dictionary
+                .keys()
+                .to_data()
+                .into_builder()
+                .nulls(None)
+                .build()?,
+        );
+        let physical_keys = arrow_cast::cast(&physical_keys, &DataType::Int64)?;
+        let mut is_selected = vec![false; values.len()];
+        is_selected[0] = true;
+        for key in physical_keys.as_primitive::<Int64Type>().iter().flatten() {
+            if let Some(is_selected) = usize::try_from(key)
+                .ok()
+                .and_then(|key| is_selected.get_mut(key))
+            {
+                *is_selected = true;
+            }
+        }
+        let indices = is_selected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, is_selected)| is_selected.then_some(index as u64))
+            .collect::<UInt64Array>();
+        Ok(arrow_select::take::take(values, &indices, None)?)
+    }
+
+    fn assert_matches_oracle(array: Arc<dyn Array>, expected: Option<&[&str]>) {
+        let oracle = reference_encoded_dictionary_values(array.clone()).unwrap();
+        let actual = encoded_dictionary_values(array).unwrap();
+        assert_eq!(actual.as_ref(), oracle.as_ref());
+        if let Some(expected) = expected {
+            assert_eq!(
+                actual.as_string::<i32>(),
+                &StringArray::from(expected.to_vec())
+            );
+        }
+    }
+
+    fn make_dict<K: ArrowDictionaryKeyType>(
+        values: Vec<Option<&str>>,
+        keys: Vec<K::Native>,
+        validity: Option<Vec<bool>>,
+    ) -> Arc<dyn Array> {
+        let nulls = validity.map(NullBuffer::from);
+        let keys = PrimitiveArray::<K>::new(ScalarBuffer::from(keys), nulls);
+        let values = Arc::new(StringArray::from(values));
+        Arc::new(DictionaryArray::<K>::try_new(keys, values).unwrap())
+    }
+
+    #[test]
+    fn test_encoded_dictionary_values_all_key_types_and_edge_cases() {
+        let values = vec![Some("a"), Some("b"), Some("c"), Some("d"), Some("e")];
+
+        // Signed key types: non-null, nullable with negative/out-of-bounds garbage keys,
+        // in-range keys under nulls, and sliced dictionaries (offset > 0).
+        macro_rules! check_signed {
+            ($ty:ty) => {{
+                let non_null = make_dict::<$ty>(values.clone(), vec![2, 4, 2], None);
+                assert_matches_oracle(non_null, Some(&["a", "c", "e"]));
+
+                let nullable = make_dict::<$ty>(
+                    values.clone(),
+                    vec![
+                        1,
+                        -1,
+                        3,
+                        <$ty as arrow_array::types::ArrowPrimitiveType>::Native::MAX,
+                        <$ty as arrow_array::types::ArrowPrimitiveType>::Native::MIN,
+                    ],
+                    Some(vec![true, false, false, false, false]),
+                );
+                assert_matches_oracle(nullable.clone(), Some(&["a", "b", "d"]));
+
+                // Sliced with offset > 0: excludes index 0's valid key 1 and includes null slot key 3.
+                assert_matches_oracle(nullable.slice(1, 3), Some(&["a", "d"]));
+
+                // Empty dictionary values.
+                let empty_vals = make_dict::<$ty>(vec![], vec![0, -1], Some(vec![false, false]));
+                assert_matches_oracle(empty_vals, Some(&[]));
+
+                // Empty keys array with non-empty values still selects value 0.
+                let empty_keys = make_dict::<$ty>(values.clone(), vec![], None);
+                assert_matches_oracle(empty_keys, Some(&["a"]));
+
+                // Single-element dictionary.
+                let single = make_dict::<$ty>(vec![Some("only")], vec![0], None);
+                assert_matches_oracle(single, Some(&["only"]));
+
+                // All-null array with non-empty values and garbage keys.
+                let all_null = make_dict::<$ty>(
+                    values.clone(),
+                    vec![-5, 2, 100],
+                    Some(vec![false, false, false]),
+                );
+                assert_matches_oracle(all_null, Some(&["a", "c"]));
+            }};
+        }
+
+        // Unsigned key types: non-null, nullable with out-of-bounds garbage keys,
+        // in-range keys under nulls, and sliced dictionaries (offset > 0).
+        macro_rules! check_unsigned {
+            ($ty:ty) => {{
+                let non_null = make_dict::<$ty>(values.clone(), vec![2, 4, 2], None);
+                assert_matches_oracle(non_null, Some(&["a", "c", "e"]));
+
+                let nullable = make_dict::<$ty>(
+                    values.clone(),
+                    vec![
+                        1,
+                        3,
+                        <$ty as arrow_array::types::ArrowPrimitiveType>::Native::MAX,
+                        200,
+                    ],
+                    Some(vec![true, false, false, false]),
+                );
+                assert_matches_oracle(nullable.clone(), Some(&["a", "b", "d"]));
+
+                // Sliced with offset > 0.
+                assert_matches_oracle(nullable.slice(1, 2), Some(&["a", "d"]));
+
+                // Empty dictionary values.
+                let empty_vals = make_dict::<$ty>(vec![], vec![0, 1], Some(vec![false, false]));
+                assert_matches_oracle(empty_vals, Some(&[]));
+
+                // Empty keys array with non-empty values still selects value 0.
+                let empty_keys = make_dict::<$ty>(values.clone(), vec![], None);
+                assert_matches_oracle(empty_keys, Some(&["a"]));
+
+                // Single-element dictionary.
+                let single = make_dict::<$ty>(vec![Some("only")], vec![0], None);
+                assert_matches_oracle(single, Some(&["only"]));
+
+                // All-null array with non-empty values and garbage keys.
+                let all_null = make_dict::<$ty>(
+                    values.clone(),
+                    vec![
+                        2,
+                        <$ty as arrow_array::types::ArrowPrimitiveType>::Native::MAX,
+                    ],
+                    Some(vec![false, false]),
+                );
+                assert_matches_oracle(all_null, Some(&["a", "c"]));
+            }};
+        }
+
+        check_signed!(Int8Type);
+        check_signed!(Int16Type);
+        check_signed!(Int32Type);
+        check_signed!(Int64Type);
+        check_unsigned!(UInt8Type);
+        check_unsigned!(UInt16Type);
+        check_unsigned!(UInt32Type);
+        check_unsigned!(UInt64Type);
+    }
+
+    #[test]
+    fn test_encoded_dictionary_values_u64_and_i64_extremes() {
+        let values = vec![Some("a"), Some("b"), Some("c"), Some("d")];
+        let u64_extreme = make_dict::<UInt64Type>(
+            values.clone(),
+            vec![0, 2, (i64::MAX as u64) + 1, u64::MAX],
+            Some(vec![true, true, false, false]),
+        );
+        assert_matches_oracle(u64_extreme, Some(&["a", "c"]));
+
+        let i64_extreme = make_dict::<Int64Type>(
+            values,
+            vec![3, i64::MIN, -1, i64::MAX],
+            Some(vec![true, false, false, false]),
+        );
+        assert_matches_oracle(i64_extreme, Some(&["a", "d"]));
+    }
+
+    #[test]
+    fn test_encoded_dictionary_values_dense_with_null_values() {
+        let dict_len = 256usize;
+        let values: Vec<Option<&str>> = (0..dict_len)
+            .map(|i| if i % 17 == 0 { None } else { Some("v") })
+            .collect();
+        let keys: Vec<u16> = (0..1024).map(|i| ((i * 37) % dict_len) as u16).collect();
+        let validity: Vec<bool> = (0..1024).map(|i| i % 5 != 0).collect();
+        let dict = make_dict::<UInt16Type>(values, keys, Some(validity));
+        assert_matches_oracle(dict, None);
+    }
+
+    #[test]
+    fn test_encoded_dictionary_values_non_dict_errors() {
+        let arr: Arc<dyn Array> = Arc::new(StringArray::from(vec!["a", "b"]));
+        assert!(encoded_dictionary_values(arr).is_err());
+    }
 
     #[rstest]
     // Index 3 is reached only through a null slot; index 100 is out of range and skipped.

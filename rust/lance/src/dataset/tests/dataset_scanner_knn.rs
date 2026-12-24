@@ -1318,7 +1318,7 @@ async fn test_batch_knn_indexed_shares_unindexed_vector_reads(#[case] index: Ind
 
     let file = &ds.fragments().last().unwrap().files[0];
     let file_size = file.file_size_bytes.get().unwrap().get();
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     let mut tail_bytes = Vec::new();
     for count in [1, 8, 32] {
         let queries = FixedSizeListArray::try_new_from_values(
@@ -4985,7 +4985,7 @@ async fn test_batch_knn_quantized_refinement_routes_spread_queries(
         assert_eq!(indices.len(), 1);
         broken
             .table_state
-            .object_store
+            .storage
             .delete(
                 &broken
                     .indices_dir()
@@ -5178,7 +5178,7 @@ async fn test_batch_knn_quantized_refinement_shares_partition_reads() {
             fixture
                 .dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
                 .await
                 .unwrap();
@@ -6541,7 +6541,7 @@ async fn test_quantized_refinement_cache_saves_scoring_without_vector_reads(
             fixture
                 .dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
                 .await
                 .unwrap();
@@ -6600,7 +6600,7 @@ async fn test_quantized_refinement_cache_saves_scoring_without_vector_reads(
         fixture
             .dataset
             .table_state
-            .object_store
+            .storage
             .delete(&fixture.dataset.data_dir().join(file.path.as_str()))
             .await
             .unwrap();
@@ -7349,7 +7349,7 @@ async fn test_sq_explicit_remap_persists_compact_storage(#[case] quantized: bool
     assert_ne!(original.uuid, replacement.uuid);
     // Open the replacement files directly, with no FRI or partition cache.
     let raw = IvfHnswSqIndex::try_new(
-        fresh.object_store(None).await.unwrap(),
+        fresh.storage(None).await.unwrap(),
         fresh.indices_dir(),
         replacement.uuid,
         None,
@@ -7426,7 +7426,7 @@ async fn test_sq_explicit_remap_persists_compact_storage(#[case] quantized: bool
         let cached = assert_refinement_cache(&fresh, false).await;
         assert_eq!(assert_refinement_cache(&fresh, true).await, cached);
         fresh
-            .object_store(None)
+            .storage(None)
             .await
             .unwrap()
             .delete(
@@ -8428,4 +8428,140 @@ async fn test_flat_search_treats_element_nulls_as_zero() {
     let result = scanner.try_into_batch().await.unwrap();
     let distances = result[DIST_COL].as_primitive::<Float32Type>();
     assert_eq!(distances.values().as_ref(), &[0.0, 0.0, 0.0]);
+}
+
+#[tokio::test]
+async fn test_cosine_ivf_indexes_treat_element_nulls_as_zero() {
+    let dim = 4usize;
+    let total_rows = 260usize;
+    let item_field = Arc::new(ArrowField::new("item", DataType::Float32, true));
+    let vec_type = DataType::FixedSizeList(item_field.clone(), dim as i32);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vec", vec_type, true),
+    ]));
+
+    let mid = total_rows / 2;
+    let make_batch = |start: usize, end: usize| {
+        let mut raw = Vec::with_capacity((end - start) * dim);
+        let mut valid = Vec::with_capacity((end - start) * dim);
+        for i in start..end {
+            match i {
+                0 => {
+                    // Row 0: logical zero vector with garbage behind null.
+                    raw.extend_from_slice(&[0.0, 100.0, 0.0, 0.0]);
+                    valid.extend_from_slice(&[true, false, true, true]);
+                }
+                1 => {
+                    // Row 1: logical [1, 0, 0, 0] with garbage behind null.
+                    raw.extend_from_slice(&[1.0, 100.0, 0.0, 0.0]);
+                    valid.extend_from_slice(&[true, false, true, true]);
+                }
+                2 => {
+                    // Row 2: logical [1, 0, 0, 0] with NaN behind null.
+                    raw.extend_from_slice(&[1.0, f32::NAN, 0.0, 0.0]);
+                    valid.extend_from_slice(&[true, false, true, true]);
+                }
+                _ => {
+                    let t = (i as f32) * 0.017;
+                    raw.extend_from_slice(&[0.2, 0.2, 0.6 + 0.3 * t.sin(), 0.6 + 0.3 * t.cos()]);
+                    valid.extend_from_slice(&[true, true, true, true]);
+                }
+            }
+        }
+        let child = Float32Array::new(ScalarBuffer::from(raw), Some(NullBuffer::from(valid)));
+        let vectors =
+            FixedSizeListArray::try_new(item_field.clone(), dim as i32, Arc::new(child), None)
+                .unwrap();
+        let ids = Int32Array::from_iter_values(start as i32..end as i32);
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap()
+    };
+    let batches = vec![make_batch(0, mid), make_batch(mid, total_rows)];
+
+    let cases: Vec<(&str, VectorIndexParams, &[Option<u32>])> = vec![
+        (
+            "ivf_flat",
+            VectorIndexParams::ivf_flat(1, MetricType::Cosine),
+            &[None, Some(1)],
+        ),
+        (
+            "ivf_sq",
+            VectorIndexParams::with_ivf_sq_params(
+                MetricType::Cosine,
+                IvfBuildParams::new(1),
+                SQBuildParams::default(),
+            ),
+            &[None, Some(1)],
+        ),
+        (
+            "ivf_hnsw_sq",
+            VectorIndexParams::with_ivf_hnsw_sq_params(
+                MetricType::Cosine,
+                IvfBuildParams::new(1),
+                HnswBuildParams::default().num_edges(4).ef_construction(16),
+                SQBuildParams::default(),
+            ),
+            &[None, Some(1)],
+        ),
+        (
+            "ivf_pq",
+            VectorIndexParams::with_ivf_pq_params(
+                MetricType::Cosine,
+                IvfBuildParams::new(1),
+                PQBuildParams::new(2, 4),
+            ),
+            &[Some(50)],
+        ),
+    ];
+
+    let q_y = Float32Array::from(vec![0.0f32, 1.0, 0.0, 0.0]);
+    let q_x = Float32Array::from(vec![1.0f32, 0.0, 0.0, 0.0]);
+
+    for (name, params, refines) in cases {
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(batches.clone().into_iter().map(Ok), schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(&["vec"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap();
+
+        for &refine in refines {
+            let mut scan_y = ds.scan();
+            scan_y.nearest("vec", &q_y, 5).unwrap().nprobes(1);
+            if let Some(factor) = refine {
+                scan_y.refine(factor);
+            }
+            let res_y = scan_y.try_into_batch().await.unwrap();
+            let got_ids = res_y["id"].as_primitive::<Int32Type>().values();
+            assert_eq!(got_ids.len(), 5, "{name} refine={refine:?}");
+            assert!(
+                got_ids.iter().all(|&id| id >= 3),
+                "{name} refine={refine:?}: unexpected ids {got_ids:?}"
+            );
+
+            let mut scan_x = ds.scan();
+            scan_x.nearest("vec", &q_x, 2).unwrap().nprobes(1);
+            if let Some(factor) = refine {
+                scan_x.refine(factor);
+            }
+            let res_x = scan_x.try_into_batch().await.unwrap();
+            let mut got_x: Vec<i32> = res_x["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect();
+            got_x.sort();
+            assert_eq!(got_x, vec![1, 2], "{name} refine={refine:?}");
+            let dists_x = res_x[DIST_COL].as_primitive::<Float32Type>().values();
+            assert!(
+                dists_x.iter().all(|&d| d < 1e-4),
+                "{name} refine={refine:?}: unexpected distances {dists_x:?}"
+            );
+        }
+    }
 }

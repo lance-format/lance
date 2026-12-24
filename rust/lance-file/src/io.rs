@@ -345,12 +345,12 @@ mod tests {
 
     /// A registry with the opt-in `file+direct` scheme registered (Linux only).
     /// `file+direct` is deliberately absent from the default registry.
-    fn direct_registry() -> Arc<lance_io::object_store::ObjectStoreRegistry> {
-        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+    fn direct_registry() -> Arc<lance_io::storage::StorageRegistry> {
+        let registry = Arc::new(lance_io::storage::StorageRegistry::default());
         #[cfg(target_os = "linux")]
         registry.insert(
             "file+direct",
-            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+            Arc::new(lance_io::storage::providers::local::FileStoreProvider),
         );
         registry
     }
@@ -361,7 +361,7 @@ mod tests {
         // copy piece size, so every split boundary is exercised.
         let data: Vec<u8> = (0..13 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect();
         let fs = FsFixture::default();
-        fs.object_store.put(&fs.tmp_path, &data).await.unwrap();
+        fs.storage.put(&fs.tmp_path, &data).await.unwrap();
         let scheduler = fs
             .scheduler
             .open_file(&fs.tmp_path, &CachedFileSize::unknown())
@@ -396,7 +396,7 @@ mod tests {
         std::fs::write(&file_path, &data).unwrap();
 
         let uri = format!("{scheme}://{}", file_path.display());
-        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+        let (store, path) = lance_io::storage::Storage::from_uri_and_params(
             direct_registry(),
             &uri,
             &Default::default(),
@@ -482,7 +482,7 @@ mod tests {
         drop(file);
 
         let uri = format!("{scheme}://{file_path}");
-        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+        let (store, path) = lance_io::storage::Storage::from_uri_and_params(
             direct_registry(),
             &uri,
             &Default::default(),
@@ -541,12 +541,12 @@ mod tests {
     #[tokio::test]
     async fn test_submit_request_or_sync_mixed_empty_range_at_eof() {
         use bytes::Bytes;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
         use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::utils::CachedFileSize;
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("hundred_bytes");
         let payload: Vec<u8> = (0u8..100).collect();
         store.put(&path, &payload).await.unwrap();
@@ -579,9 +579,9 @@ mod tests {
 
         use bytes::Bytes;
         use futures::future::BoxFuture;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
         use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::Reader;
 
         #[derive(Debug)]
@@ -639,7 +639,7 @@ mod tests {
             path: Path::from("bp_enc_io"),
             async_reads: async_reads.clone(),
         });
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store, SchedulerConfig::new(1024));
         let file = scheduler.open_reader(reader).with_block_size(1);
         let io = LanceEncodingsIo::new(file);
@@ -693,23 +693,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_lance_encodings_io_enables_cloud_burst_coalescing() {
-        use lance_io::object_store::{
-            ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
-            providers::memory::MemoryStoreProvider,
-        };
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
         use lance_io::storage::{BackendConfig, Path};
+        use lance_io::storage::{
+            Storage, StorageParams, StorageProvider, StorageRegistry,
+            providers::memory::MemoryStoreProvider,
+        };
         use std::ops::Range;
 
         #[derive(Debug)]
         struct CloudMemoryProvider;
 
         #[async_trait::async_trait]
-        impl ObjectStoreProvider for CloudMemoryProvider {
+        impl StorageProvider for CloudMemoryProvider {
             async fn new_backend(
                 &self,
                 base_path: url::Url,
-                params: &ObjectStoreParams,
+                params: &StorageParams,
             ) -> lance_core::Result<BackendConfig> {
                 let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
                 config.scheme = "s3".to_string();
@@ -733,12 +733,12 @@ mod tests {
             .collect();
         let path = Path::from("encodings_burst_test.bin");
 
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("s3", Arc::new(CloudMemoryProvider));
-        let (cloud_store, _) = ObjectStore::from_uri_and_params(
+        let (cloud_store, _) = Storage::from_uri_and_params(
             registry,
             "s3://test-bucket/",
-            &ObjectStoreParams {
+            &StorageParams {
                 io_parallelism: Some(4),
                 ..Default::default()
             },

@@ -19,7 +19,7 @@ use datafusion::prelude::{Expr, SessionContext};
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_datafusion::planner::Planner;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use tokio::sync::watch;
 
 use super::block_list::{in_memory_membership, on_disk_pk_keys};
@@ -37,7 +37,7 @@ mod page;
 
 pub(super) struct CountRead<'a> {
     session: &'a Session,
-    params: Option<&'a ObjectStoreParams>,
+    params: Option<&'a StorageParams>,
     budget: Arc<CountBudget>,
     indexes: Arc<index::CountIndexCache>,
     sources: Vec<LsmDataSource>,
@@ -48,7 +48,7 @@ impl<'a> CountRead<'a> {
     pub(super) fn new(
         session: &'a Session,
         caller: watch::Receiver<()>,
-        params: Option<&'a ObjectStoreParams>,
+        params: Option<&'a StorageParams>,
         mut sources: Vec<LsmDataSource>,
         keys: &'a [String],
     ) -> Option<Self> {

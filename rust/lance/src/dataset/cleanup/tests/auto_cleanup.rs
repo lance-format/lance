@@ -26,7 +26,7 @@ async fn write_orphans(dataset: &Dataset, read_version: u64) -> Vec<Path> {
     for orphan in &orphans {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(orphan, &[0u8; 1024])
             .await
             .unwrap();
@@ -107,12 +107,7 @@ async fn cleanup_deletes_aged_orphan_newer_than_retained_manifests(
     assert_eq!(removed.deletion_files_removed, orphans_removed);
     for orphan in &orphans {
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .exists(orphan)
-                .await
-                .unwrap(),
+            dataset.table_state.storage.exists(orphan).await.unwrap(),
             !removes_orphans,
             "{orphan}"
         );
@@ -148,7 +143,7 @@ async fn cleanup_explanation_uses_run_start_for_unverified_age() {
         MockClock::set_system_time(modified_at.to_std().unwrap());
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&dataset.data_dir().join(name), b"orphan")
             .await
             .unwrap();
@@ -373,7 +368,7 @@ async fn dont_cleanup_recent_unverified_files() {
             .join("orphan.blob");
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&blob_path, b"orphan")
             .await
             .unwrap();
@@ -389,15 +384,15 @@ async fn dont_cleanup_recent_unverified_files() {
         .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&orphan_staging, b"orphan-staging")
             .await
             .unwrap();
 
         let staging_manifests = dataset
             .table_state
-            .object_store
-            .read_dir_all(&dataset.versions_dir(), None)
+            .storage
+            .list(Some(&dataset.versions_dir()))
             .try_filter_map(|meta| {
                 let relative_path = remove_prefix(&meta.location, &dataset.table_state.base);
                 future::ready(Ok(staging_manifest_version(&relative_path)
@@ -437,7 +432,7 @@ async fn dont_cleanup_recent_unverified_files() {
         assert_eq!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&blob_path)
                 .await
                 .unwrap(),
@@ -458,7 +453,7 @@ async fn dont_cleanup_recent_unverified_files() {
         assert_eq!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(staging_manifest)
                 .await
                 .unwrap(),

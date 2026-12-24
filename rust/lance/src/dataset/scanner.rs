@@ -36,6 +36,7 @@ mod total_order;
 mod vector;
 
 pub(crate) use filter_schema::TableFilterSchema;
+pub(crate) use sort_view::bound_sort_input;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use aggregate_split::AggregateSplitPlan;
@@ -53,7 +54,9 @@ pub use pagination::{
     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
     encode_page_token,
 };
-pub use partial_state::scan_partial_state;
+pub use partial_state::{
+    LateMaterialization, PartialScanOptions, scan_partial_state, scan_partial_state_with_options,
+};
 pub use source::TakeOperation;
 pub use split::{IndexSplitPolicy, SplitOptions};
 
@@ -622,6 +625,8 @@ pub struct Scanner {
 
     /// Optional full text search query
     full_text_query: Option<FullTextSearchQuery>,
+    /// Optional match count for the immediate SHOULD clauses of a root Boolean query.
+    minimum_should_match: Option<usize>,
 
     /// Logical FTS binding, cached independently of the segments searched by a plan.
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,

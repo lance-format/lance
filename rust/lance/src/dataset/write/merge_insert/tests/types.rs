@@ -7,7 +7,9 @@ use crate::utils::test::data_file_schema;
 use crate::{BlobArrayBuilder, blob_field};
 use arrow_array::{GenericListArray, LargeBinaryArray, OffsetSizeTrait};
 use lance_arrow::BLOB_META_KEY;
-use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch};
+use lance_core::datatypes::{BlobHandling, BlobKind, OnMissing, OnTypeMismatch};
+use lance_io::{storage::BackendWrapper, utils::tracking_store::IOTracker};
+use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn test_merge_insert_full_fragment_rewrite_with_json_columns() {
@@ -1102,6 +1104,682 @@ async fn test_merge_insert_preserves_carried_external_blob() {
     );
 }
 
+/// Above the inline threshold, so a Managed value is a reference to a `_blobs/`
+/// object rather than bytes in the data file.
+const MANAGED_PAYLOAD_BYTES: usize = 100 * 1024;
+
+/// Rows of `id`, `n` and the sibling Blob v2 columns `a` and `b`. Each payload
+/// is filled with a byte that names its column and row, so a value read back
+/// through the wrong reference is detectable.
+fn sibling_blob_rows(ids: &[i64], a_fill: u8, b_fill: u8) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("n", DataType::Int64, true),
+        blob_field("a", true),
+        blob_field("b", true),
+    ]));
+    let mut a = BlobArrayBuilder::new(ids.len());
+    let mut b = BlobArrayBuilder::new(ids.len());
+    for id in ids {
+        a.push_bytes(vec![a_fill + *id as u8; MANAGED_PAYLOAD_BYTES])
+            .unwrap();
+        b.push_bytes(vec![b_fill + *id as u8; MANAGED_PAYLOAD_BYTES])
+            .unwrap();
+    }
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(Int64Array::from(
+                ids.iter().map(|id| id * 10).collect::<Vec<_>>(),
+            )),
+            a.finish().unwrap(),
+            b.finish().unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn payload(fill: u8) -> Option<Vec<u8>> {
+    Some(vec![fill; MANAGED_PAYLOAD_BYTES])
+}
+
+/// Writes `rows` one per fragment, so each row's payloads sit in an object of
+/// their own, and counts the object store requests made through the result.
+async fn write_sibling_table(
+    uri: &str,
+    rows: RecordBatch,
+    params: WriteParams,
+) -> (Dataset, IOTracker) {
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema()),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            ..params
+        }),
+    )
+    .await
+    .unwrap();
+    let io = IOTracker::default();
+    let dataset = dataset.with_backend_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]);
+    (dataset, io)
+}
+
+/// The reads of blob payload objects, which are the `.blob` files, since the
+/// tracker last reported.
+fn payload_reads(io: &IOTracker) -> Vec<String> {
+    io.incremental_stats()
+        .requests
+        .iter()
+        .filter(|request| {
+            request.method.starts_with("get") && request.path.as_ref().ends_with(".blob")
+        })
+        .map(|request| format!("{request:?}"))
+        .collect()
+}
+
+/// Merges `source` into `dataset`, updating the rows it matches.
+async fn update_matched(
+    dataset: Dataset,
+    source: RecordBatch,
+    configure: impl FnOnce(&mut MergeInsertBuilder),
+) -> (Arc<Dataset>, MergeStats) {
+    let mut builder =
+        MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()]).unwrap();
+    builder.when_matched(WhenMatched::UpdateAll);
+    configure(&mut builder);
+    builder
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .unwrap()
+}
+
+/// Expires every version but the latest and returns how many data files that
+/// removed. Cleanup keeps objects younger than a day unless the clock moves.
+async fn expire_old_versions(dataset: &Dataset) -> usize {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    mock_instant::thread_local::MockClock::set_system_time(
+        now + std::time::Duration::from_secs(86_400),
+    );
+    let stats = crate::dataset::cleanup::cleanup_old_versions(
+        dataset,
+        crate::dataset::cleanup::CleanupPolicy {
+            before_version: Some(dataset.version().version),
+            delete_unverified: true,
+            error_if_tagged_old_versions: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    stats.data_files_removed as usize
+}
+
+/// The `_blobs/` objects of the dataset at `uri` with their sizes.
+fn managed_objects(uri: &str) -> BTreeMap<String, u64> {
+    std::fs::read_dir(std::path::Path::new(uri).join("_blobs"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.metadata().unwrap().len(),
+            )
+        })
+        .collect()
+}
+
+/// Each row's stored reference in a Managed column as `(blob_uri, position,
+/// size)`, keyed by `id`. A null value has no reference.
+async fn stored_references(
+    dataset: &Dataset,
+    column: &str,
+) -> HashMap<i64, Option<(String, u64, u64)>> {
+    use arrow_array::types::{Int64Type, UInt8Type, UInt64Type};
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    let ids = batch["id"].as_primitive::<Int64Type>();
+    let descriptors = batch[column].as_struct();
+    (0..batch.num_rows())
+        .map(|row| {
+            let reference = descriptors.is_valid(row).then(|| {
+                assert_eq!(
+                    descriptors["kind"].as_primitive::<UInt8Type>().value(row),
+                    BlobKind::Managed as u8
+                );
+                (
+                    descriptors["blob_uri"].as_string::<i32>().value(row).into(),
+                    descriptors["position"]
+                        .as_primitive::<UInt64Type>()
+                        .value(row),
+                    descriptors["size"].as_primitive::<UInt64Type>().value(row),
+                )
+            });
+            (ids.value(row), reference)
+        })
+        .collect()
+}
+
+/// Each row's payload bytes in a blob column, keyed by `id`.
+async fn stored_payloads(dataset: &Dataset, column: &str) -> HashMap<i64, Option<Vec<u8>>> {
+    let batch = dataset
+        .scan()
+        .blob_handling(BlobHandling::AllBinary)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let payloads = batch[column].as_binary::<i64>();
+    (0..batch.num_rows())
+        .map(|row| {
+            let payload = payloads.is_valid(row).then(|| payloads.value(row).to_vec());
+            (ids.value(row), payload)
+        })
+        .collect()
+}
+
+/// A merge whose source carries one Blob v2 column rewrites each matched row
+/// whole, so the sibling column the source omits is read from the target. Its
+/// stored reference must travel with the row: the payload is neither read back
+/// nor uploaded again, and stays alive for as long as the new version holds it.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_merge_insert_keeps_omitted_managed_blob_references(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (mut dataset, io) = write_sibling_table(
+        uri,
+        sibling_blob_rows(&[0, 1, 2], 0x10, 0x20),
+        WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        },
+    )
+    .await;
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let objects_before = managed_objects(uri);
+    assert_eq!(objects_before.len(), 3);
+    let a_before = stored_references(&dataset, "a").await;
+    let b_before = stored_references(&dataset, "b").await;
+
+    // Row 1 is matched and row 3 is new; the source has no `b`.
+    let source = sibling_blob_rows(&[1, 3], 0x30, 0x40)
+        .project(&[0, 2])
+        .unwrap();
+    io.incremental_stats();
+    let (dataset, stats) = update_matched(dataset, source, |builder| {
+        builder.when_not_matched(WhenNotMatched::InsertAll);
+    })
+    .await;
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 1));
+
+    // No payload is fetched, and the only object the merge writes holds just
+    // the two values the source supplied.
+    assert_eq!(payload_reads(&io), Vec::<String>::new());
+    let objects_after = managed_objects(uri);
+    let created = objects_after
+        .iter()
+        .filter(|(name, _)| !objects_before.contains_key(*name))
+        .collect::<Vec<_>>();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(*created[0].1, 2 * MANAGED_PAYLOAD_BYTES as u64);
+
+    // Row 1 holds the same `b` reference as before, and a new one for `a`.
+    let a_after = stored_references(&dataset, "a").await;
+    let b_after = stored_references(&dataset, "b").await;
+    assert_eq!(b_after[&1], b_before[&1]);
+    assert_eq!(b_after[&0], b_before[&0]);
+    assert_eq!(b_after[&2], b_before[&2]);
+    assert_eq!(b_after[&3], None);
+    assert_eq!(
+        a_after[&1].as_ref().unwrap().0,
+        format!("_blobs/{}", created[0].0)
+    );
+    assert_ne!(a_after[&1], a_before[&1]);
+    let expected_a = HashMap::from([
+        (0, payload(0x10)),
+        (1, payload(0x31)),
+        (2, payload(0x12)),
+        (3, payload(0x33)),
+    ]);
+    let expected_b = HashMap::from([
+        (0, payload(0x20)),
+        (1, payload(0x21)),
+        (2, payload(0x22)),
+        (3, None),
+    ]);
+    assert_eq!(stored_payloads(&dataset, "a").await, expected_a);
+    assert_eq!(stored_payloads(&dataset, "b").await, expected_b);
+
+    // Expiring the old versions removes the data file that wrote row 1, but
+    // its object is still the home of the preserved `b` value.
+    assert!(expire_old_versions(&dataset).await > 0);
+    assert_eq!(managed_objects(uri), objects_after);
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(stored_payloads(&reopened, "a").await, expected_a);
+    assert_eq!(stored_payloads(&reopened, "b").await, expected_b);
+}
+
+/// The same holds when the source carries no Blob v2 column at all and the
+/// matched rows are rewritten whole by request.
+#[tokio::test]
+async fn test_merge_insert_rewrite_rows_keeps_every_blob_reference() {
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (dataset, io) = write_sibling_table(
+        uri,
+        sibling_blob_rows(&[0, 1, 2], 0x10, 0x20),
+        WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let objects_before = managed_objects(uri);
+    let a_before = stored_references(&dataset, "a").await;
+    let b_before = stored_references(&dataset, "b").await;
+
+    // Rows 2 and 0 sit in different fragments and move to a new one.
+    let source = record_batch!(("id", Int64, [2, 0]), ("n", Int64, [-2, -1])).unwrap();
+    io.incremental_stats();
+    let (dataset, stats) = update_matched(dataset, source, |builder| {
+        builder.write_mode(MergeInsertWriteMode::RewriteRows);
+    })
+    .await;
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (2, 0));
+    let transaction = dataset.read_transaction().await.unwrap().unwrap();
+    assert!(matches!(
+        transaction.operation,
+        Operation::Update {
+            update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteRows),
+            ..
+        }
+    ));
+    assert_eq!(payload_reads(&io), Vec::<String>::new());
+
+    assert_eq!(managed_objects(uri), objects_before);
+    assert_eq!(stored_references(&dataset, "a").await, a_before);
+    assert_eq!(stored_references(&dataset, "b").await, b_before);
+    let batch = dataset
+        .scan()
+        .project(&["id", "n"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let ns = batch["n"].as_primitive::<arrow_array::types::Int64Type>();
+    let n = (0..batch.num_rows())
+        .map(|row| (ids.value(row), ns.value(row)))
+        .collect::<HashMap<_, _>>();
+    assert_eq!(n, HashMap::from([(0, -1), (1, 10), (2, -2)]));
+    assert_eq!(
+        stored_payloads(&dataset, "a").await,
+        HashMap::from([(0, payload(0x10)), (1, payload(0x11)), (2, payload(0x12))])
+    );
+    assert_eq!(
+        stored_payloads(&dataset, "b").await,
+        HashMap::from([(0, payload(0x20)), (1, payload(0x21)), (2, payload(0x22))])
+    );
+}
+
+/// A table that opted into Managed blobs after it held Inline, Packed,
+/// Dedicated and External values keeps each of them through a merge that
+/// rewrites its rows: sidecars and Managed objects are referenced in place, an
+/// Inline value is copied from its data file, and an External reference stays
+/// External.
+#[tokio::test]
+async fn test_merge_insert_keeps_omitted_blobs_of_every_layout() {
+    use lance_arrow::{
+        BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+    };
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+
+    // With these thresholds 4, 16 and 32 bytes are Inline, Packed and
+    // Dedicated, and 32 bytes is a Managed object once the table opts in.
+    let blob = |name: &str| {
+        let field = blob_field(name, true);
+        let mut metadata = field.metadata().clone();
+        metadata.insert(BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into());
+        metadata.insert(BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into());
+        field.with_metadata(metadata)
+    };
+    let external_dir = TempStrDir::default();
+    let external_path = format!("{external_dir}/external.bin");
+    std::fs::write(&external_path, b"external blob").unwrap();
+    let external_uri = Url::from_file_path(&external_path).unwrap().to_string();
+    // `None` is the external value.
+    let rows = |ids: Vec<i64>, b: Vec<Option<Vec<u8>>>, managed: bool| {
+        let mut a_blobs = BlobArrayBuilder::new(ids.len());
+        let mut b_blobs = BlobArrayBuilder::new(ids.len());
+        for (id, value) in ids.iter().zip(&b) {
+            a_blobs.push_bytes(vec![0x10 + *id as u8; 16]).unwrap();
+            match value {
+                Some(value) => b_blobs.push_bytes(value).unwrap(),
+                None => b_blobs.push_uri(external_uri.clone()).unwrap(),
+            }
+        }
+        let fields = vec![
+            Field::new("id", DataType::Int64, false),
+            blob("a"),
+            blob("b"),
+        ];
+        let schema = Arc::new(if managed {
+            crate::dataset::blob::test_util::managed_blob_schema(fields)
+        } else {
+            crate::dataset::blob::test_util::unmanaged_blob_schema(fields)
+        });
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                a_blobs.finish().unwrap(),
+                b_blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    async fn write(
+        destination: impl Into<WriteDestination<'_>>,
+        rows: RecordBatch,
+        mode: WriteMode,
+    ) -> Dataset {
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema()),
+            destination,
+            Some(WriteParams {
+                mode,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let seed = rows(
+        vec![0, 1, 2, 3],
+        vec![
+            Some(vec![0x20; 4]),
+            Some(vec![0x21; 16]),
+            Some(vec![0x22; 32]),
+            None,
+        ],
+        false,
+    );
+    let mut dataset = write(uri, seed, WriteMode::Create).await;
+    dataset
+        .update_schema_metadata([(MANAGED_BLOBS_META_KEY, "true")])
+        .await
+        .unwrap();
+    let appended = rows(
+        vec![4, 5],
+        vec![Some(vec![0x24; 32]), Some(vec![0x25; 4])],
+        true,
+    );
+    let dataset = write(Arc::new(dataset), appended, WriteMode::Append).await;
+    let io = IOTracker::default();
+    let dataset = dataset.with_backend_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]);
+
+    // Each row's kind, bytes and external URI.
+    let read_b = |dataset: Dataset| async move {
+        let dataset =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await);
+        let ids = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap()["id"]
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .clone();
+        let blobs = dataset
+            .take_blobs_by_indices(&(0..ids.len() as u64).collect::<Vec<_>>(), "b")
+            .await
+            .unwrap();
+        let mut values = HashMap::new();
+        for (row, blob) in blobs.into_iter().enumerate() {
+            let blob = blob.unwrap();
+            let uri = (blob.kind() == BlobKind::External).then(|| blob.uri().unwrap().to_string());
+            values.insert(
+                ids.value(row),
+                (blob.kind(), blob.read().await.unwrap().to_vec(), uri),
+            );
+        }
+        values
+    };
+    let value = |kind, bytes: Vec<u8>| (kind, bytes, None);
+    let external = (
+        BlobKind::External,
+        b"external blob".to_vec(),
+        Some(external_uri.clone()),
+    );
+    let before = HashMap::from([
+        (0, value(BlobKind::Inline, vec![0x20; 4])),
+        (1, value(BlobKind::Packed, vec![0x21; 16])),
+        (2, value(BlobKind::Dedicated, vec![0x22; 32])),
+        (3, external.clone()),
+        (4, value(BlobKind::Managed, vec![0x24; 32])),
+        (5, value(BlobKind::Inline, vec![0x25; 4])),
+    ]);
+    assert_eq!(read_b(dataset.clone()).await, before);
+    let blob_files = |uri: &str| {
+        let mut files = Vec::new();
+        let mut pending = vec![std::path::PathBuf::from(uri)];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "blob")
+                {
+                    files.push((path.clone(), std::fs::metadata(path).unwrap().len()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let files_before = blob_files(uri);
+
+    // Every row matches. The source supplies `a` only.
+    let source = rows(vec![0, 1, 2, 3, 4, 5], vec![Some(vec![]); 6], true)
+        .project(&[0, 1])
+        .unwrap();
+    io.incremental_stats();
+    let (dataset, stats) = update_matched(dataset, source, |builder| {
+        builder.with_params(&WriteParams {
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        });
+    })
+    .await;
+    assert_eq!(stats.num_updated_rows, 6);
+    assert_eq!(payload_reads(&io), Vec::<String>::new());
+
+    // The one new object holds the six values of `a`; no sidecar was copied.
+    let files_after = blob_files(uri);
+    let created = files_after
+        .iter()
+        .filter(|file| !files_before.contains(file))
+        .collect::<Vec<_>>();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0].1, 6 * 16);
+    assert!(files_before.iter().all(|file| files_after.contains(file)));
+    // The sidecars are now referenced as Managed objects.
+    let after = HashMap::from([
+        (0, value(BlobKind::Inline, vec![0x20; 4])),
+        (1, value(BlobKind::Managed, vec![0x21; 16])),
+        (2, value(BlobKind::Managed, vec![0x22; 32])),
+        (3, external),
+        (4, value(BlobKind::Managed, vec![0x24; 32])),
+        (5, value(BlobKind::Inline, vec![0x25; 4])),
+    ]);
+    assert_eq!(read_b((*dataset).clone()).await, after);
+
+    // Expiring the old versions removes the data files whose directories held
+    // the sidecars, but not the ones `b` still references.
+    assert!(expire_old_versions(&dataset).await > 0);
+    assert_eq!(read_b(Dataset::open(uri).await.unwrap()).await, after);
+}
+
+/// Preserved references stay valid when the table has registered bases. A
+/// value stored in a base is named by that base when the merge writes to the
+/// primary storage. A merge routed to a base copies the values instead: a
+/// value stored in the primary storage has a reference that names no base, and
+/// in a file in a base it would resolve against that base.
+#[rstest::rstest]
+#[case::base_to_primary(Some(vec![1]), None)]
+#[case::primary_to_base(None, Some(vec![1]))]
+#[case::base_to_base(Some(vec![1]), Some(vec![1]))]
+#[tokio::test]
+async fn test_merge_insert_keeps_omitted_blobs_of_registered_bases(
+    #[case] seeded_in: Option<Vec<u32>>,
+    #[case] merged_into: Option<Vec<u32>>,
+) {
+    use lance_table::format::BasePath;
+
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let base_dir = TempStrDir::default();
+    let base_uri = Url::from_file_path(base_dir.as_str()).unwrap().to_string();
+    let (dataset, io) = write_sibling_table(
+        uri,
+        sibling_blob_rows(&[0, 1], 0x10, 0x20),
+        WriteParams {
+            initial_bases: Some(vec![BasePath::new(1, base_uri, None, false)]),
+            target_bases: seeded_in.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let seeded_base = seeded_in.as_ref().map(|_| 1);
+    assert!(dataset.fragments().iter().all(|fragment| {
+        fragment
+            .files
+            .iter()
+            .all(|file| file.base_id == seeded_base)
+    }));
+
+    let source = sibling_blob_rows(&[1], 0x30, 0x40)
+        .project(&[0, 2])
+        .unwrap();
+    io.incremental_stats();
+    let (dataset, _) = update_matched(dataset, source, |builder| {
+        if let Some(bases) = &merged_into {
+            builder.target_bases(bases.clone());
+        }
+    })
+    .await;
+    assert_eq!(payload_reads(&io).is_empty(), merged_into.is_none());
+
+    let expected_a = HashMap::from([(0, payload(0x10)), (1, payload(0x31))]);
+    let expected_b = HashMap::from([(0, payload(0x20)), (1, payload(0x21))]);
+    assert_eq!(stored_payloads(&dataset, "a").await, expected_a);
+    assert_eq!(stored_payloads(&dataset, "b").await, expected_b);
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(stored_payloads(&reopened, "b").await, expected_b);
+}
+
+/// A merge that fails after writing removes the payloads it created and no
+/// other: the references it preserved name objects that were already live.
+#[tokio::test]
+async fn test_merge_insert_failure_keeps_preserved_blob_payloads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct FailSecondFile {
+        completed: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dataset::progress::WriteFragmentProgress for FailSecondFile {
+        async fn begin(&self, _: &Fragment) -> Result<()> {
+            if self.completed.load(Ordering::Relaxed) > 0 {
+                Err(Error::io("second-file failure"))
+            } else {
+                Ok(())
+            }
+        }
+        async fn complete(&self, _: &Fragment) -> Result<()> {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (dataset, _) = write_sibling_table(
+        uri,
+        sibling_blob_rows(&[0, 1], 0x10, 0x20),
+        WriteParams::default(),
+    )
+    .await;
+    let objects_before = managed_objects(uri);
+    assert_eq!(objects_before.len(), 2);
+
+    let progress = Arc::new(FailSecondFile::default());
+    let source = sibling_blob_rows(&[0, 1], 0x30, 0x40)
+        .project(&[0, 2])
+        .unwrap();
+    let error = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .with_params(&WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            progress: progress.clone(),
+            ..Default::default()
+        })
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source.clone())],
+            source.schema(),
+        )))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("second-file failure"), "{error}");
+    assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
+
+    assert_eq!(managed_objects(uri), objects_before);
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.version().version, dataset.version().version);
+    assert_eq!(
+        stored_payloads(&reopened, "b").await,
+        HashMap::from([(0, payload(0x20)), (1, payload(0x21))])
+    );
+}
+
 #[tokio::test]
 async fn test_merge_insert_with_complete_blob_v2_preserves_schema() {
     use arrow_schema::Schema as ArrowSchema;
@@ -1832,7 +2510,7 @@ async fn test_indexed_partial_merge_insert_reclaims_managed_blob_payloads_on_con
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &lance_io::storage::Path,
-            object_store: &lance_io::object_store::ObjectStore,
+            storage: &lance_io::storage::Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<lance_table::format::Transaction>,
@@ -1871,7 +2549,7 @@ async fn test_indexed_partial_merge_insert_reclaims_managed_blob_payloads_on_con
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,

@@ -973,6 +973,183 @@ async fn test_fts_filter_vector_search() {
     assert_eq!(batch.num_rows(), 0);
 }
 
+/// A post-filter reads the JSONB a vector search carries, not JSON text.
+#[rstest]
+#[case::without_docs(&["id"])]
+#[case::with_docs(&["id", "docs"])]
+#[tokio::test]
+async fn test_fts_json_postfilter_vector_search(#[case] projection: &[&str]) {
+    let docs_field =
+        ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let docs: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"t":"target"}"#),
+        Some(r#"{"t":"other"}"#),
+        Some(r#"{"t":"other target"}"#),
+        None,
+    ]));
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .lance_tokenizer("json".to_string())
+                .stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for prefilter in [true, false] {
+        let query = MatchQuery::new("t,str,target".to_owned()).with_column(Some("docs".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(projection)
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "prefilter={prefilter}\n{plan}");
+    }
+}
+
+/// A NULL JSON row is no document on either path, also with a tokenizer that
+/// reads the JSON as plain text: it would find `{}` in an empty object, and an
+/// empty token in empty text. Same for JSON inside a struct (`info.docs`).
+#[rstest]
+#[case::json("json", "t,str,x", &[0])]
+#[case::raw_text("text", "{}", &[0])]
+#[case::raw_text_empty_query("text", "", &[])]
+#[tokio::test]
+async fn test_fts_json_postfilter_skips_null_rows(
+    #[case] tokenizer: &str,
+    #[case] text: &str,
+    #[case] expected: &[i32],
+    #[values(false, true)] nested: bool,
+) {
+    let docs_field =
+        ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let docs: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(if tokenizer == "json" {
+            r#"{"t":"x"}"#
+        } else {
+            "{}"
+        }),
+        None,
+        Some(r#"{"t":"y"}"#),
+    ]));
+    let (column, docs_field, docs) = if nested {
+        let fields = Fields::from(vec![docs_field]);
+        let info: ArrayRef = Arc::new(StructArray::new(fields.clone(), vec![docs], None));
+        let info_field = ArrowField::new("info", DataType::Struct(fields), true);
+        ("info.docs", info_field, info)
+    } else {
+        ("docs", docs_field, docs)
+    };
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..3).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..3)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut params = InvertedIndexParams::default()
+        .lance_tokenizer(tokenizer.to_string())
+        .stem(false);
+    if tokenizer == "text" {
+        params = params.base_tokenizer("raw".to_string());
+    }
+    dataset
+        .create_index(&[column], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+
+    // The prefiltered search reads the index, which skips NULL rows; the
+    // post-filter must agree with it.
+    for prefilter in [true, false] {
+        let query = MatchQuery::new(text.to_owned()).with_column(Some(column.to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 3)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(
+            ids, expected,
+            "nested={nested} prefilter={prefilter}\n{plan}"
+        );
+    }
+}
+
 #[rstest]
 #[case::list(false)]
 #[case::large_list(true)]
@@ -1455,8 +1632,8 @@ async fn test_scan_miniblock_dictionary_out_of_line_bitpacking_does_not_panic() 
 
     let file_path = dataset.data_dir().join(data_file.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let file_scheduler = scheduler
         .open_file(&file_path, &CachedFileSize::unknown())
@@ -2954,6 +3131,32 @@ async fn test_element_index_overlay_optimize(#[values(false, true)] enable_stabl
     let expected = any_element_ids(&dataset, filter, false).await;
     assert!(!expected.contains(&500));
     assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
+
+    // Scalar expression projections also need the full list when the
+    // snapshot contains an overlay, not just the filter read.
+    let counts = dataset
+        .scan()
+        .project_with_transform(&[
+            ("id", "id"),
+            ("n", "count_elements(detections, 'label = ''car''')"),
+        ])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = counts["id"].as_primitive::<Int32Type>();
+    let values = counts["n"].as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(ids.len(), DETECTION_ROWS as usize);
+    for (&id, value) in ids.values().iter().zip(values.iter()) {
+        let original = if id == 500 { 3 } else { id };
+        let expected = detection_row(original).1.map(|detections| {
+            detections
+                .iter()
+                .filter(|d| d.is_some_and(|d| d.0 == "car"))
+                .count() as i64
+        });
+        assert_eq!(value, expected, "row {id}");
+    }
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await

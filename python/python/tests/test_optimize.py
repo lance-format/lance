@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import uuid
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
@@ -54,6 +55,81 @@ def test_dataset_optimize(tmp_path: Path):
     assert metrics.files_added == 1
 
     assert dataset.version == 3
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("in_struct", [False, True])
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_compact_deleted_rows_beside_required_list_child(
+    tmp_path: Path, batch_size, in_struct, large
+):
+    # The file with the new child has null lists for the deleted rows, and the stored
+    # file still has their items. The live lists line up.
+    def lists(name, nullable, values):
+        item = pa.struct([pa.field(name, pa.int64(), nullable=nullable)])
+        array = pa.array(values, pa.large_list(item) if large else pa.list_(item))
+        return pa.StructArray.from_arrays([array], ["l"]) if in_struct else array
+
+    def stored(name):
+        values = [None if name == "null" else [{"p": 1}], [{"p": 2}, {"p": 3}], None]
+        return pa.table({"id": range(3), "s": lists("p", True, values)})
+
+    for name, new in [("null", [None, None]), ("items", [[{"z": 1}], None])]:
+        dataset = lance.write_dataset(
+            stored(name), tmp_path / name, data_storage_version="2.2"
+        )
+        dataset.delete("id = 1")
+        dataset.add_columns(pa.table({"s": lists("z", False, new)}).to_reader())
+        expected = dataset.to_table()
+
+        options = {} if batch_size is None else {"batch_size": batch_size}
+        dataset.optimize.compact_files(**options)
+        assert dataset.get_fragments()[0].num_deletions == 0
+        assert dataset.to_table() == expected
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_compact_deleted_rows_beside_required_struct_child(tmp_path: Path, nested):
+    # The new child is stored under a null struct for the deleted row, because the first
+    # live row is null. The stored file still has a valid struct there.
+    def structs(name, nullable, values):
+        fields = [pa.field(name, pa.int64(), nullable=nullable)]
+        array = pa.array(values, pa.struct(fields))
+        return pa.StructArray.from_arrays([array], ["inner"]) if nested else array
+
+    stored = structs("p", True, [None, {"p": 2}, {"p": 3}])
+    dataset = lance.write_dataset(
+        pa.table({"id": range(3), "s": stored}), tmp_path, data_storage_version="2.2"
+    )
+    dataset.delete("id = 1")
+    new = structs("z", False, [None, {"z": 3}])
+    dataset.add_columns(pa.table({"s": new}).to_reader())
+    expected = dataset.to_table()
+
+    dataset.optimize.compact_files()
+    assert dataset.get_fragments()[0].num_deletions == 0
+    assert dataset.to_table() == expected
+
+
+def test_compact_deleted_null_struct_after_partial_merge_insert(tmp_path: Path):
+    # The update stores its own null flags for the struct, and the deleted row is valid
+    # in them. The stored file has a null struct there.
+    fields = [pa.field("p", pa.int64(), nullable=False), pa.field("z", pa.int64())]
+    values = [{"p": 1, "z": 1}, None, {"p": 3, "z": 3}]
+    dataset = lance.write_dataset(
+        pa.table({"id": range(3), "s": pa.array(values, pa.struct(fields))}),
+        tmp_path,
+        data_storage_version="2.2",
+    )
+    dataset.delete("id = 1")
+    updates = pa.table({"id": [0], "s": pa.array([{"z": 10}], pa.struct(fields[1:]))})
+    dataset.merge_insert("id").when_matched_update_all().execute(updates)
+    expected = dataset.to_table()
+    assert expected["s"].to_pylist() == [{"p": 1, "z": 10}, {"p": 3, "z": 3}]
+
+    dataset.optimize.compact_files()
+    assert dataset.get_fragments()[0].num_deletions == 0
+    assert dataset.to_table() == expected
 
 
 def test_compaction_options_keys_are_optional():
@@ -1901,6 +1977,14 @@ def test_remap_row_addrs(tmp_path: Path):
         ds.remap_row_addrs([1.5])
     with pytest.raises(TypeError):
         ds.remap_row_addrs(pa.array([1.0]))
+    with pytest.raises(ValueError, match="uint64"):
+        ds._ds.remap_row_addrs(pa.array(addresses))
+    with pytest.raises(ValueError, match="uint64"):
+        ds._ds.remap_row_addrs(pa.array([1.0]))
+
+    no_fri_ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "no_fri")
+    with pytest.raises(ValueError, match="uint64"):
+        no_fri_ds._ds.remap_row_addrs(pa.array([0]))
 
 
 @pytest.mark.parametrize("min_bytes", [None, 1024 * 1024, 0, -1, 1024 * 1024 + 1])
@@ -2417,6 +2501,35 @@ def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
     version_latest = stale.version
     stale.optimize.cleanup_frag_reuse_index()
     assert stale.version == version_latest
+
+
+@pytest.mark.parametrize("operation", ["optimize_indices", "compact_files"])
+def test_maintenance_commit_conflict_is_typed(tmp_path: Path, operation):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(2_000), "c": ["a"] * 2_000}),
+        tmp_path,
+        max_rows_per_file=200,
+        enable_stable_row_ids=True,
+    )
+    dataset.create_scalar_index("id", "BTREE")
+    dataset.delete("id % 3 = 0")
+    dataset.insert(pa.table({"id": range(2_000, 2_100), "c": ["a"] * 100}))
+
+    stale = lance.dataset(tmp_path)
+    options = dict(target_rows_per_fragment=400, num_threads=1)
+    if operation == "optimize_indices":
+        dataset.optimize.compact_files(**options)
+        run = stale.optimize.optimize_indices
+    else:
+        dataset.update({"c": "'b'"}, where="id < 50")
+        run = partial(stale.optimize.compact_files, defer_index_remap=True, **options)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        run()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    run()
 
 
 def test_compaction_commit_message(tmp_path: Path):

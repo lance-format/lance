@@ -244,7 +244,7 @@ async fn same_position_index(
         .block_size(block_size)
         .unwrap();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         "index".into(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -447,7 +447,7 @@ async fn test_legacy_plain_and_group_scores_match_or_expansions() {
         "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
     );
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         lance_io::storage::Path::from_filesystem_path(&fixture).unwrap(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -517,7 +517,7 @@ async fn test_compressed_same_position_group_reserves_members_and_weights(
         .collect::<Vec<_>>();
     let params = InvertedIndexParams::code().with_position(true);
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         "index".into(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -628,7 +628,7 @@ async fn test_unlimited_and_over_many_alternatives_fits_a_small_pool() {
         .collect::<Vec<_>>();
     let params = InvertedIndexParams::code().with_position(true);
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         "index".into(),
         Arc::new(LanceCache::no_cache()),
     ));

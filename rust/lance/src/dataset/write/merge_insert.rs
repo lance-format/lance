@@ -342,8 +342,8 @@ pub enum MergeInsertWriteMode {
     ///
     /// Errors if the merge cannot be expressed this way: it must update matched
     /// rows only (no inserts, no matched deletes, no delete-by-source) with a
-    /// source that omits at least one dataset column, carries at least one
-    /// column besides the join key, and carries no blob column.
+    /// source that omits at least one dataset column or struct field, carries
+    /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
 }
 
@@ -524,6 +524,14 @@ struct MergeInsertParams {
 }
 
 impl MergeInsertParams {
+    /// Whether new data files are routed to registered bases rather than the
+    /// dataset's primary storage.
+    fn routes_to_target_bases(&self) -> bool {
+        self.target_bases.is_some()
+            || self.target_base_names_or_paths.is_some()
+            || self.target_all_bases.is_some()
+    }
+
     fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
@@ -654,10 +662,7 @@ async fn resolve_target_bases(
     dataset: &Dataset,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
-    if params.target_bases.is_none()
-        && params.target_base_names_or_paths.is_none()
-        && params.target_all_bases.is_none()
-    {
+    if !params.routes_to_target_bases() {
         return Ok(None);
     }
     // Reuse the normal write path resolution (validation, name/path lookup,
@@ -675,7 +680,7 @@ async fn resolve_target_bases(
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         dataset.uri(),
     )

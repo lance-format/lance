@@ -67,6 +67,11 @@ impl Scanner {
         mode: TrackTotalHits,
         context: Arc<TaskContext>,
     ) -> std::result::Result<BoxFuture<'static, Result<TotalHits>>, MetadataExecutionError> {
+        if self.minimum_should_match.is_some() {
+            return Err(unsupported(
+                "total_hits does not support minimum_should_match",
+            ));
+        }
         if (!self.prefilter && !self.filter.is_none())
             || self.external_row_mask.is_some()
             || self.physical_row_addr_prefilter.is_some()
@@ -204,12 +209,7 @@ impl Scanner {
                 let work_segments: Vec<&IndexMetadata> =
                     work.iter().map(|(segment, _)| *segment).collect();
                 let cap_concurrency = self.fts_count_concurrency(&work_segments).await;
-                let primary_io = self
-                    .dataset
-                    .table_state
-                    .object_store
-                    .io_parallelism()
-                    .max(1);
+                let primary_io = self.dataset.table_state.storage.io_parallelism().max(1);
                 let stored = load_all_indices(&self.dataset).await?;
                 let stored_ref = stored.as_slice();
                 let schedulers = IndexReadSchedulers::default();
@@ -370,18 +370,13 @@ impl Scanner {
         if segments.len() <= 1 {
             return 1;
         }
-        let mut cap = self
-            .dataset
-            .table_state
-            .object_store
-            .io_parallelism()
-            .max(1);
+        let mut cap = self.dataset.table_state.storage.io_parallelism().max(1);
         let mut seen_base_ids = HashSet::new();
         for segment in segments {
             if !seen_base_ids.insert(segment.base_id) {
                 continue;
             }
-            let Ok(store) = self.dataset.object_store_for_index(segment).await else {
+            let Ok(store) = self.dataset.storage_for_index(segment).await else {
                 // Defer the base-store resolution error until Stage 1 reaches this segment.
                 return 1;
             };
@@ -397,9 +392,15 @@ impl Scanner {
         stored: &[IndexMetadata],
         schedulers: &IndexReadSchedulers,
     ) -> Result<Arc<InvertedIndex>> {
-        let index =
-            open_scalar_index_for_pruning(&self.dataset, column, segment, stored, Some(schedulers))
-                .await?;
+        let index = open_scalar_index_for_pruning(
+            &self.dataset,
+            column,
+            segment,
+            stored,
+            None,
+            Some(schedulers),
+        )
+        .await?;
         let inverted = index
             .as_any()
             .downcast_ref::<InvertedIndex>()

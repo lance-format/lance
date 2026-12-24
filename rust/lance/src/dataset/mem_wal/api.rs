@@ -406,13 +406,13 @@ impl<'a> InitializeMemWalBuilder<'a> {
 async fn mint_mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
     use futures::StreamExt;
 
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let base_path = dataset.branch_location().path;
     loop {
         let dir_id = generate_mem_wal_dir_id(dataset.uri());
         let prefix = mem_wal_path(&base_path, &dir_id);
         let first = store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -967,8 +967,8 @@ impl DatasetMemWalExt for Dataset {
             return Ok(Vec::new());
         };
         let prefix = mem_wal_path(&self.branch_location().path, &details.dir_id);
-        let object_store = self.object_store(None).await?;
-        let list_result = object_store
+        let storage = self.storage(None).await?;
+        let list_result = storage
             .list_with_delimiter(Some(&prefix))
             .await
             .map_err(|e| {
@@ -994,13 +994,13 @@ impl DatasetMemWalExt for Dataset {
             return Ok(Vec::new());
         };
         let shard_ids = self.list_mem_wal_latest_shard_ids().await?;
-        let object_store = self.object_store(None).await?;
+        let storage = self.storage(None).await?;
         let base_path = self.branch_location().path;
         let manifest_scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
         let manifests: Vec<Option<ShardManifest>> = stream::iter(shard_ids)
             .map(|shard_id| {
                 let store = ShardManifestStore::new(
-                    object_store.clone(),
+                    storage.clone(),
                     &base_path,
                     &details.dir_id,
                     shard_id,
@@ -1008,7 +1008,7 @@ impl DatasetMemWalExt for Dataset {
                 );
                 async move { store.latest().await }
             })
-            .buffered(object_store.io_parallelism())
+            .buffered(storage.io_parallelism())
             .try_collect()
             .await?;
         Ok(manifests
@@ -1022,9 +1022,9 @@ impl DatasetMemWalExt for Dataset {
         let Some(details) = self.mem_wal_index_details().await? else {
             return Ok(None);
         };
-        let object_store = self.object_store(None).await?;
+        let storage = self.storage(None).await?;
         let store = ShardManifestStore::new(
-            object_store,
+            storage,
             &self.branch_location().path,
             &details.dir_id,
             shard_id,
@@ -2314,7 +2314,7 @@ mod tests {
             .unwrap()
             .dir_id;
 
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let base_path = dataset.branch_location().path;
         let ours = Uuid::new_v4();
         for (dir, shard) in [
@@ -3842,7 +3842,7 @@ mod tests {
         let stray = mem_wal_path(&dataset.branch_location().path, &dir_id)
             .join(Uuid::new_v4().to_string())
             .join("not_a_manifest");
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.put(&stray, b"x").await.unwrap();
 
         let reader = Dataset::open(&uri).await.unwrap();
@@ -4025,9 +4025,9 @@ mod tests {
         // Every manifest version of a flushed shard, present but not decodable.
         let shard_id = Uuid::new_v4();
         flush_shard(&dataset, shard_id, &[(2, 200)]).await;
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let manifest_dir = shard_manifest_path(&dataset.branch_location().path, &dir_id, &shard_id);
-        let mut listing = store.list_objects(Some(&manifest_dir));
+        let mut listing = store.list(Some(&manifest_dir));
         while let Some(meta) = listing.next().await {
             let meta = meta.unwrap();
             if meta
@@ -4048,7 +4048,7 @@ mod tests {
     /// makes under that directory is inside that shard's own directory.
     #[tokio::test]
     async fn test_mem_wal_shard_snapshot_reads_only_the_shard_asked_for() {
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
         use lance_io::utils::tracking_store::IOTracker;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -4076,7 +4076,7 @@ mod tests {
 
         let tracker = Arc::new(IOTracker::default());
         let reader = DatasetBuilder::from_uri(&uri)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })

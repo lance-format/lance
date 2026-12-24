@@ -18,26 +18,31 @@
 //! the merge moves only if that is cheaper in total. A tie patches.
 
 use super::exec::{MergeInsertWriteResult, all_preserving_field_ids};
+use super::job::fixed_width_bytes;
+use super::{INDEXED_JOIN_BATCH_ROWS, MergeInsertBudget};
 use crate::Dataset;
 use crate::dataset::blob::BlobPayloadInventory;
-use crate::dataset::fragment::FragReadConfig;
+use crate::dataset::scanner::BATCH_SIZE_FALLBACK;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal_impl,
 };
+use crate::io::exec::take::batch::array_size;
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef};
-use datafusion::common::DataFusionError;
+use arrow_select::concat::concat_batches;
+use datafusion::common::Result as DFResult;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::scalar::ScalarValue;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_core::datatypes::{Field, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal};
-use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_datafusion::chunker::chunk_concat_stream;
+use lance_datafusion::dataframe::BatchStreamGrouper;
 use lance_file::version::ConcreteFileVersion;
 use lance_select::RowAddrTreeMap;
 use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
+use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -164,7 +169,7 @@ pub(super) async fn prefers_moving(
     let matched: Vec<(u32, usize)> = counts.fragments.iter().map(|(&id, &n)| (id, n)).collect();
     let prices: Vec<Option<(u128, u128)>> = stream::iter(matched)
         .map(|(fragment_id, matched)| price_fragment(dataset, fragment_id, matched, patched_ids))
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
         .await?;
 
@@ -212,7 +217,7 @@ async fn price_fragment(
 /// Completes the matched rows with the columns the source omits.
 struct RowCompleter {
     dataset: Arc<Dataset>,
-    omitted: Schema,
+    omitted: TakeProjection,
     output: SchemaRef,
     /// Physical addresses of the rows read so far, pushed in ascending order.
     moved: Arc<Mutex<RoaringTreemap>>,
@@ -220,22 +225,13 @@ struct RowCompleter {
 
 impl RowCompleter {
     /// Reads the omitted columns of the rows `batch` updates and joins them to
-    /// its supplied columns. `batch` is sorted by `_rowaddr` and lies within one
-    /// fragment.
-    async fn complete(&self, fragment_id: u64, batch: RecordBatch) -> Result<RecordBatch> {
-        let fragment = self
-            .dataset
-            .get_fragment(fragment_id as usize)
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "Got non-existent fragment id from merge result: {fragment_id}"
-                ))
-            })?;
-        let addrs = row_addrs(&batch)?;
-        let mut offsets = Vec::with_capacity(addrs.len());
+    /// its supplied columns. `batch` is sorted by `_rowaddr` and may span
+    /// fragments, which are read concurrently.
+    async fn complete(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let addrs = row_addrs(&batch)?.values();
         {
             let mut moved = self.moved.lock().unwrap();
-            for &addr in addrs.values() {
+            for &addr in addrs {
                 // Rows arrive in ascending address order, so a repeat means two
                 // source rows matched the same target row.
                 if moved.try_push(addr).is_err() {
@@ -243,14 +239,18 @@ impl RowCompleter {
                         "Ambiguous merge insert: a target row matched multiple source rows",
                     ));
                 }
-                offsets.push(RowAddress::from(addr).row_offset());
             }
         }
 
-        // `take_rows` addresses physical offsets, unlike `FileFragment::take`,
-        // which addresses rows after deletions.
-        let gathered = fragment
-            .take_rows(&offsets, &self.omitted, FragReadConfig::default())
+        let gathered = self
+            .dataset
+            .table_view()
+            .take_with_options_with_io_stats(
+                TakeSelection::RowAddresses(addrs),
+                &self.omitted,
+                TakeOptions::default(),
+                None,
+            )
             .await?;
         let gathered = convert_lance_json_to_arrow(&gathered).map_err(Error::from)?;
 
@@ -275,13 +275,98 @@ impl RowCompleter {
     }
 }
 
+/// Bits a value of `data_type` takes in memory, with one validity bit per value
+/// at every level, or `None` for a type whose values vary in size.
+fn fixed_width_bits(data_type: &DataType) -> Option<u64> {
+    let bits = match data_type {
+        DataType::Boolean => 1,
+        DataType::FixedSizeList(item, len) => {
+            fixed_width_bits(item.data_type())?.checked_mul(u64::try_from(*len).ok()?)?
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| fixed_width_bits(field.data_type()))
+            .sum::<Option<u64>>()?,
+        other => fixed_width_bytes(other)?.checked_mul(8)?,
+    };
+    bits.checked_add(1)
+}
+
+/// Joins the sorted source `rows` into the batches a move completes one at a
+/// time, so that the omitted columns of a batch are read together. The column
+/// `fragment_column` of `rows` holds the number of the fragment a row lies in.
+///
+/// The bytes of a batch are bounded before its omitted columns are read. If all
+/// of them have a fixed width, a batch takes as many rows as a scan batch while
+/// its decoded rows stay within the merge's byte limit. Otherwise only their
+/// stored size is known, and a compressed value can decode to many times that,
+/// so a batch holds the rows of one fragment, or those of several up to
+/// `INDEXED_JOIN_BATCH_ROWS`.
+fn gather_batches(
+    rows: SendableRecordBatchStream,
+    fragment_column: &str,
+    omitted: &ArrowSchema,
+) -> impl Stream<Item = DFResult<RecordBatch>> + Send + use<> {
+    let omitted_row_bits = omitted
+        .fields()
+        .iter()
+        .map(|field| fixed_width_bits(field.data_type()))
+        .sum::<Option<u64>>();
+    let (groups, max_rows) = if omitted_row_bits.is_some() {
+        let groups = chunk_concat_stream(rows, INDEXED_JOIN_BATCH_ROWS);
+        (groups.boxed(), BATCH_SIZE_FALLBACK)
+    } else {
+        let groups = BatchStreamGrouper::new(rows, fragment_column.into())
+            .map_ok(|(_, batches)| stream::iter(batches.into_iter().map(Ok)))
+            .try_flatten();
+        (groups.boxed(), INDEXED_JOIN_BATCH_ROWS)
+    };
+    let known_bytes = move |group: &RecordBatch| -> Result<u64> {
+        let omitted = omitted_row_bits.unwrap_or(0);
+        let mut bytes = omitted.saturating_mul(group.num_rows() as u64).div_ceil(8);
+        for column in group.columns() {
+            bytes = bytes.saturating_add(array_size(column.as_ref())? as u64);
+        }
+        Ok(bytes)
+    };
+
+    // The second part of the state is a group that did not fit the last batch.
+    stream::try_unfold((groups, None), move |(mut groups, mut next)| async move {
+        if next.is_none() {
+            next = groups.try_next().await?;
+        }
+        let Some(first) = next.take() else {
+            return Ok(None);
+        };
+        let mut num_rows = first.num_rows();
+        let mut bytes = known_bytes(&first)?;
+        let mut batch = vec![first];
+        while let Some(group) = groups.try_next().await? {
+            num_rows += group.num_rows();
+            bytes = bytes.saturating_add(known_bytes(&group)?);
+            if num_rows > max_rows || bytes > MergeInsertBudget::MAX_BATCH_BYTES as u64 {
+                next = Some(group);
+                break;
+            }
+            batch.push(group);
+        }
+        Ok(Some((
+            concat_batches(&batch[0].schema(), &batch)?,
+            (groups, next),
+        )))
+    })
+}
+
 /// Writes the matched rows as whole rows into new fragments and deletes them
 /// from the fragments they came from.
 ///
-/// `groups` yields the source rows per target fragment in address order. They
-/// are completed one batch at a time and written through a single stream, so
-/// no more than one gathered batch is held at once, however many fragments
-/// match.
+/// `rows` yields the source rows in address order, each with the number of its
+/// fragment in the helper column `fragment_column`. They are completed one batch
+/// of [`gather_batches`] at a time and written through a single stream, so no
+/// more than one gathered batch is held at once, however many rows match. A
+/// batch covers as many fragments as its rows come from, so the number of reads
+/// that wait for each other grows with the matched rows, not with the matched
+/// fragments.
 ///
 /// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
 /// the new fragments carry no index coverage, so an index over the table no
@@ -290,22 +375,18 @@ impl RowCompleter {
     clippy::too_many_arguments,
     reason = "Row move path forwards write config, bases, and blob payload inventory"
 )]
-pub(super) async fn move_rows<S>(
+pub(super) async fn move_rows(
     dataset: &Arc<Dataset>,
     source: &ArrowSchema,
     on: &[String],
-    groups: S,
+    rows: SendableRecordBatchStream,
+    fragment_column: &str,
     write_version: ConcreteFileVersion,
     write_params: &WriteParams,
     target_bases_info: &Option<Vec<TargetBaseInfo>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
-) -> Result<MergeInsertWriteResult>
-where
-    S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
-        + Send
-        + 'static,
-{
+) -> Result<MergeInsertWriteResult> {
     let table = dataset.schema();
     let supplied: HashSet<&str> = supplied_fields(table, source, on)
         .into_iter()
@@ -346,31 +427,14 @@ where
     let moved = Arc::new(Mutex::new(RoaringTreemap::new()));
     let completer = Arc::new(RowCompleter {
         dataset: dataset.clone(),
-        omitted,
+        omitted: TakeProjection::try_new(dataset.manifest.clone(), &omitted)?,
         output: output.clone(),
         moved: moved.clone(),
     });
-    let rows = groups
-        .map_ok(|(key, batches)| {
-            stream::iter(
-                batches
-                    .into_iter()
-                    .map(move |batch| Ok::<_, DataFusionError>((key.clone(), batch))),
-            )
-        })
-        .try_flatten()
-        .and_then(move |(key, batch)| {
-            let completer = completer.clone();
-            async move {
-                let Some(ScalarValue::UInt64(Some(fragment_id))) = key.first() else {
-                    return Err(Error::internal(format!(
-                        "Got non-fragment id from merge result: {key:?}"
-                    ))
-                    .into());
-                };
-                Ok(completer.complete(*fragment_id, batch).await?)
-            }
-        });
+    let rows = gather_batches(rows, fragment_column, &gathered_schema).and_then(move |batch| {
+        let completer = completer.clone();
+        async move { Ok(completer.complete(batch).await?) }
+    });
     // Struct children are encoded by position, and the source may order them
     // differently from the table, so write them in the source's order.
     let write_schema =
@@ -380,7 +444,7 @@ where
     let (new_fragments, _) = write_fragments_internal_impl(
         write_version,
         Some(dataset.as_ref()),
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         &dataset.table_state.base,
         write_schema,
         lance_datafusion::utils::from_datafusion_stream(rows),
@@ -416,7 +480,7 @@ where
                 let _ = pending.wait_all().await;
             }
             cleanup_data_fragments(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.base,
                 target_bases_info.as_deref(),
                 &new_fragments,
@@ -433,7 +497,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::{ArrayRef, StringArray, cast::AsArray};
     use arrow_schema::Fields;
+    use rstest::rstest;
+
+    fn struct_of(field: DataType) -> DataType {
+        DataType::Struct(Fields::from(vec![ArrowField::new("f", field, true)]))
+    }
 
     fn point(fields: &[&str]) -> DataType {
         DataType::Struct(Fields::from(
@@ -444,8 +514,90 @@ mod tests {
         ))
     }
 
+    fn vector_of(item: DataType, size: i32) -> DataType {
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", item, true)), size)
+    }
+
     fn list_of(item: DataType) -> DataType {
         DataType::List(Arc::new(ArrowField::new("item", item, true)))
+    }
+
+    /// Source rows with a string of the given length each, `per_fragment` in a
+    /// fragment, in batches of 1,000.
+    fn source_rows(lengths: &[usize], per_fragment: usize) -> SendableRecordBatchStream {
+        let batches: Vec<_> = lengths
+            .chunks(1000)
+            .enumerate()
+            .map(|(i, lengths)| {
+                let rows = (i * 1000..).take(lengths.len());
+                let fragments = rows.clone().map(|row| (row / per_fragment) as u64);
+                let addrs = rows.map(|row| (((row / per_fragment) << 32) + row) as u64);
+                let text = lengths.iter().map(|&n| "x".repeat(n));
+                RecordBatch::try_from_iter([
+                    (
+                        ROW_ADDR,
+                        Arc::new(UInt64Array::from_iter_values(addrs)) as ArrayRef,
+                    ),
+                    (
+                        "_fragment_id",
+                        Arc::new(UInt64Array::from_iter_values(fragments)),
+                    ),
+                    ("text", Arc::new(StringArray::from_iter_values(text))),
+                ])
+                .unwrap()
+            })
+            .collect();
+        Box::pin(RecordBatchStreamAdapter::new(
+            batches[0].schema(),
+            stream::iter(batches.into_iter().map(Ok)),
+        ))
+    }
+
+    #[rstest]
+    #[case::narrow(vec![10; 9000], 50, vec![DataType::Int64, point(&["x", "y"])], vec![8192, 808])]
+    // 60 KiB vectors: 426 rows fit the limit, which is three groups of 128.
+    #[case::wide_vectors(vec![10; 1000], 50, vec![vector_of(DataType::Float32, 15 * 1024)], vec![384, 384, 232])]
+    #[case::vectors_over_the_limit(vec![10; 300], 300, vec![vector_of(DataType::Float32, 1 << 18)], vec![128, 128, 44])]
+    // Two groups hold 24 MiB of values and 3 MiB of validity bits.
+    #[case::validity_of_the_items(vec![10; 256], 50, vec![vector_of(DataType::UInt8, 96 * 1024)], vec![128, 128])]
+    // Two groups of 150 KB rows do not fit together, although the average row is far smaller.
+    #[case::uneven_source([vec![10; 128], vec![150_000; 256], vec![10; 616]].concat(), 50, vec![DataType::Int64], vec![256, 744])]
+    #[case::strings_few_per_fragment(vec![10; 300], 1, vec![DataType::Int64, DataType::Utf8], vec![128, 128, 44])]
+    #[case::strings_two_fragments_fit(vec![10; 300], 50, vec![DataType::Utf8], vec![100, 100, 100])]
+    #[case::strings_many_per_fragment(vec![10; 900], 300, vec![DataType::Utf8], vec![300, 300, 300])]
+    #[case::nested_lists(vec![10; 300], 1, vec![struct_of(list_of(DataType::Int8))], vec![128, 128, 44])]
+    #[tokio::test]
+    async fn test_gather_batches_bounds_decoded_bytes(
+        #[case] lengths: Vec<usize>,
+        #[case] per_fragment: usize,
+        #[case] omitted: Vec<DataType>,
+        #[case] expected: Vec<usize>,
+    ) {
+        let omitted = ArrowSchema::new(
+            omitted
+                .into_iter()
+                .enumerate()
+                .map(|(i, data_type)| ArrowField::new(format!("c{i}"), data_type, true))
+                .collect::<Vec<_>>(),
+        );
+        let batches: Vec<_> = gather_batches(
+            source_rows(&lengths, per_fragment),
+            "_fragment_id",
+            &omitted,
+        )
+        .try_collect()
+        .await
+        .unwrap();
+        let sizes: Vec<_> = batches.iter().map(|batch| batch.num_rows()).collect();
+        assert_eq!(sizes, expected);
+
+        let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let read: Vec<_> = rows["text"]
+            .as_string::<i32>()
+            .iter()
+            .map(|s| s.unwrap().len())
+            .collect();
+        assert_eq!(read, lengths);
     }
 
     #[test]

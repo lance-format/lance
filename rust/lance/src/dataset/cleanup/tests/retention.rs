@@ -2,6 +2,323 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::expire::{
+    ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
+};
+
+#[rstest]
+#[case::uuid(true, false, true)]
+#[case::transaction_file(false, false, true)]
+#[case::inline_only(false, true, true)]
+#[case::inline_only_v1(false, true, false)]
+#[tokio::test]
+async fn retention_rejects_replaced_table(
+    #[case] enable_table_uuid: bool,
+    #[case] disable_transaction_file: bool,
+    #[case] enable_v2_manifest_paths: bool,
+    #[values(false, true)] same_version: bool,
+) -> Result<()> {
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let uri = TempStrDir::default();
+    let data = || {
+        lance_datagen::gen_batch()
+            .col(
+                "id",
+                lance_datagen::array::step::<arrow_array::types::Int32Type>(),
+            )
+            .into_reader_rows(2.into(), 1.into())
+    };
+    let params = || WriteParams {
+        enable_table_uuid,
+        disable_transaction_file,
+        enable_v2_manifest_paths,
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let write = || Dataset::write(data(), uri.as_str(), Some(params()));
+    let mut stale = write().await?;
+    stale.append(data(), Some(params())).await?;
+    if !same_version {
+        stale.append(data(), Some(params())).await?;
+    }
+    let stale = if enable_v2_manifest_paths {
+        Dataset::open(uri.as_str()).await?
+    } else {
+        stale.checkout_version(stale.version_id()).await?
+    };
+    let op = stale.cleanup(expire_below(stale.version_id(), false));
+    let ready = super::distributed::prepare(&op, None).await?;
+    stale
+        .table_state
+        .storage
+        .remove_dir_all(stale.table_state.base.clone())
+        .await?;
+    let mut current = write().await?;
+    current.append(data(), Some(params())).await?;
+    let rows = current.scan().try_into_batch().await?;
+
+    assert!(matches!(op.explain().await, Err(Error::Cleanup { .. })));
+    let err = op.execute().await.unwrap_err();
+    assert!(matches!(err, Error::Cleanup { .. }), "{err}");
+    assert_contains!(err.to_string(), "cleanup snapshot");
+    assert!(matches!(
+        op.plan_distributed(std::num::NonZeroU32::MIN, None).await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    assert!(matches!(
+        ready
+            .execute(&stale, Arc::new(super::distributed::Fence))
+            .await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(3)
+        .build();
+    assert!(matches!(
+        explain_expire_versions(&stale, &policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    let err = expire_versions(&stale, policy).await.unwrap_err();
+    assert!(matches!(err, Error::Cleanup { .. }), "{err}");
+    assert_contains!(err.to_string(), "cleanup snapshot");
+    let reopened = Dataset::open(uri.as_str()).await?;
+    assert_eq!(reopened.count_versions().await?, 2);
+    assert_eq!(reopened.scan().try_into_batch().await?, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_cannot_authorize_retention_on_a_replacement_table() -> Result<()> {
+    let f = MockDatasetFixture::try_new()?;
+    f.create_some_data().await?;
+    f.append_some_data().await?;
+    f.append_some_data().await?;
+    let stale = f.load().await?;
+    let store = &stale.table_state.storage;
+    let backup = store.read_one_all(&stale.manifest_location().path).await?;
+    store.remove_dir_all(stale.table_state.base.clone()).await?;
+    f.create_some_data().await?;
+    f.append_some_data().await?;
+    let current = f.load().await?;
+    let rows = current.scan().try_into_batch().await?;
+    store
+        .put(
+            &stale.versions_dir().join("nested").join("3.manifest"),
+            &backup,
+        )
+        .await?;
+    assert_eq!(current.count_versions().await?, 3);
+    let deletes = super::base_paths::count_deletes(&f);
+    let op = stale.cleanup(expire_below(3, true));
+    assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    assert!(matches!(
+        op.plan_distributed(std::num::NonZeroU32::MIN, None).await,
+        Err(Error::Cleanup { .. })
+    ));
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(3)
+        .build();
+    assert!(matches!(
+        expire_versions(&stale, policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(f.load().await?.scan().try_into_batch().await?, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_accepts_a_lagging_handle_until_its_commit_is_removed() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    fixture.create_some_data().await?;
+    fixture.append_some_data().await?;
+    let held = fixture.load().await?;
+    fixture.append_some_data().await?;
+    let op = held.cleanup(expire_below(2, false));
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        explain_expire_versions(&held, &policy).await?.versions,
+        vec![1]
+    );
+    assert_eq!(op.execute().await?.old_versions, 1);
+
+    let latest = fixture.load().await?;
+    latest.cleanup(expire_below(3, false)).execute().await?;
+    let deletes = super::base_paths::count_deletes(&fixture);
+    assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    assert!(matches!(
+        expire_versions(&held, policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(latest.count_versions().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_rejects_recreated_branch() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let mut main = f.load().await?;
+    let stale = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    main.delete_branch("fork").await?;
+    let current = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    assert_eq!(stale.version_id(), current.version_id());
+    let deletes = super::base_paths::count_deletes(&f);
+    let op = stale.cleanup(expire_below(2, true));
+    assert!(matches!(op.execute().await, Err(Error::RefNotFound { .. })));
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert!(matches!(
+        expire_versions(&stale, policy).await,
+        Err(Error::RefNotFound { .. })
+    ));
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transferred_manifest_cannot_inherit_a_recreated_branch() -> Result<()> {
+    use prost::Message;
+
+    MockClock::set_system_time(Duration::from_secs(3600));
+    let uri = TempStrDir::default();
+    let mut main = Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_table_uuid: true,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let inline = || {
+        Some(WriteParams {
+            disable_transaction_file: true,
+            ..Default::default()
+        })
+    };
+    let mut old = main.create_branch("dev", 1, None).await?;
+    old.append(some_batch(), inline()).await?;
+    let saved = lance_table::format::pb::Manifest::from(old.manifest.as_ref()).encode_to_vec();
+    main.delete_branch("dev").await?;
+    let mut current = main.create_branch("dev", 1, None).await?;
+    current.append(some_batch(), inline()).await?;
+    assert!(current.manifest.transaction_file.is_none());
+    assert_eq!(old.manifest.table_uuid, current.manifest.table_uuid);
+    assert_eq!(
+        old.manifest.timestamp_nanos,
+        current.manifest.timestamp_nanos
+    );
+    let stale = DatasetBuilder::from_uri(current.uri())
+        .with_serialized_manifest(&saved)?
+        .load()
+        .await?;
+    assert_eq!(
+        stale.table_state.branch_identifier,
+        current.table_state.branch_identifier
+    );
+
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert!(matches!(
+        explain_expire_versions(&stale, &policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert!(matches!(
+        stale.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(current.count_versions().await?, 2);
+    let reopened = Dataset::open(current.uri()).await?;
+    assert_eq!(
+        reopened
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
+    );
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn inline_only_cleanup_requires_a_stored_generation(
+    #[values(false, true)] enable_v2_manifest_paths: bool,
+) -> Result<()> {
+    use prost::Message;
+
+    let uri = TempStrDir::default();
+    let params = || WriteParams {
+        enable_v2_manifest_paths,
+        disable_transaction_file: true,
+        enable_table_uuid: false,
+        ..Default::default()
+    };
+    let mut ds = Dataset::write(some_batch(), uri.as_str(), Some(params())).await?;
+    ds.append(some_batch(), Some(params())).await?;
+    ds.append(some_batch(), Some(params())).await?;
+    let mut reopened = ds.checkout_version(2).await?;
+    assert!(reopened.manifest_location().e_tag.is_some());
+    assert!(reopened.manifest.transaction_file.is_none());
+    assert!(reopened.manifest.table_uuid.is_none());
+    assert!(reopened.manifest_location().identity.is_none());
+
+    // A small tail forces the builder to recover the rest of the manifest.
+    let built = DatasetBuilder::from_uri(uri.as_str())
+        .with_version(2)
+        .with_block_size(64)
+        .load()
+        .await?;
+    assert_eq!(
+        built.manifest_location().e_tag,
+        reopened.manifest_location().e_tag
+    );
+    super::distributed::prepare(&built.cleanup(expire_below(2, false)), None).await?;
+
+    let saved = lance_table::format::pb::Manifest::from(reopened.manifest.as_ref()).encode_to_vec();
+    let supplied = DatasetBuilder::from_uri(uri.as_str())
+        .with_serialized_manifest(&saved)?
+        .load()
+        .await?;
+    if enable_v2_manifest_paths {
+        assert!(supplied.manifest_location().e_tag.is_some());
+    }
+    assert!(matches!(
+        supplied.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    let token = reopened.manifest_location().e_tag.clone();
+    for etag in [None, Some("W/\"weak\"".to_owned())] {
+        reopened.table_state.manifest_location.e_tag = etag;
+        let err = reopened
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "stored manifest generation");
+    }
+    reopened.table_state.manifest_location.e_tag = token;
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        explain_expire_versions(&reopened, &policy).await?.versions,
+        vec![1]
+    );
+    let removed = reopened.cleanup(expire_below(2, false)).execute().await?;
+    assert_eq!(removed.old_versions, 1);
+    assert_eq!(reopened.count_versions().await?, 2);
+    Ok(())
+}
 
 #[tokio::test]
 #[allow(deprecated)]
@@ -129,7 +446,7 @@ async fn cleanup_retention_policy_ladder(
     let orphan = dataset.data_dir().join("uncommitted.lance");
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&orphan, b"uncommitted")
         .await
         .unwrap();
@@ -202,12 +519,7 @@ async fn cleanup_retention_policy_ladder(
         stats.old_versions * 2 + u64::from(delete_unverified)
     );
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&orphan)
-            .await
-            .unwrap(),
+        dataset.table_state.storage.exists(&orphan).await.unwrap(),
         !delete_unverified
     );
     assert_eq!(
@@ -379,7 +691,7 @@ async fn cleanup_separates_expiration_and_thinning(
     let dataset = fixture.open().await.unwrap();
     if let Some(version) = hinted_version {
         write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             version,
         )
@@ -623,13 +935,8 @@ async fn cleanup_thinning_anchors_to_hint(
         }
     }
     let dataset = fixture.open().await.unwrap();
-    assert!(!dataset.table_state.object_store.list_is_lexically_ordered);
-    write_version_hint(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        7,
-    )
-    .await;
+    assert!(!dataset.table_state.storage.list_is_lexically_ordered);
+    write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 7).await;
     let dataset = if pinned_snapshot {
         Box::new(dataset.checkout_version(6).await.unwrap())
     } else {
@@ -760,7 +1067,7 @@ async fn cleanup_thinning_fails_on_invalid_hint(
     if is_malformed {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(
                 &dataset
                     .table_state
@@ -774,7 +1081,7 @@ async fn cleanup_thinning_fails_on_invalid_hint(
             .unwrap();
     } else {
         write_version_hint(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.base,
             hinted_version,
         )
@@ -785,13 +1092,13 @@ async fn cleanup_thinning_fails_on_invalid_hint(
             .resolve_version_location(
                 &dataset.table_state.base,
                 hinted_version,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
             )
             .await
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&location.path)
             .await
             .unwrap();
@@ -818,25 +1125,20 @@ async fn cleanup_thinning_falls_back_when_historical_hint_target_was_expired() {
     fixture.create_some_data().await.unwrap();
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
-    write_version_hint(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        1,
-    )
-    .await;
+    write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 1).await;
     let location = dataset
         .table_state
         .commit_handler
         .resolve_version_location(
             &dataset.table_state.base,
             1,
-            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.storage.as_ref(),
         )
         .await
         .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&location.path)
         .await
         .unwrap();
@@ -862,7 +1164,7 @@ async fn cleanup_thinning_without_hint_uses_snapshot() {
     let dataset = fixture.open().await.unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(
             &dataset
                 .table_state
@@ -874,7 +1176,7 @@ async fn cleanup_thinning_without_hint_uses_snapshot() {
         .await
         .unwrap();
     assert_eq!(
-        read_version_hint(&dataset.table_state.object_store, &dataset.table_state.base)
+        read_version_hint(&dataset.table_state.storage, &dataset.table_state.base)
             .await
             .unwrap(),
         None
@@ -908,12 +1210,7 @@ async fn cleanup_expiration_uses_wall_clock(#[values(false, true)] thinning: boo
     MockClock::set_system_time(Duration::from_secs(3600));
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
-    write_version_hint(
-        &dataset.table_state.object_store,
-        &dataset.table_state.base,
-        1,
-    )
-    .await;
+    write_version_hint(&dataset.table_state.storage, &dataset.table_state.base, 1).await;
     MockClock::set_system_time(Duration::from_secs(86_400));
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.config.extend([
@@ -984,10 +1281,10 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
         }
     }
     let dataset = fixture.open().await.unwrap();
-    assert!(!uses_version_hint(&dataset.table_state.object_store));
+    assert!(!uses_version_hint(&dataset.table_state.storage));
     dataset
         .table_state
-        .object_store
+        .storage
         .put(
             &dataset
                 .table_state
@@ -1037,7 +1334,7 @@ async fn cleanup_thinning_honors_hints_with_updates_disabled() {
 // A day after the debris, past the `_blobs/` upload deadline.
 #[case::delete_unverified(true, 2, true)]
 #[tokio::test]
-async fn cleanup_local_object_store_staging_files(
+async fn cleanup_local_storage_staging_files(
     #[values("file", "file-object-store")] scheme: &str,
     #[case] delete_unverified: bool,
     #[case] cleanup_day: i64,
@@ -1125,8 +1422,8 @@ async fn cleanup_local_object_store_staging_files(
     // object_store hides these files even when delete_unverified is requested.
     let listed = dataset
         .table_state
-        .object_store
-        .read_dir_all(&dataset.table_state.base, None)
+        .storage
+        .list(Some(&dataset.table_state.base))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -1252,7 +1549,7 @@ async fn cleanup_temporary_data_files(
     for path in temporary_paths.iter().chain(&preserved_paths) {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(path, b"debris")
             .await
             .unwrap();
@@ -1290,14 +1587,14 @@ async fn cleanup_temporary_data_files(
     assert_eq!(removed.old_versions, 0);
     for path in &temporary_paths {
         assert_eq!(
-            dataset.table_state.object_store.exists(path).await.unwrap(),
+            dataset.table_state.storage.exists(path).await.unwrap(),
             !should_remove,
             "{path}"
         );
     }
     for path in &preserved_paths {
         assert!(
-            dataset.table_state.object_store.exists(path).await.unwrap(),
+            dataset.table_state.storage.exists(path).await.unwrap(),
             "{path}"
         );
     }
@@ -1580,21 +1877,13 @@ async fn retain_n_versions_does_not_read_manifests() {
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.open().await.unwrap();
 
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
     let policy = CleanupPolicyBuilder::default()
         .retain_n_versions(&dataset, 2)
         .await
         .unwrap()
         .build();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
 
     assert_eq!(policy.before_version, Some(2));
     assert_eq!(io_stats.read_bytes, 0);
@@ -1632,7 +1921,7 @@ async fn retain_n_versions_rejects_deleted_dataset(#[case] branch: Option<&str>)
     } else {
         dataset
             .table_state
-            .object_store
+            .storage
             .remove_dir_all(dataset.table_state.base.clone())
             .await
             .unwrap();
@@ -1854,7 +2143,7 @@ async fn clean_old_explicit_path_delete_files() {
     let write = |dataset: &Dataset, rel_path: &str, offsets: &[u32]| {
         let base = dataset.table_state.base.clone();
         let version = dataset.manifest.version;
-        let store = dataset.table_state.object_store.clone();
+        let store = dataset.table_state.storage.clone();
         let deletion_file = DeletionFile {
             read_version: version,
             id: 1,
@@ -1934,7 +2223,7 @@ async fn clean_old_explicit_path_delete_files() {
         assert_eq!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&path_of(deletion_file))
                 .await
                 .unwrap(),

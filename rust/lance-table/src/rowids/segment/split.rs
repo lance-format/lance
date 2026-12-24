@@ -147,15 +147,28 @@ fn take_bitmap(
     let [holes_size, bitmap_size, array_size] = U64Segment::sorted_sequence_sizes(&stats);
     if holes_size <= bitmap_size && holes_size <= array_size {
         let n_holes = (span - len as u128) as usize;
-        let mut holes = Vec::with_capacity(n_holes);
-        let mut bit = bitmap::next_zero_bit(bitmap.bytes(), end_bit_excl, start_bit);
-        while bit < end_bit_excl {
-            holes.push(range.start + bit as u64);
-            bit = bitmap::next_zero_bit(bitmap.bytes(), end_bit_excl, bit + 1);
-        }
+        let first_bit = bitmap::next_zero_bit(bitmap.bytes(), end_bit_excl, start_bit);
+        let holes = if first_bit >= end_bit_excl {
+            EncodedU64Array::U64(Vec::new())
+        } else {
+            let last_bit = prev_zero_bit(bitmap.bytes(), first_bit, end_bit_excl)
+                .expect("at least one zero bit exists at first_bit");
+            let min = range.start + first_bit as u64;
+            let max = range.start + last_bit as u64;
+            let mut bit = first_bit;
+            let values = std::iter::from_fn(|| {
+                if bit > last_bit {
+                    return None;
+                }
+                let id = range.start + bit as u64;
+                bit = bitmap::next_zero_bit(bitmap.bytes(), last_bit + 1, bit + 1);
+                Some(id)
+            });
+            encode_sorted_holes(n_holes, min, max, values)
+        };
         Some(U64Segment::RangeWithHoles {
             range: x..exclusive_end,
-            holes: EncodedU64Array::from(holes),
+            holes,
         })
     } else if bitmap_size <= array_size {
         Some(U64Segment::RangeWithBitmap {
@@ -175,6 +188,71 @@ fn take_bitmap(
         Some(U64Segment::SortedArray(
             EncodedU64Array::from_nonempty_with_bounds(values, x, y),
         ))
+    }
+}
+
+fn encode_holes_slice(holes: &EncodedU64Array, lo: usize, hi: usize) -> EncodedU64Array {
+    let n_holes = hi - lo;
+    if n_holes == 0 {
+        return EncodedU64Array::U64(Vec::new());
+    }
+    match holes {
+        EncodedU64Array::U16 { base, offsets } => {
+            let slice = &offsets[lo..hi];
+            let first = slice[0];
+            let min = *base + first as u64;
+            let mut out = Vec::with_capacity(n_holes);
+            out.extend(slice.iter().map(|&o| o - first));
+            EncodedU64Array::U16 {
+                base: min,
+                offsets: out,
+            }
+        }
+        EncodedU64Array::U32 { base, offsets } => {
+            let slice = &offsets[lo..hi];
+            let first = slice[0];
+            let last = slice[n_holes - 1];
+            let min = *base + first as u64;
+            let span = last - first;
+            if span <= u16::MAX as u32 {
+                let mut out = Vec::with_capacity(n_holes);
+                out.extend(slice.iter().map(|&o| (o - first) as u16));
+                EncodedU64Array::U16 {
+                    base: min,
+                    offsets: out,
+                }
+            } else {
+                let mut out = Vec::with_capacity(n_holes);
+                out.extend(slice.iter().map(|&o| o - first));
+                EncodedU64Array::U32 {
+                    base: min,
+                    offsets: out,
+                }
+            }
+        }
+        EncodedU64Array::U64(values) => {
+            let slice = &values[lo..hi];
+            let min = slice[0];
+            let max = slice[n_holes - 1];
+            let span = max - min;
+            if span <= u16::MAX as u64 {
+                let mut out = Vec::with_capacity(n_holes);
+                out.extend(slice.iter().map(|&v| (v - min) as u16));
+                EncodedU64Array::U16 {
+                    base: min,
+                    offsets: out,
+                }
+            } else if span <= u32::MAX as u64 {
+                let mut out = Vec::with_capacity(n_holes);
+                out.extend(slice.iter().map(|&v| (v - min) as u32));
+                EncodedU64Array::U32 {
+                    base: min,
+                    offsets: out,
+                }
+            } else {
+                EncodedU64Array::U64(slice.to_vec())
+            }
+        }
     }
 }
 
@@ -200,6 +278,27 @@ fn take_holes(
     let hi = usize::try_from(last_hole).ok()?;
     if hi > holes.len() {
         return None;
+    }
+    let exclusive_end = y.checked_add(1)?;
+    let span = y as u128 - x as u128 + 1;
+    if span < len as u128 {
+        return None;
+    }
+    if span == len as u128 {
+        return Some(U64Segment::Range(x..exclusive_end));
+    }
+    let stats = SegmentStats {
+        min: x,
+        max: y,
+        count: len as u64,
+        sorted: true,
+    };
+    let [holes_size, bitmap_size, array_size] = U64Segment::sorted_sequence_sizes(&stats);
+    if holes_size <= bitmap_size && holes_size <= array_size {
+        return Some(U64Segment::RangeWithHoles {
+            range: x..exclusive_end,
+            holes: encode_holes_slice(holes, lo, hi),
+        });
     }
     let gaps = (lo..hi).map(|idx| {
         let hole = holes.get(idx).expect("hole index verified within bounds");
@@ -235,9 +334,110 @@ fn take_ranges(
     encode_sorted_with_gaps(x, y, len, gaps)
 }
 
+/// Bit index of the last cleared bit in LSB-first `data` within
+/// `[start_bit, end_bit)`, or `None` if none exists.
+#[inline]
+fn prev_zero_bit(data: &[u8], start_bit: usize, end_bit: usize) -> Option<usize> {
+    if start_bit >= end_bit {
+        return None;
+    }
+    let last_bit = end_bit - 1;
+    let first_byte = start_bit >> 3;
+    let last_byte = last_bit >> 3;
+    let tail_mask = 0xFFu8 >> (7 - (last_bit & 7));
+    if first_byte == last_byte {
+        let head_mask = 0xFFu8 << (start_bit & 7);
+        let masked = (!data[last_byte]) & head_mask & tail_mask;
+        return (masked != 0).then(|| (last_byte << 3) + (7 - masked.leading_zeros() as usize));
+    }
+    let masked_tail = (!data[last_byte]) & tail_mask;
+    if masked_tail != 0 {
+        return Some((last_byte << 3) + (7 - masked_tail.leading_zeros() as usize));
+    }
+    let mut b = last_byte;
+    while b > first_byte + 1 {
+        b -= 1;
+        let inverted = !data[b];
+        if inverted != 0 {
+            return Some((b << 3) + (7 - inverted.leading_zeros() as usize));
+        }
+    }
+    let head_mask = 0xFFu8 << (start_bit & 7);
+    let masked_head = (!data[first_byte]) & head_mask;
+    (masked_head != 0).then(|| (first_byte << 3) + (7 - masked_head.leading_zeros() as usize))
+}
+
+fn encode_sorted_holes<I>(n_holes: usize, min: u64, max: u64, values: I) -> EncodedU64Array
+where
+    I: IntoIterator<Item = u64>,
+{
+    if n_holes == 0 {
+        return EncodedU64Array::U64(Vec::new());
+    }
+    let span = max - min;
+    if span <= u16::MAX as u64 {
+        let mut offsets = Vec::with_capacity(n_holes);
+        offsets.extend(values.into_iter().map(|v| (v - min) as u16));
+        EncodedU64Array::U16 { base: min, offsets }
+    } else if span <= u32::MAX as u64 {
+        let mut offsets = Vec::with_capacity(n_holes);
+        offsets.extend(values.into_iter().map(|v| (v - min) as u32));
+        EncodedU64Array::U32 { base: min, offsets }
+    } else {
+        let mut out = Vec::with_capacity(n_holes);
+        out.extend(values);
+        EncodedU64Array::U64(out)
+    }
+}
+
+#[inline(never)]
+fn encode_sorted_gaps<I>(n_holes: usize, mut gaps: I) -> EncodedU64Array
+where
+    I: DoubleEndedIterator<Item = Range<u64>>,
+{
+    let Some(first_gap) = gaps.find(|g| !g.is_empty()) else {
+        return EncodedU64Array::U64(Vec::new());
+    };
+    let last_gap = gaps.rfind(|g| !g.is_empty());
+    let min = first_gap.start;
+    let max = last_gap.as_ref().map_or(first_gap.end, |g| g.end) - 1;
+    let span = max - min;
+    if span <= u16::MAX as u64 {
+        let mut offsets = Vec::with_capacity(n_holes);
+        offsets.extend(first_gap.map(|v| (v - min) as u16));
+        for gap in gaps {
+            offsets.extend(gap.map(|v| (v - min) as u16));
+        }
+        if let Some(last_gap) = last_gap {
+            offsets.extend(last_gap.map(|v| (v - min) as u16));
+        }
+        EncodedU64Array::U16 { base: min, offsets }
+    } else if span <= u32::MAX as u64 {
+        let mut offsets = Vec::with_capacity(n_holes);
+        offsets.extend(first_gap.map(|v| (v - min) as u32));
+        for gap in gaps {
+            offsets.extend(gap.map(|v| (v - min) as u32));
+        }
+        if let Some(last_gap) = last_gap {
+            offsets.extend(last_gap.map(|v| (v - min) as u32));
+        }
+        EncodedU64Array::U32 { base: min, offsets }
+    } else {
+        let mut out = Vec::with_capacity(n_holes);
+        out.extend(first_gap);
+        for gap in gaps {
+            out.extend(gap);
+        }
+        if let Some(last_gap) = last_gap {
+            out.extend(last_gap);
+        }
+        EncodedU64Array::U64(out)
+    }
+}
+
 fn encode_sorted_with_gaps<I>(x: u64, y: u64, len: usize, gaps: I) -> Option<U64Segment>
 where
-    I: Iterator<Item = Range<u64>>,
+    I: DoubleEndedIterator<Item = Range<u64>>,
 {
     let exclusive_end = y.checked_add(1)?;
     let span = y as u128 - x as u128 + 1;
@@ -257,13 +457,9 @@ where
     let [holes_size, bitmap_size, array_size] = U64Segment::sorted_sequence_sizes(&stats);
     if holes_size <= bitmap_size && holes_size <= array_size {
         let n_holes = (span - len as u128) as usize;
-        let mut hole_values = Vec::with_capacity(n_holes);
-        for gap in gaps {
-            hole_values.extend(gap);
-        }
         Some(U64Segment::RangeWithHoles {
             range: x..exclusive_end,
-            holes: EncodedU64Array::from(hole_values),
+            holes: encode_sorted_gaps(n_holes, gaps),
         })
     } else if bitmap_size <= array_size {
         let window_len = usize::try_from(span).ok()?;

@@ -55,7 +55,7 @@ pub(super) async fn open_ledger(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<Arc<FragReuseLedger>> {
-    let store = dataset.object_store_for_index(index).await?;
+    let store = dataset.storage_for_index(index).await?;
     let key = LedgerKey {
         uuid: index.uuid,
         version: index.index_version,
@@ -72,7 +72,7 @@ pub(super) async fn open_ledger(
 struct MappingKey {
     fingerprint: [u8; 32],
     directory: String,
-    // In-memory only. The cached reader retains this ObjectStore, preventing
+    // In-memory only. The cached reader retains this Storage, preventing
     // pointer reuse while the entry exists. Store rotation gets a fresh reader.
     binding: u64,
 }
@@ -100,10 +100,32 @@ impl CacheKey for MappingKey {
 }
 
 pub struct CachedMapping {
-    reader: Arc<dyn MappingReader>,
+    reader: Reader,
     cache: Option<(WeakLanceCache, MappingKey)>,
-    grows_on_open: bool,
     accounted_bytes: AtomicUsize,
+}
+
+enum Reader {
+    InMemory(Arc<dyn MappingReader>),
+    StablePartition(Arc<StablePartitionMapping>),
+}
+
+impl Reader {
+    fn mapping(&self) -> &dyn MappingReader {
+        match self {
+            Self::InMemory(reader) => reader.as_ref(),
+            Self::StablePartition(reader) => reader.as_ref(),
+        }
+    }
+}
+
+impl DeepSizeOf for Reader {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        match self {
+            Self::InMemory(reader) => reader.deep_size_of_children(context),
+            Self::StablePartition(reader) => reader.deep_size_of_children(context),
+        }
+    }
 }
 
 impl DeepSizeOf for CachedMapping {
@@ -118,27 +140,45 @@ impl DeepSizeOf for CachedMapping {
 
 impl CachedMapping {
     pub async fn remap_row_ids(self: &Arc<Self>, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
-        let result = self.reader.remap_row_ids(row_ids).await;
+        let result = self.reader.mapping().remap_row_ids(row_ids).await;
+        self.refresh_weight().await;
+        result
+    }
+
+    pub(super) async fn partition_source_positions(
+        self: &Arc<Self>,
+        destination: u32,
+        offsets: &[u32],
+    ) -> Result<Vec<u64>> {
+        let Reader::StablePartition(reader) = &self.reader else {
+            return Err(lance_core::Error::internal(
+                "expected stable-partition row map",
+            ));
+        };
+        let result = reader.source_positions(destination, offsets).await;
+        self.refresh_weight().await;
+        result
+    }
+
+    async fn refresh_weight(self: &Arc<Self>) {
         // TODO: Evaluate cache size accuracy versus latency impact.
-        if self.grows_on_open {
+        if matches!(self.reader, Reader::StablePartition(_)) {
             // Counts are loaded lazily. Refresh the cache's weight even when a
             // subsequent label read fails; invalid input alone does not grow it.
-            let bytes = self.reader.deep_size_of();
+            let bytes = self.reader.mapping().deep_size_of();
             if bytes != self.accounted_bytes.swap(bytes, Ordering::Relaxed)
                 && let Some((cache, key)) = &self.cache
             {
                 cache.insert_with_key(key, self.clone()).await;
             }
         }
-        result
     }
 
     #[cfg(test)]
     pub fn uncached(reader: Arc<dyn MappingReader>) -> Arc<Self> {
         Arc::new(Self {
-            reader,
+            reader: Reader::InMemory(reader),
             cache: None,
-            grows_on_open: false,
             accounted_bytes: AtomicUsize::new(0),
         })
     }
@@ -173,7 +213,7 @@ pub async fn open_mapping(
                     .extract_path(dataset.session.store_registry())?,
             };
             let directory = base.join("_fri").join(reference.map_id.as_str());
-            let store = dataset.object_store(reference.base_id).await?;
+            let store = dataset.storage(reference.base_id).await?;
             (
                 MappingKey {
                     fingerprint: *transition.fingerprint(),
@@ -188,9 +228,9 @@ pub async fn open_mapping(
     dataset
         .index_cache
         .get_or_insert_with_key(key.clone(), || async move {
-            let reader: Arc<dyn MappingReader> = match transition.mapping() {
+            let reader = match transition.mapping() {
                 Mapping::OrderedCompaction(remap) => {
-                    Arc::new(OrderedCompactionMapping::new(remap.clone()))
+                    Reader::InMemory(Arc::new(OrderedCompactionMapping::new(remap.clone())))
                 }
                 Mapping::StablePartition(reference) => {
                     let (store, directory) = store.ok_or_else(|| {
@@ -222,7 +262,7 @@ pub async fn open_mapping(
                             *transition.fingerprint(),
                         )),
                     };
-                    Arc::new(StablePartitionMapping::try_from_file(
+                    Reader::StablePartition(Arc::new(StablePartitionMapping::try_from_file(
                         store,
                         directory.join(MAPPING_FILE),
                         reference.map_size_bytes,
@@ -230,14 +270,13 @@ pub async fn open_mapping(
                         transition.sources().to_vec(),
                         transition.destinations().to_vec(),
                         block_cache,
-                    )?)
+                    )?))
                 }
             };
-            let accounted_bytes = AtomicUsize::new(reader.deep_size_of());
+            let accounted_bytes = AtomicUsize::new(reader.mapping().deep_size_of());
             Ok(CachedMapping {
                 reader,
                 cache: Some((cache, key)),
-                grows_on_open: matches!(transition.mapping(), Mapping::StablePartition(_)),
                 accounted_bytes,
             })
         })

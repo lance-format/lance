@@ -6,6 +6,7 @@
 mod blob_objects;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     future::Future,
     sync::{
@@ -31,17 +32,17 @@ use lance_index::scalar::{
     ScalarIndex,
     zonemap::{ZONEMAP_INDEX_FILENAME, ZoneMapIndex},
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 use super::index::IndexReadSchedulers;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
-use super::rowids::{get_row_id_index_with, load_row_id_sequence};
+use super::rowids::{get_row_id_index_with, load_row_id_sequence, load_row_id_sequences};
 use super::transaction::Operation;
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
@@ -61,7 +62,7 @@ impl Dataset {
     /// # }
     /// ```
     pub fn io_stats_snapshot(&self) -> IoStats {
-        self.io_stats(ObjectStore::io_stats_snapshot)
+        self.io_stats(Storage::io_stats_snapshot)
     }
 
     /// Read and reset each distinct tracker counted by [Self::io_stats_snapshot].
@@ -73,19 +74,19 @@ impl Dataset {
     /// # }
     /// ```
     pub fn io_stats_incremental(&self) -> IoStats {
-        self.io_stats(ObjectStore::io_stats_incremental)
+        self.io_stats(Storage::io_stats_incremental)
     }
 
-    fn io_stats(&self, collect: fn(&ObjectStore) -> IoStats) -> IoStats {
-        let primary = &self.table_state.object_store;
+    fn io_stats(&self, collect: fn(&Storage) -> IoStats) -> IoStats {
+        let primary = &self.table_state.storage;
         let mut total = collect(primary);
         if self.manifest.base_paths.is_empty() {
             return total;
         }
-        let storage = self.table_view().storage();
+        let storage = self.table_view().table_storage();
         let mut seen = HashSet::from([primary.io_tracker().counter_id()]);
         for &id in self.manifest.base_paths.keys() {
-            if let Some(store) = storage.resolved_object_store(Some(id), &self.manifest.base_paths)
+            if let Some(store) = storage.resolved_storage(Some(id), &self.manifest.base_paths)
                 && seen.insert(store.io_tracker().counter_id())
             {
                 total += collect(&store);
@@ -152,8 +153,8 @@ pub(super) async fn collect_current_data_stats(
     field_stats: &mut HashMap<u32, FieldStatistics>,
 ) -> Result<()> {
     let scan_scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(dataset.table_state.object_store.as_ref()),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(dataset.table_state.storage.as_ref()),
     );
     let schema = dataset.schema().clone();
     let fragments = dataset.fragments().as_ref().clone();
@@ -168,7 +169,7 @@ pub(super) async fn collect_current_data_stats(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_for_each(|fragment_stats| {
             for (field_id, bytes) in fragment_stats {
                 if let Some(stats) = field_stats.get_mut(&field_id) {
@@ -445,10 +446,20 @@ impl<'a> DatasetStatistics<'a> {
     /// positions. Values are row addresses when the table does not use stable
     /// row ids, and row ids when it does. The positions come from the index
     /// bitmap and do not scan data files. Later deletions do not remove stored
-    /// positions. After compaction and version cleanup, stable row ids are
-    /// recovered from remaining rewrite metadata when the training snapshot is
-    /// gone. If those exact positions cannot be reconstructed, the call returns
-    /// an error instead of a partial list.
+    /// positions. Each segment leaves out the positions it stored for a fragment
+    /// that is still in the table but no longer in the segment's `fragment_bitmap`,
+    /// so values replaced by an in-place column rewrite are not reported as null.
+    /// The same holds for a fragment that a segment covers when a data overlay
+    /// committed after the segment was built replaced its indexed values. That
+    /// leaves out the rows the overlay did not touch as well, and positions stored
+    /// before a compaction with a deferred index remap or, with stable row ids, an
+    /// update moved the row into that fragment. Positions stored for a fragment
+    /// that has since left the table, because compaction replaced it or all its
+    /// rows were deleted, can still be returned, also when the row is no longer
+    /// null. Rebuild the index to get the current positions. After compaction and
+    /// version cleanup, stable row ids are recovered from remaining rewrite
+    /// metadata when the training snapshot is gone. If those exact positions cannot
+    /// be reconstructed, the call returns an error instead of a partial list.
     ///
     /// # Example
     ///
@@ -488,7 +499,10 @@ impl<'a> DatasetStatistics<'a> {
         // unioning them first would treat provisional or compacted addresses as
         // current dataset rows.
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
         let mut values = Vec::new();
+        let mut stored_rows = Vec::new();
+        let mut stale_fragments = RoaringBitmap::new();
         let mut lineage_snapshots = HashMap::new();
         let mut remaining_fragments = None;
         for idx in &segments {
@@ -508,31 +522,54 @@ impl<'a> DatasetStatistics<'a> {
                     idx.uuid
                 )));
             };
+            let Some(stored_nulls) = zonemap.persisted_null_rows().await? else {
+                return Ok(None);
+            };
+            let stale = overlay_stale_fragments(dataset, idx, &overlaid)?;
+            let withdrawn = withdrawn_fragments(
+                dataset,
+                idx.fragment_bitmap.as_ref(),
+                stored_nulls.as_ref(),
+                &idx.local_fragment_aliases,
+            ) | &stale;
             if stable_row_ids {
-                let Some(segment_nulls) = zonemap.persisted_null_rows().await? else {
-                    return Ok(None);
-                };
                 let aliased = apply_local_fragment_aliases(
-                    segment_nulls.as_ref(),
+                    stored_nulls.as_ref(),
                     &idx.local_fragment_aliases,
                 );
-                let segment_ids = stable_row_ids_for_segment(
+                let segment_rows = stable_row_ids_for_segment(
                     dataset,
                     zonemap,
                     idx.dataset_version,
                     &aliased,
+                    &withdrawn,
                     &mut lineage_snapshots,
                     &mut remaining_fragments,
                 )
                 .await?;
-                values.extend(segment_ids);
+                stored_rows.extend(segment_rows);
+                stale_fragments |= stale;
             } else {
                 let Some(segment_nulls) = zonemap.remapped_null_rows().await? else {
                     return Ok(None);
                 };
+                let segment_nulls = without_fragments(&segment_nulls, &withdrawn);
                 values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
             }
         }
+
+        // An update or a deferred compaction can have moved a row into an overlaid
+        // fragment after a segment stored it under an older one.
+        if !stale_fragments.is_empty() {
+            let row_ids = stored_rows.iter().map(|(_, row_id)| *row_id).collect();
+            let moved = newest_fragments_listing(dataset, &row_ids, &stale_fragments).await?;
+            stored_rows.retain(|(stored_in, row_id)| {
+                moved
+                    .get(row_id)
+                    .is_none_or(|fragment| fragment <= stored_in)
+            });
+        }
+        values.extend(stored_rows.into_iter().map(|(_, row_id)| row_id));
 
         values.sort_unstable();
         values.dedup();
@@ -553,7 +590,10 @@ impl<'a> DatasetStatistics<'a> {
     /// Row-address and row-id domains are both attributed back to fragment
     /// ids. Each segment contributes only fragments in its current
     /// `fragment_bitmap`, so postings left behind after an in-place rewrite
-    /// are not counted with a later replacement.
+    /// are not counted with a later replacement. A fragment whose indexed
+    /// values were replaced by a data overlay committed after the segment was
+    /// built is left out in the same way, including its rows that the overlay
+    /// did not touch, until the index is rebuilt.
     ///
     /// # Example
     ///
@@ -608,6 +648,7 @@ impl<'a> DatasetStatistics<'a> {
 
         let fragment_filter = fragment_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
         let physical_rows = fragment_physical_rows(dataset);
+        let overlaid = overlaid_fragments(&dataset.manifest.fragments);
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let row_id_index = if stable_row_ids {
             get_row_id_index_with(dataset, false).await?
@@ -653,6 +694,7 @@ impl<'a> DatasetStatistics<'a> {
                     stable_row_ids,
                     None,
                     fragment_filter.as_ref(),
+                    &overlaid,
                     &physical_rows,
                     row_id_index.as_deref(),
                 )
@@ -672,6 +714,7 @@ impl<'a> DatasetStatistics<'a> {
             let limit = limiter.budget.limit();
             let is_constrained = limiter.is_constrained();
             let fragment_filter = fragment_filter.as_ref();
+            let overlaid = &overlaid;
             let physical_rows = &physical_rows;
             let row_id_index = row_id_index.as_deref();
             let futures: Vec<_> = segments
@@ -710,6 +753,7 @@ impl<'a> DatasetStatistics<'a> {
                         stable_row_ids,
                         Some((stored, schedulers)),
                         fragment_filter,
+                        overlaid,
                         physical_rows,
                         row_id_index,
                     )
@@ -753,6 +797,92 @@ fn apply_local_fragment_aliases(
     translated
 }
 
+/// Fragments the segment covers whose indexed values were replaced by a data
+/// overlay committed after the segment was built.
+fn overlay_stale_fragments(
+    dataset: &Dataset,
+    idx: &IndexMetadata,
+    overlaid: &HashMap<u32, &Fragment>,
+) -> Result<RoaringBitmap> {
+    let mut stale = RoaringBitmap::new();
+    collect_overlay_stale_frags(idx, overlaid, &mut stale, dataset.schema())?;
+    Ok(stale)
+}
+
+/// The newest of `fragments` that lists each of `row_ids`, for the rows any of them lists.
+///
+/// A row that moves keeps its id and goes to a newer fragment. The older one still lists
+/// it, and a deletion does not change what a fragment lists.
+async fn newest_fragments_listing(
+    dataset: &Dataset,
+    row_ids: &RoaringTreemap,
+    fragments: &RoaringBitmap,
+) -> Result<HashMap<u64, u32>> {
+    let fragments: Vec<Fragment> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .filter(|fragment| fragments.contains(fragment.id as u32))
+        .cloned()
+        .collect();
+    let mut sequences = std::pin::pin!(load_row_id_sequences(dataset, &fragments));
+    let mut newest: HashMap<u64, u32> = HashMap::new();
+    while let Some((fragment_id, sequence)) = sequences.try_next().await? {
+        for row_id in sequence.to_treemap() & row_ids {
+            let fragment = newest.entry(row_id).or_insert(fragment_id);
+            *fragment = fragment_id.max(*fragment);
+        }
+    }
+    Ok(newest)
+}
+
+/// Fragments a segment stored null positions for that are still in the table
+/// but no longer in the segment's coverage.
+///
+/// An in-place column rewrite removes a fragment from the segment's coverage
+/// and leaves its positions in the index file, where they describe values
+/// that were replaced. The ids are the committed ones, after `aliases`. A
+/// fragment that is no longer in the table is never listed: deletion and
+/// compaction do not remove stored positions.
+fn withdrawn_fragments(
+    dataset: &Dataset,
+    segment_coverage: Option<&RoaringBitmap>,
+    stored_nulls: &RowAddrTreeMap,
+    aliases: &BTreeMap<u32, u32>,
+) -> RoaringBitmap {
+    let Some(coverage) = segment_coverage else {
+        return RoaringBitmap::new();
+    };
+    let live = dataset.table_state.fragment_bitmap.as_ref();
+    stored_nulls
+        .iter()
+        .map(|(fragment_id, _)| aliases.get(fragment_id).copied().unwrap_or(*fragment_id))
+        .filter(|fragment_id| live.contains(*fragment_id) && !coverage.contains(*fragment_id))
+        .collect()
+}
+
+/// `null_addrs` without the positions of the `withdrawn` fragments.
+///
+/// A fragment that lost its coverage was not compacted, so it has the same id
+/// before and after fragment-reuse remapping. An overlaid fragment can be the
+/// output of a deferred compaction, and then only remapped positions name it.
+fn without_fragments<'a>(
+    null_addrs: &'a RowAddrTreeMap,
+    withdrawn: &RoaringBitmap,
+) -> Cow<'a, RowAddrTreeMap> {
+    if withdrawn.is_empty() {
+        return Cow::Borrowed(null_addrs);
+    }
+    let mut kept = null_addrs.clone();
+    kept.retain_fragments(
+        null_addrs
+            .iter()
+            .map(|(fragment_id, _)| *fragment_id)
+            .filter(|fragment_id| !withdrawn.contains(*fragment_id)),
+    );
+    Cow::Owned(kept)
+}
+
 fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> bool {
     null_addrs
         .iter()
@@ -781,10 +911,14 @@ async fn stable_row_ids_for_segment(
     dataset: &Dataset,
     zonemap: &ZoneMapIndex,
     dataset_version: u64,
-    aliased_nulls: &RowAddrTreeMap,
+    stored_nulls: &RowAddrTreeMap,
+    withdrawn: &RoaringBitmap,
     lineage_snapshots: &mut HashMap<u64, Dataset>,
     remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<(u32, u64)>> {
+    let aliased_nulls = without_fragments(stored_nulls, withdrawn);
+    let aliased_nulls: &RowAddrTreeMap = &aliased_nulls;
+
     // Live fragments still hold the stored addresses, including after cleanup
     // removes the training snapshot. Resolve IDs from the current snapshot and
     // skip retained-history reconstruction.
@@ -818,18 +952,20 @@ async fn stable_row_ids_for_segment(
     // Fragment reuse can translate surviving addresses after the training
     // snapshot is gone. It drops rows deleted before compaction, so a shorter
     // remapped set is not the exact stored positions.
-    let stored_count = count_null_row_addrs(aliased_nulls);
+    // Compare the counts before leaving out the withdrawn fragments, so this
+    // step accepts and refuses the same segments as it would without them.
+    let stored_count = count_null_row_addrs(stored_nulls);
     let Some(remapped) = zonemap.remapped_null_rows().await? else {
         return Err(Error::invalid_input(
             "zone_null_rows: persisted null bitmap disappeared while resolving stable row ids",
         ));
     };
-    if stored_count.is_some()
-        && count_null_row_addrs(&remapped) == stored_count
-        && segment_fragments_present(dataset, &remapped)
-    {
-        let addresses = expand_null_row_addrs(dataset, &remapped)?;
-        return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+    if stored_count.is_some() && count_null_row_addrs(&remapped) == stored_count {
+        let remapped = without_fragments(&remapped, withdrawn);
+        if segment_fragments_present(dataset, &remapped) {
+            let addresses = expand_null_row_addrs(dataset, &remapped)?;
+            return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+        }
     }
 
     Err(Error::invalid_input(
@@ -855,7 +991,7 @@ async fn load_rewrite_fragments_for_versions(
 ) -> Result<()> {
     let concurrency = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_ZONE_NULL_HISTORY_CONCURRENCY);
     let load_rewrite_fragments = |version_number: u64| async move {
@@ -934,7 +1070,7 @@ async fn stable_row_ids_from_remaining_fragments(
     dataset: &Dataset,
     aliased_nulls: &RowAddrTreeMap,
     remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
-) -> Result<Option<Vec<u64>>> {
+) -> Result<Option<Vec<(u32, u64)>>> {
     let fragments = remaining_fragments_for_row_ids(dataset, remaining_fragments).await?;
     if !fragment_map_covers_nulls(fragments, aliased_nulls) {
         return Ok(None);
@@ -953,8 +1089,8 @@ async fn stable_row_ids_from_remaining_fragments(
     }
     let mut sequences = HashMap::with_capacity(to_load.len());
     let concurrency = if to_load.len() > 1 {
-        let storage = dataset.table_view().storage();
-        let mut min_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+        let storage = dataset.table_view().table_storage();
+        let mut min_parallelism = dataset.table_state.storage.io_parallelism().max(1);
         let mut seen_bases = HashSet::new();
         for (_, fragment) in &to_load {
             if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
@@ -962,7 +1098,7 @@ async fn stable_row_ids_from_remaining_fragments(
                 && let Some(base_id) = data_file.base_id
                 && seen_bases.insert(base_id)
                 && let Ok(store) = storage
-                    .object_store(Some(base_id), &dataset.manifest.base_paths)
+                    .storage(Some(base_id), &dataset.manifest.base_paths)
                     .await
             {
                 min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
@@ -1024,7 +1160,7 @@ async fn stable_row_ids_from_remaining_fragments(
                     let Some(row_id) = sequence.get(offset) else {
                         return Ok(None);
                     };
-                    row_ids.push(row_id);
+                    row_ids.push((*fragment_id, row_id));
                 }
             }
             RowAddrSelection::Partial(offsets) => {
@@ -1033,7 +1169,7 @@ async fn stable_row_ids_from_remaining_fragments(
                     let Some(row_id) = sequence.get(offset as usize) else {
                         return Ok(None);
                     };
-                    row_ids.push(row_id);
+                    row_ids.push((*fragment_id, row_id));
                 }
             }
         }
@@ -1070,7 +1206,10 @@ fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Resu
     Ok(values)
 }
 
-async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Result<Vec<u64>> {
+async fn row_addrs_to_stable_row_ids(
+    dataset: &Dataset,
+    row_addrs: &[u64],
+) -> Result<Vec<(u32, u64)>> {
     let mut sequences = HashMap::new();
     let mut row_ids = Vec::with_capacity(row_addrs.len());
     for &row_addr in row_addrs {
@@ -1096,7 +1235,7 @@ async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Re
                 address.row_offset()
             )));
         };
-        row_ids.push(row_id);
+        row_ids.push((fragment_id, row_id));
     }
     Ok(row_ids)
 }
@@ -1112,7 +1251,7 @@ async fn segment_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]
     for idx in segments {
         if !seen_bases.contains(&idx.base_id) {
             seen_bases.push(idx.base_id);
-            let store = dataset.object_store_for_index(idx).await?;
+            let store = dataset.storage_for_index(idx).await?;
             min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
         }
     }
@@ -1451,6 +1590,7 @@ where
                 &field_path,
                 idx,
                 stored,
+                None,
                 Some(schedulers),
                 || async move {
                     let file_bytes = zonemap_file_size_bytes(idx);
@@ -1577,6 +1717,7 @@ async fn load_and_fold_bitmap_segment(
     stable_row_ids: bool,
     shared: Option<(&[IndexMetadata], &IndexReadSchedulers)>,
     fragment_filter: Option<&HashSet<u32>>,
+    overlaid: &HashMap<u32, &Fragment>,
     physical_rows: &HashMap<u32, u64>,
     row_id_index: Option<&lance_table::rowids::RowIdIndex>,
 ) -> Result<(DataType, HashMap<(u32, CountKey), u64>)> {
@@ -1584,7 +1725,15 @@ async fn load_and_fold_bitmap_segment(
         load_segment_value_bitmaps(dataset, idx, field_path, stable_row_ids, shared).await?;
     // Apply coverage after remapping so leftover postings from a
     // withdrawn fragment are dropped in the current fragment domain.
-    let segment_filter = segment_fragment_filter(fragment_filter, idx.fragment_bitmap.as_ref());
+    let stale = overlay_stale_fragments(dataset, idx, overlaid)?;
+    let coverage = if stale.is_empty() {
+        idx.fragment_bitmap.clone()
+    } else {
+        // A segment without a bitmap covers every fragment.
+        let recorded = idx.fragment_bitmap.as_ref();
+        Some(recorded.unwrap_or(dataset.table_state.fragment_bitmap.as_ref()) - &stale)
+    };
+    let segment_filter = segment_fragment_filter(fragment_filter, coverage.as_ref());
     let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();
     for (value, bitmap) in value_bitmaps {
         let key = CountKey::from_scalar(&value);
@@ -1610,7 +1759,7 @@ async fn load_segment_value_bitmaps(
 ) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
     let opened = match shared {
         Some((stored, schedulers)) => {
-            open_scalar_index_for_pruning(dataset, field_path, idx, stored, Some(schedulers))
+            open_scalar_index_for_pruning(dataset, field_path, idx, stored, None, Some(schedulers))
                 .await?
         }
         None => {
@@ -2403,6 +2552,497 @@ mod tests {
         );
     }
 
+    async fn zone_null_rows(dataset: &Dataset) -> Vec<u64> {
+        dataset
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_withdrawn_segment_coverage(#[case] stable_row_ids: bool) {
+        // An in-place column rewrite withdraws fragment 1 from the segment
+        // while leaving its null positions in the file. The row it filled in
+        // must no longer be reported as null.
+        let mut dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("untouched".into(), "id".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let before = zone_null_rows(&dataset).await;
+        assert_eq!(
+            before,
+            expected_null_positions(&dataset, stable_row_ids).await
+        );
+        assert_eq!(before.len(), 3);
+
+        let source = record_batch!(("id", Int32, [5]), ("x", Int32, [50])).unwrap();
+        let (updated, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = updated.as_ref().clone();
+        let indices = dataset.load_indices_by_name("x_zonemap").await.unwrap();
+        assert_eq!(
+            indices[0].fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([0])
+        );
+        let live_nulls = expected_null_positions(&dataset, stable_row_ids).await;
+        assert_eq!(live_nulls, before[..2]);
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+
+        // A new segment takes over fragment 1. The old one still holds its
+        // leftover position.
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .load_indices_by_name("x_zonemap")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    /// Commits a data overlay that replaces the fields of `values` other than
+    /// `_rowaddr` in one fragment.
+    async fn commit_overlay(dataset: Dataset, fragment_id: usize, values: RecordBatch) -> Dataset {
+        let columns = values.schema();
+        let columns: Vec<_> = columns
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .filter(|name| *name != "_rowaddr")
+            .collect();
+        let mut overlay = dataset
+            .get_fragment(fragment_id)
+            .unwrap()
+            .write_overlay(&dataset.schema().project(&columns).unwrap())
+            .await
+            .unwrap();
+        overlay.write_batch(&values).await.unwrap();
+        let group = overlay.finish().await.unwrap().unwrap();
+        let read_version = dataset.version().version;
+        Dataset::commit(
+            WriteDestination::Dataset(Arc::new(dataset)),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_leave_out_overlaid_fragment(#[case] stable_row_ids: bool) {
+        // The overlay fills in the null of row 5 and clears row 4, both in
+        // fragment 1. The segment still lists fragment 1 in its coverage.
+        let dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        let before = zone_null_rows(&dataset).await;
+        assert_eq!(before.len(), 3);
+        let first = 1_u64 << 32;
+
+        // An overlay of another column changes nothing.
+        let ids = record_batch!(("_rowaddr", UInt64, [first]), ("id", Int32, [40])).unwrap();
+        let dataset = commit_overlay(dataset, 1, ids).await;
+        assert_eq!(zone_null_rows(&dataset).await, before);
+
+        let values = record_batch!(
+            ("_rowaddr", UInt64, [first, first + 1]),
+            ("x", Int32, [None, Some(50)])
+        )
+        .unwrap();
+        let mut dataset = commit_overlay(dataset, 1, values).await;
+        let indices = dataset.load_indices_by_name("x_zonemap").await.unwrap();
+        assert_eq!(
+            indices[0].fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([0, 1])
+        );
+        assert_eq!(zone_null_rows(&dataset).await, before[..2]);
+
+        // A rebuild indexes the overlaid fragment again, which brings its nulls back.
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &zonemap_null_bitmap_params(),
+                true,
+            )
+            .await
+            .unwrap();
+        let live_nulls = expected_null_positions(&dataset, stable_row_ids).await;
+        assert_eq!(live_nulls.len(), 3);
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_keep_row_moved_out_of_overlaid_fragment() {
+        // The update moves rows 0 and 1 to fragment 2. Fragment 0 still lists their ids.
+        let dataset = write_null_zonemap_dataset(true, true).await;
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id <= 1")
+            .unwrap()
+            .set("id", "id + 100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &zonemap_null_bitmap_params(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        let values = record_batch!(("_rowaddr", UInt64, [2]), ("x", Int32, [10])).unwrap();
+        let mut dataset = commit_overlay(dataset, 0, values).await;
+        assert_eq!(zone_null_rows(&dataset).await, [1, 5]);
+
+        // Later deletions do not remove the stored position, also not when the last one
+        // takes fragment 2 out of the table.
+        for deleted in ["id = 101", "id = 100"] {
+            dataset.delete(deleted).await.unwrap();
+            assert_eq!(zone_null_rows(&dataset).await, [1, 5]);
+        }
+        assert!(dataset.get_fragment(2).is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::merged_segment(OptimizeOptions::merge(10))]
+    #[case::second_segment(OptimizeOptions::append())]
+    #[tokio::test]
+    async fn test_zone_null_rows_leave_out_row_moved_into_overlaid_fragment(
+        #[case] options: OptimizeOptions,
+    ) {
+        // The update moves rows 0 and 1 to fragment 2, and the index then covers them
+        // there. The position row 1 had in fragment 0 is still stored.
+        let dataset = write_null_zonemap_dataset(true, true).await;
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id <= 1")
+            .unwrap()
+            .set("id", "id + 100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        dataset.optimize_indices(&options).await.unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        let values = record_batch!(
+            ("_rowaddr", UInt64, [(2_u64 << 32) + 1]),
+            ("x", Int32, [10])
+        );
+        let mut dataset = commit_overlay(dataset, 2, values.unwrap()).await;
+        assert_eq!(zone_null_rows(&dataset).await, [3, 5]);
+
+        // A later deletion does not bring the replaced position back.
+        dataset.delete("id = 101").await.unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [3, 5]);
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_leave_out_overlay_after_deferred_compaction(
+        #[case] stable_row_ids: bool,
+    ) {
+        // The positions are stored under fragments 0 and 1, and the overlay is
+        // on the fragment that replaced them.
+        let mut dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(zone_null_rows(&dataset).await.len(), 3);
+
+        let fragment_id = dataset.fragments()[0].id;
+        let values = record_batch!(
+            ("_rowaddr", UInt64, [(fragment_id << 32) + 1]),
+            ("x", Int32, [20])
+        )
+        .unwrap();
+        let mut dataset = commit_overlay(dataset, fragment_id as usize, values).await;
+        assert!(zone_null_rows(&dataset).await.is_empty());
+
+        // A later deletion or update does not bring a replaced position back.
+        dataset.delete("id = 3").await.unwrap();
+        assert!(zone_null_rows(&dataset).await.is_empty());
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 1")
+            .unwrap()
+            .set("id", "101")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert!(zone_null_rows(&updated.new_dataset).await.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_keep_deleted_fragment(#[case] stable_row_ids: bool) {
+        // Deleting every row of fragment 1 removes it from the table. Its
+        // stored positions stay, as they do for any later deletion.
+        let mut dataset = write_null_zonemap_dataset(stable_row_ids, true).await;
+        let before = zone_null_rows(&dataset).await;
+        assert_eq!(before.len(), 3);
+        dataset.delete("id >= 4").await.unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        assert_eq!(
+            expected_null_positions(&dataset, stable_row_ids).await,
+            before[..2]
+        );
+        assert_eq!(zone_null_rows(&dataset).await, before);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_row_addresses_after_deferred_compaction() {
+        // The positions were stored for fragments that compaction replaced,
+        // so the coverage rule leaves the remapped addresses alone.
+        let mut dataset = write_null_zonemap_dataset(false, true).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        let live_nulls = expected_null_positions(&dataset, false).await;
+        assert_eq!(live_nulls.len(), 3);
+        assert_eq!(zone_null_rows(&dataset).await, live_nulls);
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_withdrawn_fragment_beside_compaction(
+        #[case] defer_index_remap: bool,
+    ) {
+        // Fragment 2 is withdrawn by an in-place rewrite and stays in the
+        // table. Fragments 0 and 1 are compacted away and their training
+        // snapshot is cleaned up, so their ids come from retained history.
+        let dir = TempStrDir::default();
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5),
+                    None,
+                    Some(6),
+                    Some(7),
+                    Some(8)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            ("untouched", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &zonemap_null_bitmap_params(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5, 8]);
+
+        let source = record_batch!(("id", Int32, [8]), ("x", Int32, [80])).unwrap();
+        let (updated, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = updated.as_ref().clone();
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
+
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert_eq!(
+            expected_null_positions(&reopened, true).await,
+            vec![1, 3, 5]
+        );
+        assert_eq!(zone_null_rows(&reopened).await, [1, 3, 5]);
+
+        if defer_index_remap {
+            // One more commit lets cleanup remove the compaction transaction
+            // as well. Only fragment reuse can still translate the positions.
+            let mut dataset = reopened;
+            append_one_row(&mut dataset, &batch).await;
+            cleanup_retaining_latest(&dataset).await;
+            let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+            assert_eq!(zone_null_rows(&reopened).await, [1, 3, 5]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_rewrite_after_compaction_ignores_history() {
+        // Compaction replaced the fragments the positions were stored for
+        // before the rewrite, so the coverage rule does not apply. The answer
+        // must not depend on the history that cleanup removes.
+        let dir = TempStrDir::default();
+        let mut dataset = write_stable_null_zonemap_dir(&dir).await;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("untouched".into(), "id".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+
+        let source = record_batch!(("id", Int32, [1, 3, 5]), ("x", Int32, [10, 30, 50])).unwrap();
+        let (updated, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = updated.as_ref().clone();
+        let indices = dataset.load_indices_by_name("x_zonemap").await.unwrap();
+        assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
+        let with_history = zone_null_rows(&dataset).await;
+
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        append_one_row(&mut dataset, &batch).await;
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert_eq!(zone_null_rows(&reopened).await, with_history);
+    }
+
+    /// Commits one more version of a stable-row-id table by appending the
+    /// first row of `batch`.
+    async fn append_one_row(dataset: &mut Dataset, batch: &RecordBatch) {
+        let row = batch.slice(0, 1);
+        let reader = RecordBatchIterator::new(vec![Ok(row.clone())], row.schema());
+        dataset
+            .append(
+                reader,
+                Some(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn test_zone_null_rows_aliased_segments_use_committed_fragments() {
         let dir = TempStrDir::default();
@@ -3107,7 +3747,7 @@ mod tests {
         cleanup_retaining(&dataset, 11).await;
 
         let probe = DelayedTxStoreWrapper::new(std::time::Duration::from_millis(25), Vec::new());
-        let params = lance_io::object_store::ObjectStoreParams {
+        let params = lance_io::storage::StorageParams {
             backend_wrappers: vec![Arc::new(probe.clone())],
             ..Default::default()
         };
@@ -3117,7 +3757,7 @@ mod tests {
             .load()
             .await
             .unwrap();
-        let io_parallelism = reopened.table_state.object_store.io_parallelism().max(1);
+        let io_parallelism = reopened.table_state.storage.io_parallelism().max(1);
         let version_numbers: Vec<u64> = reopened
             .versions()
             .await
@@ -3183,7 +3823,7 @@ mod tests {
 
         let probe =
             DelayedTxStoreWrapper::new(std::time::Duration::from_millis(20), vec![earlier, later]);
-        let params = lance_io::object_store::ObjectStoreParams {
+        let params = lance_io::storage::StorageParams {
             backend_wrappers: vec![Arc::new(probe.clone())],
             ..Default::default()
         };
@@ -3445,6 +4085,59 @@ mod tests {
                 ((1, Some("UNKNOWN".to_owned())), 2),
             ])
         );
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_leave_out_overlaid_fragment(#[case] stable_row_ids: bool) {
+        // The overlay replaces one value of fragment 0. The segment still lists
+        // fragment 0 in its coverage.
+        async fn counts(
+            dataset: &Dataset,
+            fragment_ids: Option<&[u32]>,
+        ) -> BTreeMap<(u64, Option<String>), u64> {
+            let batch = dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", fragment_ids)
+                .await
+                .unwrap();
+            counts_map(&batch)
+        }
+        let dataset = write_status_dataset("memory://", stable_row_ids).await;
+        let values =
+            record_batch!(("_rowaddr", UInt64, [0]), ("status", Utf8, ["CHANGED"])).unwrap();
+        let mut dataset = commit_overlay(dataset, 0, values).await;
+
+        let second_fragment = BTreeMap::from([
+            ((1, Some("PAID".to_owned())), 2),
+            ((1, Some("UNKNOWN".to_owned())), 2),
+        ]);
+        assert_eq!(counts(&dataset, None).await, second_fragment);
+        assert_eq!(counts(&dataset, Some(&[0])).await, BTreeMap::new());
+
+        // A rebuild indexes the overlaid fragment again, which brings its counts back.
+        dataset
+            .create_index(
+                &["status"],
+                lance_index::IndexType::Bitmap,
+                Some("status_bitmap".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::Bitmap,
+                ),
+                true,
+            )
+            .await
+            .unwrap();
+        let mut expected = second_fragment;
+        expected.extend([
+            ((0, Some("CHANGED".to_owned())), 1),
+            ((0, Some("CREATED".to_owned())), 1),
+            ((0, Some("PAID".to_owned())), 1),
+            ((0, None), 1),
+        ]);
+        assert_eq!(counts(&dataset, None).await, expected);
     }
 
     #[tokio::test]
@@ -3991,7 +4684,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(io_parallelism),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                 ..Default::default()
@@ -4046,14 +4739,14 @@ mod tests {
                 0,
                 Default::default(),
             )))
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                 ..Default::default()
             })
             .with_base_store_params(
                 &base_uri,
-                lance_io::object_store::ObjectStoreParams {
+                lance_io::storage::StorageParams {
                     io_parallelism: Some(1),
                     backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&probe)))],
                     ..Default::default()
@@ -4101,7 +4794,7 @@ mod tests {
                 .join(lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME)
         };
         let [first, second] = [lookup_path(&segments[0]), lookup_path(&segments[1])];
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&first).await.unwrap();
         store.delete(&second).await.unwrap();
 
@@ -4121,7 +4814,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(probe))],
                 ..Default::default()
@@ -4171,7 +4864,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&tight_probe)))],
                 ..Default::default()
@@ -4205,7 +4898,7 @@ mod tests {
                 Default::default(),
             )))
             .with_version(version)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(BitmapReadWrapper(Arc::clone(&oversized_probe)))],
                 ..Default::default()
@@ -4492,7 +5185,7 @@ mod tests {
             .metadata
             .insert("rows_per_zone".to_string(), "2".to_string());
         let store = lance_index::scalar::lance_format::LanceIndexStore::new(
-            ds.object_store(None).await.unwrap(),
+            ds.storage(None).await.unwrap(),
             ds.indices_dir().join(seg0.uuid.to_string()),
             Arc::new(LanceCache::no_cache()),
         );
@@ -4584,7 +5277,7 @@ mod tests {
             .unwrap();
 
         // Delete segment 1's index file so open fails on segment 1.
-        ds.object_store(None)
+        ds.storage(None)
             .await
             .unwrap()
             .delete(&seg1_path)
@@ -4664,7 +5357,7 @@ mod tests {
             .indices_dir()
             .join(seg_refs[1].uuid.to_string())
             .join(ZONEMAP_INDEX_FILENAME);
-        ds.object_store(None)
+        ds.storage(None)
             .await
             .unwrap()
             .delete(&seg1_path)
@@ -4737,7 +5430,7 @@ mod tests {
 
         let calls = (0..CALLS).map(|_| {
             let store = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
-            let ds = ds.with_object_store_wrappers([store as Arc<dyn BackendWrapper>]);
+            let ds = ds.with_backend_wrappers([store as Arc<dyn BackendWrapper>]);
             let (segs, limiter, start) = (segs.clone(), limiter.clone(), start.clone());
             tokio::spawn(async move {
                 start.wait().await;

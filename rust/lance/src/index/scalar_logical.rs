@@ -85,7 +85,7 @@ impl SegmentFanout {
             let limit = match by_base.entry(index.base_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store_for_index(index).await?;
+                    let store = dataset.storage_for_index(index).await?;
                     *entry.insert(store.is_local().then(|| store.io_parallelism()))
                 }
             };
@@ -974,9 +974,9 @@ mod tests {
         let dir = TempStrDir::default();
         let local_clone_dir = TempStrDir::default();
         let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
-        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
+        let storage_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), object_store_clone_uri.as_str())
+            (dir.as_str(), storage_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
@@ -990,7 +990,10 @@ mod tests {
             let session = Arc::new(crate::session::Session::default());
             session.store_registry().insert(
                 "memory",
-                Arc::new(lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider::default()),
+                Arc::new(
+                    lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider::default(
+                    ),
+                ),
             );
             params.session = Some(session);
             params.commit_handler = Some(Arc::new(
@@ -1028,12 +1031,12 @@ mod tests {
             open_named_scalar_index(&clone, "key", "key_idx", &NoOpMetricsCollector).await?;
         let logical = index.as_any().downcast_ref::<LogicalScalarIndex>().unwrap();
         let plan = &logical.fanout;
-        assert_eq!(clone.table_state.object_store.is_local(), !local_source);
+        assert_eq!(clone.table_state.storage.is_local(), !local_source);
         if local_source {
             assert_eq!(plan.local, [0, 1]);
             assert_eq!(
                 plan.local_limit,
-                source.table_state.object_store.io_parallelism()
+                source.table_state.storage.io_parallelism()
             );
             assert!(plan.remote.is_empty());
         } else {
@@ -2536,7 +2539,7 @@ mod tests {
                 )
             })
             .collect();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset
@@ -2546,9 +2549,10 @@ mod tests {
         let reads = store.io_stats_incremental();
         assert!(
             reads.requests.iter().all(|request| {
-                old_postings
-                    .iter()
-                    .all(|file| !request.path.as_ref().ends_with(file))
+                request.method == "head"
+                    || old_postings
+                        .iter()
+                        .all(|file| !request.path.as_ref().ends_with(file))
             }),
             "rebuilding must not read the old postings"
         );

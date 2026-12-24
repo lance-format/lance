@@ -1004,8 +1004,8 @@ mod tests {
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::ROW_ADDR;
     use lance_core::cache::LanceCache;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use tempfile::TempDir;
 
     use crate::scalar::inverted::FtsSearchMemory;
@@ -1024,7 +1024,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             cache.clone(),
         ));
@@ -1317,7 +1317,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(0));
         let base_store = Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             cache.clone(),
             lance_file::version::ConcreteFileVersion::V2_2,
@@ -1348,7 +1348,7 @@ mod tests {
         let memory = FtsSearchMemory::for_pool(&pool).unwrap();
         let admitted_store = Arc::new(
             LanceIndexStore::with_format_version(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 Path::from_filesystem_path(tempdir.path()).unwrap(),
                 cache.clone(),
                 lance_file::version::ConcreteFileVersion::V2_2,

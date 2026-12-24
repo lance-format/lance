@@ -614,7 +614,12 @@ impl Scanner {
 
         let unlimited_params = resolved_fts.params().with_limit(None);
         let mut plan = base_scanner
-            .fts(filter_plan, resolved_fts, unlimited_params)
+            .fts(
+                filter_plan,
+                resolved_fts,
+                unlimited_params,
+                MaskDomain::RowAddress,
+            )
             .await?;
 
         // Optimize the FTS sub-plan (inserts required repartition/coalesce edges
@@ -1760,7 +1765,7 @@ mod tests {
         let mut legacy_segs = Vec::with_capacity(segments.len());
         for seg in segments {
             let store = LanceIndexStore::new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir().join(seg.uuid.to_string()),
                 Arc::new(LanceCache::no_cache()),
             );
@@ -2897,7 +2902,7 @@ mod tests {
             manifest.transaction_file = None;
             manifest.transaction_section = None;
             let location = crate::dataset::write_manifest_file(
-                &ds.table_state.object_store,
+                &ds.table_state.storage,
                 ds.table_state.commit_handler.as_ref(),
                 &ds.table_state.base,
                 manifest,
@@ -3156,7 +3161,7 @@ mod tests {
         manifest.transaction_file = Some(format!("{read_version}-{}.txn", uuid::Uuid::new_v4()));
         manifest.transaction_section = None;
         let _location = crate::dataset::write_manifest_file(
-            &ds.table_state.object_store,
+            &ds.table_state.storage,
             ds.table_state.commit_handler.as_ref(),
             &ds.table_state.base,
             &mut manifest,

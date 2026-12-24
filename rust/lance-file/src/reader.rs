@@ -871,6 +871,20 @@ impl FileReader {
         }
     }
 
+    /// Returns a clone of this reader with another
+    /// [`FileReaderOptions::batch_size_bytes`]. All cached metadata is shared
+    /// with `self`.
+    pub fn with_batch_size_bytes(&self, bytes: u64) -> Self {
+        let mut reader = self.clone();
+        reader.core.options.batch_size_bytes = Some(bytes);
+        reader
+    }
+
+    /// The decoded byte target of a batch, see [`FileReaderOptions::batch_size_bytes`].
+    pub fn batch_size_bytes(&self) -> Option<u64> {
+        self.core.options.batch_size_bytes
+    }
+
     /// Returns a clone of this reader whose I/O merges requested byte ranges
     /// that are at most `gap` bytes apart into one request, instead of those
     /// within the object store's block size.
@@ -2850,7 +2864,7 @@ impl DecodeEngine {
                 && ranges.len() == 1
                 && let Some(single_get_index) = plan.single_get_index()
             {
-                let max_span = (*lance_io::object_store::DEFAULT_MAX_IOP_SIZE)
+                let max_span = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE)
                     .min(self.options.read_chunk_size)
                     .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
                 if let Some(span) = single_get_index.plan_span(

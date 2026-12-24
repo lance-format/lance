@@ -13,7 +13,12 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
-from ._dataset.scanner import AggregateSplitPlan, LanceScanner, serialize_row_addrs
+from ._dataset.scanner import (
+    AggregateSplitPlan,
+    LanceScanner,
+    scan_partial_state,
+    serialize_row_addrs,
+)
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
@@ -61,7 +66,7 @@ from .lance import (
     simd_info,
     tokenize,
 )
-from .lance import _ObjectStoreRegistry as ObjectStoreRegistry
+from .lance import _StorageRegistry as StorageRegistry
 from .mem_wal import (
     CompactedSsTable,
     ExecutionPlan,
@@ -130,9 +135,9 @@ __all__ = [
     "LanceOperation",
     "LanceScanner",
     "MergeInsertBuilder",
-    "ObjectStoreRegistry",
     "ReadSnapshot",
     "ScanStatistics",
+    "StorageRegistry",
     "Transaction",
     "__version__",
     "batch_udf",
@@ -141,6 +146,7 @@ __all__ = [
     "io",
     "iops_counter",
     "json_to_schema",
+    "scan_partial_state",
     "schema_to_json",
     "serialize_row_addrs",
     "set_logger",
@@ -266,7 +272,7 @@ def dataset(
     session : optional, lance.Session
         A session to use for this dataset. It holds the caches and optional
         ``read_memory_limit`` shared by the datasets opened with it, and its
-        ``store_registry`` (a :class:`lance.ObjectStoreRegistry`) resolves the
+        ``store_registry`` (a :class:`lance.StorageRegistry`) resolves the
         dataset URI to an object store, so a URI whose scheme is registered
         there opens through the registered provider.
     namespace_client : optional, LanceNamespace

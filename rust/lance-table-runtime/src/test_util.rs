@@ -6,8 +6,8 @@ use std::num::NonZero;
 use arrow_array::RecordBatch;
 use lance_core::datatypes::Schema;
 use lance_file::{version::ConcreteFileVersion, versions};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::feature_flags::apply_feature_flags;
 use lance_table::format::{DataFile, Manifest};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
@@ -15,7 +15,7 @@ use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path}
 use crate::paths::DATA_DIR;
 
 pub async fn write_file(
-    store: &ObjectStore,
+    store: &Storage,
     base: &Path,
     name: &str,
     batch: &RecordBatch,
@@ -39,7 +39,7 @@ pub async fn write_file(
     )
 }
 
-pub async fn publish_manifest(store: &ObjectStore, base: &Path, manifest: &mut Manifest) {
+pub async fn publish_manifest(store: &Storage, base: &Path, manifest: &mut Manifest) {
     apply_feature_flags(manifest, false, false).unwrap();
     let path = ManifestNamingScheme::V2.manifest_path(base, manifest.version);
     write_manifest_file_to_path(store, manifest, None, &path, None)
@@ -60,7 +60,7 @@ pub async fn test_commit_table_at_uri(
 ) -> crate::Table {
     let session = std::sync::Arc::new(crate::TableSession::default());
     let (store, base) =
-        ObjectStore::from_uri_and_params(session.store_registry(), uri, &Default::default())
+        Storage::from_uri_and_params(session.store_registry(), uri, &Default::default())
             .await
             .unwrap();
     let mut fragments = Vec::with_capacity(num_fragments);
@@ -107,7 +107,7 @@ pub async fn test_commit_table_at_uri(
     };
     crate::CommitBuilder::new(uri)
         .with_session(session)
-        .with_object_store(store)
+        .with_storage(store)
         .execute(lance_table::transaction::Transaction::new(
             0, operation, None,
         ))

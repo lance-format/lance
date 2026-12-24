@@ -11,7 +11,7 @@ use arrow_array::{Int32Array, RecordBatch, StringArray, record_batch};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
@@ -333,7 +333,7 @@ async fn read_all_kv(dataset: &Dataset) -> Vec<(i32, String)> {
 }
 
 async fn verify_all_data_files_present(dataset: &Dataset) {
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     for frag in dataset.get_fragments() {
         for file in &frag.metadata().files {
             let path = dataset
@@ -527,7 +527,7 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     let wrapper = Arc::new(FailDataPutWrapper {
         fail_data_puts: fail_flag.clone(),
     });
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![wrapper],
         ..Default::default()
     };
@@ -556,8 +556,8 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     let versions_prefix = dataset.table_state.base.clone().join("_versions");
     let mut pre_entries: Vec<Path> = dataset
         .table_state
-        .object_store
-        .list(Some(versions_prefix.clone()))
+        .storage
+        .list(Some(&versions_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()
@@ -603,8 +603,8 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
 
     let mut post_entries: Vec<Path> = reloaded
         .table_state
-        .object_store
-        .list(Some(versions_prefix))
+        .storage
+        .list(Some(&versions_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()
@@ -653,7 +653,7 @@ async fn overlap_merge_reduces_latency_under_simulated_remote_io(
         list_delay: Duration::from_millis(25),
         copy_delay: Duration::from_millis(5),
     });
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![wrapper],
         ..Default::default()
     };
@@ -735,7 +735,7 @@ async fn overlap_merge_execute_uncommitted_stays_synchronous() {
         list_delay: Duration::ZERO,
         copy_delay: Duration::ZERO,
     });
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![wrapper],
         ..Default::default()
     };
@@ -787,7 +787,7 @@ async fn overlap_merge_execute_uncommitted_stays_synchronous() {
                 .clone()
                 .join("data")
                 .join(file.path.as_str());
-            let meta = dataset.table_state.object_store.stat(&path).await.unwrap();
+            let meta = dataset.table_state.storage.stat(&path).await.unwrap();
             if let Some(expected_size) = file.file_size_bytes.get() {
                 assert_eq!(meta.size, expected_size.get());
             }

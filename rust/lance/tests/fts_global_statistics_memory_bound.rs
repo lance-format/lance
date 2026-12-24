@@ -21,7 +21,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::InvertedIndexParams;
 use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 struct CountingAllocator;
 
@@ -96,7 +96,7 @@ async fn open_uncached_serial(uri: &str) -> Dataset {
     DatasetBuilder::from_uri(uri)
         .with_index_cache_size_bytes(0)
         .with_metadata_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(1),
             ..Default::default()
         })

@@ -20,13 +20,13 @@ use prost::Message;
 impl MockDatasetFixture {
     /// The `_fri/<map_id>/` directories currently on disk.
     async fn list_fri_map_dirs(&self) -> Vec<String> {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
-            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
+            Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
                 .await
                 .unwrap();
         let mut ids = std::collections::HashSet::new();
-        let mut stream = os.read_dir_all(&path.clone().join("_fri"), None);
+        let mut stream = os.list(Some(&path.clone().join("_fri")));
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
@@ -36,7 +36,7 @@ impl MockDatasetFixture {
                     }
                 }
                 Ok(None) => break,
-                Err(Error::NotFound { .. }) => break,
+                Err(lance_io::storage::Error::NotFound { .. }) => break,
                 Err(e) => panic!("{e}"),
             }
         }
@@ -486,7 +486,7 @@ async fn reference_resolution_reads_external_entries() {
         .join("frag_reuse_details.binpb");
     let mut writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&details_path)
         .await
         .unwrap();
@@ -577,7 +577,7 @@ async fn reference_resolution_reads_external_entries() {
     // collection when an attached version does.
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&details_path)
         .await
         .unwrap();
@@ -738,7 +738,7 @@ async fn commit_delta_segment(dataset: &mut Dataset, covered: Option<&[u32]>) ->
 
 async fn stored_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )

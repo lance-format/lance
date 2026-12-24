@@ -363,6 +363,11 @@ impl FragReuseIndex {
         remap_row_ids_array(array, |row_ids| self.remap_row_ids_in_place(row_ids))
     }
 
+    /// Remap a `UInt64` array of row addresses, returning `InvalidInput` for other data types.
+    pub fn try_remap_row_ids_array(&self, array: ArrayRef) -> Result<PrimitiveArray<UInt64Type>> {
+        try_remap_row_ids_array(array, |row_ids| self.remap_row_ids_in_place(row_ids))
+    }
+
     pub fn remap_fragment_bitmap(&self, fragment_bitmap: &mut RoaringBitmap) -> Result<()> {
         remap_fragment_bitmap(&self.details, fragment_bitmap, None)
     }
@@ -498,6 +503,11 @@ impl CompactFragReuseIndex {
         remap_row_ids_array(array, |row_ids| self.remap_row_ids_in_place(row_ids))
     }
 
+    /// Remap a `UInt64` array of row addresses, returning `InvalidInput` for other data types.
+    pub fn try_remap_row_ids_array(&self, array: ArrayRef) -> Result<PrimitiveArray<UInt64Type>> {
+        try_remap_row_ids_array(array, |row_ids| self.remap_row_ids_in_place(row_ids))
+    }
+
     pub fn remap_fragment_bitmap(&self, fragment_bitmap: &mut RoaringBitmap) -> Result<()> {
         remap_fragment_bitmap(&self.details, fragment_bitmap, None)
     }
@@ -576,25 +586,35 @@ fn remap_row_ids_record_batch(
     Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
+fn try_remap_row_ids_array(
+    array: ArrayRef,
+    remap: impl FnOnce(&mut [Option<u64>]),
+) -> Result<PrimitiveArray<UInt64Type>> {
+    let primitive_array = array.as_primitive_opt::<UInt64Type>().ok_or_else(|| {
+        Error::invalid_input(format!(
+            "cannot remap row ids: array has type {}, expected UInt64",
+            array.data_type()
+        ))
+    })?;
+    let mut remapped = if primitive_array.null_count() == 0 {
+        primitive_array
+            .values()
+            .iter()
+            .copied()
+            .map(Some)
+            .collect::<Vec<_>>()
+    } else {
+        primitive_array.iter().collect::<Vec<_>>()
+    };
+    remap(&mut remapped);
+    Ok(PrimitiveArray::from(remapped))
+}
+
 fn remap_row_ids_array(
     array: ArrayRef,
     remap: impl FnOnce(&mut [Option<u64>]),
 ) -> PrimitiveArray<UInt64Type> {
-    let primitive_array = array
-        .as_any()
-        .downcast_ref::<PrimitiveArray<UInt64Type>>()
-        .expect("expected row IDs to be uint64 array");
-    let mut remapped = (0..primitive_array.len())
-        .map(|i| {
-            if primitive_array.is_null(i) {
-                None
-            } else {
-                Some(primitive_array.value(i))
-            }
-        })
-        .collect::<Vec<_>>();
-    remap(&mut remapped);
-    PrimitiveArray::from(remapped)
+    try_remap_row_ids_array(array, remap).expect("expected row IDs to be uint64 array")
 }
 
 fn remap_fragment_bitmap(
@@ -1290,5 +1310,86 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains(expected_message), "{error}");
+    }
+
+    #[test]
+    fn test_try_remap_row_ids_array_guards_type() {
+        let wrong: ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![0]));
+        let valid: ArrayRef = Arc::new(UInt64Array::from(vec![
+            Some(addr(0, 0)),
+            None,
+            Some(addr(9, 0)),
+        ]));
+
+        let compact = page_remap();
+        let compact_err = compact.try_remap_row_ids_array(wrong.clone()).unwrap_err();
+        assert!(
+            matches!(compact_err, Error::InvalidInput { .. }),
+            "{compact_err}"
+        );
+        assert!(
+            compact_err.to_string().contains("expected UInt64"),
+            "{compact_err}"
+        );
+        assert_eq!(
+            compact.try_remap_row_ids_array(valid.clone()).unwrap(),
+            compact.remap_row_ids_array(valid.clone())
+        );
+
+        let fri = FragReuseIndex::new(
+            Uuid::new_v4(),
+            vec![HashMap::from([(addr(0, 0), Some(addr(10, 0)))])],
+            details(vec![]),
+        );
+        let fri_err = fri.try_remap_row_ids_array(wrong).unwrap_err();
+        assert!(matches!(fri_err, Error::InvalidInput { .. }), "{fri_err}");
+        assert!(fri_err.to_string().contains("expected UInt64"), "{fri_err}");
+        assert_eq!(
+            fri.try_remap_row_ids_array(valid.clone()).unwrap(),
+            fri.remap_row_ids_array(valid)
+        );
+    }
+
+    fn reference_remap_row_ids_array(
+        array: &UInt64Array,
+        remap: impl FnOnce(&mut [Option<u64>]),
+    ) -> PrimitiveArray<UInt64Type> {
+        let mut remapped = (0..array.len())
+            .map(|i| {
+                if array.is_null(i) {
+                    None
+                } else {
+                    Some(array.value(i))
+                }
+            })
+            .collect::<Vec<_>>();
+        remap(&mut remapped);
+        PrimitiveArray::from(remapped)
+    }
+
+    #[rstest]
+    #[case::empty(UInt64Array::from(Vec::<Option<u64>>::new()))]
+    #[case::all_nulls(UInt64Array::from(vec![None, None, None]))]
+    #[case::no_nulls_kept(UInt64Array::from(vec![addr(0, 0), addr(9, 0), addr(9, 1)]))]
+    #[case::no_nulls_deleted(UInt64Array::from(vec![addr(0, 1), addr(0, 2)]))]
+    #[case::no_nulls_mixed(UInt64Array::from(vec![addr(0, 0), addr(0, 1), addr(9, 0)]))]
+    #[case::mixed_nulls(UInt64Array::from(vec![Some(addr(0, 0)), None, Some(addr(0, 1)), Some(addr(9, 0)), None]))]
+    #[case::sliced_non_null(UInt64Array::from(vec![addr(9, 0), addr(0, 0), addr(0, 1), addr(9, 1)]).slice(1, 2))]
+    #[case::sliced_with_nulls(UInt64Array::from(vec![None, Some(addr(0, 0)), None, Some(addr(0, 1)), Some(addr(9, 0))]).slice(1, 3))]
+    fn test_try_remap_row_ids_array_matches_reference(#[case] input: UInt64Array) {
+        let mapping = HashMap::from([(addr(0, 0), Some(addr(10, 0))), (addr(0, 1), None)]);
+        let fri = FragReuseIndex::new(Uuid::new_v4(), vec![mapping.clone()], details(vec![]));
+        let array: ArrayRef = Arc::new(input.clone());
+
+        let expected = reference_remap_row_ids_array(&input, |ids| fri.remap_row_ids_in_place(ids));
+        let actual = fri.try_remap_row_ids_array(array.clone()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(fri.remap_row_ids_array(array.clone()), expected);
+
+        let compact =
+            CompactFragReuseIndex::from_row_id_maps(Uuid::new_v4(), vec![mapping], details(vec![]));
+        let compact_actual = compact.try_remap_row_ids_array(array.clone()).unwrap();
+        assert_eq!(compact_actual, expected);
+        assert_eq!(compact.remap_row_ids_array(array), expected);
     }
 }
