@@ -5,8 +5,9 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema};
-use datafusion_expr::Expr;
+use arrow_schema::DataType;
+use datafusion::common::{DFSchema, tree_node::TreeNode};
+use datafusion_expr::{Expr, ExprSchemable};
 use lance_datafusion::planner::Planner;
 use lance_index::{
     metrics::NoOpMetricsCollector,
@@ -47,7 +48,8 @@ pub enum ExactScalarEval {
 /// `scope_fragments` (or the entire snapshot when `None`).
 ///
 /// The returned mask is always in [`MaskDomain::RowAddress`], even on datasets
-/// with stable row IDs enabled.
+/// with stable row IDs enabled. Floating-point comparisons are normalized by
+/// the shared planner before exactness is checked.
 pub async fn evaluate_exact_scalar_filter(
     dataset: &Arc<Dataset>,
     expr: &Expr,
@@ -65,7 +67,8 @@ pub async fn evaluate_exact_scalar_filter(
 }
 
 /// Check index exactness, fragment coverage, and overlay freshness for `expr`
-/// without reading scalar index postings.
+/// without reading scalar index postings, using the same floating-point
+/// normalization as execution.
 pub async fn can_evaluate_exact_scalar_filter(dataset: &Arc<Dataset>, expr: &Expr) -> Result<bool> {
     Ok(plan_exact_scalar_filter(dataset, expr, None, &[], None)
         .await?
@@ -338,21 +341,6 @@ pub async fn evaluate_assigned_scalar_filter(
         return Ok(unknown_result());
     }
 
-    let data_type = field.data_type();
-    let mut key_type = &data_type;
-    while let DataType::Dictionary(_, values) = key_type {
-        key_type = values.as_ref();
-    }
-    // Float postings distinguish sign encodings that SQL considers equal.
-    // Reuse the same normalization as Scanner and the Python binding, while
-    // preserving other prepared predicates such as native exact-empty ranges.
-    let expr = if key_type.is_floating() {
-        let planner = Planner::new(Arc::new(Schema::from(dataset.schema())));
-        Cow::Owned(planner.optimize_expr(expr.clone())?)
-    } else {
-        Cow::Borrowed(expr)
-    };
-
     let mut ignored = ignored_scalar_index_names
         .iter()
         .cloned()
@@ -366,7 +354,7 @@ pub async fn evaluate_assigned_scalar_filter(
     let ignored = ignored.into_iter().collect::<Vec<_>>();
     let Ok((index_expr, scope)) = plan_exact_scalar_filter(
         dataset,
-        expr.as_ref(),
+        expr,
         Some(scope_fragments),
         &ignored,
         Some(&selected),
@@ -436,10 +424,31 @@ async fn plan_exact_scalar_filter(
         }
     }
 
+    // Include system columns such as `_rowid` so preflight and residual
+    // fallback agree instead of failing type resolution before planning.
+    let schema = dataset.filterable_schema(&[])?;
+    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let has_float = expr.exists(|node| {
+        let data_type = node.get_type(&df_schema)?;
+        let mut value_type = &data_type;
+        while let DataType::Dictionary(_, values) = value_type {
+            value_type = values.as_ref();
+        }
+        Ok(value_type.is_floating())
+    })?;
+    // Float postings use total-order encodings; the planner restores value
+    // semantics for signed zeros and NaNs. Leave other prepared expressions
+    // intact, including native exact-empty ranges.
+    let expr = if has_float {
+        Cow::Owned(Planner::new(schema).optimize_expr(expr.clone())?)
+    } else {
+        Cow::Borrowed(expr)
+    };
+
     let info = dataset
-        .scalar_index_info_for_filter(expr, None, None, &ignored, true)
+        .scalar_index_info_for_filter(expr.as_ref(), None, None, &ignored, true)
         .await?;
-    let plan = create_filter_plan(expr.clone(), &info, true)?;
+    let plan = create_filter_plan(expr.into_owned(), &info, true)?;
     if !plan.is_exact_index_search() {
         return Ok(Err("predicate needs a residual recheck"));
     }
