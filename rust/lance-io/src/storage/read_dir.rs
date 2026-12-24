@@ -132,15 +132,8 @@ impl Storage {
     ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
         let pages = self.list_with_bounded_first_page(dir.clone(), limit)?;
         Some(
-            ListRetryStream::with_initial_stream(
-                self.inner.clone(),
-                Some(dir),
-                None,
-                LIST_MAX_RETRIES,
-                pages,
-            )
-            .with_lexical_ordering(self.list_is_lexically_ordered)
-            .boxed(),
+            ListRetryStream::with_initial_stream(self, Some(dir), None, LIST_MAX_RETRIES, pages)
+                .boxed(),
         )
     }
 

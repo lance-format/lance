@@ -3292,9 +3292,10 @@ impl Storage {
 
     /// Recursively list files under `prefix`, or the entire store for `None`.
     ///
-    /// Retries transient failures. After the first file, only lexically ordered
-    /// stores can safely resume. Unordered stores return the error to avoid
-    /// skipping unseen keys. Use [`Self::list_with_delimiter`] for one level.
+    /// Retries transient failures before the first file. After that, retries
+    /// require offsets that preserve listing order. Unordered stores and OpenDAL
+    /// return the error to avoid skipping unseen keys.
+    /// Use [`Self::list_with_delimiter`] for one level.
     ///
     /// ```
     /// # use lance_io::storage::{Path, Storage};
@@ -3307,7 +3308,7 @@ impl Storage {
     }
 
     /// Like [`Self::list`], with an exclusive start key and an inclusive modification cutoff.
-    /// Retries resume after the last file scanned, including files newer than the cutoff.
+    /// When safe, retries resume after the last file scanned, including files newer than the cutoff.
     ///
     /// ```
     /// # use lance_io::storage::{ListOptions, Path, Storage};
@@ -3323,13 +3324,7 @@ impl Storage {
         prefix: Option<&Path>,
         options: ListOptions,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let files = ListRetryStream::new(
-            self.inner.clone(),
-            prefix.cloned(),
-            options.offset,
-            LIST_MAX_RETRIES,
-        )
-        .with_lexical_ordering(self.list_is_lexically_ordered);
+        let files = ListRetryStream::new(self, prefix.cloned(), options.offset, LIST_MAX_RETRIES);
         match options.unmodified_since {
             Some(cutoff) => files
                 .try_filter(move |file| future::ready(file.last_modified <= cutoff))
