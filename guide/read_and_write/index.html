@@ -1076,10 +1076,10 @@ names. A worker passes the bytes to <code>scan_partial_state</code> with a
 </span><span id="__span-42-13"><a id="__codelineno-42-13" name="__codelineno-42-13" href="#__codelineno-42-13"></a><span class="p">)</span>
 </span><span id="__span-42-14"><a id="__codelineno-42-14" name="__codelineno-42-14" href="#__codelineno-42-14"></a><span class="p">.</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
 </span></code></pre></div>
-<p>The worker sends one request to locate the manifest version but does not
-download the manifest. Any version, branch or tag on the builder is
-replaced by the encoded snapshot. Filters use no scalar indices, the
-session caches are neither read nor filled, and <code>_rowoffset</code> is rejected.
+<p>The worker sends no request for the manifest file. Any version, branch or
+tag on the builder is replaced by the encoded snapshot. Filters use no
+scalar indices, the session caches are neither read nor filled, and
+<code>_rowoffset</code> is rejected.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.
