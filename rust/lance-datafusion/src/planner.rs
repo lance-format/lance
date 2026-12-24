@@ -14,7 +14,7 @@ use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{
     ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
 };
-use crate::membership::{preserve_membership_semantics, simplify_membership_regions};
+use crate::membership::protect_memberships;
 use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
@@ -1631,10 +1631,7 @@ impl Planner {
         // would otherwise drop the NULL of such an operand there.
         let simplify_operand = |operand: Expr| -> DFResult<Expr> {
             let operand =
-                simplify_membership_regions(operand, &|group| simplifier.simplify(group))?;
-            let operand = preserve_membership_semantics(operand, &df_schema, &|operand| {
-                simplifier.simplify(operand)
-            })?;
+                protect_memberships(operand, &df_schema, &|part| simplifier.simplify(part))?;
             simplifier.simplify(operand)
         };
 
@@ -1660,14 +1657,7 @@ impl Planner {
         // own result.
         let expr = normalize_float_comparisons(expr, &simplify_operand, &df_schema)?;
 
-        // Group compatible memberships before DataFusion shortens small IN lists
-        // to equality/OR expressions and loses their set structure.
-        let expr = simplify_membership_regions(expr, &|group| simplifier.simplify(group))?;
-        // DataFusion's rules for memberships left side by side lose NULLs and
-        // compare list items that are columns by name.
-        let expr = preserve_membership_semantics(expr, &df_schema, &|operand| {
-            simplifier.simplify(operand)
-        })?;
+        let expr = protect_memberships(expr, &df_schema, &|part| simplifier.simplify(part))?;
         let expr = simplifier.simplify(expr)?;
 
         // Again after simplify, which is what expands `BETWEEN` into two

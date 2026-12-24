@@ -20,8 +20,8 @@ use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, FenceReason, Result};
 use lance_index::mem_wal::ShardManifest;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use log::{debug, info, warn};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -526,7 +526,7 @@ struct SharedWriterState {
     index_apply_tx: mpsc::UnboundedSender<TriggerIndexApply>,
     memtable_flush_tx: mpsc::UnboundedSender<TriggerMemTableFlush>,
     config: ShardWriterConfig,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     max_memtable_batches: usize,
     max_memtable_rows: usize,
@@ -544,7 +544,7 @@ impl SharedWriterState {
         index_apply_tx: mpsc::UnboundedSender<TriggerIndexApply>,
         memtable_flush_tx: mpsc::UnboundedSender<TriggerMemTableFlush>,
         config: ShardWriterConfig,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         stop_flush_retries: CancellationToken,
     ) -> Self {
@@ -557,7 +557,7 @@ impl SharedWriterState {
             max_memtable_batches: config.max_memtable_batches,
             max_memtable_rows: config.max_memtable_rows,
             config,
-            object_store,
+            storage,
             base_path,
             stop_flush_retries,
         }
@@ -597,7 +597,7 @@ impl SharedWriterState {
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
             Ok(BlobPreprocessor::for_mem_wal(
-                self.object_store.as_ref().clone(),
+                self.storage.as_ref().clone(),
                 MEM_WAL_BLOB_BASE_ID,
                 blob_root.clone(),
                 &logical_schema,
@@ -1070,7 +1070,7 @@ impl Drop for ShardWriter {
 impl ShardWriter {
     /// Open or create a ShardWriter.
     ///
-    /// The `base_path` should come from `ObjectStore::from_uri()` to ensure
+    /// The `base_path` should come from `Storage::from_uri()` to ensure
     /// WAL files are written inside the dataset directory.
     ///
     /// `schema` should carry each field's id under `lance:field_id` in its
@@ -1081,7 +1081,7 @@ impl ShardWriter {
     /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
     /// its flushes could run.
     pub async fn open(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         base_uri: impl Into<String>,
         config: ShardWriterConfig,
@@ -1089,7 +1089,7 @@ impl ShardWriter {
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Self> {
         Box::pin(Self::open_inner(
-            object_store,
+            storage,
             base_path,
             base_uri.into(),
             config,
@@ -1108,7 +1108,7 @@ impl ShardWriter {
         // Derived generations use the same storage identity and store registry.
         config.store_params = dataset.store_params().cloned();
         config.session = Some(dataset.session());
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let branch_location = dataset.branch_location();
         // Erase the replay future so downstream callers can prove Send at the
         // default recursion limit, even with DynamoDB-backed commits enabled.
@@ -1126,7 +1126,7 @@ impl ShardWriter {
 
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     async fn open_inner(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         base_uri: String,
         config: ShardWriterConfig,
@@ -1148,7 +1148,7 @@ impl ShardWriter {
 
         let shard_id = config.shard_id;
         let manifest_store = Arc::new(ShardManifestStore::new(
-            object_store.clone(),
+            storage.clone(),
             &base_path,
             &config.dir_id,
             shard_id,
@@ -1177,7 +1177,7 @@ impl ShardWriter {
             .max(manifest.replay_after_wal_entry_position)
             .saturating_add(1);
         let wal_appender = Arc::new(WalAppender::with_claimed_epoch(
-            object_store.clone(),
+            storage.clone(),
             base_path.clone(),
             &config.dir_id,
             shard_id,
@@ -1221,7 +1221,7 @@ impl ShardWriter {
                 wal_flusher.clone(),
                 wal_flush_tx,
                 wal_flush_rx,
-                object_store.clone(),
+                storage.clone(),
                 base_path,
                 base_uri,
                 base_dataset,
@@ -1283,7 +1283,7 @@ impl ShardWriter {
         wal_flusher: Arc<WalFlusher>,
         wal_flush_tx: mpsc::UnboundedSender<TriggerWalFlush>,
         wal_flush_rx: mpsc::UnboundedReceiver<TriggerWalFlush>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         base_uri: String,
         base_dataset: Option<Dataset>,
@@ -1314,7 +1314,7 @@ impl ShardWriter {
         // ones replay freezes below and the ones the live path freezes later.
         let flusher = Arc::new(
             MemTableFlusher::new(
-                object_store.clone(),
+                storage.clone(),
                 base_path.clone(),
                 base_uri,
                 config.dir_id.clone(),
@@ -1339,7 +1339,7 @@ impl ShardWriter {
             active: memtable,
             next_wal_position,
         } = replay_memtable_from_wal(
-            object_store.clone(),
+            storage.clone(),
             base_path.clone(),
             &config.dir_id,
             shard_id,
@@ -1524,7 +1524,7 @@ impl ShardWriter {
             index_apply_tx,
             memtable_flush_tx,
             config.clone(),
-            object_store,
+            storage,
             base_path,
             stop_flush_retries,
         ));

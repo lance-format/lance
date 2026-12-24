@@ -409,8 +409,8 @@ mod tests {
     use crate::{
         Error, Result,
         object_reader::CloudObjectReader,
-        object_store::{DEFAULT_DOWNLOAD_RETRY_COUNT, ObjectStore},
         object_writer::ObjectWriter,
+        storage::{DEFAULT_DOWNLOAD_RETRY_COUNT, Storage},
         traits::{ProtoStruct, WriteExt, Writer},
         utils::{
             METADATA_READ_CHUNK_SIZE, read_message_from_buf, read_range_in_chunks_u64, read_struct,
@@ -441,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_proto_structs() {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("/foo");
 
         let mut object_writer = ObjectWriter::new(&store, &path).await.unwrap();
@@ -467,7 +467,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_range_in_chunks_reassembles_in_order() {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("/chunked");
         // Patterned data with a range that neither starts nor ends on a chunk
         // boundary, so ordering or off-by-one mistakes change the bytes.
@@ -498,7 +498,7 @@ mod tests {
     async fn test_read_range_in_chunks_zero_parallelism_reader() {
         // A reader advertising io_parallelism 0 (e.g. LANCE_URING_IO_PARALLELISM=0)
         // must not hang the chunked read: the window is clamped to at least 1.
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("/zero_parallelism");
         let data: Vec<u8> = (0..4096).map(|i| (i % 249) as u8).collect();
         store.put(&path, &data).await.unwrap();
@@ -536,7 +536,7 @@ mod tests {
             .write_all_at(&(encoded.len() as u32).to_le_bytes(), position)
             .unwrap();
         file.as_file().write_all_at(&encoded, position + 4).unwrap();
-        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+        let (store, path) = Storage::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let reader = store
@@ -556,7 +556,7 @@ mod tests {
     async fn test_read_message_larger_than_chunk_size() {
         // A message body crossing METADATA_READ_CHUNK_SIZE forces read_message
         // to fetch the remainder as multiple concurrent chunks.
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("/large_message");
 
         let mut object_writer = ObjectWriter::new(&store, &path).await.unwrap();
@@ -581,7 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_copy_reader_to_writer() {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let src = Path::from("/src");
         let dst = Path::from("/dst");
         store.put(&src, b"abcdef").await.unwrap();
@@ -597,7 +597,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_copy_reader_range_to_writer() {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let src = Path::from("/src-range");
         let dst = Path::from("/dst-range");
         store.put(&src, b"abcdef").await.unwrap();
@@ -680,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn read_message_decodes_body_larger_than_one_block_from_chunks() {
         // A message larger than the reader block size takes the chunked path.
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("/large_message");
         let payload = Bytes::from(
             (0..300_000u32)

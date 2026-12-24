@@ -8,7 +8,7 @@ use crate::{
     dataset::{
         CommitBuilder, InsertBuilder, ReadParams, WriteMode, WriteParams, builder::DatasetBuilder,
     },
-    io::{ObjectStoreParams, StorageOptionsAccessor},
+    io::{StorageOptionsAccessor, StorageParams},
 };
 use aws_config::{BehaviorVersion, ConfigLoader, Region, SdkConfig};
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -226,7 +226,7 @@ async fn test_concurrent_writers() {
     let io_tracker = Arc::new(IOTracker::default());
 
     // Create a table
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![io_tracker.clone()],
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             CONFIG
@@ -259,7 +259,7 @@ async fn test_concurrent_writers() {
         .await
         .unwrap();
     // Commit: 2 IOPs. 1 for transaction file, 1 for manifest file
-    let io_stats = dataset.table_state.object_store.io_stats_incremental();
+    let io_stats = dataset.table_state.storage.io_stats_incremental();
     assert_io_eq!(io_stats, write_iops, 2);
     let dataset = Arc::new(dataset);
     let old_version = dataset.manifest().version;
@@ -310,7 +310,7 @@ async fn test_ddb_open_iops() {
     let io_tracker = Arc::new(IOTracker::default());
 
     // Create a table
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![io_tracker.clone()],
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             CONFIG
@@ -351,7 +351,7 @@ async fn test_ddb_open_iops() {
     // that ETag, but the freshly committed Dataset needs the observed physical
     // generation so downstream caches cannot reuse an older Dataset at the
     // same URI and version.
-    let io_stats = committed_ds.table_state.object_store.io_stats_incremental();
+    let io_stats = committed_ds.table_state.storage.io_stats_incremental();
     assert_io_eq!(io_stats, write_iops, 4);
     assert_io_eq!(io_stats, read_iops, 2);
     assert!(committed_ds.manifest_location().e_tag.is_some());
@@ -368,7 +368,7 @@ async fn test_ddb_open_iops() {
 
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_read_params(ReadParams {
-            store_options: Some(store_params.clone()),
+            store_params: Some(store_params.clone()),
             ..Default::default()
         })
         .load()
@@ -378,7 +378,7 @@ async fn test_ddb_open_iops() {
         dataset.manifest_location().e_tag.as_deref(),
         Some("legacy-stale-etag")
     );
-    let io_stats = dataset.table_state.object_store.io_stats_incremental();
+    let io_stats = dataset.table_state.storage.io_stats_incremental();
     // Open dataset can be read with 1 IOP: a single suffix GET verifies the
     // finalized path returned by DynamoDB still exists and fetches the
     // manifest tail in the same round-trip. Looking up the latest manifest is
@@ -395,7 +395,7 @@ async fn test_ddb_open_iops() {
         .execute(vec![data.clone()])
         .await
         .unwrap();
-    let io_stats = dataset.table_state.object_store.io_stats_incremental();
+    let io_stats = dataset.table_state.storage.io_stats_incremental();
     // Append: 5 IOPS: data file, transaction file, 3x manifest file
     assert_io_eq!(io_stats, write_iops, 5);
     // Append reads once to list versions and once to observe the canonical
@@ -408,7 +408,7 @@ async fn test_ddb_open_iops() {
 
     // Checkout original version
     dataset.checkout_version(1).await.unwrap();
-    let io_stats = dataset.table_state.object_store.io_stats_incremental();
+    let io_stats = dataset.table_state.storage.io_stats_incremental();
     // Checkout: 1 read IOP. Version resolution HEAD-checks the finalized path,
     // while the manifest body is served from the Session metadata cache.
     assert_io_eq!(io_stats, read_iops, 1);

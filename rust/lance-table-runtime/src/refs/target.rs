@@ -63,9 +63,9 @@ impl TagSnapshot {
 impl Refs {
     async fn verify_tag_target(&self, target: TableView<'_>) -> Result<usize> {
         let manifest = target.manifest();
-        let store = &self.object_store;
+        let store = &self.storage;
         if !self.base_location.same_root(&target.refs.base_location)?
-            || store.store_prefix != target.state.object_store.store_prefix
+            || store.store_prefix != target.state.storage.store_prefix
         {
             return Err(Error::invalid_input(
                 "tag target belongs to a different table",
@@ -189,21 +189,21 @@ impl Refs {
         let location = self.base_location.find_branch(branch.as_deref())?;
         let manifest = if let Some(version) = version {
             self.commit_handler
-                .resolve_version_location(&location.path, version, &self.object_store)
+                .resolve_version_location(&location.path, version, &self.storage)
                 .await?
         } else {
             self.commit_handler
-                .resolve_latest_location(&location.path, &self.object_store)
+                .resolve_latest_location(&location.path, &self.storage)
                 .await?
         };
-        if !self.object_store.exists(&manifest.path).await? {
+        if !self.storage.exists(&manifest.path).await? {
             return Err(Error::VersionNotFound {
                 message: format!("version {} does not exist", Ref::Version(branch, version)),
             });
         }
         let manifest_size = match manifest.size {
             Some(size) => size as usize,
-            None => self.object_store.size(&manifest.path).await? as usize,
+            None => self.storage.size(&manifest.path).await? as usize,
         };
         Ok(Snapshot {
             branch,

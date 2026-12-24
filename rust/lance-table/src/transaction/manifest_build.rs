@@ -72,8 +72,8 @@ use lance_core::datatypes::{
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, warn_if_legacy_storage_version};
-use lance_io::object_store::{ObjectStore, absolute_uri};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, absolute_uri};
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -302,7 +302,7 @@ impl Transaction {
     /// state (SSTables, WAL entries, MemTables), so the result matches no
     /// point in time. Returns [`Error::NotSupported`].
     async fn refuse_mem_wal_restore(
-        object_store: &ObjectStore,
+        storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
         version: u64,
@@ -315,10 +315,10 @@ impl Transaction {
             Some("target")
         } else if current_manifest.index_section.is_some() {
             let location = commit_handler
-                .resolve_version_location(base_path, current_manifest.version, object_store)
+                .resolve_version_location(base_path, current_manifest.version, storage)
                 .await?;
             let current_indices =
-                read_manifest_indexes(object_store, &location, current_manifest).await?;
+                read_manifest_indexes(storage, &location, current_manifest).await?;
             has_mem_wal(&current_indices).then_some("current")
         } else {
             None
@@ -334,7 +334,7 @@ impl Transaction {
     }
 
     pub async fn restore_old_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
         version: u64,
@@ -351,9 +351,9 @@ impl Transaction {
             ));
         }
         let location = commit_handler
-            .resolve_version_location(base_path, version, object_store)
+            .resolve_version_location(base_path, version, storage)
             .await?;
-        let mut manifest = read_manifest(object_store, &location.path, location.size).await?;
+        let mut manifest = read_manifest(storage, &location.path, location.size).await?;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
         // manifests before apply_feature_flags can clear their unknown bits and
         // republish the referenced files as legacy-compatible.
@@ -369,10 +369,10 @@ impl Transaction {
         }
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
-        let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
+        let indices = read_manifest_indexes(storage, &location, &manifest).await?;
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
-            object_store,
+            storage,
             commit_handler,
             base_path,
             version,
@@ -8712,11 +8712,11 @@ mod tests {
     /// it, without its length prefix.
     async fn write_manifest_message(manifest: &mut Manifest) -> Vec<u8> {
         use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
-        use lance_io::object_store::ObjectStore;
         use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::{WriteExt, Writer};
 
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("manifest");
         let mut writer = store.create(&path).await.unwrap();
         let pos = crate::io::manifest::write_manifest(writer.as_mut(), manifest, None, None)

@@ -104,7 +104,7 @@ impl DataFilePart {
                 )));
             }
         }
-        let store = dataset.object_store(target.base_id).await?;
+        let store = dataset.storage(target.base_id).await?;
         let dir = target.parts_dir(&dataset.view().data_file_dir_for_base(target.base_id)?);
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let concurrency = store.io_parallelism().min(MAX_CONCURRENT_PART_OPENS);

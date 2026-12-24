@@ -1642,7 +1642,7 @@ mod tests {
     use futures::stream;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_datafusion::planner::Planner;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
 
     /// label, confidence
@@ -1865,7 +1865,7 @@ mod tests {
     ) -> (Arc<dyn IndexStore>, CreatedIndex, TempObjDir) {
         let tmp = TempObjDir::default();
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmp.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1939,7 +1939,7 @@ mod tests {
         let (second, _second_dir) = open_segment(keys, ids, expected_error.is_none()).await;
         let dest_dir = TempObjDir::default();
         let dest = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dest_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2469,7 +2469,7 @@ mod tests {
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
     async fn test_list_element_prefetch_eviction_and_v1_non_retention() {
         let plugin = ListElementIndexPlugin;
-        let os = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let os = Arc::new(Storage::memory().with_io_parallelism(4).unwrap());
         let dir = lance_io::storage::Path::from("list_element_prefetch_eviction");
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             os.clone(),

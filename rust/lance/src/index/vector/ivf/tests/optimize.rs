@@ -247,7 +247,7 @@ async fn test_optimize_ivf_hnsw_records_actual_file_sizes() {
     for file in files {
         let actual = dataset
             .table_state
-            .object_store
+            .storage
             .size(&indices_dir.clone().join(file.path.as_str()))
             .await
             .unwrap();
@@ -596,7 +596,7 @@ async fn test_optimize_ivf_pq_legacy_segments(#[case] num_bits: usize) {
         .indices_dir()
         .join(indices[0].uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = read_last_block(reader.as_ref()).await.unwrap();
     assert_eq!(
         read_metadata_offset(&footer).unwrap(),
@@ -933,7 +933,7 @@ async fn index_file_version(dataset: &Dataset, uuid: &Uuid) -> (u16, u16) {
         .indices_dir()
         .join(uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = read_last_block(reader.as_ref()).await.unwrap();
     read_version(&footer).unwrap()
 }

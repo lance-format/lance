@@ -22,7 +22,7 @@ pub async fn write_vector_segment_metadata(
         .join(INDEX_FILE_NAME);
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&index_path, payload)
         .await
@@ -829,7 +829,7 @@ pub async fn dataset_with_an_index_from_a_newer_build(uri: &str, index_name: &st
 /// Indices the manifest itself carries, bypassing the usable-index filter.
 pub async fn raw_manifest_indices(dataset: &Dataset) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )

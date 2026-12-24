@@ -44,11 +44,17 @@ use lance_table_runtime::rowids::{
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
+use datafusion::common::JoinType;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 
 use crate::Dataset;
+use crate::datafusion::LanceTableProvider;
+use crate::datafusion::index_join::{IndexJoinRule, MAX_UNCOVERED_MAP_BYTES};
+use crate::datafusion::lookup_index::load_lookup_index;
 use crate::dataset::optimize::{CompactionMode, CompactionOptions, compact_files, remapping};
 use crate::dataset::scanner::{IndexSplitPolicy, RowAddrMask, RowAddrTreeMap, SplitOptions};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, RewriteGroup, Transaction};
@@ -153,12 +159,7 @@ pub(super) async fn commit_overlay(
         .clone()
         .join("data")
         .join(filename.as_str());
-    let obj_writer = dataset
-        .table_state
-        .object_store
-        .create(&path)
-        .await
-        .unwrap();
+    let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
     let file_version = dataset.manifest.data_storage_format.lance_file_format();
     let mut writer = lance_file::versions::create_writer(
         file_version,
@@ -558,6 +559,51 @@ async fn test_overlay_stale_drop_and_new_match(#[values(false, true)] stable_row
             ids.extend_from_slice(batch["id"].as_primitive::<Int32Type>().values());
         }
         assert_eq!(ids, expected);
+    }
+}
+
+#[tokio::test]
+async fn lookup_snapshot_is_pinned() {
+    let mut dataset = create_base_dataset().await;
+    build_age_index(&mut dataset).await;
+    let original = Arc::new(dataset);
+    let old = load_lookup_index(&original, "age").await.unwrap().unwrap();
+    let updated = Arc::new(
+        overlay_age(
+            original.as_ref().clone(),
+            "age_change",
+            0,
+            &[(2, Some(999))],
+        )
+        .await,
+    );
+    let fresh = load_lookup_index(&updated, "age").await.unwrap().unwrap();
+    assert!(old.stale_rows.is_empty());
+    assert!(fresh.stale_rows[&0].contains(2));
+
+    let ctx = SessionContext::new();
+    let target = ctx
+        .read_table(Arc::new(LanceTableProvider::new(updated, false, false)))
+        .unwrap();
+    let source = ctx
+        .read_batch(record_batch!(("probe", Int32, [20, 999])).unwrap())
+        .unwrap();
+    let (state, plan) = target
+        .join(source, JoinType::Right, &["age"], &["probe"], None)
+        .unwrap()
+        .select_columns(&["age", "probe"])
+        .unwrap()
+        .into_parts();
+
+    // The same scan is eligible only with the lookup that knows about the overlay.
+    for (key, eligible) in [(old, false), (fresh, true)] {
+        let rule = IndexJoinRule::new(Arc::new(key), MAX_UNCOVERED_MAP_BYTES);
+        let state = SessionStateBuilder::new_from_existing(state.clone())
+            .with_optimizer_rule(Arc::new(rule))
+            .build();
+        let optimized = state.optimize(&plan).unwrap();
+        let display = optimized.display_indent().to_string();
+        assert_eq!(display.contains("IndexJoin"), eligible, "{display}");
     }
 }
 
@@ -3336,15 +3382,11 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
         .expect("the writer records the data file size")
         .get();
     let appended_file = dataset.get_fragment(1).unwrap().metadata().files[0].clone();
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // Reset
+    dataset.table_state.storage.as_ref().io_stats_incremental(); // Reset
     optimize_into_one_segment(&mut dataset, "age_idx", &OptimizeOptions::merge(2), &[0, 1]).await;
     let requests = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .requests;
@@ -6234,7 +6276,7 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         .unwrap();
     assert_eq!(plan.tasks.len(), task_count);
     let single_task = task_count == 1;
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     dataset.optimize_indices(&options).await.unwrap();
     let merged = dataset.load_indices_by_name(index_name).await.unwrap();
     assert_eq!(merged.len(), 1);
@@ -6247,11 +6289,7 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         }
     );
     if !single_task {
-        let requests = dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .requests;
+        let requests = dataset.table_state.storage.io_stats_incremental().requests;
         assert!(
             !requests
                 .iter()

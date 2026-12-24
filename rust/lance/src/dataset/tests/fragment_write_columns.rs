@@ -113,7 +113,7 @@ async fn staged_page_count(dataset: &Dataset, options: FileWriterOptions) -> usi
         .unwrap();
     let path = dataset.data_dir().join(group.1.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         SchedulerConfig::default_for_testing(),
     );
     let file = scheduler
@@ -1213,7 +1213,7 @@ async fn test_physical_slice_read_preserves_deleted_positions() {
 async fn count_files(dataset: &Dataset) -> usize {
     dataset
         .table_state
-        .object_store
+        .storage
         .read_dir_all(&dataset.data_dir(), None)
         .try_fold(0usize, |count, _| async move { Ok(count + 1) })
         .await

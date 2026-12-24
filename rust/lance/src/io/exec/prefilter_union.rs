@@ -599,7 +599,7 @@ mod tests {
         use crate::dataset::ReadParams;
         use crate::dataset::builder::DatasetBuilder;
         use lance_core::utils::tempfile::TempStrDir;
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
         use lance_io::utils::tracking_store::IOTracker;
         use lance_table::io::deletion::relative_deletion_file_path;
 
@@ -625,7 +625,7 @@ mod tests {
         let dataset = Arc::new(
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
+                    store_params: Some(StorageParams {
                         backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),

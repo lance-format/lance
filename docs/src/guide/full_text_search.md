@@ -124,7 +124,7 @@ Common analyzer options include:
 - `lower_case`, `stem`, `remove_stop_words`, `ascii_folding`: control case normalization, stemming, stop-word removal, and accent folding.
 - `language`: selects the language for stemming and default stop words.
 - `max_token_length`: an exclusive UTF-8 byte limit; tokens whose encoded length is at least the limit are removed.
-- `analyzer="code"`: enables the code-analysis profile and its identifier/operator options.
+- `analyzer="code"`: enables the code-analysis profile and its identifier/operator options. Older writers can remove a code index, so [upgrade every writer](migration.md#upgrade-writers-before-using-newer-indices) first.
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
@@ -701,6 +701,17 @@ Use `CombinedFieldsQuery` (BM25F) when terms may be spread across columns and th
     ```
 
 Columns in a combined-fields query must use the same tokenizer and index configuration.
+
+## Inspect Common Indexed Terms
+
+To see which normalized terms occur in the most indexed documents, without having to guess the terms or tokenize the source text again:
+
+```python
+for entry in dataset.index_top_terms("body_idx", 10):
+    print(entry.term, entry.document_frequency)
+```
+
+Each indexed document contributes once per term, no matter how many times it repeats that term. If the index treats each list element as a document, the counts are per element rather than per row. Results combine all index segments before ranking; ties use ascending term order. These are **stored index counts**, so they can include stale entries and exclude rows not yet indexed. For an exact lookup of terms you already know, use `dataset.index_term_statistics("body_idx", terms)` instead.
 
 ## Maintain Full-Text Indexes
 

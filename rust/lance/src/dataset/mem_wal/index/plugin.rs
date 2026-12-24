@@ -24,8 +24,8 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::expression::ScalarQueryParser;
 use lance_index::scalar::registry::TrainingCriteria;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
@@ -245,7 +245,7 @@ pub struct GenerationWrite<'a> {
     /// Directory holding the generation's files.
     pub path: &'a Path,
     /// Store to write through.
-    pub object_store: &'a Arc<ObjectStore>,
+    pub storage: &'a Arc<Storage>,
     /// The generation as committed.
     pub dataset: &'a Dataset,
     /// How many rows the generation holds.
@@ -747,11 +747,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let object_store = dataset.object_store(None).await.unwrap();
+        let storage = dataset.storage(None).await.unwrap();
         let path = Path::from("generation");
         let generation = GenerationWrite {
             path: &path,
-            object_store: &object_store,
+            storage: &storage,
             dataset: &dataset,
             total_rows: 1,
             name: "idx",

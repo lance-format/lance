@@ -15,8 +15,8 @@ use lance_arrow::{
 use lance_core::datatypes::BlobKind;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::BasePath;
 use rstest::rstest;
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ async fn prepared_managed_sharing_reuses_physical_ranges(
 ) {
     let dir = TempStrDir::default();
     let root = Path::from_absolute_path(dir.to_string()).unwrap();
-    let mut writer = ManagedBlobWriter::try_new(ObjectStore::local(), root, base_id)
+    let mut writer = ManagedBlobWriter::try_new(Storage::local(), root, base_id)
         .await
         .unwrap();
     let payload_path = writer.path().clone();
@@ -67,7 +67,7 @@ async fn prepared_managed_sharing_reuses_physical_ranges(
 
     for compacted in [false, true] {
         if compacted {
-            let payload_store = dataset.object_store(base_id).await.unwrap();
+            let payload_store = dataset.storage(base_id).await.unwrap();
             let _ = payload_store.io_stats_incremental();
             compact_files(&mut dataset, Default::default(), None)
                 .await
@@ -99,7 +99,7 @@ async fn prepared_managed_sharing_reuses_physical_ranges(
         // Descriptor lookup is warm, but payload reads are submitted through
         // the real dataset planner. Duplicate and overlapping selections
         // must share the same physical range in this single read plan.
-        let payload_store = dataset.object_store(base_id).await.unwrap();
+        let payload_store = dataset.storage(base_id).await.unwrap();
         let _ = payload_store.io_stats_incremental();
         let results = dataset
             .read_blob_ranges("blob")
@@ -304,7 +304,7 @@ async fn test_read_blob_ranges_avoids_whole_value_read_amplification_end_to_end(
     for blob in &blobs {
         assert_eq!(blob.as_ref().unwrap().kind(), kind);
     }
-    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let _ = dataset.table_state.storage.io_stats_incremental();
     let results = dataset
         .read_blob_ranges("blob")
         .unwrap()
@@ -312,7 +312,7 @@ async fn test_read_blob_ranges_avoids_whole_value_read_amplification_end_to_end(
         .execute()
         .await
         .unwrap();
-    let stats = dataset.table_state.object_store.io_stats_incremental();
+    let stats = dataset.table_state.storage.io_stats_incremental();
 
     assert_eq!(results.len(), indices.len());
     for ((result, row), blob) in results.iter().zip(indices).zip(blobs) {

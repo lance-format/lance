@@ -614,14 +614,30 @@ class FragmentSampler(Sampler):
         with_row_id: bool = False,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
-        fragments = self.iter_fragments(dataset, *args, **kwargs)
+        fragments = list(self.iter_fragments(dataset, *args, **kwargs))
+        defaults = getattr(dataset, "_default_scan_options", None) or {}
+        # Compare in order: a reordered (shuffled) list would apply the window
+        # to the new order.
+        if any(defaults.get(key) is not None for key in _WHOLE_SCAN_OPTIONS) and [
+            fragment.fragment_id for fragment in fragments
+        ] != [fragment.fragment_id for fragment in _sampler_fragments(dataset)]:
+            yield from _scan_rows_in_fragments(
+                dataset,
+                self._owned_fragment_ids(dataset, fragments),
+                batch_size=batch_size,
+                columns=columns,
+                filter=filter,
+                batch_readahead=batch_readahead,
+                with_row_id=with_row_id,
+            )
+            return
         scanner = dataset.scanner(
             batch_size=batch_size,
             columns=columns,
             filter=filter,
             with_row_id=with_row_id,
             batch_readahead=batch_readahead,
-            fragments=list(fragments),
+            fragments=fragments,
         )
         yield from scanner.to_batches()
 
@@ -631,6 +647,51 @@ class FragmentSampler(Sampler):
     ) -> Generator[lance.LanceFragment, None, None]:
         """Iterate over data fragments."""
         pass
+
+    def _owned_fragment_ids(
+        self, dataset: lance.LanceDataset, fragments: list[lance.LanceFragment]
+    ) -> set[int]:
+        """IDs of the fragments whose rows of a whole-dataset scan this sampler
+        yields."""
+        return {fragment.fragment_id for fragment in fragments}
+
+
+# Default scan options that pick rows from the whole scan. A scan of some of the
+# fragments would apply them to those fragments alone: each shard would get its
+# own window or its own top results.
+_WHOLE_SCAN_OPTIONS = (
+    "limit",
+    "offset",
+    "nearest",
+    "minhash_search",
+    "full_text_query",
+    "full_text_search",
+)
+
+
+def _scan_rows_in_fragments(
+    dataset: lance.LanceDataset,
+    fragment_ids: set[int],
+    *,
+    batch_size: int,
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    filter: Optional[str],
+    batch_readahead: int,
+    with_row_id: bool,
+) -> Generator[pa.RecordBatch, None, None]:
+    """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
+    scanner = dataset.scanner(
+        batch_size=batch_size,
+        columns=columns,
+        filter=filter,
+        with_row_id=with_row_id,
+        batch_readahead=batch_readahead,
+    )
+    # The tags name the fragment that stored each row, also for deleted rows
+    # and whatever the projection calls its columns.
+    for tagged in scanner.scan_batches():
+        if tagged.fragment.fragment_id in fragment_ids and tagged.record_batch.num_rows:
+            yield tagged.record_batch
 
 
 def _sampler_fragments(dataset: lance.LanceDataset) -> list[lance.LanceFragment]:
@@ -655,6 +716,13 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     It yields batches from ``ds.fragments[rank::world_size]``.
 
     This sampler is more efficient than `ShardedBatchSampler` when the dataset is large.
+
+    If the dataset's ``default_scan_options`` hold a ``limit``, an ``offset`` or a
+    search, those apply to the whole scan: each rank reads the scan and keeps
+    the rows stored in its fragments, in scan order. ``limit`` and the ``k`` of
+    a search then cap the rows of all ranks together, so some ranks can receive
+    fewer rows or none. A fragment listed more than once in the saved scope
+    belongs to the rank of its first position.
 
     Parameters
     ----------
@@ -691,14 +759,34 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
         world_size = torch.distributed.get_world_size()
         return ShardedFragmentSampler(rank, world_size, randomize=randomize, seed=seed)
 
-    def iter_fragments(
-        self, dataset: lance.LanceDataset, **kwargs
-    ) -> Generator[lance.LanceFragment, None, None]:
+    def _ordered_fragments(
+        self, dataset: lance.LanceDataset
+    ) -> list[lance.LanceFragment]:
         fragments = _sampler_fragments(dataset)
         if self._randomize:
             random.Random(self._seed + self._epoch).shuffle(fragments)
+        return fragments
+
+    def iter_fragments(
+        self, dataset: lance.LanceDataset, **kwargs
+    ) -> Generator[lance.LanceFragment, None, None]:
+        fragments = self._ordered_fragments(dataset)
         for idx in range(self._rank, len(fragments), self._world_size):
             yield fragments[idx]
+
+    def _owned_fragment_ids(
+        self, dataset: lance.LanceDataset, fragments: list[lance.LanceFragment]
+    ) -> set[int]:
+        # A fragment listed more than once belongs to the rank of its first
+        # position only, so no two ranks yield the same rows.
+        first: dict[int, int] = {}
+        for idx, fragment in enumerate(self._ordered_fragments(dataset)):
+            first.setdefault(fragment.fragment_id, idx)
+        return {
+            fragment_id
+            for fragment_id, idx in first.items()
+            if idx % self._world_size == self._rank
+        }
 
 
 class ShardedBatchSampler(Sampler, _SharedEpoch):

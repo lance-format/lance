@@ -10,6 +10,22 @@ increments the shared major version number.
 - **Shared package versions (`1.0.0` and later)**: Following `0.39`, Lance adopted strict [semantic versioning](../community/release.md#release-versioning) starting at `1.0.0`. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the [GitHub Releases](https://github.com/lance-format/lance/releases) for full changelogs).
 - **On-disk format versions (`2.0`, `2.1`, `2.2`, `2.3`)**: Package release versions are independent of the dataset `data_storage_version`. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See [Choosing a data file version](read_and_write.md#choosing-a-data-file-version) for format compatibility details.
 
+### Upgrade Writers Before Using Newer Indices
+
+Before you create, rebuild, or optimize an index with a newer release, upgrade every process that writes to the table to Lance 12.0.0 or later, including compaction jobs. Lance 11 and older can commit to a table that has an index they cannot read, and that commit removes the index without an error. Lance 12.0.0 and later [keep the index](https://github.com/lance-format/lance/pull/8427).
+
+Indices that older writers remove include:
+
+- **Full-text indices in format v3**, such as code indices: removed by Lance 8 and older.
+- **`ZONEMAP` indices built by Lance 15 or later**: removed by Lance 11 and older.
+- **Indices that store row addresses on tables with [stable row IDs](row_ids.md)**, such as `BTREE` built by Lance 14 or later, and `BITMAP`, `LABEL_LIST`, and `NGRAM` built by Lance 15 or later: removed by Lance 11 and older. Once Lance 15 or later has committed to a table that holds such an index, these writers refuse to insert, but a delete, update, or compaction still removes the index.
+
+The 12.0.0 minimum only prevents removal. On tables with stable row IDs, Lance 12 and 13 can compact a table whose `BTREE` index was built by Lance 14. The index stays, but filters that use it then miss rows until it is rebuilt. Keep every writer at least as new as the release that built the index, and read [Maintenance Across Lance Versions](scalar_indexing.md#maintenance-across-lance-versions) before you mix writer releases.
+
+After a scalar index is removed, filters return the same rows by default, but scan the data. After a full-text index is removed, a search that names no column skips that column. It can return fewer rows if another `INVERTED` index is left, and fails with `Cannot perform full text search unless an INVERTED index has been created on at least one column` if none is left. A search that names the column scans it with the default tokenizer, which can match fewer rows than the removed index's analyzer did.
+
+To recover, upgrade the writers, then rebuild the index with its original options. In Python, call `create_scalar_index(column, index_type, name=index_name, replace=True, ...)`.
+
 ## Unreleased
 
 * The `simple` and `code` full-text tokenizers now keep Unicode combining marks
@@ -98,6 +114,119 @@ increments the shared major version number.
   language also selects exact matching. See
   [Boolean and fuzzy queries](full_text_search.md#boolean-and-fuzzy-queries).
 
+## Unreleased: Rust Storage API
+
+This is a source-level breaking change with no deprecated aliases. Update
+imports and call sites together. Dataset files, URI schemes, storage option
+keys, and `LANCE_OBJECT_STORE_*` environment variables are unchanged.
+
+| Previous name | New name |
+| --- | --- |
+| `lance_io::object_store` | [`lance_io::storage`](https://docs.rs/lance-io/latest/lance_io/storage/) |
+| `ObjectStore` | `Storage` |
+| `ObjectStoreExt` | `StorageExt` |
+| `ObjectStoreParams` | `StorageParams` |
+| `ObjectStoreProvider` | `StorageProvider` |
+| `ObjectStoreRegistry` | `StorageRegistry` |
+| `ObjectStoreRegistryStats` | `StorageRegistryStats` |
+| `WrappingObjectStore` | `BackendWrapper` |
+| `calculate_object_store_prefix` | `calculate_storage_prefix` |
+| `calculate_object_store_prefix_for_match` | `calculate_storage_prefix_for_match` |
+| `ReadParams::store_options` | `ReadParams::store_params` (matches `WriteParams::store_params`) |
+| `object_store` field on `CloudObjectReader`, `TableStorage`, `TableState`, `TargetBaseInfo`, `GenerationWrite` and `FsFixture` | `storage` |
+| `Dataset::object_store`, `Dataset::with_object_store` | `Dataset::storage`, `Dataset::with_storage` |
+| `object_store` method on `Table`, `TableStorage` and `BlobFile` | `storage` |
+| `CommitBuilder::with_object_store` (dataset and table) | `CommitBuilder::with_storage` |
+| `DatasetBuilder::build_object_store`, `TableBuilder::build_object_store` | `DatasetBuilder::build_storage`, `TableBuilder::build_storage` |
+| `TableView::storage()` | `TableView::table_storage()` (returns `TableStorage`) |
+| `TableView::object_store(base_id)` | `TableView::storage(base_id)` (returns an `Arc<Storage>` on success) |
+| `resolved_object_store` on `TableStorage` and `TableView` | `resolved_storage` |
+| `TableState::set_object_store` | `TableState::set_storage` |
+| `TableState::clear_base_object_stores` | `TableState::clear_base_stores` |
+| `with_object_store_wrappers` on `Dataset`, `Table` and `TableView` | `with_backend_wrappers` |
+| `StorageOptions::object_store_cache_prune_threshold` | `StorageOptions::storage_cache_prune_threshold` |
+| `lance_io::utils::testing::TestObjectStoreProvider` | `lance_io::utils::testing::TestStorageProvider` |
+| `OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION` | `STORAGE_CACHE_PRUNE_THRESHOLD_OPTION` |
+
+All fallible `Storage` methods now return `lance_io::storage::Result<T>`.
+Listing and removal streams yield that result for each item. Match
+`storage::Error` before converting it to `lance_core::Error` if you need
+to distinguish invalid paths, permission failures, or write conflicts.
+Conversion preserves `NotFound`, `InvalidInput` and `NotSupported`. For example,
+`Dataset::deep_clone` now reports a missing managed blob payload as
+`lance_core::Error::NotFound` (previously `IO`). Malformed paths in caller
+URIs produce `InvalidInput`. Other storage errors become `IO`, including
+`InvalidPath` for an invalid key returned by a backend and `External` errors
+from readers and callbacks.
+
+Python and Java callers can keep their existing exception handlers for
+invalid configuration. For example, a `block_size` of `"64KiB"` still raises
+`ValueError` in Python's `LanceFileReader` and `IllegalArgumentException` in
+Java's `Dataset.open`. Specify the number of bytes as `"65536"`. Unsupported
+options raise `NotImplementedError` in Python and `UnsupportedOperationException`
+in Java.
+
+Custom providers implement `StorageProvider::new_backend` and return a
+`BackendConfig` containing a `StorageBackend`. Wrap this backend with
+`BackendWrapper` or adapt an existing Arrow store as described in the
+[Rust storage API](object_store.md#rust-storage-api).
+
+### Refreshing AWS credentials
+
+Replace `DatasetBuilder::with_aws_credentials_provider` with
+`DatasetBuilder::with_storage_options_provider`. If you previously set
+`ObjectStoreParams::aws_credentials` or called `ObjectStoreParams::with_aws_credentials`,
+set `StorageParams::storage_options_accessor` to
+`Some(Arc::new(StorageOptionsAccessor::with_provider(provider)))`.
+
+Have the provider fetch a fresh session on each call. Return the expiration
+as a decimal Unix timestamp in milliseconds so Lance can refresh the session
+before it expires. In this example, `fetch_session` is your credential service
+and `role` identifies the credential scope for caching.
+
+```rust
+use std::{collections::HashMap, sync::Arc};
+use lance::dataset::builder::DatasetBuilder;
+use lance_io::storage::StorageOptionsProvider;
+
+#[derive(Debug)]
+struct Credentials { role: String }
+
+#[async_trait::async_trait]
+impl StorageOptionsProvider for Credentials {
+    fn provider_id(&self) -> String {
+        self.role.clone()
+    }
+
+    async fn fetch_storage_options(&self) -> lance_core::Result<Option<HashMap<String, String>>> {
+        let session = fetch_session(&self.role).await?;
+        Ok(Some(HashMap::from([
+            ("aws_access_key_id".into(), session.access_key_id),
+            ("aws_secret_access_key".into(), session.secret_access_key),
+            ("aws_session_token".into(), session.session_token),
+            ("expires_at_millis".into(), session.expires_at_millis.to_string()),
+        ])))
+    }
+}
+
+let provider = Arc::new(Credentials { role: "reader".into() });
+let dataset = DatasetBuilder::from_uri("s3://bucket/table.lance")
+    .with_storage_options_provider(provider)
+    .load().await?;
+```
+
+### Python provider wheels
+
+Use `lance.StorageRegistry` in place of `lance.ObjectStoreRegistry`. The
+extension classes are now `_StorageRegistry` and `_StorageProvider`.
+External wheels using `_StorageProvider.from_capsule` must name their Rust
+trait-object capsule `lance_storage_provider.v<version>`, where `<version>`
+is the exact Lance Cargo package version exposed as `lance.__version__`.
+A mismatched name raises `ValueError`. Both wheels must still use identical
+Rust toolchains, source, features, and dependency versions. The experimental
+C ABI v1 protocol retains `__lance_object_store_provider__()` and
+`lance_object_store_provider_abi_v1`.
+
 ## 15.0.0
 
 * `DirectoryNamespace` and `RestNamespace` `create_table_version`,
@@ -117,13 +246,16 @@ increments the shared major version number.
 ## 11.0.0
 
 * `document_granularity="list_element"` requires v3 reader capability,
-  independently of the posting format.
+  independently of the posting format. See
+  [Upgrade Writers Before Using Newer Indices](#upgrade-writers-before-using-newer-indices).
 
 ## 9.0.0
 
 * Unless overridden, newly created FTS indexes use format v2. The code analyzer
   and `block_size=256` require format v3, so readers must support v3 before an
-  index using either option is created.
+  index using either option is created. Lance 9.0.0 and later support format
+  v3. Writers on 12.0.0 or later never remove an index they cannot read. See
+  [Upgrade Writers Before Using Newer Indices](#upgrade-writers-before-using-newer-indices).
 
 * To keep new indexes readable by nodes that support at most format v1 or v2,
   set `format_version` in the index creation parameters, or set

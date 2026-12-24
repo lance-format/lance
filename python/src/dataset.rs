@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use blob::LanceBlobFile;
 use chrono::{DateTime, Duration, Utc};
 use datafusion_common::ScalarValue;
-use futures::{StreamExt, TryFutureExt};
+use futures::StreamExt;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
@@ -85,8 +85,8 @@ use lance_index::{
         sq::builder::SQBuildParams,
     },
 };
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageParams,
 };
 use lance_linalg::distance::MetricType;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
@@ -94,8 +94,8 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
 
-use crate::error::PythonErrorExt;
-use crate::file::object_store_from_uri_or_path;
+use crate::error::{PythonErrorExt, io_or_commit_conflict};
+use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
@@ -585,6 +585,20 @@ fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
+fn ref_page_to_py<T>(
+    py: Python<'_>,
+    (mut entries, next): (Vec<(String, T)>, Option<String>),
+    convert: fn(Python<'_>, T) -> PyResult<Py<PyAny>>,
+) -> PyResult<(Py<PyDict>, Option<String>)> {
+    // The runtime selects keys in name order but reads their metadata concurrently.
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let page = PyDict::new(py);
+    for (name, contents) in entries {
+        page.set_item(name, convert(py, contents)?)?;
+    }
+    Ok((page.unbind(), next))
+}
+
 fn tag_update_result<T>(result: lance::Result<T>) -> PyResult<T> {
     match result {
         Err(err @ Error::RefConflict { .. }) => Err(PyValueError::new_err(err.to_string())),
@@ -792,9 +806,9 @@ impl Dataset {
         }
         // Set up store options (block size)
         if let Some(block_size) = block_size {
-            let mut store_params = params.store_options.take().unwrap_or_default();
+            let mut store_params = params.store_params.take().unwrap_or_default();
             store_params.block_size = Some(block_size);
-            params.store_options = Some(store_params);
+            params.store_params = Some(store_params);
         }
         if let Some(commit_handler) = commit_handler {
             let py_commit_lock = PyCommitLock::new(commit_handler);
@@ -851,7 +865,7 @@ impl Dataset {
             // Auto-create storage options provider from namespace client
             // when storage_options are present (meaning credentials came from namespace.describe_table)
             if initial_storage_options.is_some() {
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client.clone(), tid.clone()),
                 );
                 // Create accessor with initial options and provider for credential refresh
@@ -887,7 +901,7 @@ impl Dataset {
         if let Some(base_store_params) = base_store_params {
             for (base_path, opts) in base_store_params {
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
+                let store_params = StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 };
@@ -969,7 +983,7 @@ impl Dataset {
             // Mirror the open path: create a refreshable accessor only when the
             // caller supplied initial storage options.
             if let Some(storage_options) = storage_options.as_ref() {
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client.clone(), tid.clone()),
                 );
                 config.storage_options_accessor =
@@ -996,7 +1010,7 @@ impl Dataset {
             for (base_path, opts) in base_store_params {
                 config.base_store_params.insert(
                     base_path,
-                    ObjectStoreParams {
+                    StorageParams {
                         storage_options_accessor: Some(Arc::new(
                             StorageOptionsAccessor::with_static_options(opts),
                         )),
@@ -1149,6 +1163,15 @@ impl Dataset {
             rt().block_on(None, self.ds.index_term_statistics(index_name, &terms))?,
         )
         .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
+    fn index_top_terms(
+        &self,
+        index_name: &str,
+        limit: usize,
+    ) -> PyResult<Vec<PyIndexTermStatistics>> {
+        scan_statistics_error(rt().block_on(None, self.ds.index_top_terms(index_name, limit))?)
+            .map(|results| results.into_iter().map(Into::into).collect())
     }
 
     fn index_label_statistics(
@@ -1373,6 +1396,12 @@ impl Dataset {
         use lance_index::metrics::NoOpMetricsCollector;
 
         let array = make_array(addrs.0);
+        if array.as_any().downcast_ref::<UInt64Array>().is_none() {
+            return Err(PyValueError::new_err(format!(
+                "row addresses must be uint64, got {}",
+                array.data_type()
+            )));
+        }
         let frag_reuse_index = rt()
             .block_on(
                 Some(py),
@@ -1382,7 +1411,13 @@ impl Dataset {
                 PyIOError::new_err(format!("failed to open fragment reuse index: {err}"))
             })?;
 
-        Ok(frag_reuse_index.map(|fri| PyArrowType(fri.remap_row_ids_array(array).to_data())))
+        frag_reuse_index
+            .map(|fri| {
+                fri.try_remap_row_ids_array(array)
+                    .infer_error()
+                    .map(|remapped| PyArrowType(remapped.to_data()))
+            })
+            .transpose()
     }
 
     /// Look up the current row address of each row id. Null ids and ids that
@@ -2334,7 +2369,7 @@ impl Dataset {
                     .await
                     .map(|_| new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2357,7 +2392,7 @@ impl Dataset {
                     .await
                     .map(|_| new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2399,7 +2434,7 @@ impl Dataset {
 
         let result = rt()
             .block_on(None, builder.execute())?
-            .map_err(|err| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = result.new_dataset;
         let dict = PyDict::new(py);
         dict.set_item("num_deleted_rows", result.num_deleted_rows)?;
@@ -2465,7 +2500,7 @@ impl Dataset {
 
         let new_self = rt()
             .block_on(None, operation.execute())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
 
         self.ds = new_self.new_dataset;
         let update_dict = PyDict::new(updates.py());
@@ -2509,7 +2544,7 @@ impl Dataset {
             .block_on(None, self.ds.add_bases(rust_bases, transaction_properties))?
             .map_err(|err| match err {
                 lance::Error::InvalidInput { .. } => PyValueError::new_err(err.to_string()),
-                _ => PyIOError::new_err(err.to_string()),
+                _ => io_or_commit_conflict(err),
             })?;
 
         self.ds = Arc::new(new_dataset);
@@ -2550,12 +2585,12 @@ impl Dataset {
         versions.iter().map(|v| version_to_py(py, v)).collect()
     }
 
-    fn _version_as_of(
+    fn _checkout_as_of(
         &self,
         py: Python<'_>,
         matches_timestamp: Py<PyAny>,
-    ) -> PyResult<Option<u64>> {
-        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+    ) -> PyResult<Option<Self>> {
+        let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
             tokio::task::block_in_place(|| {
                 Python::attach(|py| {
@@ -2566,7 +2601,11 @@ impl Dataset {
                 })
             })
         });
-        rt().block_on(Some(py), lookup)?.infer_error()?
+        let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
+        Ok(snapshot.map(|ds| Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        }))
     }
 
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {
@@ -2718,7 +2757,7 @@ impl Dataset {
         // Perform a shallow clone of the dataset into the target path.
         // `version` can be a version number or a tag name.
         // `storage_options` will be forwarded to the object store params for the new dataset.
-        let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
+        let store_params = storage_options.as_ref().map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts.clone()),
             )),
@@ -2753,7 +2792,7 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         resume: bool,
     ) -> PyResult<Self> {
-        let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
+        let store_params = storage_options.as_ref().map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts.clone()),
             )),
@@ -2782,7 +2821,7 @@ impl Dataset {
         let props = commit_message
             .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(None, new_self.restore_with_transaction_properties(props))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2809,7 +2848,7 @@ impl Dataset {
     fn truncate_table(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.truncate_table())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2994,6 +3033,21 @@ impl Dataset {
         pytags.into_py_any(py)
     }
 
+    fn tags_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.tags().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, tag_to_py)
+    }
+
     fn get_tag(self_: PyRef<'_, Self>, tag: String) -> PyResult<Py<PyAny>> {
         let tag_content =
             rt().block_on(None, self_.ds.tags().get(&tag))?
@@ -3103,7 +3157,7 @@ impl Dataset {
     ) -> PyResult<Self> {
         let mut new_self = self.ds.as_ref().clone();
         let reference = self.transform_ref(reference)?;
-        let store_params = storage_options.map(|opts| ObjectStoreParams {
+        let store_params = storage_options.map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts),
             )),
@@ -3170,6 +3224,21 @@ impl Dataset {
         Ok(pybranches.into())
     }
 
+    fn branches_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.branches().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, branch_to_py)
+    }
+
     fn replace_branch_metadata(
         &self,
         branch: String,
@@ -3218,12 +3287,8 @@ impl Dataset {
     fn optimize_indices(&mut self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let options = optimize_indices::optimize_options(kwargs)?;
-        rt().block_on(
-            None,
-            new_self
-                .optimize_indices(&options)
-                .map_err(|err| PyIOError::new_err(err.to_string())),
-        )??;
+        rt().block_on(None, new_self.optimize_indices(&options))?
+            .io_or_commit_conflict_error()?;
 
         self.ds = Arc::new(new_self);
         Ok(())
@@ -3816,17 +3881,16 @@ impl Dataset {
         ignore_not_found: Option<bool>,
     ) -> PyResult<()> {
         rt().spawn(None, async move {
-            let (object_store, path) =
-                object_store_from_uri_or_path(&dest, storage_options).await?;
-            validate_dataset_root_for_drop(&object_store, &path)
+            let (storage, path) = storage_from_uri_or_path(&dest, storage_options).await?;
+            validate_dataset_root_for_drop(&storage, &path)
                 .await
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            let result = object_store.remove_dir_all(path).await;
+            let result = storage.remove_dir_all(path).await;
 
             match result {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    let is_not_found = matches!(&e, lance_core::Error::NotFound { .. });
+                    let is_not_found = matches!(&e, lance_io::storage::Error::NotFound { .. });
 
                     if let Some(true) = ignore_not_found {
                         if is_not_found {
@@ -3934,8 +3998,8 @@ impl Dataset {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
-        let object_store_params = if accessor.is_some() {
-            Some(ObjectStoreParams {
+        let storage_params = if accessor.is_some() {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             })
@@ -3984,7 +4048,7 @@ impl Dataset {
                     PyWriteDest::Uri(uri) => {
                         let mut builder =
                             DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
-                                store_options: object_store_params.clone(),
+                                store_params: storage_params.clone(),
                                 commit_handler: commit_handler.clone(),
                                 ..Default::default()
                             });
@@ -4071,7 +4135,7 @@ impl Dataset {
             builder = builder.use_stable_row_ids(enable);
         }
 
-        if let Some(store_params) = object_store_params {
+        if let Some(store_params) = storage_params {
             builder = builder.with_store_params(store_params);
         }
 
@@ -4111,8 +4175,8 @@ impl Dataset {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
-        let object_store_params = if accessor.is_some() {
-            Some(ObjectStoreParams {
+        let storage_params = if accessor.is_some() {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             })
@@ -4137,7 +4201,7 @@ impl Dataset {
                 base_store_params,
             ));
 
-        if let Some(store_params) = object_store_params {
+        if let Some(store_params) = storage_params {
             builder = builder.with_store_params(store_params);
         }
 
@@ -4186,7 +4250,7 @@ impl Dataset {
     fn migrate_to_non_reusable_field_ids(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_to_non_reusable_field_ids())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4207,7 +4271,7 @@ impl Dataset {
         )?
         .map_err(|err| match err {
             lance::Error::InvalidInput { source, .. } => PyValueError::new_err(source.to_string()),
-            _ => PyIOError::new_err(err.to_string()),
+            _ => io_or_commit_conflict(err),
         })?;
         self.ds = Arc::new(new_self);
         Ok(())
@@ -4458,7 +4522,7 @@ impl Dataset {
             }
             builder.await
         })?
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4512,7 +4576,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4521,7 +4585,7 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         let changed = rt()
             .block_on(None, new_self.inline_deletions())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(changed)
     }
@@ -4529,7 +4593,7 @@ impl Dataset {
     fn start_tracking_index_minor_versions(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.start_tracking_index_minor_versions())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4556,7 +4620,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(new_config)
     }
@@ -4583,7 +4647,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4657,7 +4721,7 @@ impl Dataset {
                 builder.await?;
                 Ok(new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4866,7 +4930,7 @@ impl Dataset {
                 builder.execute().await?;
                 Ok::<Arc<LanceDataset>, lance_core::Error>(ds)
             })?
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = new_ds;
         Ok(())
     }

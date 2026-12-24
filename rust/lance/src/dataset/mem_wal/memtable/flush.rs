@@ -19,8 +19,8 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::{ShardManifest, SsTable};
 use lance_index::progress::{IndexBuildProgress, noop_progress};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::{BasePath, IndexMetadata};
 use lance_table::io::commit::write_manifest_file_to_path;
@@ -77,7 +77,7 @@ fn compute_dedup_deletions(batches: &[RecordBatch], pk_indices: &[usize]) -> Roa
 }
 
 pub struct MemTableFlusher {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     base_uri: String,
     /// The original base dataset, when opened through `Dataset::mem_wal_writer_builder`.
@@ -90,10 +90,8 @@ pub struct MemTableFlusher {
     /// When present, each new generation is warmed before it is committed, so
     /// the first query sees zero cold reads. `None` => no warming.
     warmer: Option<Arc<dyn SsTableWarmer>>,
-    /// Store params the base dataset was opened with, reused for the flusher's
-    /// own opens + writes. Used verbatim only for the base's own URI; generation
-    /// URIs go through [`derived_store_params`]. `None` opens by URI alone.
-    store_params: Option<ObjectStoreParams>,
+    /// Base dataset storage parameters for opens and writes. `None` opens by URI alone.
+    store_params: Option<StorageParams>,
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
@@ -159,7 +157,7 @@ const TRAINING_BATCH_SIZE: usize = 8192;
 impl MemTableFlusher {
     /// Create a flusher writing `shard_id`'s generations under the MemWAL `dir_id`.
     pub fn new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         base_uri: impl Into<String>,
         dir_id: impl Into<String>,
@@ -167,7 +165,7 @@ impl MemTableFlusher {
         manifest_store: Arc<ShardManifestStore>,
     ) -> Self {
         Self {
-            object_store,
+            storage,
             base_path,
             base_uri: base_uri.into(),
             base_dataset: None,
@@ -190,7 +188,7 @@ impl MemTableFlusher {
     /// the writer builder from the base `Dataset`.
     pub fn with_storage_context(
         mut self,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
         session: Option<Arc<Session>>,
     ) -> Self {
         self.store_params = store_params;
@@ -226,11 +224,7 @@ impl MemTableFlusher {
 
     /// Open `uri` with the injected session, or by URI alone when nothing was
     /// injected.
-    async fn open_uri(
-        &self,
-        uri: &str,
-        store_params: Option<ObjectStoreParams>,
-    ) -> Result<Dataset> {
+    async fn open_uri(&self, uri: &str, store_params: Option<StorageParams>) -> Result<Dataset> {
         let mut builder = DatasetBuilder::from_uri(uri);
         if let Some(params) = store_params {
             builder = builder.with_store_params(params);
@@ -513,10 +507,7 @@ impl MemTableFlusher {
             data_storage_version: Some(storage_version.to_selector()),
             // MemWAL already validated external blob refs (including base_id=0) on WAL put.
             allow_external_blob_outside_bases: true,
-            // Write the generation through the base's store params + session so it
-            // uses the same store the base was opened with. Adapted for the
-            // generation URI: a path-bound store binding would send this write at
-            // the base table's own path (see [`derived_store_params`]).
+            // Share the base dataset's providers and credentials with the generation.
             store_params: derived,
             session: self.session.clone(),
             initial_bases,
@@ -558,7 +549,7 @@ impl MemTableFlusher {
                 0, // 1 fragment per SSTable
                 dataset.version().version,
                 &dv,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
                 dataset.inline_deletions_max_bytes()?,
             )
             .await?
@@ -574,7 +565,7 @@ impl MemTableFlusher {
         manifest.transaction_file = None;
 
         write_manifest_file_to_path(
-            &self.object_store,
+            &self.storage,
             &mut manifest,
             indexes,
             &dataset.manifest_location().path,
@@ -591,7 +582,7 @@ impl MemTableFlusher {
         bloom: &lance_core::utils::bloomfilter::sbbf::Sbbf,
     ) -> Result<()> {
         let data = bloom.to_bytes();
-        self.object_store
+        self.storage
             .put_payload(path, Bytes::from(data).into())
             .await
             .map_err(|e| Error::io(format!("Failed to write bloom filter: {}", e)))?;
@@ -759,7 +750,7 @@ impl MemTableFlusher {
             };
             let generation = GenerationWrite {
                 path: gen_path,
-                object_store: &self.object_store,
+                storage: &self.storage,
                 dataset,
                 total_rows,
                 name: &spec.name,
@@ -838,7 +829,7 @@ impl MemTableFlusher {
 
         let schema = batches[0].schema();
         let store = LanceIndexStore::new(
-            self.object_store.clone(),
+            self.storage.clone(),
             pk_index_path(gen_path),
             Arc::new(LanceCache::no_cache()),
         );
@@ -1035,10 +1026,10 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    async fn create_local_store() -> (Arc<ObjectStore>, Path, String, TempDir) {
+    async fn create_local_store() -> (Arc<Storage>, Path, String, TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();
         let uri = format!("file://{}", temp_dir.path().display());
-        let (store, path) = ObjectStore::from_uri(&uri).await.unwrap();
+        let (store, path) = Storage::from_uri(&uri).await.unwrap();
         (store, path, uri, temp_dir)
     }
 
@@ -1117,6 +1108,7 @@ mod tests {
             data_storage_version: Some(file_version),
             ..Default::default()
         };
+
         Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             &flusher.base_uri,

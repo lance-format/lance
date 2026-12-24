@@ -493,10 +493,16 @@ pub(super) async fn late_search(
                 .map(u64::from)
                 .collect();
             allowed_with_vectors = Some(
-                retain_rows_with_vectors(dataset, column, rows, address_domain)
-                    .await?
-                    .into_iter()
-                    .collect(),
+                retain_rows_with_vectors(
+                    dataset,
+                    column,
+                    rows,
+                    address_domain,
+                    deltas[0].index.metric_type(),
+                )
+                .await?
+                .into_iter()
+                .collect(),
             );
         }
         if stop.emits_unseen_rows(found[query_index])

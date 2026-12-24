@@ -1719,7 +1719,7 @@ async fn append_seed_fixture_file(
     let schema = dataset.schema().clone();
     let filename = format!("seed-fixture-{}.lance", dataset.manifest.version);
     let path = dataset.data_dir().join(filename.as_str());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let mut writer = file_versions::create_writer(
         version,
         store.create(&path).await.unwrap(),
@@ -1836,7 +1836,7 @@ async fn open_seed_fixture_file(
     dataset: &Dataset,
     file: &DataFile,
 ) -> (FileScheduler, CachedFileMetadata) {
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
     let scheduler = scheduler
         .open_file(
@@ -1878,7 +1878,7 @@ async fn test_binary_copy_rejects_zero_rows_per_zone_before_seed_read() {
     )
     .await;
 
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let file = &dataset.fragments()[1].files[0];
     let (_, meta) = open_seed_fixture_file(&dataset, file).await;
     let buffer = &meta.file_buffers[1];
@@ -1949,7 +1949,7 @@ async fn test_binary_copy_batches_seed_reads(#[case] rows_between_seeds: usize) 
         .await;
     }
 
-    let store = dataset.table_state.object_store.clone();
+    let store = dataset.table_state.storage.clone();
     let source_version = dataset.manifest.version;
     let before = dataset.scan().try_into_batch().await.unwrap();
     let mut sources = Vec::with_capacity(batches.len());
@@ -2066,7 +2066,7 @@ async fn test_binary_copy_batches_seed_reads(#[case] rows_between_seeds: usize) 
         let mut dataset = Dataset::open(&uri)
             .await
             .unwrap()
-            .with_object_store_wrappers([failing as Arc<_>]);
+            .with_backend_wrappers([failing as Arc<_>]);
         let version = dataset.manifest.version;
         let error = compact_files(&mut dataset, options, None)
             .await
@@ -2166,7 +2166,7 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
                     .clone()
                     .join(crate::dataset::DATA_DIR)
                     .join(file.path.as_str());
-                let store = dataset.table_state.object_store.clone();
+                let store = dataset.table_state.storage.clone();
                 let scheduler = lance_io::scheduler::ScanScheduler::new(
                     store.clone(),
                     lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),

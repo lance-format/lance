@@ -937,11 +937,11 @@ mod test {
         dataset.delete("i % 2 = 0").await.unwrap();
 
         let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let dataset = dataset.with_object_store_wrappers([Arc::new(DeletionReadCounterWrapper {
+        let dataset = dataset.with_backend_wrappers([Arc::new(DeletionReadCounterWrapper {
             max_in_flight: max_in_flight.clone(),
         }) as Arc<dyn BackendWrapper>]);
 
-        let parallelism = dataset.object_store(None).await.unwrap().io_parallelism();
+        let parallelism = dataset.storage(None).await.unwrap().io_parallelism();
         let mut lookup = dataset.table_view().row_offset_lookup();
         let half = NUM_FRAGMENTS as u32 / 2;
         for ids in [0..half, half..NUM_FRAGMENTS as u32] {

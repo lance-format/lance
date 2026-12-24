@@ -334,30 +334,92 @@ pub trait ScalarIndexPlanner: std::fmt::Debug + Send + Sync {
     fn plan<'a>(&self, conjuncts: &'a [Expr]) -> Option<ScalarIndexPlan<'a>>;
 }
 
-// Execution combines all segments with the chosen name. A ZoneMap without
-// a null bitmap makes the whole IS NULL lookup inexact, even when a segment
-// with exact null positions was registered first.
-fn first_null_query(
+/// The search a parser answered with, unless its answer combines several.
+fn single_search(answer: &IndexedExpression) -> Option<&ScalarIndexSearch> {
+    match &answer.scalar_query {
+        Some(ScalarIndexExpr::Query(search)) => Some(search),
+        _ => None,
+    }
+}
+
+// Chooses one answer for a predicate from `queries`, the answers of the index
+// segments on a column in registration order.
+//
+// The first answer wins, unless it needs a recheck and a later index answers
+// the whole predicate exactly and covers at least the same fragments. Both
+// coverages must be known, so the first answer always wins on a column that
+// has coverage for fewer than two indices.
+//
+// Execution combines all segments with the chosen name, so an index is exact
+// only if every one of its segments is. A ZoneMap without a null bitmap makes
+// the whole IS NULL lookup inexact, even when a segment with exact null
+// positions was registered first. `is_null_lookup` applies that to the first
+// answer. Other lookups keep the first answer's own flag, so an exact first
+// answer does not visit the later parsers.
+fn choose_query(
+    fragment_bitmaps: &HashMap<String, Arc<RoaringBitmap>>,
     mut queries: impl Iterator<Item = IndexedExpression>,
+    is_null_lookup: bool,
 ) -> Option<IndexedExpression> {
     let mut first = queries.next()?;
-    if let Some(ScalarIndexExpr::Query(search)) = &mut first.scalar_query
-        && !search.needs_recheck
-    {
-        search.needs_recheck = queries.any(|other| {
-            matches!(other.scalar_query, Some(ScalarIndexExpr::Query(segment))
-                if segment.index_name == search.index_name && segment.needs_recheck)
-        });
+    let Some(ScalarIndexExpr::Query(search)) = &mut first.scalar_query else {
+        return Some(first);
+    };
+    let has_choice = fragment_bitmaps.len() > 1;
+    let needs_later_answers = if search.needs_recheck {
+        has_choice
+    } else {
+        is_null_lookup
+    };
+    if !needs_later_answers {
+        return Some(first);
     }
-    Some(first)
+    let later = queries.collect::<Vec<_>>();
+    if !search.needs_recheck {
+        search.needs_recheck = later
+            .iter()
+            .filter_map(single_search)
+            .any(|segment| segment.index_name == search.index_name && segment.needs_recheck);
+    }
+    if !search.needs_recheck || !has_choice {
+        return Some(first);
+    }
+    let Some(covered) = fragment_bitmaps.get(&search.index_name) else {
+        return Some(first);
+    };
+    // An answer with a refine expression covers only part of the predicate,
+    // so it is not known to beat the first answer.
+    let exact = later.iter().position(|answer| {
+        single_search(answer).is_some_and(|candidate| {
+            candidate.index_name != search.index_name
+                && fragment_bitmaps
+                    .get(&candidate.index_name)
+                    .is_some_and(|fragments| fragments.is_superset(covered))
+                && later.iter().all(|other| {
+                    single_search(other).is_none_or(|segment| {
+                        segment.index_name != candidate.index_name
+                            || (!segment.needs_recheck && other.refine_expr.is_none())
+                    })
+                })
+        })
+    });
+    match exact {
+        Some(position) => later.into_iter().nth(position),
+        None => Some(first),
+    }
 }
 
 /// A generic parser that wraps multiple scalar query parsers
 ///
-/// It will search each parser in order and return the first non-None result
+/// It asks each parser in order and returns the first non-None result, unless
+/// a later index is known to be a better choice. See
+/// [`Self::set_fragment_bitmap`].
 #[derive(Debug)]
 pub struct MultiQueryParser {
     parsers: Vec<Box<dyn ScalarQueryParser>>,
+    /// The fragments each index covers, keyed by index name. An index without
+    /// an entry has unknown coverage.
+    fragment_bitmaps: HashMap<String, Arc<RoaringBitmap>>,
 }
 
 impl MultiQueryParser {
@@ -365,12 +427,59 @@ impl MultiQueryParser {
     pub fn single(parser: Box<dyn ScalarQueryParser>) -> Self {
         Self {
             parsers: vec![parser],
+            fragment_bitmaps: HashMap::new(),
         }
     }
 
     /// Add a new parser to the MultiQueryParser
     pub fn add(&mut self, other: Box<dyn ScalarQueryParser>) {
         self.parsers.push(other);
+    }
+
+    /// Record the fragments that the index named `index_name` covers.
+    ///
+    /// The first parser that answers a predicate wins, unless its answer needs
+    /// a recheck and a later index answers the whole predicate exactly and
+    /// covers at least the same fragments. An index is exact only if every one
+    /// of its segments is. Without coverage for both indices the first answer
+    /// wins, so a caller that never sets coverage keeps registration order.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use datafusion_common::ScalarValue;
+    /// use datafusion_expr::Operator;
+    /// use lance_index::scalar::expression::{
+    ///     MultiQueryParser, SargableQueryParser, ScalarIndexExpr, ScalarQueryParser,
+    /// };
+    /// use roaring::RoaringBitmap;
+    ///
+    /// let zone_map = SargableQueryParser::new("x_zonemap".to_string(), "ZoneMap".to_string(), true);
+    /// let btree = SargableQueryParser::new("x_btree".to_string(), "BTree".to_string(), false);
+    /// let mut parsers = MultiQueryParser::single(Box::new(zone_map));
+    /// parsers.add(Box::new(btree));
+    ///
+    /// let chosen = |parsers: &MultiQueryParser| {
+    ///     let answer = parsers.visit_comparison("x", &ScalarValue::Int32(Some(7)), &Operator::Eq);
+    ///     match answer.and_then(|answer| answer.scalar_query) {
+    ///         Some(ScalarIndexExpr::Query(search)) => search.index_name,
+    ///         _ => unreachable!("both parsers answer an equality with one search"),
+    ///     }
+    /// };
+    /// assert_eq!(chosen(&parsers), "x_zonemap");
+    ///
+    /// let fragments = Arc::new(RoaringBitmap::from_iter([0_u32, 1]));
+    /// parsers.set_fragment_bitmap("x_zonemap", fragments.clone());
+    /// parsers.set_fragment_bitmap("x_btree", fragments);
+    /// assert_eq!(chosen(&parsers), "x_btree");
+    /// ```
+    pub fn set_fragment_bitmap(
+        &mut self,
+        index_name: impl Into<String>,
+        fragment_bitmap: Arc<RoaringBitmap>,
+    ) {
+        self.fragment_bitmaps
+            .insert(index_name.into(), fragment_bitmap);
     }
 
     /// Collect every underlying parser whose `is_valid_reference` accepts `expr`.
@@ -385,7 +494,8 @@ impl MultiQueryParser {
     ///
     /// We therefore keep *all* parsers that accept the reference and defer the
     /// capability decision to the `visit_*` calls on the returned
-    /// [`MultiQueryParserView`], which try each candidate in registration order.
+    /// [`MultiQueryParserView`], which choose among the candidates as
+    /// [`Self::set_fragment_bitmap`] describes.
     ///
     /// All parsers that accept the same reference describe the same underlying
     /// value, so they agree on its data type; we report the first one.
@@ -402,16 +512,22 @@ impl MultiQueryParser {
                 parsers.push(parser.as_ref());
             }
         }
-        reference_type.map(|dt| (MultiQueryParserView { parsers }, dt))
+        reference_type.map(|dt| {
+            let view = MultiQueryParserView {
+                parsers,
+                fragment_bitmaps: &self.fragment_bitmaps,
+            };
+            (view, dt)
+        })
     }
 }
 
 /// A borrowed view over the subset of a [`MultiQueryParser`]'s parsers whose
 /// `is_valid_reference` accepted a particular column reference.
 ///
-/// It behaves exactly like the parent [`MultiQueryParser`] — every `visit_*`
-/// method fans out to its parsers with the same "first match wins" semantics —
-/// but operates on a borrowed subset rather than owning the parsers.  Selecting
+/// It behaves exactly like the parent [`MultiQueryParser`]: every `visit_*`
+/// method fans out to its parsers and chooses among their answers the same
+/// way. It operates on a borrowed subset rather than owning the parsers.  Selecting
 /// the reference-valid subset up front, then deferring the capability decision
 /// to the `visit_*` calls, lets a column carrying several indexes (e.g. a bloom
 /// filter that only serves equality alongside a btree that serves ranges) pick
@@ -420,6 +536,7 @@ impl MultiQueryParser {
 #[derive(Debug)]
 pub struct MultiQueryParserView<'a> {
     parsers: Vec<&'a dyn ScalarQueryParser>,
+    fragment_bitmaps: &'a HashMap<String, Arc<RoaringBitmap>>,
 }
 
 impl ScalarQueryParser for MultiQueryParserView<'_> {
@@ -429,26 +546,32 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
         low: &Bound<ScalarValue>,
         high: &Bound<ScalarValue>,
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_between(column, low, high))
+            .filter_map(|parser| parser.visit_between(column, low, high));
+        choose_query(self.fragment_bitmaps, queries, false)
     }
     fn visit_in_list(&self, column: &str, in_list: &[ScalarValue]) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_in_list(column, in_list))
+            .filter_map(|parser| parser.visit_in_list(column, in_list));
+        choose_query(self.fragment_bitmaps, queries, false)
     }
     fn visit_is_bool(&self, column: &str, value: bool) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_is_bool(column, value))
+            .filter_map(|parser| parser.visit_is_bool(column, value));
+        choose_query(self.fragment_bitmaps, queries, false)
     }
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        first_null_query(
-            self.parsers
-                .iter()
-                .filter_map(|parser| parser.visit_is_null(column)),
-        )
+        let queries = self
+            .parsers
+            .iter()
+            .filter_map(|parser| parser.visit_is_null(column));
+        choose_query(self.fragment_bitmaps, queries, true)
     }
     fn visit_comparison(
         &self,
@@ -456,9 +579,11 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
         value: &ScalarValue,
         op: &Operator,
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_comparison(column, value, op))
+            .filter_map(|parser| parser.visit_comparison(column, value, op));
+        choose_query(self.fragment_bitmaps, queries, false)
     }
     fn visit_scalar_function(
         &self,
@@ -467,9 +592,11 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
         func: &ScalarUDF,
         args: &[Expr],
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_scalar_function(column, data_type, func, args))
+            .filter_map(|parser| parser.visit_scalar_function(column, data_type, func, args));
+        choose_query(self.fragment_bitmaps, queries, false)
     }
     fn visit_like(
         &self,
@@ -477,9 +604,11 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
         like: &Like,
         pattern: &ScalarValue,
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_like(column, like, pattern))
+            .filter_map(|parser| parser.visit_like(column, like, pattern));
+        choose_query(self.fragment_bitmaps, queries, false)
     }
 }
 
@@ -490,9 +619,11 @@ impl ScalarQueryParser for MultiQueryParser {
         projection: &ScalarFunction,
         literals: &[Expr],
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_projected_equality(column, projection, literals))
+            .filter_map(|parser| parser.visit_projected_equality(column, projection, literals));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
 
     fn visit_between(
@@ -501,26 +632,32 @@ impl ScalarQueryParser for MultiQueryParser {
         low: &Bound<ScalarValue>,
         high: &Bound<ScalarValue>,
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_between(column, low, high))
+            .filter_map(|parser| parser.visit_between(column, low, high));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
     fn visit_in_list(&self, column: &str, in_list: &[ScalarValue]) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_in_list(column, in_list))
+            .filter_map(|parser| parser.visit_in_list(column, in_list));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
     fn visit_is_bool(&self, column: &str, value: bool) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_is_bool(column, value))
+            .filter_map(|parser| parser.visit_is_bool(column, value));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        first_null_query(
-            self.parsers
-                .iter()
-                .filter_map(|parser| parser.visit_is_null(column)),
-        )
+        let queries = self
+            .parsers
+            .iter()
+            .filter_map(|parser| parser.visit_is_null(column));
+        choose_query(&self.fragment_bitmaps, queries, true)
     }
     fn visit_comparison(
         &self,
@@ -528,9 +665,11 @@ impl ScalarQueryParser for MultiQueryParser {
         value: &ScalarValue,
         op: &Operator,
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_comparison(column, value, op))
+            .filter_map(|parser| parser.visit_comparison(column, value, op));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
     fn visit_scalar_function(
         &self,
@@ -539,9 +678,11 @@ impl ScalarQueryParser for MultiQueryParser {
         func: &ScalarUDF,
         args: &[Expr],
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_scalar_function(column, data_type, func, args))
+            .filter_map(|parser| parser.visit_scalar_function(column, data_type, func, args));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
     fn visit_like(
         &self,
@@ -549,9 +690,11 @@ impl ScalarQueryParser for MultiQueryParser {
         like: &Like,
         pattern: &ScalarValue,
     ) -> Option<IndexedExpression> {
-        self.parsers
+        let queries = self
+            .parsers
             .iter()
-            .find_map(|parser| parser.visit_like(column, like, pattern))
+            .filter_map(|parser| parser.visit_like(column, like, pattern));
+        choose_query(&self.fragment_bitmaps, queries, false)
     }
     /// TODO(low-priority): This is maybe not quite right.  We should filter down the list of parsers based
     /// on those that consider the reference valid.  Instead what we are doing is checking all parsers if any one
@@ -6505,6 +6648,152 @@ mod tests {
             )));
             let query = multi.visit_is_null("v").unwrap().scalar_query.unwrap();
             assert_eq!(query.needs_recheck(), name == "a");
+        }
+    }
+
+    /// A zone map is registered before a btree on the same column. The btree
+    /// answers exactly, so it takes over once it is known to cover at least
+    /// the fragments the zone map covers.
+    #[rstest]
+    #[case::unknown_coverage(None, None, false)]
+    #[case::unknown_first_coverage(None, Some(0..2), false)]
+    #[case::unknown_exact_coverage(Some(0..2), None, false)]
+    #[case::equal_coverage(Some(0..2), Some(0..2), true)]
+    #[case::exact_covers_more(Some(0..2), Some(0..3), true)]
+    #[case::exact_covers_less(Some(0..2), Some(0..1), false)]
+    #[case::exact_covers_other_fragments(Some(0..2), Some(1..3), false)]
+    fn test_multi_index_prefers_exact_index_with_enough_coverage(
+        #[case] zone_map_fragments: Option<std::ops::Range<u32>>,
+        #[case] btree_fragments: Option<std::ops::Range<u32>>,
+        #[case] prefers_btree: bool,
+    ) {
+        let mut multi = MultiQueryParser::single(Box::new(SargableQueryParser::new(
+            "x_zonemap".to_string(),
+            "ZoneMap".to_string(),
+            true,
+        )));
+        multi.add(Box::new(SargableQueryParser::new(
+            "x_btree".to_string(),
+            "BTree".to_string(),
+            false,
+        )));
+        for (index_name, fragments) in [
+            ("x_zonemap", zone_map_fragments),
+            ("x_btree", btree_fragments),
+        ] {
+            if let Some(fragments) = fragments {
+                multi
+                    .set_fragment_bitmap(index_name, Arc::new(RoaringBitmap::from_iter(fragments)));
+            }
+        }
+        let index_info = MockIndexInfoProvider::new(vec![(
+            "x",
+            ColInfo::with_multi(DataType::Int64, Box::new(multi)),
+        )]);
+
+        let index = if prefers_btree {
+            "x_btree(BTree)"
+        } else {
+            "x_zonemap(ZoneMap)"
+        };
+        for (filter, query) in [
+            ("x = 7", "x = 7"),
+            ("x IN (1, 2)", "x IN [1,2]"),
+            ("x BETWEEN 3 AND 5", "x >= 3 && x <= 5"),
+            ("x IS NULL", "x IS NULL"),
+        ] {
+            let scalar_query = parse_int64_filter(filter, &index_info)
+                .scalar_query
+                .unwrap();
+            assert_eq!(
+                scalar_query.to_string(),
+                format!("[{query}]@{index}"),
+                "{filter}"
+            );
+            assert_eq!(scalar_query.needs_recheck(), !prefers_btree, "{filter}");
+        }
+
+        // Only an exact search can be negated, so the zone map leaves `!=` to a scan.
+        let negated = parse_int64_filter("x != 7", &index_info).scalar_query;
+        assert_eq!(
+            negated.map(|query| query.to_string()),
+            prefers_btree.then(|| "NOT([x = 7]@x_btree(BTree))".to_string())
+        );
+    }
+
+    /// Execution opens every segment of an index, so an index answers IS NULL
+    /// exactly only when all its segments do. Index `a` is registered first.
+    /// Index `b` takes over when `a` is inexact and `b` is exact.
+    #[rstest]
+    #[case::all_segments_exact([false, false], [true, true], "b", false)]
+    #[case::later_segment_inexact([false, false], [true, false], "a", true)]
+    #[case::earlier_segment_inexact([false, false], [false, true], "a", true)]
+    #[case::first_index_exact([true, true], [true, true], "a", false)]
+    #[case::first_index_later_segment_inexact([true, false], [true, true], "b", false)]
+    fn test_multi_index_exact_index_needs_every_segment_exact(
+        #[case] a_segments_track_nulls: [bool; 2],
+        #[case] b_segments_track_nulls: [bool; 2],
+        #[case] expected_index: &str,
+        #[case] needs_recheck: bool,
+    ) {
+        let zone_map = |index_name: &str, tracks_nulls: bool| {
+            let parser = SargableQueryParser::new(index_name.into(), "ZoneMap".into(), true);
+            Box::new(if tracks_nulls {
+                parser.with_exact_null_tracking()
+            } else {
+                parser
+            })
+        };
+        let [first, second] = a_segments_track_nulls;
+        let mut multi = MultiQueryParser::single(zone_map("a", first));
+        multi.add(zone_map("a", second));
+        for tracks_nulls in b_segments_track_nulls {
+            multi.add(zone_map("b", tracks_nulls));
+        }
+        for index_name in ["a", "b"] {
+            multi.set_fragment_bitmap(index_name, Arc::new(RoaringBitmap::from_iter([0_u32])));
+        }
+
+        let indexed = multi.visit_is_null("v").unwrap();
+        let Some(ScalarIndexExpr::Query(search)) = &indexed.scalar_query else {
+            panic!("expected a scalar index query");
+        };
+        assert_eq!(search.index_name, expected_index);
+        assert_eq!(search.needs_recheck, needs_recheck);
+    }
+
+    /// The btree answers `LIKE 'foo%bar%'` through the leading prefix only and
+    /// leaves the rest to a refine expression, so the first index keeps it.
+    #[test]
+    fn test_multi_index_keeps_first_index_for_partly_exact_answer() {
+        let mut multi = MultiQueryParser::single(Box::new(SargableQueryParser::new(
+            "color_zonemap".to_string(),
+            "ZoneMap".to_string(),
+            true,
+        )));
+        multi.add(Box::new(SargableQueryParser::new(
+            "color_btree".to_string(),
+            "BTree".to_string(),
+            false,
+        )));
+        for index_name in ["color_zonemap", "color_btree"] {
+            multi.set_fragment_bitmap(index_name, Arc::new(RoaringBitmap::from_iter([0_u32])));
+        }
+
+        for (pattern, expected_index) in [("foo%", "color_btree"), ("foo%bar%", "color_zonemap")] {
+            let pattern = ScalarValue::Utf8(Some(pattern.to_string()));
+            let like = Like::new(
+                false,
+                Box::new(Expr::Column(Column::new_unqualified("color"))),
+                Box::new(Expr::Literal(pattern.clone(), None)),
+                None,
+                false,
+            );
+            let indexed = multi.visit_like("color", &like, &pattern).unwrap();
+            let Some(ScalarIndexExpr::Query(search)) = &indexed.scalar_query else {
+                panic!("expected a scalar index query");
+            };
+            assert_eq!(search.index_name, expected_index, "{pattern}");
         }
     }
 

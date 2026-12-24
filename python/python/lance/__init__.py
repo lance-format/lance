@@ -13,7 +13,6 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
-from ._dataset.refs import _timestamp_from_nanos
 from ._dataset.scanner import AggregateSplitPlan, LanceScanner, serialize_row_addrs
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
@@ -62,7 +61,7 @@ from .lance import (
     simd_info,
     tokenize,
 )
-from .lance import _ObjectStoreRegistry as ObjectStoreRegistry
+from .lance import _StorageRegistry as StorageRegistry
 from .mem_wal import (
     CompactedSsTable,
     ExecutionPlan,
@@ -77,7 +76,7 @@ from .mem_wal import (
 )
 from .progress import IndexProgress
 from .schema import json_to_schema, schema_to_json
-from .util import sanitize_ts
+from .util import sanitize_ts as sanitize_ts
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -131,9 +130,9 @@ __all__ = [
     "LanceOperation",
     "LanceScanner",
     "MergeInsertBuilder",
-    "ObjectStoreRegistry",
     "ReadSnapshot",
     "ScanStatistics",
+    "StorageRegistry",
     "Transaction",
     "__version__",
     "batch_udf",
@@ -198,14 +197,15 @@ def dataset(
         current then, this can return an older version. Raises ``ValueError``
         if no retained version predates the timestamp.
 
-        By default, lookup uses the history listed by :meth:`LanceDataset.versions`.
-        When a namespace manages versions independently, its registrations take
+        Lookup uses the manifests selected by numbered checkout. When a
+        namespace manages versions independently, its registrations take
         precedence and can include versions absent from that listing. Storage
         fills gaps and supplies history from before registration. Lookup fails
         if a registered manifest is missing or still staged. Keep the table
         registration stable until the selected version has opened.
 
-        If a version is already specified, this arg is ignored.
+        If a version is already specified, this arg is ignored. To search the
+        history of an open branch, use :meth:`LanceDataset.checkout_asof`.
         Pandas timestamps are accepted, but ``pandas.NaT`` raises ``ValueError``.
         Strings use pandas parsing when installed; otherwise they must match
         ``YYYY-MM-DD HH:MM:SS``. Use ``version`` for version numbers or tags.
@@ -266,7 +266,7 @@ def dataset(
     session : optional, lance.Session
         A session to use for this dataset. It holds the caches and optional
         ``read_memory_limit`` shared by the datasets opened with it, and its
-        ``store_registry`` (a :class:`lance.ObjectStoreRegistry`) resolves the
+        ``store_registry`` (a :class:`lance.StorageRegistry`) resolves the
         dataset URI to an object store, so a URI whose scheme is registered
         there opens through the registered provider.
     namespace_client : optional, LanceNamespace
@@ -380,42 +380,8 @@ def dataset(
         _caller_option_keys=caller_option_keys,
     )
     if version is None and asof is not None:
-        ts_cutoff = sanitize_ts(asof)
-        # A tzinfo whose utcoffset() is None does not make the cutoff aware:
-        # Python still compares such datetimes as naive local times.
-        is_aware = ts_cutoff.utcoffset() is not None
-
-        def older(ts_nanos: int) -> bool:
-            ts = _timestamp_from_nanos(ts_nanos)
-            return (ts.astimezone() if is_aware else ts) < ts_cutoff
-
-        ver_cutoff = ds._ds._version_as_of(older)
-        if ver_cutoff is None:
-            raise ValueError(
-                f"{ts_cutoff} is earlier than the first version of this dataset"
-            )
-        else:
-            return LanceDataset(
-                uri,
-                ver_cutoff,
-                block_size,
-                commit_lock=commit_lock,
-                index_cache_size=index_cache_size,
-                storage_options=storage_options,
-                # The first open already consumed any scope iterators.
-                default_scan_options=ds._default_scan_options,
-                metadata_cache_size_bytes=metadata_cache_size_bytes,
-                index_cache_size_bytes=index_cache_size_bytes,
-                read_params=read_params,
-                session=session,
-                namespace_client=namespace_client,
-                table_id=table_id,
-                namespace_client_managed_versioning=namespace_client_managed_versioning,
-                base_store_params=base_store_params,
-                _caller_option_keys=caller_option_keys,
-            )
-    else:
-        return ds
+        return ds.checkout_asof(asof)
+    return ds
 
 
 def set_logger(

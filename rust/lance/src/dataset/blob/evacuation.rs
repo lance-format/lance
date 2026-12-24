@@ -94,12 +94,8 @@ async fn discover_branch_targets(
 async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
     match target {
         RetainedTarget::Detached { head, location } => {
-            let manifest = read_manifest(
-                &head.table_state.object_store,
-                &location.path,
-                location.size,
-            )
-            .await?;
+            let manifest =
+                read_manifest(&head.table_state.storage, &location.path, location.size).await?;
             head.table_view()
                 .open_manifest_at(Arc::new(manifest), location)
                 .await
@@ -117,7 +113,7 @@ async fn retained_objects(dataset: &Dataset) -> Result<PinnedObjects> {
     let mut names = branches.keys().cloned().collect::<BTreeSet<_>>();
     names.insert("main".to_string());
     let current_branch = dataset.manifest.branch.as_deref().unwrap_or("main");
-    let cap = dataset.table_state.object_store.io_parallelism().max(1);
+    let cap = dataset.table_state.storage.io_parallelism().max(1);
 
     // Discovery, opening and scanning share the same store budget. Finish
     // each batch before admitting more requests, including on single-IO stores.
@@ -188,7 +184,7 @@ impl Dataset {
             Ok(staged) => staged,
             Err(error) => {
                 artifacts
-                    .reclaim(&self.table_state.object_store, &self.table_state.base)
+                    .reclaim(&self.table_state.storage, &self.table_state.base)
                     .await;
                 return Err(error);
             }
