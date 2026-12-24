@@ -7138,6 +7138,28 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params = dict(self._base_store_params or {})
         base_store_params[self.uri] = self._storage_options or {}
 
+        return self._wrap_cloned_dataset(
+            "shallow_clone",
+            target_uri,
+            new_ds,
+            storage_options,
+            base_store_params,
+            default_scan_options,
+            read_params,
+            kwargs,
+        )
+
+    def _wrap_cloned_dataset(
+        self,
+        method_name: str,
+        target_uri: str,
+        new_ds: _Dataset,
+        storage_options: Optional[Dict[str, str]],
+        base_store_params: Optional[Dict[str, Dict[str, str]]],
+        default_scan_options: Optional[Dict[str, Any]],
+        read_params: Optional[Dict[str, Any]],
+        kwargs: Dict[str, Any],
+    ) -> "LanceDataset":
         if not kwargs:
             if read_params is not None:
                 new_ds = new_ds._with_read_params(read_params)
@@ -7161,7 +7183,10 @@ class LanceDataset(pa.dataset.Dataset):
         serialized_manifest = kwargs.pop("serialized_manifest", None)
         explicit_base_store_params = kwargs.pop("base_store_params", None)
         if explicit_base_store_params:
-            base_store_params.update(explicit_base_store_params)
+            if base_store_params is None:
+                base_store_params = dict(explicit_base_store_params)
+            else:
+                base_store_params.update(explicit_base_store_params)
 
         cache_size_options = {
             "index_cache_size",
@@ -7193,7 +7218,7 @@ class LanceDataset(pa.dataset.Dataset):
                 "Use 'index_cache_size_bytes' instead. "
                 "The old parameter will be converted to bytes using 20 MiB per entry.",
                 DeprecationWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
             if "index_cache_size_bytes" not in kwargs:
                 kwargs["index_cache_size_bytes"] = (
@@ -7229,7 +7254,7 @@ class LanceDataset(pa.dataset.Dataset):
         )
         if kwargs:
             raise TypeError(
-                f"shallow_clone() got unexpected keyword arguments {sorted(kwargs)}"
+                f"{method_name}() got unexpected keyword arguments {sorted(kwargs)}"
             )
         if read_params is not None:
             new_ds = new_ds._with_read_params(read_params)
@@ -7282,6 +7307,12 @@ class LanceDataset(pa.dataset.Dataset):
             Requires a native local destination and a source with a persisted
             transaction identity and no managed blobs or external bases.
             Retrying without this option discards saved progress.
+        **kwargs
+            Additional :class:`LanceDataset` constructor arguments for the returned
+            handle. ``read_params`` is applied to the returned native handle
+            directly. Other handle options reconfigure the returned handle while
+            preserving inherited base bindings, external-blob read settings, and
+            session.
 
         Returns
         -------
@@ -7302,11 +7333,44 @@ class LanceDataset(pa.dataset.Dataset):
         else:
             target_uri = target_path
 
+        default_scan_options = _snapshot_scan_scope_defaults(
+            kwargs.pop("default_scan_options", None)
+        )
+        read_params = kwargs.pop("read_params", None)
+        # Reject invalid sizes as the constructor does, before copying any file.
+        if kwargs.get("block_size") is not None:
+            _check_positive("block_size", operator.index(kwargs["block_size"]))
+        for name in (
+            "index_cache_size",
+            "metadata_cache_size",
+            "metadata_cache_size_bytes",
+            "index_cache_size_bytes",
+        ):
+            if kwargs.get(name) is not None:
+                _check_non_negative(name, operator.index(kwargs[name]))
+
         if storage_options is None:
             storage_options = self._storage_options
-        self._ds.deep_clone(target_uri, reference, storage_options, resume=resume)
+        new_ds = self._ds.deep_clone(
+            target_uri, reference, storage_options, resume=resume
+        )
 
-        return LanceDataset(target_uri, storage_options=storage_options, **kwargs)
+        base_store_params = (
+            dict(self._base_store_params)
+            if self._base_store_params is not None and new_ds.base_paths()
+            else None
+        )
+
+        return self._wrap_cloned_dataset(
+            "deep_clone",
+            target_uri,
+            new_ds,
+            storage_options,
+            base_store_params,
+            default_scan_options,
+            read_params,
+            kwargs,
+        )
 
     def migrate_manifest_paths_v2(self):
         """

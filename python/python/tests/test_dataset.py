@@ -18205,6 +18205,130 @@ def test_deep_clone(tmp_path: Path):
     assert cloned.to_table() == expected
     assert lance.dataset(destination_dir).to_table() == expected
     assert list(destination_dir.glob("data/*.lance"))
+    assert cloned._base_store_params is None
+
+
+@pytest.mark.parametrize("mode", ["base_store_params", "outside_bases"])
+def test_deep_clone_preserves_external_blob_settings(tmp_path: Path, mode: str):
+    from lance.blob import Blob, blob_array, blob_field
+    from lance.file import LanceFileSession
+
+    payloads = (b"BLOB_0", b"BLOB_1", b"BLOB_2")
+    want = [b"BLOB_0", None, b"BLOB_2"]
+    schema = pa.schema([pa.field("id", pa.int64()), blob_field("b", nullable=True)])
+
+    if mode == "base_store_params":
+        suffix = uuid.uuid4().hex
+        src = f"shared-memory://src-{suffix}/t"
+        ext = f"shared-memory://ext-{suffix}/blobs"
+        target_opts = {"test_store_options": "target"}
+        uris = []
+        for data in payloads:
+            w = LanceFileSession(ext).open_managed_blob_writer()
+            name = w.path.split("/")[-1]
+            w.write_blob(data)
+            w.finish()
+            uris.append(f"{ext}/_blobs/{name}")
+        base = lance.DatasetBasePath(ext, name="ext", is_dataset_root=False)
+        write_kw = {"initial_bases": [base], "base_store_params": {ext: {}}}
+        open_kw = {"base_store_params": {ext: {}}}
+        dst_a = f"shared-memory://dc-{suffix}/t"
+        dst_b = f"shared-memory://dc-kw-{suffix}/t"
+        clone_kw = {"storage_options": target_opts}
+    else:
+        unreg = tmp_path / "unreg"
+        unreg.mkdir()
+        uris = []
+        for i, data in enumerate(payloads):
+            p = unreg / f"b{i}.bin"
+            p.write_bytes(data)
+            uris.append(p.as_uri())
+        src = tmp_path / "src"
+        write_kw = {"allow_external_blob_outside_bases": True}
+        open_kw = {"read_params": {"allow_external_blob_outside_bases": True}}
+        dst_a, dst_b = tmp_path / "dc", tmp_path / "dc_kw"
+        clone_kw = {}
+
+    blobs = [
+        Blob.from_uri(uris[0]),
+        Blob.from_uri(uris[1]),
+        None,
+        Blob.from_uri(uris[2]),
+    ]
+    table = pa.table({"id": [0, 1, 2, 3], "b": blob_array(blobs)}, schema=schema)
+    ds = lance.write_dataset(
+        table, src, data_storage_version="2.2", max_rows_per_file=2, **write_kw
+    )
+    ds.delete("id == 1")
+    ds = lance.dataset(src, **open_kw)
+
+    def read_blobs(d: lance.LanceDataset):
+        return d.scanner(blob_handling="all_binary").to_table()["b"].to_pylist()
+
+    dc = ds.deep_clone(dst_a, ds.version, **clone_kw)
+    assert read_blobs(dc) == want
+    reconf = ds.deep_clone(dst_b, ds.version, block_size=1024, **clone_kw)
+    assert read_blobs(reconf) == want
+
+    if mode == "base_store_params":
+        assert dc._storage_options == target_opts
+        assert dc._base_store_params == {ext: {}}
+        assert read_blobs(pickle.loads(pickle.dumps(dc))) == want
+    else:
+        off = ds.deep_clone(
+            tmp_path / "dc_off",
+            ds.version,
+            read_params={"allow_external_blob_outside_bases": False},
+        )
+        with pytest.raises((ValueError, OSError, pa.ArrowInvalid), match="outside"):
+            read_blobs(off)
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs", "want_cache", "want_ids"),
+    [
+        ("inherit", {}, 5 * 1024 * 1024, [0, 1, 2, 3]),
+        (
+            "cache",
+            {"index_cache_size_bytes": 8 * 1024 * 1024},
+            8 * 1024 * 1024,
+            [0, 1, 2, 3],
+        ),
+        (
+            "scan_opts",
+            {"default_scan_options": {"filter": "id >= 2"}},
+            5 * 1024 * 1024,
+            [2, 3],
+        ),
+        (
+            "read_params",
+            {"read_params": {"cache_repetition_index": False}},
+            5 * 1024 * 1024,
+            [0, 1, 2, 3],
+        ),
+    ],
+)
+def test_deep_clone_session_and_kwargs(
+    tmp_path: Path, name: str, kwargs: dict, want_cache: int, want_ids: list[int]
+):
+    session = lance.Session(index_cache_size_bytes=5 * 1024 * 1024)
+    src = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3]}), tmp_path / "src", session=session
+    )
+    cloned = src.deep_clone(tmp_path / name, src.version, **kwargs)
+    diag = cloned.session().cache_diagnostics()
+    assert diag["index"]["backend"]["capacity_bytes"] == want_cache
+    assert cloned.to_table()["id"].to_pylist() == want_ids
+    if "read_params" in kwargs:
+        assert cloned._read_params == kwargs["read_params"]
+
+
+@pytest.mark.parametrize("kwargs", [{"block_size": 0}, {"index_cache_size_bytes": -1}])
+def test_deep_clone_rejects_invalid_sizes(tmp_path: Path, kwargs: dict):
+    src = lance.write_dataset(pa.table({"id": [0]}), tmp_path / "src")
+    with pytest.raises(ValueError, match=next(iter(kwargs))):
+        src.deep_clone(tmp_path / "clone", src.version, **kwargs)
+    assert not (tmp_path / "clone").exists()
 
 
 def test_deep_clone_resume_reuses_completed_file(tmp_path: Path):
