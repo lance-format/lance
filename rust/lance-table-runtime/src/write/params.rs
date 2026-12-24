@@ -187,7 +187,7 @@ pub struct WriteParams<S> {
     /// use lance_table_runtime::write::WriteParams;
     ///
     /// let params: WriteParams = WriteParams {
-    ///     features: FeatureChange::parse(Some("16"), &["stable_row_ids"], &[] as &[&str])?,
+    ///     features: FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?,
     ///     ..Default::default()
     /// };
     /// # Ok::<(), lance_core::Error>(())

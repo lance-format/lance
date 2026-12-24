@@ -118,7 +118,7 @@ impl<'a> CommitBuilder<'a> {
     /// ```
     /// use lance::dataset::{CommitBuilder, FeatureChange};
     ///
-    /// let change = FeatureChange::parse(Some("16"), &["stable_row_ids"], &[] as &[&str])?;
+    /// let change = FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?;
     /// let _builder = CommitBuilder::new("memory://dataset").with_feature_change(change);
     /// # Ok::<(), lance::Error>(())
     /// ```

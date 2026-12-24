@@ -19,7 +19,7 @@ use super::{EnableRule, FEATURES_URL, Feature, FeatureSet};
 /// ```
 /// use lance_table::feature_flags::{Edition, Feature};
 ///
-/// let edition = Edition::from_name("16")?;
+/// let edition = Edition::from_name("15")?;
 /// assert!(edition.features().any(|feature| feature == Feature::InlineDeletions));
 /// // Editions build on each other.
 /// assert!(edition.features().any(|feature| feature == Feature::DeletionFiles));
@@ -36,9 +36,12 @@ pub struct Edition {
 
 impl Edition {
     /// Every edition, oldest first.
+    ///
+    /// These are placeholders for a prototype: which editions exist, and what they
+    /// include, is still to be designed.
     pub const ALL: &'static [Self] = &[
         Self {
-            name: "14",
+            name: "12",
             adds: &[
                 Feature::DeletionFiles,
                 Feature::TableConfig,
@@ -47,10 +50,10 @@ impl Edition {
                 Feature::RowAddrIndices,
             ],
             file_version: ConcreteFileVersion::V2_1,
-            min_lance_major: 14,
+            min_lance_major: 12,
         },
         Self {
-            name: "16",
+            name: "15",
             adds: &[
                 Feature::InlineDeletions,
                 Feature::DeletionFilePaths,
@@ -59,7 +62,7 @@ impl Edition {
                 Feature::ZoneWriteSeeds,
             ],
             file_version: ConcreteFileVersion::V2_2,
-            min_lance_major: 16,
+            min_lance_major: 15,
         },
     ];
 
@@ -87,7 +90,7 @@ impl Edition {
             })
     }
 
-    /// The public name, such as `"16"`.
+    /// The public name, such as `"15"`.
     pub const fn name(&self) -> &'static str {
         self.name
     }
@@ -115,7 +118,7 @@ impl Edition {
     }
 }
 
-/// Shown relative to the nearest edition, such as `16 +stable_row_ids`.
+/// Shown relative to the nearest edition, such as `15 +stable_row_ids`.
 impl Display for FeatureSet {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let edition = Edition::nearest(self);
@@ -145,7 +148,7 @@ impl FeatureSet {
     }
 
     /// The oldest Lance release that can read and write a table with these
-    /// features, such as `"16.0"`. `None` when this build does not know, because
+    /// features, such as `"15.0"`. `None` when this build does not know, because
     /// the set has a feature that no release supports or that this build does not
     /// know.
     ///
@@ -174,7 +177,7 @@ fn parse_names(names: &[impl AsRef<str>]) -> Result<Vec<Feature>> {
 /// ```
 /// use lance_table::feature_flags::FeatureChange;
 ///
-/// let change = FeatureChange::parse(Some("16"), &["stable_row_ids"], &[] as &[&str])?;
+/// let change = FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?;
 /// assert!(!change.is_empty());
 /// # Ok::<(), lance_core::Error>(())
 /// ```
@@ -194,7 +197,7 @@ impl FeatureChange {
     /// use lance_table::feature_flags::FeatureChange;
     ///
     /// assert!(FeatureChange::default().manages_new_blobs()?);
-    /// let named = FeatureChange::parse(Some("14"), &[] as &[&str], &[] as &[&str])?;
+    /// let named = FeatureChange::parse(Some("12"), &[] as &[&str], &[] as &[&str])?;
     /// assert!(!named.manages_new_blobs()?);
     /// # Ok::<(), lance_core::Error>(())
     /// ```
@@ -317,11 +320,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty("14", &[], "14", Some("14.0"))]
-    #[case::newer("16", &[], "16", Some("16.0"))]
-    #[case::extra("16", &["stable_row_ids"], "16 +stable_row_ids", Some("16.0"))]
-    #[case::newer_extra("14", &["pinned_features"], "14 +pinned_features", Some("17.0"))]
-    #[case::partial("14", &["inline_deletions"], "14 +inline_deletions", Some("15.0"))]
+    #[case::empty("12", &[], "12", Some("12.0"))]
+    #[case::newer("15", &[], "15", Some("15.0"))]
+    #[case::extra("15", &["stable_row_ids"], "15 +stable_row_ids", Some("15.0"))]
+    #[case::newer_extra("12", &["pinned_features"], "12 +pinned_features", Some("17.0"))]
+    #[case::partial("12", &["inline_deletions"], "12 +inline_deletions", Some("15.0"))]
     fn test_display_is_relative_to_nearest_edition(
         #[case] edition: &str,
         #[case] extras: &[&str],
@@ -339,7 +342,7 @@ mod tests {
             reader: 0,
             writer: 1 << 40,
         };
-        assert_eq!(features.to_string(), "14 +unknown bit 40");
+        assert_eq!(features.to_string(), "12 +unknown bit 40");
         assert_eq!(features.min_lance_version(), None);
     }
 
@@ -363,15 +366,15 @@ mod tests {
     #[test]
     fn test_moving_editions_keeps_added_features() {
         let to = |edition| FeatureChange::parse(Some(edition), &[] as &[&str], &[] as &[&str]);
-        let newer = to("16").unwrap().apply(set("14", &["stable_row_ids"]));
-        assert_eq!(newer.unwrap().to_string(), "16 +stable_row_ids");
-        let older = to("14").unwrap().apply(set("16", &["stable_row_ids"]));
-        assert_eq!(older.unwrap().to_string(), "14 +stable_row_ids");
+        let newer = to("15").unwrap().apply(set("12", &["stable_row_ids"]));
+        assert_eq!(newer.unwrap().to_string(), "15 +stable_row_ids");
+        let older = to("12").unwrap().apply(set("15", &["stable_row_ids"]));
+        assert_eq!(older.unwrap().to_string(), "12 +stable_row_ids");
     }
 
     #[rstest]
-    #[case::baseline("14", "deletion_files", "part of every table")]
-    #[case::in_edition("16", "inline_deletions", "part of edition 16")]
+    #[case::baseline("12", "deletion_files", "part of every table")]
+    #[case::in_edition("15", "inline_deletions", "part of edition 15")]
     fn test_features_of_the_edition_cannot_be_disabled(
         #[case] edition: &str,
         #[case] feature: &str,
@@ -384,7 +387,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unknown_edition(Some("15"), &[], &[], "Unknown edition '15'")]
+    #[case::unknown_edition(Some("13"), &[], &[], "Unknown edition '13'")]
     #[case::unknown_feature(None, &["row_lineage_v2"], &[], "Unknown feature 'row_lineage_v2'")]
     #[case::reserved(None, &["fragment_tree"], &[], "cannot be enabled")]
     #[case::contradiction(None, &["stable_row_ids"], &["stable_row_ids"], "both enabled and")]

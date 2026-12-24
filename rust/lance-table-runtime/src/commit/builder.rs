@@ -277,7 +277,7 @@ impl<'a> CommitBuilder<'a> {
     /// use lance_table::feature_flags::FeatureChange;
     /// use lance_table_runtime::commit::CommitBuilder;
     ///
-    /// let change = FeatureChange::parse(Some("16"), &["stable_row_ids"], &[] as &[&str])?;
+    /// let change = FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?;
     /// let _builder = CommitBuilder::new("memory://dataset").with_feature_change(change);
     /// # Ok::<(), lance_core::Error>(())
     /// ```

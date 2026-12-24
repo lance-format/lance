@@ -22,8 +22,8 @@ impl Dataset {
     ///
     /// ```
     /// # async fn example(dataset: &lance::Dataset) {
-    /// assert_eq!(dataset.features().to_string(), "16 +stable_row_ids");
-    /// assert_eq!(dataset.features().min_lance_version().as_deref(), Some("16.0"));
+    /// assert_eq!(dataset.features().to_string(), "15 +stable_row_ids");
+    /// assert_eq!(dataset.features().min_lance_version().as_deref(), Some("15.0"));
     /// # }
     /// ```
     pub fn features(&self) -> &FeatureSet {
@@ -54,7 +54,7 @@ impl Dataset {
     ///
     /// # async fn example(dataset: &mut lance::Dataset) -> lance::Result<()> {
     /// let none: &[&str] = &[];
-    /// let change = FeatureChange::parse(Some("16"), &["stable_row_ids"], none)?;
+    /// let change = FeatureChange::parse(Some("15"), &["stable_row_ids"], none)?;
     /// dataset.update_features(&change).await?;
     /// # Ok(())
     /// # }
@@ -223,16 +223,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default(None, &[], "14", LanceFileVersion::Stable)]
-    #[case::oldest(Some("14"), &[], "14", LanceFileVersion::V2_1)]
-    #[case::newer(Some("16"), &[], "16", LanceFileVersion::V2_2)]
+    #[case::default(None, &[], "12", LanceFileVersion::Stable)]
+    #[case::oldest(Some("12"), &[], "12", LanceFileVersion::V2_1)]
+    #[case::newer(Some("15"), &[], "15", LanceFileVersion::V2_2)]
     #[case::extras(
-        Some("16"),
+        Some("15"),
         &["stable_row_ids", "non_reusable_field_ids"],
-        "16 +stable_row_ids +non_reusable_field_ids",
+        "15 +stable_row_ids +non_reusable_field_ids",
         LanceFileVersion::V2_2
     )]
-    #[case::table_uuid(None, &["table_uuid"], "14 +table_uuid", LanceFileVersion::Stable)]
+    #[case::table_uuid(None, &["table_uuid"], "12 +table_uuid", LanceFileVersion::Stable)]
     #[tokio::test]
     async fn test_create_with_features(
         #[case] edition: Option<&str>,
@@ -260,14 +260,14 @@ mod tests {
     async fn test_explicit_file_version_overrides_edition() {
         let dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                features: change(Some("16"), &[], &[]),
+                features: change(Some("15"), &[], &[]),
                 data_storage_version: Some(LanceFileVersion::V2_1),
                 ..Default::default()
             })
             .execute(vec![batch()])
             .await
             .unwrap();
-        assert_eq!(dataset.features().to_string(), "16");
+        assert_eq!(dataset.features().to_string(), "15");
         assert_eq!(
             dataset.manifest.data_storage_format.lance_file_format(),
             LanceFileVersion::V2_1.resolve()
@@ -275,14 +275,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::newer_edition(Some("16"), &[], "16")]
-    #[case::metadata(None, &["inline_deletions"], "14 +inline_deletions")]
-    #[case::row_ids(None, &["stable_row_ids"], "14 +stable_row_ids")]
-    #[case::field_ids(None, &["non_reusable_field_ids"], "14 +non_reusable_field_ids")]
+    #[case::newer_edition(Some("15"), &[], "15")]
+    #[case::metadata(None, &["inline_deletions"], "12 +inline_deletions")]
+    #[case::row_ids(None, &["stable_row_ids"], "12 +stable_row_ids")]
+    #[case::field_ids(None, &["non_reusable_field_ids"], "12 +non_reusable_field_ids")]
     #[case::everything(
-        Some("16"),
+        Some("15"),
         &["stable_row_ids", "non_reusable_field_ids"],
-        "16 +stable_row_ids +non_reusable_field_ids"
+        "15 +stable_row_ids +non_reusable_field_ids"
     )]
     #[tokio::test]
     async fn test_update_features_is_one_commit(
@@ -320,10 +320,10 @@ mod tests {
             .await
             .unwrap();
         stale
-            .update_features(&change(Some("16"), &[], &[]))
+            .update_features(&change(Some("15"), &[], &[]))
             .await
             .unwrap();
-        assert_eq!(stale.features().to_string(), "16");
+        assert_eq!(stale.features().to_string(), "15");
         assert_eq!(stale.count_rows(None).await.unwrap(), 6);
 
         // A migration has to see the appended rows too.
@@ -332,7 +332,7 @@ mod tests {
             .update_features(&change(None, &["stable_row_ids"], &[]))
             .await
             .unwrap();
-        assert_eq!(stale.features().to_string(), "16 +stable_row_ids");
+        assert_eq!(stale.features().to_string(), "15 +stable_row_ids");
         assert_eq!(stale.count_rows(None).await.unwrap(), 6);
         stale.validate().await.unwrap();
     }
@@ -350,7 +350,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outdated.version_id(), 3);
-        assert_eq!(outdated.features().to_string(), "14 +inline_deletions");
+        assert_eq!(outdated.features().to_string(), "12 +inline_deletions");
     }
 
     #[tokio::test]
@@ -400,7 +400,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dataset.features().to_string(),
-            "14 +decimal32_and_decimal64"
+            "12 +decimal32_and_decimal64"
         );
         let disable = change(None, &[], &["decimal32_and_decimal64"]);
         dataset.drop_columns(&["price"]).await.unwrap();
@@ -432,14 +432,14 @@ mod tests {
             .await
             .unwrap();
         dataset.update_features(&disable).await.unwrap();
-        assert_eq!(dataset.features().to_string(), "14");
+        assert_eq!(dataset.features().to_string(), "12");
     }
 
     #[tokio::test]
     async fn test_leaving_an_edition_keeps_what_cannot_be_disabled() {
-        let mut dataset = create(change(Some("16"), &[], &[])).await;
+        let mut dataset = create(change(Some("15"), &[], &[])).await;
         let error = dataset
-            .update_features(&change(Some("14"), &[], &[]))
+            .update_features(&change(Some("12"), &[], &[]))
             .await
             .unwrap_err();
         assert!(
@@ -449,10 +449,10 @@ mod tests {
             "{error}"
         );
         dataset
-            .update_features(&change(Some("14"), &["zone_write_seeds"], &[]))
+            .update_features(&change(Some("12"), &["zone_write_seeds"], &[]))
             .await
             .unwrap();
-        assert_eq!(dataset.features().to_string(), "14 +zone_write_seeds");
+        assert_eq!(dataset.features().to_string(), "12 +zone_write_seeds");
     }
 
     /// A refused request must not cost the caller a full write first.
@@ -488,7 +488,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("Use update_features"), "{error}");
         let error = InsertBuilder::new(table.clone())
-            .with_params(&overwrite(change(Some("16"), &[], &[])))
+            .with_params(&overwrite(change(Some("15"), &[], &[])))
             .execute_uncommitted(vec![batch()])
             .await
             .unwrap_err();
@@ -526,14 +526,14 @@ mod tests {
 
         // The table accepts the same overwrite when the features can be enabled.
         let dataset = InsertBuilder::new(Arc::new(dataset))
-            .with_params(&overwrite(change(Some("16"), &[], &[])))
+            .with_params(&overwrite(change(Some("15"), &[], &[])))
             .execute(vec![batch()])
             .await
             .unwrap();
-        assert_eq!(dataset.features().to_string(), "16");
+        assert_eq!(dataset.features().to_string(), "15");
     }
 
-    /// Only edition 14 with file version 2.2 can tell who decides: the edition or the
+    /// Only edition 12 with file version 2.2 can tell who decides: the edition or the
     /// file version.
     #[tokio::test]
     async fn test_named_edition_decides_whether_blobs_are_managed() {
@@ -541,9 +541,9 @@ mod tests {
             "blob", true,
         )]));
         for (edition, expected) in [
-            (None, "14 +managed_blobs"),
-            (Some("14"), "14"),
-            (Some("16"), "16"),
+            (None, "12 +managed_blobs"),
+            (Some("12"), "12"),
+            (Some("15"), "15"),
         ] {
             let dataset = InsertBuilder::new("memory://")
                 .with_params(&WriteParams {
@@ -589,7 +589,7 @@ mod tests {
         let dataset = create(FeatureChange::default()).await;
         let restore = Transaction::new(1, Operation::Restore { version: 1 }, None);
         let error = CommitBuilder::new(Arc::new(dataset))
-            .with_feature_change(change(Some("16"), &[], &[]))
+            .with_feature_change(change(Some("15"), &[], &[]))
             .execute(restore)
             .await
             .unwrap_err();
@@ -611,7 +611,7 @@ mod tests {
         };
         let error = append(WriteParams {
             mode: WriteMode::Append,
-            features: change(Some("16"), &[], &[]),
+            features: change(Some("15"), &[], &[]),
             ..Default::default()
         })
         .await;
