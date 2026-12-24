@@ -162,7 +162,6 @@ fn wider_parts(part: &Part) -> Vec<Part> {
         | Part::Fragments
         | Part::Map(_)
         | Part::Overlays(_)
-        | Part::IndexedFieldData { .. }
         | Part::FieldTypeIdentity(_) => unreachable!("{part:?} is left to finer parts"),
     }
 }

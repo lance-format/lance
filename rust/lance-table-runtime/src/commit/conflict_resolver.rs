@@ -28,7 +28,8 @@ use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
-use lance_table::transaction::action::Action;
+use lance_table::transaction::action::{Action, Ref as ActionRef};
+use lance_table::transaction::coverage_repair::CommittedHistory;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -125,6 +126,45 @@ pub struct TransactionRebase<'a> {
     /// moved or changed the rows the delete predicate selected on, even when the
     /// rows are now covered by the same deletion vector.
     delete_row_overlap_requires_retry: bool,
+    /// What the index coverage this transaction adds is repaired against.
+    coverage_repair: CoverageRepair,
+}
+
+/// A segment an `AdjustIndexCoverage` widens, as the latest manifest records it.
+#[derive(Debug, Clone, Copy)]
+struct WidenedSegment {
+    /// The segment's own `dataset_version`. Widening doesn't rebuild it, so
+    /// overlays on the added fragments newer than this are masked by reads,
+    /// not seen by the segment.
+    built_at: u64,
+    /// Whether it is an NGram segment, which cannot follow moved rows.
+    cannot_follow_moves: bool,
+}
+
+impl WidenedSegment {
+    /// For a segment missing from the latest manifest: assume it has seen
+    /// nothing and cannot follow moves, which only withdraws coverage.
+    const UNKNOWN: Self = Self {
+        built_at: 0,
+        cannot_follow_moves: true,
+    };
+}
+
+/// What [`TransactionRebase::repair_index_coverage`] needs, gathered before
+/// the check.
+#[derive(Debug, Default)]
+struct CoverageRepair {
+    /// The segments the action set widens, as the latest manifest records
+    /// them. An `AdjustIndexCoverage` carries neither the segment's
+    /// `dataset_version` nor its index details, so they are looked up by
+    /// [`TransactionRebase::load_current_lineage`].
+    widened_segments: HashMap<uuid::Uuid, WidenedSegment>,
+    /// What committed in the window. Recorded only for a transaction that
+    /// adds index coverage over committed fragments, and for a legacy
+    /// `CreateIndex` only once an action set committed underneath it, since
+    /// its own checks settle what a named operation did. `None` otherwise,
+    /// and then nothing is repaired.
+    history: Option<CommittedHistory>,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -345,6 +385,7 @@ fn updates_schema_or_field_metadata(operation: &Operation) -> bool {
 }
 
 mod check;
+pub use check::adds_index_coverage;
 mod finish;
 mod init;
 pub(crate) mod message;
@@ -609,6 +650,10 @@ struct UntaggedReuse {
     groups: HashSet<Arc<[u64]>>,
     /// Each recorded group's output fragments, mapped to its source ids.
     sources: HashMap<u32, Arc<[u64]>>,
+    /// The reverse of `sources`: each source fragment, mapped to the outputs of
+    /// the groups that compacted it, so a move is followed without scanning
+    /// every group.
+    outputs: HashMap<u32, Vec<u32>>,
     /// The latest manifest, whose schema overlays are matched against.
     manifest: Arc<lance_table::format::Manifest>,
 }
@@ -622,6 +667,21 @@ impl UntaggedReuse {
                 self.groups
                     .contains(sorted_ids(group.old_fragments.iter().map(|f| f.id)).as_slice())
             })
+    }
+
+    /// Every fragment a recorded group moved `fragment`'s rows into, through
+    /// later groups that compacted those in turn.
+    fn moved_to(&self, fragment: u32) -> Vec<u32> {
+        let mut reached = RoaringBitmap::new();
+        let mut pending = vec![fragment];
+        while let Some(id) = pending.pop() {
+            for output in self.outputs.get(&id).into_iter().flatten() {
+                if reached.insert(*output) {
+                    pending.push(*output);
+                }
+            }
+        }
+        reached.into_iter().collect()
     }
 
     fn compacted_from(&self, fragment: u32) -> RoaringBitmap {

@@ -50,7 +50,7 @@ impl<'a> TransactionRebase<'a> {
     }
 
     async fn finish_other(
-        self,
+        mut self,
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
     ) -> Result<(Transaction, Option<u64>)> {
@@ -74,12 +74,16 @@ impl<'a> TransactionRebase<'a> {
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
             | Operation::UpdateBases { .. } => Ok((self.transaction, None)),
-            // The check already left out the fields dropped since it read.
+            // The check already left out the fields dropped since it read;
+            // index coverage the commits since invalidated is withdrawn here.
             // Otherwise an action set needs no rewriting to move to a newer
             // version: its minted ids are allocated when the actions are
             // applied, against whichever manifest they land on, and its
             // committed references name coordinates that do not move.
-            Operation::CompositeOperation(_) => Ok((self.transaction, None)),
+            Operation::CompositeOperation(_) => {
+                self.repair_index_coverage();
+                Ok((self.transaction, None))
+            }
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be committed by this version",
@@ -433,6 +437,7 @@ impl<'a> TransactionRebase<'a> {
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
     ) -> Result<Transaction> {
+        self.repair_index_coverage();
         // Computed before the operation is borrowed mutably below.
         let self_is_superseded_prune = is_superseded_prune_transaction(&self.transaction);
         if let Operation::CreateIndex {

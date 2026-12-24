@@ -4,8 +4,8 @@
 use super::*;
 use lance_table::transaction::RewrittenIndex;
 use lance_table::transaction::action::{
-    Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, TombstoneFieldData,
-    UserStep,
+    Action as TxnAction, AddFragment, AddFragmentParts, AddIndexSegment, AddIndexSegmentParts,
+    CompositeOperation, FieldRef, Ref as ActionRef, RemoveFragment, TombstoneFieldData, UserStep,
 };
 
 #[test]
@@ -70,6 +70,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
             reuse: Default::default(),
             staged_replay: false,
             delete_row_overlap_requires_retry: false,
+            coverage_repair: Default::default(),
         };
         let result = rebase.check_txn(&merge, 1);
         assert_eq!(result.is_err(), conflicts, "{result:?}");
@@ -101,6 +102,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
     let result = rebase.check_txn(&install, 1);
     assert!(
@@ -486,6 +488,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let same_name = Transaction::new(
@@ -555,6 +558,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
     let different_name_result = rebase.check_txn(&different_name, 1);
     assert!(
@@ -627,6 +631,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
     let result = rebase.check_txn(&Transaction::new(0, committed_operation, None), 1);
 
@@ -681,6 +686,7 @@ fn test_concurrent_index_drops_are_compatible() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, drop_operation, None), 1);
@@ -737,6 +743,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, removal_operation, None), 1);
@@ -824,6 +831,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             reuse: Default::default(),
             staged_replay: false,
             delete_row_overlap_requires_retry: false,
+            coverage_repair: Default::default(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -926,6 +934,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -1017,6 +1026,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
 
             staged_replay: false,
             delete_row_overlap_requires_retry: false,
+            coverage_repair: Default::default(),
         };
         // Disjoint from the rewritten fragment, so this only exercises the
         // stable-row-ids check and not the group-straddling check below it.
@@ -1089,6 +1099,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
     let fri = make_index(
         FRAG_REUSE_INDEX_NAME,
@@ -1174,6 +1185,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
     let chained_reuse = UntaggedReuse {
         groups: HashSet::from([Arc::from([1u64, 2u64]), Arc::from([3u64, 4u64])]),
         sources: HashMap::from([(3, Arc::from([1u64, 2u64])), (5, Arc::from([3u64, 4u64]))]),
+        outputs: HashMap::from([(1, vec![3]), (2, vec![3]), (3, vec![5]), (4, vec![5])]),
         manifest: Arc::new(lance_table::format::Manifest::new(
             schema.clone(),
             Arc::new(vec![]),
@@ -1200,6 +1212,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
     let overlay_reuse = UntaggedReuse {
         groups: HashSet::from([Arc::from([0u64, 1u64])]),
         sources: HashMap::from([(2, Arc::from([0u64, 1u64]))]),
+        outputs: HashMap::from([(0, vec![2]), (1, vec![2])]),
         manifest: Arc::new(lance_table::format::Manifest::new(
             schema,
             Arc::new(vec![]),
@@ -1334,6 +1347,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
             Box::new(UntaggedReuse {
                 groups: HashSet::from([Arc::from([1u64])]),
                 sources: HashMap::from([(2, Arc::from([1u64]))]),
+                outputs: HashMap::from([(1, vec![2])]),
                 manifest: Arc::new(manifest),
             })
         });
@@ -1373,6 +1387,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
             reuse: Default::default(),
             staged_replay: false,
             delete_row_overlap_requires_retry: false,
+            coverage_repair: Default::default(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -1713,28 +1728,203 @@ fn create_index_txn(fragments: impl IntoIterator<Item = u32>) -> Transaction {
 }
 
 /// A legacy index build landing over an action set that rewrote an indexed
-/// column in a fragment it covers conflicts; a rewrite of another column
-/// leaves it be.
-///
-/// TODO: a stand-in until the build gives up the rewritten fragment
-/// instead, as it does over a legacy `Update` in
-/// `test_create_index_rebase_prunes_updated_field_coverage`.
+/// column gives up the rewritten fragment, as it does over a legacy
+/// `Update` in `test_create_index_rebase_prunes_updated_field_coverage`.
 #[rstest::rstest]
-#[case::indexed_field_rewritten(0, true)]
-#[case::other_field_rewritten(1, false)]
+#[case::indexed_field_rewritten(0, vec![1])]
+#[case::other_field_rewritten(1, vec![0, 1])]
 #[tokio::test]
-async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
+async fn test_a_legacy_index_build_prunes_a_column_an_action_set_rewrote(
     #[case] field: i32,
-    #[case] expected: bool,
+    #[case] expected_fragment_ids: Vec<u32>,
 ) {
     let dataset = test_dataset(10, 2).await;
-    assert_retryable_or_ok(
-        &dataset,
-        create_index_txn([0, 1]),
-        &tombstone_txn(0, field),
-        expected,
-    )
-    .await;
+    let rewrite = tombstone_txn(0, field);
+    let latest = committed_manifest(&dataset, &rewrite);
+    let fragment_bitmap =
+        repaired_coverage(&dataset, create_index_txn([0, 1]), &rewrite, latest).await;
+    assert_eq!(
+        fragment_bitmap,
+        RoaringBitmap::from_iter(expected_fragment_ids)
+    );
+}
+
+/// An action set moving a covered fragment's rows records no fragment
+/// reuse index, so nothing translates the build's coverage of it. Unlike
+/// over an eager legacy compaction, the build still lands: it keeps naming
+/// the removed fragment, which a reader drops, and the moved rows are
+/// scanned.
+#[tokio::test]
+async fn test_a_legacy_index_build_lands_over_an_action_compaction() {
+    let dataset = test_dataset(10, 2).await;
+    let compaction = action_txn(vec![
+        TxnAction::RemoveFragment(RemoveFragment::new_unchecked(
+            ActionRef::Committed(0),
+            false,
+        )),
+        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: ActionRef::Local(0),
+            physical_rows: 5,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: false,
+        })),
+    ]);
+    let mut latest = committed_manifest(&dataset, &compaction);
+    latest.fragments = Arc::new(latest.fragments[1..].to_vec());
+    let fragment_bitmap =
+        repaired_coverage(&dataset, create_index_txn([0]), &compaction, latest).await;
+    assert_eq!(fragment_bitmap, RoaringBitmap::from_iter([0]));
+}
+
+/// Coverage of only the fragments the set adds has nothing committed to
+/// withdraw, so the manifests since the read are not worth loading.
+#[rstest::rstest]
+#[case::new_fragments_only(ActionRef::Local(0), false)]
+#[case::a_committed_fragment(ActionRef::Committed(0), true)]
+#[tokio::test]
+async fn test_history_is_needed_only_for_committed_coverage(
+    #[case] covered: ActionRef,
+    #[case] needed: bool,
+) {
+    let dataset = test_dataset(10, 2).await;
+    let append_and_index = action_txn(vec![
+        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: ActionRef::Local(0),
+            physical_rows: 5,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: true,
+        })),
+        TxnAction::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid: uuid::Uuid::new_v4(),
+                name: "idx".into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: vec![],
+                index_details: None,
+                index_version: 1,
+                minor_version: 0,
+                covered_fragments: Some(vec![covered]),
+                files: vec![],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+            })
+            .unwrap(),
+        ),
+    ]);
+    let theirs = tombstone_txn(1, 1);
+    let rebase = TransactionRebase::try_new(&dataset, append_and_index, None)
+        .await
+        .unwrap();
+    assert_eq!(rebase.needs_committed_history(&[(2, &theirs)]), needed);
+}
+
+/// The coverage of `create_index`'s one index once it is checked against
+/// `theirs`, committed as version 2 leaving `latest`, and repaired.
+async fn repaired_coverage(
+    dataset: &Table,
+    create_index: Transaction,
+    theirs: &Transaction,
+    latest: Manifest,
+) -> RoaringBitmap {
+    let latest = Arc::new(latest);
+    let mut rebase = TransactionRebase::try_new(dataset, create_index, None)
+        .await
+        .unwrap();
+    rebase.record_history(
+        CommittedHistory::of(vec![dataset.manifest.clone(), latest.clone()]).unwrap(),
+    );
+    rebase
+        .check_txns(&dataset.manifest, &latest, &[(2, theirs)])
+        .unwrap();
+    rebase.repair_index_coverage();
+    let Operation::CreateIndex { new_indices, .. } = &rebase.transaction.operation else {
+        panic!("expected CreateIndex operation");
+    };
+    new_indices[0].fragment_bitmap.clone().unwrap()
+}
+
+/// A retry repairs the coverage an index build adds as one attempt catching
+/// up on every commit would: what an earlier attempt's window committed is
+/// still seen. Here an overlay lands on a covered fragment in the first
+/// attempt's window, and the fragment is removed in the retry's.
+#[tokio::test]
+async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::AddOverlays;
+
+    let dataset = test_dataset(10, 2).await;
+    let overlay = DataOverlayFile {
+        data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+        committed_version: 2,
+    };
+    let overlaid = action_txn(vec![TxnAction::AddOverlays(AddOverlays::new_unchecked(
+        ActionRef::Committed(0),
+        vec![overlay.clone()],
+    ))]);
+    let removed = action_txn(vec![TxnAction::RemoveFragment(
+        RemoveFragment::new_unchecked(ActionRef::Committed(0), true),
+    )]);
+    let read = dataset.manifest.clone();
+    let mut with_overlay = read.as_ref().clone();
+    with_overlay.version = 2;
+    Arc::make_mut(&mut with_overlay.fragments)[0]
+        .overlays
+        .push(overlay);
+    let with_overlay = Arc::new(with_overlay);
+    let mut latest = with_overlay.as_ref().clone();
+    latest.version = 3;
+    latest.fragments = Arc::new(latest.fragments[1..].to_vec());
+    let latest = Arc::new(latest);
+    let coverage = |rebase: &TransactionRebase| {
+        let Operation::CreateIndex { new_indices, .. } = &rebase.transaction.operation else {
+            panic!("expected CreateIndex operation");
+        };
+        new_indices[0].fragment_bitmap.clone().unwrap()
+    };
+
+    let mut one_attempt = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+        .await
+        .unwrap();
+    one_attempt.record_history(
+        CommittedHistory::of(vec![read.clone(), with_overlay.clone(), latest.clone()]).unwrap(),
+    );
+    one_attempt
+        .check_txns(&read, &latest, &[(2, &overlaid), (3, &removed)])
+        .unwrap();
+    one_attempt.repair_index_coverage();
+
+    let mut first = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+        .await
+        .unwrap();
+    first.record_history(CommittedHistory::of(vec![read.clone(), with_overlay.clone()]).unwrap());
+    first
+        .check_txns(&read, &with_overlay, &[(2, &overlaid)])
+        .unwrap();
+    first.repair_index_coverage();
+    let mut retry = TransactionRebase::try_new(&dataset, first.transaction.clone(), None)
+        .await
+        .unwrap();
+    retry.record_history(CommittedHistory::of(vec![with_overlay.clone(), latest.clone()]).unwrap());
+    retry
+        .check_txns(&with_overlay, &latest, &[(3, &removed)])
+        .unwrap();
+    retry.repair_index_coverage();
+
+    assert_eq!(coverage(&one_attempt), RoaringBitmap::from_iter([1u32]));
+    assert_eq!(coverage(&retry), coverage(&one_attempt));
 }
 
 /// A cleaned-up version hides its transaction from `check_create_index_txn`,
@@ -2398,6 +2588,7 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2448,6 +2639,7 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2499,6 +2691,7 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2550,6 +2743,7 @@ fn test_compacted_sstables_different_shards_ok() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2611,6 +2805,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2647,6 +2842,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result_higher = rebase_higher.check_txn(&committed_txn, 1);
@@ -2704,6 +2900,7 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     // CreateIndex of MemWalIndex should be compatible with UpdateMemWalState
@@ -2840,6 +3037,7 @@ fn test_create_index_removal_vs_rewrite(
         reuse: Default::default(),
         staged_replay: false,
         delete_row_overlap_requires_retry: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(1, committed_op, None), 2);
@@ -2860,4 +3058,240 @@ fn test_create_index_removal_vs_rewrite(
             "expected compatible transactions, got {result:?}"
         );
     }
+}
+
+/// A widened segment has seen what it was built from, not what the widening
+/// writer read: an overlay committed between the two is masked by the read
+/// path only until a compaction folds it in, so the widening gives up the
+/// fragment that compaction removed.
+#[rstest::rstest]
+#[case::overlay_after_the_build(2, false)]
+#[case::overlay_seen_by_the_build(1, true)]
+#[tokio::test]
+async fn test_a_widening_withdraws_an_overlay_newer_than_its_segment(
+    #[case] overlay_version: u64,
+    #[case] kept: bool,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::{AdjustIndexCoverage, AdjustIndexCoverageParts};
+
+    let dataset = test_dataset(10, 2).await;
+    // Built over the version it commits on, so at version 1.
+    let uuid = uuid::Uuid::new_v4();
+    let dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(action_txn(vec![TxnAction::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid,
+                name: "by_i".into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: vec![],
+                index_details: None,
+                index_version: 1,
+                minor_version: 0,
+                covered_fragments: Some(vec![ActionRef::Committed(0)]),
+                files: vec![],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+            })
+            .unwrap(),
+        )]))
+        .await
+        .unwrap();
+
+    let mut read = dataset.manifest.as_ref().clone();
+    read.version = 5;
+    Arc::make_mut(&mut read.fragments)[1]
+        .overlays
+        .push(DataOverlayFile {
+            data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+            committed_version: overlay_version,
+        });
+    let read = Arc::new(read);
+    let mut latest = read.as_ref().clone();
+    latest.version = 6;
+    latest.fragments = Arc::new(latest.fragments[..1].to_vec());
+    let latest = Arc::new(latest);
+    let compaction = action_txn(vec![
+        TxnAction::RemoveFragment(RemoveFragment::new_unchecked(
+            ActionRef::Committed(1),
+            false,
+        )),
+        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: ActionRef::Local(0),
+            physical_rows: 5,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: false,
+        })),
+    ]);
+    let widening = Transaction::new_from_version(
+        5,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "widen",
+            vec![TxnAction::AdjustIndexCoverage(
+                AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                    uuid,
+                    name: "by_i".into(),
+                    add_fragments: vec![ActionRef::Committed(1)],
+                    // An addition must come with a removal to be built.
+                    remove_fragments: vec![0],
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: vec![],
+                })
+                .unwrap(),
+            )],
+        )])),
+    );
+
+    let mut rebase = TransactionRebase::try_new(&dataset, widening, None)
+        .await
+        .unwrap();
+    rebase.load_current_lineage(&dataset).await.unwrap();
+    rebase.record_history(CommittedHistory::of(vec![read.clone(), latest.clone()]).unwrap());
+    rebase
+        .check_txns(&read, &latest, &[(6, &compaction)])
+        .unwrap();
+    rebase.repair_index_coverage();
+
+    let Operation::CompositeOperation(set) = &rebase.transaction.operation else {
+        panic!("expected an action set");
+    };
+    let added: Vec<ActionRef> = set
+        .iter_actions()
+        .filter_map(|action| match action {
+            TxnAction::AdjustIndexCoverage(adjust) => Some(adjust.parts().add_fragments.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let expected = if kept {
+        vec![ActionRef::Committed(1)]
+    } else {
+        vec![]
+    };
+    assert_eq!(added, expected);
+}
+
+/// NGram detection matches how the legacy index check reads index details:
+/// case-insensitive, and through a JSON index to its target.
+#[rstest::rstest]
+#[case::ngram("type.googleapis.com/lance.index.pb.NGramIndexDetails", None, true)]
+#[case::lowercase("type.googleapis.com/lance.index.pb.ngramindexdetails", None, true)]
+#[case::json_over_ngram(
+    "type.googleapis.com/lance.index.pb.JsonIndexDetails",
+    Some("type.googleapis.com/lance.index.pb.NGramIndexDetails"),
+    true
+)]
+#[case::btree("type.googleapis.com/lance.index.pb.BTreeIndexDetails", None, false)]
+#[case::json_over_btree(
+    "type.googleapis.com/lance.index.pb.JsonIndexDetails",
+    Some("type.googleapis.com/lance.index.pb.BTreeIndexDetails"),
+    false
+)]
+fn test_is_ngram(#[case] type_url: &str, #[case] target_url: Option<&str>, #[case] expected: bool) {
+    let mut value = Vec::new();
+    if let Some(target_url) = target_url {
+        let target_details = prost_types::Any {
+            type_url: target_url.to_string(),
+            value: Vec::new(),
+        };
+        // JsonIndexDetails.target_details is protobuf field 2.
+        prost::encoding::message::encode(2, &target_details, &mut value);
+    }
+    let details = Arc::new(prost_types::Any {
+        type_url: type_url.to_string(),
+        value,
+    });
+    assert_eq!(
+        crate::commit::conflict_resolver::check::is_ngram(Some(&details)),
+        expected
+    );
+}
+
+/// New coverage retries over a compaction that recorded no move, whether it
+/// compacted the covered fragment or a fragment a recorded move put its rows
+/// in; the repair can follow only recorded moves. A fragment a later recorded
+/// move retired is not taken for one compacted with no record.
+#[rstest::rstest]
+#[case::unrecorded_move(&[], 0, true)]
+#[case::unrecorded_move_after_a_recorded_one(&[(0, 7)], 7, true)]
+#[case::unrelated_compaction(&[(0, 7)], 1, false)]
+#[case::second_recorded_move(&[(0, 5), (5, 7)], 5, false)]
+#[case::unrecorded_move_after_two_recorded_ones(&[(0, 5), (5, 7)], 7, true)]
+#[tokio::test]
+async fn test_new_coverage_retries_over_an_unrecorded_move(
+    #[case] recorded_moves: &[(u32, u32)],
+    #[case] compacted: u64,
+    #[case] expected: bool,
+) {
+    let dataset = test_dataset(10, 2).await;
+    let ours = action_txn(vec![TxnAction::AddIndexSegment(
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            uuid: uuid::Uuid::new_v4(),
+            name: "by_i".into(),
+            fields: vec![FieldRef::Committed(0)],
+            covering_fields: vec![],
+            index_details: None,
+            index_version: 1,
+            minor_version: 0,
+            covered_fragments: Some(vec![ActionRef::Committed(0)]),
+            files: vec![],
+            base: None,
+            created_at: None,
+            dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: false,
+        })
+        .unwrap(),
+    )]);
+    let mut rebase = TransactionRebase::try_new(&dataset, ours, None)
+        .await
+        .unwrap();
+    if !recorded_moves.is_empty() {
+        rebase.untagged_reuse = Some(Box::new(UntaggedReuse {
+            groups: recorded_moves
+                .iter()
+                .map(|(source, _)| Arc::from([u64::from(*source)]))
+                .collect(),
+            sources: recorded_moves
+                .iter()
+                .map(|(source, destination)| (*destination, Arc::from([u64::from(*source)])))
+                .collect(),
+            outputs: recorded_moves
+                .iter()
+                .map(|(source, destination)| (*source, vec![*destination]))
+                .collect(),
+            manifest: dataset.manifest.clone(),
+        }));
+    }
+    let compaction = Transaction::new_from_version(
+        1,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![Fragment::new(compacted)],
+                new_fragments: vec![Fragment::new(9)],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        },
+    );
+    let mut latest = dataset.manifest.as_ref().clone();
+    latest.version = 2;
+
+    let result = rebase.check_txns(&dataset.manifest, &latest, &[(2, &compaction)]);
+    assert_eq!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        expected,
+        "{result:?}"
+    );
 }
