@@ -243,6 +243,13 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
     assert described.version.version == 1
     ```
 
+* Before using [independent covering fields](https://github.com/lance-format/lance/pull/10662),
+  upgrade all readers and writers to Lance 15 or later. In Rust, a key on
+  field 7 that also carries field 11 can now use `fields: vec![7]` and
+  `covering_fields: vec![11]`. The [13.0 suffix layout](#1300) remains
+  valid. Use `IndexMetadata::keyed_fields()` to get the keys and
+  `dependency_fields()` for all columns the index depends on.
+
 ## 14.0.0
 
 * On tables with [stable row IDs](row_ids.md), new `BTREE` indices store row
@@ -279,10 +286,12 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
   Lance derives the field IDs from the dataset manifest. The Python and Java
   calls are unchanged.
 
-* If you construct `IndexMetadata` directly, put only the key column IDs in
-  `fields`. List the columns stored as covering data in `covering_fields`
-  (use `vec![]` for none). A field can appear in both. Code checking which
-  columns an index depends on must consider the union of the two lists.
+* When constructing Rust `IndexMetadata` in Lance 13 or 14, set
+  `covering_fields: vec![]` if the index carries no extra columns.
+  Otherwise append the carried column IDs after the keys in `fields` and
+  repeat that suffix in `covering_fields`. For example, an index keyed on
+  field 7 that carries field 11 needs `fields: vec![7, 11]` and
+  `covering_fields: vec![11]`. At least one key must precede the suffix.
 
 * In Rust full-text extensions, replace `JsonTextStream::new` with
   `JsonTextStream::try_new(stream, column)?`. It now rejects a column
@@ -321,9 +330,10 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
 * Rust distributed writers should replace `DataFileTarget::open_part` with
   `Dataset::write_data_file_part` and assemble the returned parts with
   `Dataset::concat_data_file_parts`. Keep the same dataset and base mapping
-  across workers. After a successful commit, call `target.finish(dataset).await?`
-  to remove staging files. Reserve `target.cleanup(dataset).await?` for
-  abandoned writes because it also removes the final file and blob payloads.
+  across workers. Stop all users of the parts before removing staging files.
+  After committing the file, call `target.finish(dataset).await?`.
+  Reserve `target.cleanup(dataset).await?` for abandoned writes because it
+  also removes the final file and blob payloads.
 
 * Rust code reading MemWAL shard manifests should use
   `ShardManifestStore::latest` for a cached read and `refresh_latest` for
@@ -338,7 +348,7 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
 
 ## 10.0.0
 
-* Blob reads preserve null selections in request order. In Python, handle
+* Blob reads retain nulls and preserve request order by default. In Python, handle
   `None` in the payload returned by `read_blobs` and `read_blob_ranges`,
   and in the file list returned by `take_blobs`. A valid empty payload is
   still `b""`. Use `data is None` instead of a truthiness check to tell
