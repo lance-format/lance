@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
@@ -429,6 +430,34 @@ enum Checkout {
     Read,
     Tag(BranchIdentifier),
     Cleanup(fn()),
+}
+
+/// A dataset handle that functions taking `&impl AsTableView` accept.
+///
+/// `lance` re-exports functions that used to take `&Dataset`. Unlike
+/// `impl Into<TableView>`, this keeps callers that relied on deref coercion,
+/// such as `&Arc<Dataset>`, compiling.
+#[doc(hidden)]
+pub trait AsTableView {
+    fn as_table_view(&self) -> TableView<'_>;
+}
+
+impl AsTableView for Table {
+    fn as_table_view(&self) -> TableView<'_> {
+        self.view()
+    }
+}
+
+impl AsTableView for TableView<'_> {
+    fn as_table_view(&self) -> TableView<'_> {
+        *self
+    }
+}
+
+impl<P: Deref<Target: AsTableView> + ?Sized> AsTableView for P {
+    fn as_table_view(&self) -> TableView<'_> {
+        (**self).as_table_view()
+    }
 }
 
 impl<'a> TableView<'a> {

@@ -47,7 +47,7 @@ use lance_io::storage::Path;
 use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
-use lance_table_runtime::{Table, TableState, TableView};
+use lance_table_runtime::{AsTableView, Table, TableState, TableView};
 pub use lance_table_runtime::{
     TransactionHistoryPage, TransactionSummary, Version, VersionRef, VersionTransaction,
 };
@@ -297,6 +297,12 @@ pub struct Dataset {
 impl<'a> From<&'a Dataset> for TableView<'a> {
     fn from(dataset: &'a Dataset) -> Self {
         dataset.table_view()
+    }
+}
+
+impl AsTableView for Dataset {
+    fn as_table_view(&self) -> TableView<'_> {
+        self.table_view()
     }
 }
 

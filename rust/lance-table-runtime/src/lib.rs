@@ -8,6 +8,7 @@ pub mod branch_location;
 pub mod builder;
 pub mod caches;
 pub mod commit;
+pub mod expire;
 #[doc(hidden)]
 pub mod frag_reuse;
 pub mod fragment;
@@ -21,6 +22,7 @@ pub mod refs;
 pub mod rowids;
 pub mod session;
 pub mod take;
+pub mod version_retention;
 pub mod write;
 
 pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments};
@@ -47,6 +49,8 @@ pub use lance_table::paths;
 #[doc(hidden)]
 pub use manifest::AdmittedIndexSection;
 pub use session::TableSession;
+#[doc(hidden)]
+pub use table::AsTableView;
 pub use table::{
     Table, TableState, TableView, TransactionHistoryPage, TransactionSummary, Version, VersionRef,
     VersionTransaction,
