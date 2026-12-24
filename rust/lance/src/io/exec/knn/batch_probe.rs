@@ -46,10 +46,9 @@ use roaring::RoaringBitmap;
 
 use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
 use super::{
-    AnnIndexMetrics, LateSearchBudget, restrict_to_segment, retain_rows_with_vectors,
-    segment_owns_rows,
+    AnnIndexMetrics, LateSearchBudget, UnseenRowSource, restrict_to_segment,
+    retain_rows_with_vectors, segment_owns_rows,
 };
-use crate::dataset::Dataset;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, with_search_memory};
 
@@ -438,10 +437,8 @@ impl LateSearchProgress {
 /// queries under a shared probe cap; deltas share each query's found count, so
 /// a query stops as soon as its budget is met.
 ///
-/// `vector_column` names the dataset and column the indexed vectors come from,
-/// and whether the deltas store row addresses; the unseen prefilter rows are
-/// read from it, in that domain, to drop rows without a vector. `None` skips
-/// that check, for indices with no backing dataset.
+/// `source` validates fragment ownership and indexable vectors before emitting
+/// unseen rows. Test indices without a backing dataset have no source.
 pub(super) async fn late_search(
     deltas: &[BatchDelta],
     dim: usize,
@@ -449,7 +446,7 @@ pub(super) async fn late_search(
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
-    vector_column: Option<(&Dataset, &str, bool)>,
+    source: Option<&UnseenRowSource>,
 ) -> DataFusionResult<()> {
     let query_count = candidates.len();
     let needs_late: Vec<bool> = (0..query_count)
@@ -481,9 +478,12 @@ pub(super) async fn late_search(
             is_active.push(false);
             continue;
         }
-        if stop.emits_unseen_rows(found[query_index])
+        let emit_unseen = stop
+            .can_emit_from_mask(found[query_index], &prefilter_mask, source)
+            .await;
+        if emit_unseen
             && allowed_with_vectors.is_none()
-            && let Some((dataset, column, address_domain)) = vector_column
+            && let Some(source) = source
         {
             // The shortcut below returns at most k allowed rows; read them once.
             let rows = prefilter_mask
@@ -494,10 +494,10 @@ pub(super) async fn late_search(
                 .collect();
             allowed_with_vectors = Some(
                 retain_rows_with_vectors(
-                    dataset,
-                    column,
+                    &source.dataset,
+                    &deltas[0].query.column,
                     rows,
-                    address_domain,
+                    source.address_domain,
                     deltas[0].index.metric_type(),
                 )
                 .await?
@@ -505,9 +505,7 @@ pub(super) async fn late_search(
                 .collect(),
             );
         }
-        if stop.emits_unseen_rows(found[query_index])
-            && let Some(allowed) = prefilter_mask.iter_addrs()
-        {
+        if emit_unseen && let Some(allowed) = prefilter_mask.iter_addrs() {
             // Fewer than k rows can match the prefilter: return every allowed row
             // the early search did not reach instead of probing further. As in the
             // single-query path, a restricted delta emits only the rows it owns and

@@ -80,6 +80,7 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::minhash::UncoveredRowIdentity;
+use super::vector::VectorFilter;
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
 pub(super) enum FtsOverlayPlan {
@@ -875,7 +876,10 @@ impl Scanner {
                 Some(vector_query) => {
                     // Perform vector search first then rerank according to BM25 scores
                     let vector_plan = self
-                        .vector_search(&filter_plan.expr_filter_plan, vector_query)
+                        .vector_search(
+                            &VectorFilter::scalar(&filter_plan.expr_filter_plan),
+                            vector_query,
+                        )
                         .await?;
                     self.fts_rerank(vector_plan, query).await?
                 }

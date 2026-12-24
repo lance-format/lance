@@ -235,8 +235,10 @@ impl Scanner {
     /// selected segments; appended unindexed fragments are not added.
     ///
     /// Segment selection controls index use, not a flat scan when [`Self::use_index`]
-    /// is false. It is independent of SQL [`Self::prefilter`] and can be set before or
-    /// after [`Self::nearest`] and [`Self::with_fragments`].
+    /// is false. SQL and full-text prefilters restrict candidates within this search
+    /// scope. With explicit segments, indexed search of full-text matches honors the
+    /// same probe budget and approximate distances as an ordinary indexed search.
+    /// Segments can be set before or after [`Self::nearest`] and [`Self::with_fragments`].
     ///
     /// # Errors
     ///
