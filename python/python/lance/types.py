@@ -599,6 +599,19 @@ def _same_scalar(value, converted) -> bool:
                 and converted.time() == datetime.time()
                 and converted.date() == value
             )
+        if isinstance(value, datetime.datetime) and isinstance(
+            converted, datetime.datetime
+        ):
+            if value.tzinfo is converted.tzinfo:
+                # Datetime equality ignores the fold when the timezone is shared.
+                return value == converted and (
+                    value.fold == converted.fold
+                    or value.utcoffset() == converted.utcoffset()
+                )
+            if value.utcoffset() is not None and converted.utcoffset() is not None:
+                # Equality across timezones rejects repeated hours even at the same
+                # instant. Subtraction accounts for both UTC offsets.
+                return value - converted == datetime.timedelta(0)
         return isinstance(value, datetime.datetime) and value == converted
     if isinstance(value, (bytes, bytearray, memoryview)):
         return isinstance(converted, bytes) and bytes(value) == converted
