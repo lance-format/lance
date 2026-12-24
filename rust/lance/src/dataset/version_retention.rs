@@ -15,13 +15,123 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
+use lance_table::format::Manifest;
 use lance_table::io::commit::{ManifestLocation, VersionTags, read_version_hint};
+use lance_table::io::manifest::read_manifest;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 use super::Dataset;
 use super::refs::MAIN_BRANCH;
 use crate::{Error, Result};
+
+pub(super) fn invalid_cleanup_snapshot(dataset: &Dataset) -> Error {
+    Error::Cleanup {
+        message: format!(
+            "Cannot verify cleanup snapshot at version {} of {}. Reopen the dataset before retrying",
+            dataset.version_id(),
+            dataset.uri(),
+        ),
+    }
+}
+
+// A branch inherits its parent's UUID. A transferred manifest can also pick
+// up a new branch identifier or record identity at load time. If the held
+// snapshot has no independent identity, pin its original stored object.
+pub(super) fn cleanup_generation(dataset: &Dataset) -> Option<&ManifestLocation> {
+    let held = &dataset.manifest;
+    let location = dataset.manifest_location();
+    if held.transaction_file.is_some()
+        || (held.branch.is_none() && held.table_uuid.is_some())
+        || (location.identity.is_some() && dataset.table_state.is_stored_manifest(held))
+    {
+        return None;
+    }
+    Some(location)
+}
+
+// The physical inventory can include backups and several objects at the same
+// version. Only the handler's numbered checkout may establish ownership.
+// A normal checkout can repair a staged commit, even during a dry run.
+pub(super) async fn check_cleanup_snapshot(
+    dataset: &Dataset,
+    location: &ManifestLocation,
+    decoded: Option<&Manifest>,
+) -> Result<bool> {
+    let state = &dataset.table_state;
+    let held = &dataset.manifest;
+    let Some(record) = state
+        .commit_handler
+        .cleanup_manifest(&state.base, location, &state.storage)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let identity = dataset.manifest_location().identity.as_ref();
+    if identity.is_some() && identity != record.identity.as_ref() {
+        return Err(invalid_cleanup_snapshot(dataset));
+    }
+    let pinned = cleanup_generation(dataset).is_some();
+    if pinned {
+        // A copy may have a different generation from its staging source.
+        if record.path != location.path {
+            return Ok(false);
+        }
+        let mut physical = location.clone();
+        if physical.e_tag.is_none() {
+            physical.e_tag = state.storage.stat(&location.path).await?.e_tag;
+        }
+        if dataset
+            .table_view()
+            .manifest_generation(&physical)
+            .is_none()
+        {
+            return Err(Error::Cleanup {
+                message: format!(
+                    "Cannot verify cleanup snapshot at version {} against the stored manifest generation. Reopen the dataset or retry from a commit written with transaction files enabled",
+                    held.version
+                ),
+            });
+        }
+    }
+
+    let verify = |stored: &Manifest| {
+        if held.version != stored.version
+            || held.branch != stored.branch
+            || held.table_uuid != stored.table_uuid
+            || held.transaction_file != stored.transaction_file
+            || held.timestamp_nanos != stored.timestamp_nanos
+            || (pinned && held.transaction_section != stored.transaction_section)
+        {
+            return Err(invalid_cleanup_snapshot(dataset));
+        }
+        Ok(())
+    };
+    // Reuse the local scan. Expiry and planning bypass path/version caches.
+    match decoded {
+        Some(manifest) => verify(manifest)?,
+        None => verify(&read_manifest(&state.storage, &location.path, location.size).await?)?,
+    }
+    if record.path != location.path {
+        verify(&read_manifest(&state.storage, &record.path, record.size).await?)?;
+    }
+    Ok(true)
+}
+
+pub(super) async fn verify_cleanup_snapshot(
+    dataset: &Dataset,
+    listed: &[ManifestLocation],
+) -> Result<()> {
+    for location in listed
+        .iter()
+        .filter(|loc| loc.version == dataset.version_id())
+    {
+        if check_cleanup_snapshot(dataset, location, None).await? {
+            return dataset.table_view().ensure_branch_exists().await;
+        }
+    }
+    Err(invalid_cleanup_snapshot(dataset))
+}
 
 /// Storage deletion cannot atomically retire independent catalog records.
 pub(super) fn ensure_storage_cleanup_supported(dataset: &Dataset) -> Result<()> {

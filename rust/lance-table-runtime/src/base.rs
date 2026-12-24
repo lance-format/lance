@@ -634,6 +634,12 @@ impl TableState {
 
     /// Replace the primary store and discard base stores derived from the previous binding.
     pub fn set_storage(&mut self, storage: Arc<Storage>, store_params: Option<StorageParams>) {
+        if !self.storage.same_backend(&storage) {
+            // Only future checkouts need a new scope. The held snapshot can
+            // still share portable index and file metadata across credential rotation.
+            let scope = format!("storage:{}", uuid::Uuid::new_v4());
+            self.session = self.session.with_storage_scope(scope.into());
+        }
         self.storage = storage;
         self.clear_base_stores();
         self.clear_loaded_index_metadata();
@@ -737,13 +743,11 @@ impl TableView<'_> {
         // Each wrapper application defines a new store lifetime. Keep base
         // stores alive within the derived dataset without sharing stateful
         // provider layers (such as an AIMD throttle) with other scopes.
-        cloned.state.clear_base_stores();
-        cloned.state.clear_loaded_index_metadata();
         let mut storage = self.state.storage.as_ref().clone();
         for wrapper in &wrappers {
             storage.apply_wrapper(wrapper.as_ref());
         }
-        cloned.state.storage = Arc::new(storage);
+        cloned.state.set_storage(Arc::new(storage), None);
         cloned.refs.rebind(
             cloned.state.storage.clone(),
             cloned.state.commit_handler.clone(),
