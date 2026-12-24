@@ -844,6 +844,10 @@ impl WalFlusher {
         source: &WalFlushSource,
         end_batch_position: usize,
     ) -> Result<WalFlushResult> {
+        // Poison is terminal, so no append can make anything visible again. Without
+        // this, a fenced writer's ticker re-sends its colliding PUT and the fence
+        // check behind it every interval until the writer is closed.
+        self.check_poisoned()?;
         let result = match source {
             WalFlushSource::BatchStore { batch_store } => {
                 self.flush_from_batch_store(batch_store, end_batch_position)

@@ -643,6 +643,9 @@ impl MemTableFlushWorker {
 
             let mut delay = FLUSH_RETRY_BASE_DELAY;
             loop {
+                // The writer may poison while this flush waits or backs off; a
+                // poisoned writer must not write another generation.
+                self.wal_flusher.check_poisoned()?;
                 let attempt = if index_specs.is_empty() {
                     Box::pin(self.flusher.flush_after(
                         &memtable,

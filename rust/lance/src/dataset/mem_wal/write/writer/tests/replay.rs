@@ -301,6 +301,90 @@ async fn test_writer_poisons_on_persistence_failure_and_recovers_on_reopen() {
         .unwrap();
 }
 
+/// Once a successor's sentinel makes the old writer's pending append collide,
+/// the old writer is fenced for good and stops touching the WAL. Its ticker used
+/// to resolve the same un-appended range every interval, re-sending the
+/// colliding PUT and the fence check behind it until the writer was closed.
+#[rstest]
+#[case::memtable(true)]
+#[case::wal_only(false)]
+#[tokio::test]
+async fn test_fenced_writer_stops_appending_to_the_wal(#[case] enable_memtable: bool) {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let base_uri = "memory:///";
+    let schema = create_test_schema();
+    let shard_id = Uuid::new_v4();
+    let config = if enable_memtable {
+        memtable_config_with_pk(shard_id)
+    } else {
+        wal_only_config(shard_id)
+    };
+    let writer_a = Arc::new(
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri,
+            config.clone(),
+            schema.clone(),
+            vec![],
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Hold A's first append, at a fresh shard's first WAL position, so that B
+    // claims the shard while it is pending.
+    let (entered, release) = controls.hold_next_put(writer_a.wal_flusher.wal_entry_path(1));
+    let pending_put = tokio::spawn({
+        let writer_a = writer_a.clone();
+        let batch = create_test_batch(&schema, 0, 1);
+        async move { writer_a.put(vec![batch]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("A's first append should target WAL position 1")
+        .unwrap();
+
+    // B's sentinel takes the slot A is about to write.
+    let writer_b = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
+        .await
+        .unwrap();
+    assert!(writer_b.epoch() > writer_a.epoch());
+    writer_b.close().await.unwrap();
+    release.send(()).unwrap();
+
+    let error = pending_put.await.unwrap().unwrap_err();
+    assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+    let error = writer_a
+        .put(vec![create_test_batch(&schema, 1, 1)])
+        .await
+        .unwrap_err();
+    assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+
+    // B is closed, so every request from here on is A's. A's range is still
+    // un-appended and its ticker fires every 10 ms.
+    let wal_puts = controls.attempts();
+    let reads = controls.read_count_under("");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        controls.attempts(),
+        wal_puts,
+        "a fenced writer must not retry its WAL append"
+    );
+    assert_eq!(
+        controls.read_count_under(""),
+        reads,
+        "a fenced writer must not re-check the fence"
+    );
+
+    let error = Arc::into_inner(writer_a)
+        .unwrap()
+        .close()
+        .await
+        .unwrap_err();
+    assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+}
+
 /// A doomed open must fail on local validation *before* it claims the epoch,
 /// so it cannot fence the healthy writer already serving the shard. The
 /// index-config check used to run *after* `claim_epoch` (and, for a successor,
@@ -899,6 +983,57 @@ async fn close_failing_before_the_flush_stops_flush_retries() {
         "{error}"
     );
     assert!(stop_flush_retries.is_cancelled());
+}
+
+/// A failing flush stops retrying once the writer is poisoned: a poisoned
+/// writer must not write another generation.
+#[tokio::test]
+async fn a_failing_flush_stops_retrying_once_the_writer_is_poisoned() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let schema = schema_with_pk();
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        "memory:///",
+        memtable_config_with_pk(Uuid::new_v4()),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    writer
+        .put(vec![create_test_batch(&schema, 0, 5)])
+        .await
+        .unwrap();
+    controls.fail_writes_under("_gen_1/");
+    let first = writer.force_freeze_active().await.unwrap();
+    let mut flush = first.watchers.last().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.stats().memtable_flush_failures == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first flush attempt should fail");
+    let attempts = controls.sstable_attempts();
+
+    // The flush is now backing off before its next attempt.
+    writer
+        .wal_flusher
+        .poison(&Error::writer_poisoned("injected index apply failure"));
+    let durability = tokio::time::timeout(Duration::from_secs(2), flush.await_value())
+        .await
+        .expect("a poisoned writer's flush must stop retrying")
+        .unwrap();
+    let error = durability.into_result().unwrap_err();
+    assert!(
+        error.to_string().contains("injected index apply failure"),
+        "{error}"
+    );
+    assert_eq!(controls.sstable_attempts(), attempts);
+    assert_eq!(writer.stats().memtable_flush_failures, 1);
+    assert!(writer.close().await.is_err());
 }
 
 /// Replayed batches are already WAL-durable, so the first flush after a
