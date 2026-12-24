@@ -1104,6 +1104,16 @@ final variances. Nulls do not count: all four return null for no values;
 one value gives zero for population measures and null for sample measures.
 These split measures do not accept <code>DISTINCT</code> or aggregate <code>ORDER BY</code>.
 Floating-point rounding can differ from a single scan.</p>
+<p>To measure relationships between columns, use <code>CORR(x, y)</code> (Pearson
+correlation), <code>COVAR_SAMP(x, y)</code> (sample covariance), and
+<code>COVAR_POP(x, y)</code> (population covariance). Workers exchange fixed-size
+statistical states, not raw pairs. Covariance supports grouping, but split
+correlation is only supported without <code>GROUP BY</code>. A row contributes only when
+both arguments are non-null. With no pairs, all three return null. With one
+pair, only population covariance returns zero; correlation also returns null
+when either argument is constant. These split measures do not accept
+<code>DISTINCT</code> or aggregate <code>ORDER BY</code>. Floating-point rounding can differ
+from a single scan.</p>
 <p><code>FIRST_VALUE</code> and <code>LAST_VALUE</code> require an <code>ORDER BY</code> inside the aggregate.
 For example, <code>FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)</code>
 returns the price at the earliest timestamp. A unique <code>id</code> breaks ties.
