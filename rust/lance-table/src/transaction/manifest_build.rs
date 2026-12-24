@@ -5877,6 +5877,7 @@ mod tests {
             HashMap::new(),
         );
         *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
 
         let merged_fragment = Fragment {
@@ -5954,6 +5955,7 @@ mod tests {
             HashMap::new(),
         );
         *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
 
         let merged_fragment = Fragment {
@@ -6054,6 +6056,7 @@ mod tests {
         );
         if stable {
             *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+            *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
             manifest.next_row_id = 100;
         }
         (manifest, lance_schema)
@@ -6369,6 +6372,7 @@ mod tests {
             HashMap::new(),
         );
         *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.mask();
         manifest.next_row_id = 100;
         manifest.version = 1;
 
@@ -8965,6 +8969,7 @@ mod tests {
             })
             .collect();
         let mut base = make_stable_row_id_manifest(fragments);
+        *base.reader_feature_word_mut() = Feature::StableRowIds.mask();
         *base.writer_feature_word_mut() = Feature::StableRowIds.mask();
         base.next_row_id = 800;
         base.config
@@ -8994,6 +8999,7 @@ mod tests {
             inline_row_id_fragment(0, 100, &RowIdSequence::from(0u64..100)),
             inline_row_id_fragment(1, 200, &gapped_ids),
         ]);
+        *base.reader_feature_word_mut() = Feature::StableRowIds.mask();
         *base.writer_feature_word_mut() = Feature::StableRowIds.mask();
         base.next_row_id = 1_000_100;
         base.update_max_fragment_id();

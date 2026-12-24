@@ -1706,7 +1706,7 @@ mod tests {
         };
         let error = Manifest::try_from(proto.clone()).unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
-        assert!(error.to_string().contains("Managed Blob"), "{error}");
+        assert!(error.to_string().contains("managed_blobs"), "{error}");
 
         // Features this build does not know decode, so the support check can
         // report them, and are written back unchanged.

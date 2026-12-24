@@ -381,18 +381,6 @@ impl Feature {
     }
 }
 
-/// Features whose reader and writer bits must agree, with the name errors use.
-/// Other features that need both bits are not checked, so a manifest that sets
-/// only one of their bits still opens.
-const PAIRED_FEATURES: &[(Feature, &str)] = &[
-    (Feature::MixedDataFileVersions, "mixed data-file-version"),
-    (Feature::ManagedBlobs, "Managed Blob"),
-    (Feature::ZoneWriteSeeds, "zone write seed"),
-    (Feature::LocalFragmentAliases, "local fragment aliases"),
-    (Feature::Decimal32AndDecimal64, "Decimal32/Decimal64"),
-    (Feature::IndexFeatureFlags, "index segment feature flag"),
-];
-
 /// The features a manifest records in its reader and writer feature flags.
 ///
 /// Holding one means the two flag words are consistent with each other. It does
@@ -417,53 +405,48 @@ impl FeatureSet {
     /// Parse a manifest's flag words, refusing a combination that has no defined
     /// meaning.
     ///
-    /// One bit of a pair set and the other not would let a legacy reader or
-    /// writer through on a table where the other half is enforcing. The commit
-    /// path never produces that, so it means something else wrote the manifest.
+    /// One bit of a [`FeatureScope::ReadersAndWriters`] feature set and the other
+    /// not would let a legacy reader or writer through on a table where the other
+    /// half is enforcing. The commit path never produces that, so it means
+    /// something else wrote the manifest.
     pub(crate) fn parse(reader: u64, writer: u64) -> Result<Self> {
-        let is_half_set = |feature: Feature| (reader ^ writer) & feature.mask() != 0;
-
-        if is_half_set(Feature::FragmentReuseIndex) {
-            return Err(Error::corrupt_file_named(
-                "manifest",
-                "FRI requires both reader and writer feature flags",
-            ));
+        for &feature in Feature::KNOWN {
+            let in_reader = reader & feature.mask() != 0;
+            let in_writer = writer & feature.mask() != 0;
+            // Lenient: the writer bit for deletion file paths is sticky, so it
+            // outlives the reader bit, which clears with the last path. This is a
+            // historical accident, not a precedent: do not exempt other features.
+            let is_sticky_writer_bit = feature == Feature::DeletionFilePaths && in_writer;
+            if feature.scope() == FeatureScope::ReadersAndWriters
+                && in_reader != in_writer
+                && !is_sticky_writer_bit
+            {
+                return Err(Error::corrupt_file_named(
+                    "manifest",
+                    format!(
+                        "Manifest has only one of the {} reader and writer feature bits set, so its semantics are undefined",
+                        feature.name()
+                    ),
+                ));
+            }
         }
-        for feature in Feature::KNOWN {
-            for required in feature.requires() {
-                let both = feature.mask() | required.mask();
-                if (reader | writer) & feature.mask() != 0 && reader & writer & both != both {
-                    let mut name = feature.name().replace('_', " ");
-                    name[..1].make_ascii_uppercase();
+
+        let features = Self { reader, writer };
+        for &feature in Feature::KNOWN {
+            for &required in feature.requires() {
+                if features.contains(feature) && !features.contains(required) {
                     return Err(Error::corrupt_file_named(
                         "manifest",
                         format!(
-                            "{name} require their bit and the {} bit in both reader and writer \
-                             feature flags",
-                            required.name().replace('_', " ")
+                            "Manifest has the {} feature without the {} feature it requires",
+                            feature.name(),
+                            required.name()
                         ),
                     ));
                 }
             }
         }
-        for (feature, name) in PAIRED_FEATURES {
-            if is_half_set(*feature) {
-                return Err(Error::corrupt_file_named(
-                    "manifest",
-                    format!(
-                        "Manifest has only one of the {name} reader and writer feature bits set, so its semantics are undefined"
-                    ),
-                ));
-            }
-        }
-        // The writer bit alone is valid: it outlives the last file with a path.
-        if reader & !writer & Feature::DeletionFilePaths.mask() != 0 {
-            return Err(Error::corrupt_file_named(
-                "manifest",
-                "Manifest has the deletion file paths reader feature bit set without the writer feature bit",
-            ));
-        }
-        Ok(Self { reader, writer })
+        Ok(features)
     }
 
     /// Whether the table has `feature`.
@@ -746,48 +729,46 @@ mod tests {
         assert_eq!((features.reader, features.writer), (unknown, unknown));
     }
 
-    /// Which half-set features are refused is existing behavior: refusing
-    /// another one would stop tables that open today from opening.
     #[test]
-    fn test_parse_refuses_only_the_checked_pairs() {
-        let refused = |reader_only: bool| {
-            Feature::KNOWN
+    fn test_parse_refuses_half_set_features() {
+        for &feature in Feature::KNOWN {
+            // Set along with its requirements, so only the pairing differs.
+            let base = feature
+                .requires()
                 .iter()
-                .copied()
-                .filter(|feature| {
-                    // Set along with its requirements, so only the pairing differs.
-                    let mask = feature.mask();
-                    let base = feature
-                        .requires()
-                        .iter()
-                        .fold(0, |bits, required| bits | required.mask());
-                    let (reader, writer) = if reader_only {
-                        (base | mask, base)
-                    } else {
-                        (base, base | mask)
-                    };
-                    FeatureSet::parse(base | mask, base | mask).unwrap();
-                    match FeatureSet::parse(reader, writer) {
-                        Ok(_) => false,
-                        Err(Error::CorruptFile { .. }) => true,
-                        Err(error) => panic!("unexpected error: {error:?}"),
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let paired = [
-            Feature::MixedDataFileVersions,
-            Feature::FragmentReuseIndex,
-            Feature::IndependentCoveringFields,
-            Feature::ManagedBlobs,
-            Feature::ZoneWriteSeeds,
-            Feature::LocalFragmentAliases,
-            Feature::Decimal32AndDecimal64,
-            Feature::IndexFeatureFlags,
-        ];
-        assert_eq!(refused(false), paired);
-        let mut with_reader_only = paired.to_vec();
-        with_reader_only.insert(6, Feature::DeletionFilePaths);
-        assert_eq!(refused(true), with_reader_only);
+                .fold(0, |bits, required| bits | required.mask());
+            let both = base | feature.mask();
+            FeatureSet::parse(both, both).unwrap();
+
+            let is_paired = feature.scope() == FeatureScope::ReadersAndWriters;
+            let writer_bit_is_sticky = feature == Feature::DeletionFilePaths;
+            for (reader, writer, is_refused) in [
+                (both, base, is_paired),
+                (base, both, is_paired && !writer_bit_is_sticky),
+            ] {
+                let result = FeatureSet::parse(reader, writer);
+                if is_refused {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+                    assert!(error.to_string().contains(feature.name()), "{error}");
+                } else {
+                    let features = result.unwrap();
+                    assert_eq!((features.reader, features.writer), (reader, writer));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_refuses_a_missing_requirement() {
+        let independent = Feature::IndependentCoveringFields.mask();
+        let error = FeatureSet::parse(independent, independent).unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains(
+                "independent_covering_fields feature without the covered_index_metadata feature"
+            ),
+            "{error}"
+        );
     }
 }

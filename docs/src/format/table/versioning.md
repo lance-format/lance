@@ -53,7 +53,7 @@ they should return an "unsupported" error on any read or write operation.
 
 </div>
 
-Bits 12, 22, 24, and 25 are reserved and remain unsupported. Bits 13, 16, 17, 20, 23, and 26 are supported. Bits at positions 27 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. The paired mixed-version, Managed Blob, zone write-seed, local fragment alias, Decimal32/Decimal64, and index segment feature flag reader and writer bits must each either both be set or both be clear. A half-set manifest is invalid. `FLAG_DELETION_FILE_PATHS` requires the writer bit whenever the reader bit is set.
+Bits 12, 22, and 24 are reserved and remain unsupported. Bits 13, 16, 17, 20, 23, 25, and 26 are supported. Bits at positions 27 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. For every flag that both readers and writers must understand, the reader and writer bits must either both be set or both be clear. A half-set manifest is invalid. The one exception is `FLAG_DELETION_FILE_PATHS`, whose writer bit may be set alone; its reader bit still requires the writer bit. This exception is a historical accident, kept only so that existing tables stay valid. It is not a precedent: new flags must not rely on a half-set state.
 
 Lance writers before 12.0.0 did not check writer flags on every commit path. Operations such
 as restore and compaction can silently clear unknown flags. Upgrade all writers, including

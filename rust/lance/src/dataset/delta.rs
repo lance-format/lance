@@ -2898,6 +2898,7 @@ mod tests {
             // endpoint checkouts also see it when the commit handler reloads the manifest.
             let manifest = Arc::make_mut(&mut dataset.manifest);
             *manifest.reader_feature_word_mut() &= !Feature::StableRowIds.test_mask();
+            *manifest.writer_feature_word_mut() &= !Feature::StableRowIds.test_mask();
             write_manifest_file_to_path(
                 dataset.table_state.object_store.as_ref(),
                 manifest,

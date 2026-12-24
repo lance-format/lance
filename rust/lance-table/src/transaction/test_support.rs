@@ -75,6 +75,7 @@ pub fn make_stable_row_id_manifest(fragments: Vec<Fragment>) -> Manifest {
         HashMap::new(),
     );
     *manifest.reader_feature_word_mut() = Feature::StableRowIds.mask();
+    *manifest.writer_feature_word_mut() = Feature::StableRowIds.mask();
     manifest.next_row_id = 1000;
     manifest.version = 4;
     manifest
