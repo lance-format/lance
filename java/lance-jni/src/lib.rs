@@ -41,6 +41,7 @@ macro_rules! ok_or_throw_with_return {
 
 mod arrow_compat;
 mod async_scanner;
+mod blob_read;
 mod blocking_blob;
 mod blocking_dataset;
 mod blocking_scanner;

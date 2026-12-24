@@ -168,6 +168,50 @@ async fn test_read_blob_files_empty_inputs_issue_no_io() {
 }
 
 #[rstest]
+#[case::whole(false)]
+#[case::ranges(true)]
+#[tokio::test]
+async fn test_blob_result_size_limit_before_io(#[case] ranges: bool) {
+    let limit = i32::MAX as u64;
+    let (store, inner) = recording_range_store(Bytes::from_static(b"abc"));
+    let external = |size| {
+        BlobFile::new_external(
+            store.clone(),
+            Path::from("large.bin"),
+            "mock://recording/large.bin".to_string(),
+            0,
+            size,
+        )
+    };
+    let at_limit = external(limit);
+    let oversized = external(limit + 1);
+    let builder = if ranges {
+        read_blob_file_ranges([
+            (Some(&oversized), BlobReadRange::new(1, limit)),
+            (None, BlobReadRange::new(0, limit + 1)),
+            (Some(&oversized), BlobReadRange::new(0, limit + 1)),
+        ])
+    } else {
+        read_blob_files([Some(&at_limit), None, Some(&oversized)])
+    };
+    let error = builder
+        .with_io_buffer_size_bytes(1)
+        .with_max_result_size_bytes(limit)
+        .try_into_stream()
+        .await
+        .err()
+        .expect("an oversized result should fail during planning");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("request 2 would return 2147483648 bytes"),
+        "{error}"
+    );
+    assert!(inner.requested_ranges().is_empty());
+}
+
+#[rstest]
 #[case::from_first_store(None, 1)]
 #[case::override_first_store(Some(2), 2)]
 #[tokio::test]
