@@ -104,6 +104,7 @@ impl Scanner {
     pub(super) async fn vector_search_source(
         &self,
         filter_plan: &mut FilterPlan,
+        fts_overlay_domain: MaskDomain,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if self.include_deleted_rows {
             return Err(Error::invalid_input_source(
@@ -120,7 +121,12 @@ impl Scanner {
             let source: Arc<dyn ExecutionPlan> = match &filter_plan.fts_filter() {
                 Some(fts_query) => {
                     let mut fts_plan = self
-                        .fts(&filter_plan.expr_filter_plan, fts_query, fts_query.params())
+                        .fts(
+                            &filter_plan.expr_filter_plan,
+                            fts_query,
+                            fts_query.params(),
+                            fts_overlay_domain,
+                        )
                         .await?;
                     if query.use_index && self.index_segments.is_some() {
                         // A fragment can contain contributions from multiple segments.

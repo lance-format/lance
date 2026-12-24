@@ -4059,6 +4059,52 @@ async fn test_fts_combines_indexed_overlay_stale_and_unindexed_rows(
 }
 
 #[rstest]
+#[case::match_query(|terms: &str| FullTextSearchQuery::new(terms.to_owned()))]
+#[case::phrase(|terms: &str| FullTextSearchQuery::new_query(FtsQuery::Phrase(
+    PhraseQuery::new(terms.to_owned()).with_column(Some("text".to_owned())),
+)))]
+#[case::combined_fields(|terms: &str| combined_fields_query(terms, &["text"]))]
+#[tokio::test]
+async fn test_fts_overlay_in_later_fragment_with_external_ids(
+    #[case] query: fn(&str) -> FullTextSearchQuery,
+    #[values(false, true)] fast_search: bool,
+) {
+    let mut dataset = create_text_dataset(true).await;
+    build_text_fts_index_with_positions(&mut dataset).await;
+    dataset.delete("id = 6").await.unwrap();
+    // Row 7 is at offset 1 in fragment 1 even after the preceding deletion.
+    // Its old text is "pear tart". Row 0 also has the new text but is masked out.
+    let dataset = commit_overlay(
+        dataset,
+        "fts_later_fragment",
+        1,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["apple pie"]))],
+    )
+    .await;
+    let search = async |terms: &str| {
+        let mut scan = dataset.scan();
+        scan.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            6, 7, 8,
+        ])))
+        .full_text_search(query(terms))
+        .unwrap()
+        .project(&["id"])
+        .unwrap();
+        if fast_search {
+            scan.fast_search();
+        }
+        ids_from_batches(&[scan.try_into_batch().await.unwrap()])
+    };
+    assert!(search("mango sorbet").await.is_empty());
+    assert!(search("pear tart").await.is_empty());
+    assert_eq!(search("lemon curd").await, vec![8]);
+    let expected = if fast_search { vec![] } else { vec![7] };
+    assert_eq!(search("apple pie").await, expected);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_fts_overlay_row_level_masking_under_fast_search(
     #[values(false, true)] stable_row_ids: bool,

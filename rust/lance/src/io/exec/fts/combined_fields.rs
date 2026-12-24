@@ -23,6 +23,7 @@ use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
 use crate::Dataset;
+use crate::dataset::rowids::DomainMask;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::scalar::inverted::{
     load_segment_details, load_segment_params, load_segments_with_index_name,
@@ -116,11 +117,7 @@ pub struct CombinedFieldsQueryExec {
     /// When set, restrict this scan to exactly these fragments: the ones every
     /// target column's index covers. See [`Self::with_covered_fragments`].
     covered_fragments: Option<roaring::RoaringBitmap>,
-    /// See [`Self::with_overlay_block`].
-    overlay_block: Option<RowAddrMask>,
-    /// Optional external row-address mask ANDead into the prefilter so only
-    /// masked rows are scored (see [`super::MatchQueryExec::with_external_mask`]).
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -173,8 +170,7 @@ impl CombinedFieldsQueryExec {
             base_scorer: None,
             shared_scorer: None,
             covered_fragments: None,
-            overlay_block: None,
-            external_mask: None,
+            masks: PreFilterMasks::default(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -189,7 +185,7 @@ impl CombinedFieldsQueryExec {
 
     /// See [`super::MatchQueryExec::with_external_mask`].
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
-        self.external_mask = mask;
+        self.masks.external_mask = mask.map(DomainMask::row_ids);
         self
     }
 
@@ -217,7 +213,12 @@ impl CombinedFieldsQueryExec {
     /// The mask uses the index's row-id domain, including stable row IDs when
     /// enabled. See [`Self`] for an example preserving it during reconstruction.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
-        self.overlay_block = Some(overlay_block);
+        self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
+        self
+    }
+
+    pub(crate) fn with_masks(mut self, masks: PreFilterMasks) -> Self {
+        self.masks = masks;
         self
     }
 
@@ -281,13 +282,13 @@ impl CombinedFieldsQueryExec {
     /// Overlay-stale rows excluded from indexed results, in the index's row-id
     /// domain. `None` means no additional overlay exclusion.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
-        self.overlay_block.as_ref()
+        self.masks.row_id_overlay_block()
     }
 
     /// Additional candidate mask, or `None` for no external restriction.
     /// It uses the index's row-id domain and does not narrow the statistics corpus.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
-        self.external_mask.as_ref()
+        self.masks.external_mask.as_ref().map(|mask| &mask.mask)
     }
 
     /// Scorer override, or `None` to use shared or locally built statistics.
@@ -314,8 +315,7 @@ impl CombinedFieldsQueryExec {
             base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
             covered_fragments: self.covered_fragments.clone(),
-            overlay_block: self.overlay_block.clone(),
-            external_mask: self.external_mask.clone(),
+            masks: self.masks.clone(),
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -870,7 +870,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let preset_base_scorer = self.base_scorer.clone();
         let shared_scorer = self.shared_scorer.clone();
         let covered_fragments = self.covered_fragments.clone();
-        let masks = PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone());
+        let masks = self.masks.clone();
         let exec_metrics = self.metrics.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
