@@ -1357,6 +1357,8 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         Some(WriteParams {
             max_rows_per_file: 1,
             enable_stable_row_ids: true,
+            // persist_fixture removes the transaction, so cleanup needs the table UUID.
+            enable_table_uuid: clean_up_history,
             ..Default::default()
         }),
     )
