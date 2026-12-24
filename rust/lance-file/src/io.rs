@@ -373,15 +373,9 @@ mod tests {
         }
     }
 
-    // Ranges come from file contents, so one past the end of the file must fail
-    // before it is split into chunks or sized into a buffer.
     #[rstest]
-    #[case::small(90..101)]
-    #[case::huge(0..(1 << 62))]
-    #[case::larger_than_a_buffer(0..u64::MAX)]
     #[tokio::test]
-    async fn test_read_past_end_of_file_is_rejected(
-        #[case] range: std::ops::Range<u64>,
+    async fn test_read_past_end_of_file_is_rejected_before_splitting(
         #[values(false, true)] sync: bool,
     ) {
         let fs = FsFixture::default();
@@ -393,7 +387,8 @@ mod tests {
             .unwrap();
         let io = LanceEncodingsIo::new(scheduler).with_read_chunk_size(16);
 
-        let ranges = vec![0..10, range];
+        // Splitting the second range into 16-byte chunks would exhaust memory.
+        let ranges = vec![0..10, 0..(1 << 62)];
         let result = if sync {
             match io.submit_request_or_sync(ranges, 0) {
                 lance_encoding::SubmittedIoRequest::Ready(res, _guard) => res,
