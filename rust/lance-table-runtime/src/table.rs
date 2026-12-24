@@ -262,7 +262,8 @@ impl TableState {
         self.manifest_source == ManifestSource::View
     }
 
-    pub(crate) fn is_stored_manifest(&self, manifest: &Manifest) -> bool {
+    /// Whether the manifest came from storage together with this snapshot's location.
+    pub fn is_stored_manifest(&self, manifest: &Manifest) -> bool {
         self.manifest_source == ManifestSource::Storage && self.is_same_manifest(manifest)
     }
 
@@ -408,6 +409,16 @@ impl<'a> TableView<'a> {
         state.update_fragment_and_base_state(self.manifest, &manifest);
         state.manifest_source = ManifestSource::View;
         Table::from_parts(state, manifest, self.refs.clone())
+    }
+
+    /// Whether the stored snapshot still matches this physical object generation.
+    /// Supplied manifests and derived views cannot inherit a location's ETag.
+    pub fn matches_manifest_generation(&self, location: &ManifestLocation) -> bool {
+        location
+            .e_tag
+            .as_deref()
+            .is_some_and(lance_io::storage::strong_etag)
+            && self.already_checked_out(location, self.manifest.branch.as_deref())
     }
 
     fn already_checked_out(&self, location: &ManifestLocation, branch_name: Option<&str>) -> bool {

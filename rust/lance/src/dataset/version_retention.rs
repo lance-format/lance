@@ -35,6 +35,21 @@ pub(super) fn invalid_cleanup_snapshot(dataset: &Dataset) -> Error {
     }
 }
 
+// A branch inherits its parent's UUID. A transferred manifest can also pick
+// up a new branch identifier or record identity at load time. If the held
+// snapshot has no independent identity, pin its original stored object.
+pub(super) fn cleanup_generation(dataset: &Dataset) -> Option<&ManifestLocation> {
+    let held = &dataset.manifest;
+    let location = dataset.manifest_location();
+    if held.transaction_file.is_some()
+        || (held.branch.is_none() && held.table_uuid.is_some())
+        || (location.identity.is_some() && dataset.table_state.is_stored_manifest(held))
+    {
+        return None;
+    }
+    Some(location)
+}
+
 // The physical inventory can include backups and several objects at the same
 // version. Only the handler's numbered checkout may establish ownership.
 // A normal checkout can repair a staged commit, even during a dry run.
@@ -56,17 +71,24 @@ pub(super) async fn check_cleanup_snapshot(
     if identity.is_some() && identity != record.identity.as_ref() {
         return Err(invalid_cleanup_snapshot(dataset));
     }
-    if held.branch.is_none()
-        && held.table_uuid.is_none()
-        && held.transaction_file.is_none()
-        && identity.is_none()
-    {
-        return Err(Error::Cleanup {
-            message: format!(
-                "Cannot verify cleanup snapshot at version {} without a table UUID, transaction file or manifest record identity",
-                held.version
-            ),
-        });
+    let pinned = cleanup_generation(dataset).is_some();
+    if pinned {
+        // A copy may have a different generation from its staging source.
+        if record.path != location.path {
+            return Ok(false);
+        }
+        let mut physical = location.clone();
+        if physical.e_tag.is_none() {
+            physical.e_tag = state.storage.stat(&location.path).await?.e_tag;
+        }
+        if !dataset.table_view().matches_manifest_generation(&physical) {
+            return Err(Error::Cleanup {
+                message: format!(
+                    "Cannot verify cleanup snapshot at version {} against the stored manifest generation. Reopen the dataset or retry from a commit written with transaction files enabled",
+                    held.version
+                ),
+            });
+        }
     }
 
     let verify = |stored: &Manifest| {
@@ -75,6 +97,7 @@ pub(super) async fn check_cleanup_snapshot(
             || held.table_uuid != stored.table_uuid
             || held.transaction_file != stored.transaction_file
             || held.timestamp_nanos != stored.timestamp_nanos
+            || (pinned && held.transaction_section != stored.transaction_section)
         {
             return Err(invalid_cleanup_snapshot(dataset));
         }

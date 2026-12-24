@@ -7,9 +7,13 @@ use crate::dataset::expire::{
 };
 
 #[rstest]
+#[case::uuid(true, false)]
+#[case::transaction_file(false, false)]
+#[case::inline_only(false, true)]
 #[tokio::test]
 async fn retention_rejects_replaced_table(
-    #[values(false, true)] enable_table_uuid: bool,
+    #[case] enable_table_uuid: bool,
+    #[case] disable_transaction_file: bool,
     #[values(false, true)] same_version: bool,
 ) -> Result<()> {
     MockClock::set_system_time(Duration::from_secs(3600));
@@ -22,22 +26,19 @@ async fn retention_rejects_replaced_table(
             )
             .into_reader_rows(2.into(), 1.into())
     };
-    let write = || {
-        Dataset::write(
-            data(),
-            uri.as_str(),
-            Some(WriteParams {
-                enable_table_uuid,
-                max_rows_per_file: 1,
-                ..Default::default()
-            }),
-        )
+    let params = || WriteParams {
+        enable_table_uuid,
+        disable_transaction_file,
+        max_rows_per_file: 1,
+        ..Default::default()
     };
+    let write = || Dataset::write(data(), uri.as_str(), Some(params()));
     let mut stale = write().await?;
-    stale.append(data(), None).await?;
+    stale.append(data(), Some(params())).await?;
     if !same_version {
-        stale.append(data(), None).await?;
+        stale.append(data(), Some(params())).await?;
     }
+    let stale = Dataset::open(uri.as_str()).await?;
     let op = stale.cleanup(expire_below(stale.version_id(), false));
     let ready = super::distributed::prepare(&op, None).await?;
     stale
@@ -46,7 +47,7 @@ async fn retention_rejects_replaced_table(
         .remove_dir_all(stale.table_state.base.clone())
         .await?;
     let mut current = write().await?;
-    current.append(data(), None).await?;
+    current.append(data(), Some(params())).await?;
     let rows = current.scan().try_into_batch().await?;
 
     assert!(matches!(op.explain().await, Err(Error::Cleanup { .. })));
@@ -174,30 +175,121 @@ async fn retention_rejects_recreated_branch() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
-async fn inline_only_cleanup_needs_an_identity(
-    #[values(false, true)] enable_table_uuid: bool,
-) -> Result<()> {
+async fn transferred_manifest_cannot_inherit_a_recreated_branch() -> Result<()> {
+    use prost::Message;
+
+    MockClock::set_system_time(Duration::from_secs(3600));
     let uri = TempStrDir::default();
-    let ds = Dataset::write(
+    let mut main = Dataset::write(
         some_batch(),
         uri.as_str(),
         Some(WriteParams {
-            disable_transaction_file: true,
-            enable_table_uuid,
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
     .await?;
-    assert!(ds.manifest.transaction_file.is_none());
-    let op = ds.cleanup(expire_below(2, false));
-    if enable_table_uuid {
-        assert_eq!(op.execute().await?.old_versions, 0);
-    } else {
-        let err = op.execute().await.unwrap_err();
-        assert_contains!(err.to_string(), "without a table UUID");
+    let inline = || {
+        Some(WriteParams {
+            disable_transaction_file: true,
+            ..Default::default()
+        })
+    };
+    let mut old = main.create_branch("dev", 1, None).await?;
+    old.append(some_batch(), inline()).await?;
+    let saved = lance_table::format::pb::Manifest::from(old.manifest.as_ref()).encode_to_vec();
+    main.delete_branch("dev").await?;
+    let mut current = main.create_branch("dev", 1, None).await?;
+    current.append(some_batch(), inline()).await?;
+    assert!(current.manifest.transaction_file.is_none());
+    assert_eq!(old.manifest.table_uuid, current.manifest.table_uuid);
+    assert_eq!(
+        old.manifest.timestamp_nanos,
+        current.manifest.timestamp_nanos
+    );
+    let stale = DatasetBuilder::from_uri(current.uri())
+        .with_serialized_manifest(&saved)?
+        .load()
+        .await?;
+    assert_eq!(
+        stale.table_state.branch_identifier,
+        current.table_state.branch_identifier
+    );
+
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert!(matches!(
+        explain_expire_versions(&stale, &policy).await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert!(matches!(
+        stale.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+    assert_eq!(current.count_versions().await?, 2);
+    let reopened = Dataset::open(current.uri()).await?;
+    assert_eq!(
+        reopened
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await?
+            .old_versions,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_only_cleanup_requires_a_stored_generation() -> Result<()> {
+    use prost::Message;
+
+    let uri = TempStrDir::default();
+    let params = || WriteParams {
+        disable_transaction_file: true,
+        enable_table_uuid: false,
+        ..Default::default()
+    };
+    let mut ds = Dataset::write(some_batch(), uri.as_str(), Some(params())).await?;
+    ds.append(some_batch(), Some(params())).await?;
+    let mut reopened = Dataset::open(uri.as_str()).await?;
+    assert!(reopened.manifest.transaction_file.is_none());
+    assert!(reopened.manifest.table_uuid.is_none());
+    assert!(reopened.manifest_location().identity.is_none());
+
+    let saved = lance_table::format::pb::Manifest::from(reopened.manifest.as_ref()).encode_to_vec();
+    let supplied = DatasetBuilder::from_uri(uri.as_str())
+        .with_serialized_manifest(&saved)?
+        .load()
+        .await?;
+    assert!(supplied.manifest_location().e_tag.is_some());
+    assert!(matches!(
+        supplied.cleanup(expire_below(2, false)).execute().await,
+        Err(Error::Cleanup { .. })
+    ));
+
+    let token = reopened.manifest_location().e_tag.clone();
+    for etag in [None, Some("W/\"weak\"".to_owned())] {
+        reopened.table_state.manifest_location.e_tag = etag;
+        let err = reopened
+            .cleanup(expire_below(2, false))
+            .execute()
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "stored manifest generation");
     }
+    reopened.table_state.manifest_location.e_tag = token;
+    let policy = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        explain_expire_versions(&reopened, &policy).await?.versions,
+        vec![1]
+    );
+    let removed = reopened.cleanup(expire_below(2, false)).execute().await?;
+    assert_eq!(removed.old_versions, 1);
+    assert_eq!(reopened.count_versions().await?, 1);
     Ok(())
 }
 

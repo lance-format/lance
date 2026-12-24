@@ -1536,9 +1536,14 @@ impl Dataset {
     /// The returned operation can be explained without deleting files, or
     /// executed to re-evaluate the current dataset state and remove files.
     /// Both return an invalid-input error when this dataset is checked out at a
-    /// detached version. The checked-out commit must still exist. A main branch
-    /// without a table UUID needs a transaction file or a manifest record identity
-    /// to distinguish the original table from a replacement at the same path.
+    /// detached version. The checked-out commit must still exist. Without a
+    /// transaction file, a main table UUID or a stored record identity, cleanup
+    /// requires a stored manifest with an unchanged strong ETag. Reopen
+    /// the dataset if the handle lacks that token. On stores without strong ETags,
+    /// run cleanup from a commit written with transaction files enabled.
+    ///
+    /// Serialize same-path drop and recreation with cleanup and version expiry.
+    /// Checking the snapshot cannot fence a replacement during deletion.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }

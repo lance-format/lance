@@ -374,7 +374,8 @@ pub async fn explain_expire_versions(
 /// them.
 ///
 /// Never removes the newest version, a tagged version on the current branch, or a version
-/// a branch is rooted at.
+/// a branch is rooted at. The snapshot identity and same-path drop restrictions
+/// of [`Dataset::cleanup`] also apply to expiry.
 ///
 /// If the namespace cannot guarantee that deleting a manifest retires the
 /// version, nonempty plans return `NotSupported`. See [`explain_expire_versions`].

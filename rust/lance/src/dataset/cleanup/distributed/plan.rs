@@ -7,6 +7,7 @@ use super::super::inspection::read_listed_manifest;
 use super::super::locations::remove_prefix;
 use super::*;
 use crate::dataset::refs::{BranchContents, MAIN_BRANCH};
+use crate::dataset::version_retention::cleanup_generation;
 
 fn owner_id(dataset: &Dataset) -> Result<Uuid> {
     let state = &dataset.table_state;
@@ -22,6 +23,7 @@ fn owner_id(dataset: &Dataset) -> Result<Uuid> {
         dataset.manifest.table_uuid,
         &dataset.manifest.transaction_file,
         &dataset.manifest_location().identity,
+        cleanup_generation(dataset).map(|loc| (loc.path.as_ref(), &loc.e_tag)),
     ))?);
     Uuid::from_slice(&digest[..16]).map_err(|e| Error::internal(e.to_string()))
 }

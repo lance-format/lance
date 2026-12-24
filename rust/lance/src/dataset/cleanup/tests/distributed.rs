@@ -1303,6 +1303,32 @@ async fn retention_uses_the_current_record_when_listing_storage(
         Some(identity)
     );
     assert!(matches!(op.execute().await, Err(Error::Cleanup { .. })));
+    if disable_transaction_file {
+        use prost::Message;
+
+        let saved = lance_table::format::pb::Manifest::from(ds.manifest.as_ref()).encode_to_vec();
+        let reader =
+            DatasetBuilder::from_uri(uri.as_str()).with_commit_handler(ds.commit_handler());
+        let supplied = reader
+            .clone()
+            .with_serialized_manifest(&saved)?
+            .load()
+            .await?;
+        let current = reader.load().await?;
+        assert_eq!(
+            supplied.manifest_location().identity,
+            current.manifest_location().identity
+        );
+        let stale = supplied.cleanup(expire_below(1, false));
+        assert!(matches!(
+            prepare(&stale, None).await,
+            Err(Error::Cleanup { .. })
+        ));
+        assert_eq!(
+            current.cleanup(expire_below(1, false)).execute().await?,
+            RemovalStats::default()
+        );
+    }
     Ok(())
 }
 
