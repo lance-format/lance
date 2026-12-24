@@ -241,7 +241,6 @@ async fn cleanup_fails_when_a_tagged_manifest_vanishes() {
 /// file they reference must still reach the inspection.
 #[tokio::test]
 async fn large_manifests_record_every_reference() {
-    use super::super::inspection::{MIN_FRAGMENTS_ON_CPU, MIN_MANIFEST_BYTES_ON_CPU};
     use lance_table::io::manifest::read_encoded_manifest;
 
     let fixture = MockDatasetFixture::try_new().unwrap();

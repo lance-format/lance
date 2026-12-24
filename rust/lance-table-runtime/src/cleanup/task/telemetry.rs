@@ -12,46 +12,46 @@ use super::RemovalStats;
 
 /// Time spent in one cleanup phase, in seconds, labelled by `phase`.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_PHASE_DURATION: &str = "lance_cleanup_phase_duration_seconds";
+pub const METRIC_PHASE_DURATION: &str = "lance_cleanup_phase_duration_seconds";
 /// Manifests handled by the sweep, labelled by `outcome` (`read` or `skipped`).
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_MANIFESTS: &str = "lance_cleanup_manifests_total";
+pub const METRIC_MANIFESTS: &str = "lance_cleanup_manifests_total";
 /// Managed blob column summary lookups.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_BLOB_SUMMARIES: &str = "lance_cleanup_blob_ref_summaries_total";
+pub const METRIC_BLOB_SUMMARIES: &str = "lance_cleanup_blob_ref_summaries_total";
 /// Inventory admission outcomes.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_INVENTORY: &str = "lance_cleanup_inventory_total";
+pub const METRIC_INVENTORY: &str = "lance_cleanup_inventory_total";
 /// Bytes written by completed cleanup merges.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_SPILL_BYTES: &str = "lance_cleanup_spill_bytes_total";
+pub const METRIC_SPILL_BYTES: &str = "lance_cleanup_spill_bytes_total";
 /// Hash partitions spilled by completed cleanup merges.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_SPILL_PARTITIONS: &str = "lance_cleanup_spill_partitions_total";
+pub const METRIC_SPILL_PARTITIONS: &str = "lance_cleanup_spill_partitions_total";
 /// Data and payload files selected for deletion from expired manifests.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_FAST_PATH_CANDIDATES: &str = "lance_cleanup_fast_path_candidates_total";
+pub const METRIC_FAST_PATH_CANDIDATES: &str = "lance_cleanup_fast_path_candidates_total";
 /// Cleanup manifest read attempts.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_MANIFEST_OPENS: &str = "lance_cleanup_manifest_opens_total";
+pub const METRIC_MANIFEST_OPENS: &str = "lance_cleanup_manifest_opens_total";
 /// Blob cleanup skips due to unresolved local references.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_BLOB_SKIPS: &str = "lance_cleanup_unresolved_local_reference_skips_total";
+pub const METRIC_BLOB_SKIPS: &str = "lance_cleanup_unresolved_local_reference_skips_total";
 /// Index metadata entries decoded while reading manifests.
 #[cfg(feature = "metrics")]
 pub(super) const METRIC_INDEXES: &str = "lance_cleanup_indexes_total";
 /// Objects returned by the managed-subtree listings.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_LISTED_OBJECTS: &str = "lance_cleanup_listed_objects_total";
+pub const METRIC_LISTED_OBJECTS: &str = "lance_cleanup_listed_objects_total";
 /// Files classified as cleanup candidates, labelled by `kind`.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_CANDIDATES: &str = "lance_cleanup_candidates_total";
+pub const METRIC_CANDIDATES: &str = "lance_cleanup_candidates_total";
 /// Delete requests cleanup issued, one per single-file delete or bulk batch.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_DELETE_REQUESTS: &str = "lance_cleanup_delete_requests_total";
+pub const METRIC_DELETE_REQUESTS: &str = "lance_cleanup_delete_requests_total";
 /// Paths handed to delete requests.
 #[cfg(feature = "metrics")]
-pub(super) const METRIC_DELETE_PATHS: &str = "lance_cleanup_delete_paths_total";
+pub const METRIC_DELETE_PATHS: &str = "lance_cleanup_delete_paths_total";
 /// Files removed, labelled by `kind`.
 #[cfg(feature = "metrics")]
 pub(super) const METRIC_FILES_REMOVED: &str = "lance_cleanup_files_removed_total";

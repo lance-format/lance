@@ -417,7 +417,7 @@ impl TableState {
 pub struct TableView<'a> {
     pub(crate) state: &'a TableState,
     /// The checked-out manifest.
-    pub manifest: &'a Arc<Manifest>,
+    pub(crate) manifest: &'a Arc<Manifest>,
     pub(crate) refs: &'a Refs,
 }
 

@@ -8,6 +8,10 @@ use super::inspection::{
 };
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
+use crate::{
+    Table, TableView,
+    frag_reuse::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content},
+};
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use lance_core::utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS};
@@ -19,10 +23,6 @@ use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
-use lance_table_runtime::{
-    Table, TableView,
-    frag_reuse::{decode_frag_reuse_ledger_from_content, extract_raw_frag_reuse_content},
-};
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future;
@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-pub(super) async fn checkout(dataset: TableView<'_>, name: &str) -> Result<Table> {
+pub async fn checkout(dataset: TableView<'_>, name: &str) -> Result<Table> {
     dataset
         .checkout_branch_with_manifest_observer(name, super::telemetry::record_manifest_open)
         .await
@@ -62,13 +62,13 @@ pub(super) fn cascade_branch_task<'a>(
 }
 
 impl<'a> CleanupTask<'a> {
-    pub(super) async fn find_referenced_branches(&self) -> Result<Vec<(String, u64)>> {
+    pub async fn find_referenced_branches(&self) -> Result<Vec<(String, u64)>> {
         let current_branch_id = self.dataset.branch_identifier().await?;
         let all_branches = self.dataset.branches().list().await?;
         Ok(current_branch_id.collect_referenced_versions(&all_branches))
     }
 
-    pub(super) async fn expiring_branch_sources(
+    pub async fn expiring_branch_sources(
         &self,
         branches: &[(String, u64)],
         expiry: &VersionExpiry,
@@ -135,7 +135,7 @@ impl<'a> CleanupTask<'a> {
         )
     }
 
-    pub(super) async fn retain_branch_lineage_files(
+    pub async fn retain_branch_lineage_files(
         &self,
         inspection: CleanupInspection,
         referenced_branches: &[(String, u64)],

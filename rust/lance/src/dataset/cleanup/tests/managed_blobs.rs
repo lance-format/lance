@@ -248,7 +248,6 @@ fn s3_params(opendal: bool) -> StorageParams {
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn opendal_preserves_live_blob_under_trailing_space_root() -> Result<()> {
-    use super::super::external_merge::PayloadMerge;
     use lance_table_runtime::blob::payload_key;
     let (store, base) = Storage::from_uri_and_params(
         Arc::new(StorageRegistry::default()),
@@ -307,7 +306,6 @@ async fn payload_join_respects_storage_encoding(
     #[case] reference_opendal: bool,
     #[case] reference_base: &str,
 ) -> Result<()> {
-    use super::super::external_merge::PayloadMerge;
     use lance_table_runtime::blob::payload_key;
     let (store, _) = Storage::from_uri_and_params(
         Arc::new(StorageRegistry::default()),
@@ -805,10 +803,8 @@ async fn lineage_charges_rejected_multi_column_summary(
             .fast_path(true),
         CleanupAction::Execute,
     )?;
-    let mut state = CleanupInspection {
-        cached_reference_bytes: task.payload_merge.memory_budget_bytes / 4,
-        ..Default::default()
-    };
+    let mut state = CleanupInspection::default();
+    state.cached_reference_bytes = task.payload_merge.memory_budget_bytes / 4;
     state.column_plan.budget = tight_plan.then_some(64 << 10);
     let add_snapshot = |state: &mut CleanupInspection, source| {
         state.column_plan.add(
@@ -939,11 +935,9 @@ async fn nested_columns_share_one_summary_read() -> Result<()> {
             .fast_path(true),
         CleanupAction::Execute,
     )?;
-    let mut full_cache = CleanupInspection {
-        cached_index_bytes: task.payload_merge.memory_budget_bytes / 8,
-        cached_reference_bytes: task.payload_merge.memory_budget_bytes / 4,
-        ..Default::default()
-    };
+    let mut full_cache = CleanupInspection::default();
+    full_cache.cached_index_bytes = task.payload_merge.memory_budget_bytes / 8;
+    full_cache.cached_reference_bytes = task.payload_merge.memory_budget_bytes / 4;
     for snapshot in [&vanished, &original, &projected] {
         full_cache.column_plan.add(
             &snapshot.table_state.base,

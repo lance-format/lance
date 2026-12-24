@@ -6,14 +6,14 @@
 use super::{
     BaseDataReferences, CleanupInspection, CleanupTask, LocalExternalData, ReferencedFiles,
 };
+use crate::blob::is_local_scheme;
+use crate::blob::locate::data_file_key_from_path;
+use crate::refs::normalize_branch;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::{Storage, StorageRegistry, uri_to_url};
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
-use lance_table_runtime::blob::is_local_scheme;
-use lance_table_runtime::blob::locate::data_file_key_from_path;
-use lance_table_runtime::refs::normalize_branch;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::warn;
 
-pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
+pub fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     let relative_parts = path.prefix_match(prefix);
     if relative_parts.is_none() {
         return path.clone();
@@ -53,7 +53,7 @@ pub(super) fn relative_local_data_path(
 
 /// Whether `uri` may refer to `base`.
 /// Unknown locations match so cleanup does not delete live files.
-pub(super) fn may_be_same_location(
+pub fn may_be_same_location(
     registry: &StorageRegistry,
     store: &Storage,
     storage_options: Option<&HashMap<String, String>>,
@@ -71,9 +71,7 @@ pub(super) fn may_be_same_location(
     };
     // The prefix includes the base's storage options, including the Azure account.
     let same_store = match registry.calculate_storage_prefix(uri, storage_options) {
-        Ok(prefix) => {
-            lance_table_runtime::blob::may_be_same_store(registry, store, url.scheme(), &prefix)
-        }
+        Ok(prefix) => crate::blob::may_be_same_store(registry, store, url.scheme(), &prefix),
         Err(_) => true,
     };
     if !same_store {
@@ -257,12 +255,7 @@ impl<'a> CleanupTask<'a> {
                 let may_share_store = prefix.as_ref() == Some(&store.store_prefix)
                     || (retained
                         && prefix.as_ref().is_none_or(|prefix| {
-                            lance_table_runtime::blob::may_be_same_store(
-                                &registry,
-                                store,
-                                url.scheme(),
-                                prefix,
-                            )
+                            crate::blob::may_be_same_store(&registry, store, url.scheme(), prefix)
                         }));
                 if let Some(parts) = may_share_store
                     .then(|| data_dir.prefix_match(&primary_data_dir))
@@ -391,7 +384,7 @@ impl<'a> CleanupTask<'a> {
     ///
     /// Use branch lineage for inherited roots, excluding bases copied
     /// unchanged. Fall back to location checks for other bases.
-    pub(super) fn parent_base_ids(&self, manifest: &Manifest) -> BTreeSet<Option<u32>> {
+    pub fn parent_base_ids(&self, manifest: &Manifest) -> BTreeSet<Option<u32>> {
         let own = &self.dataset.manifest;
         // A source on main may be recorded as `main`, as the Java binding does.
         let branch = normalize_branch(own.branch.as_deref());

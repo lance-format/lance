@@ -7,8 +7,8 @@ use super::super::{
     locations::relative_local_data_path,
 };
 use super::*;
+use crate::blob::is_local_scheme;
 use lance_table::cleanup::file_verdict::FileReference;
-use lance_table_runtime::blob::is_local_scheme;
 
 use std::sync::Mutex;
 

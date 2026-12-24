@@ -333,7 +333,7 @@ async fn cleanup_policy_alias_feeds_retention_policy_setter() {
         .with_retention_policy(alias)
         .unwrap();
     assert_eq!(
-        operation.retention_policy.as_deref(),
+        operation.retention_policy(),
         Some(RetentionPolicy::default().rules())
     );
 }
@@ -486,12 +486,12 @@ async fn cleanup_retention_policy_ladder(
             ]))
             .unwrap()
     };
-    operation.policy.delete_unverified = delete_unverified;
+    operation.policy_mut().delete_unverified = delete_unverified;
     let mut expected = vec![3, 4, 6, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20];
     if protected {
         dataset.tags().create("keep-oldest", 1).await.unwrap();
-        operation.policy.error_if_tagged_old_versions = false;
-        operation.policy.versions = Some(
+        operation.policy_mut().error_if_tagged_old_versions = false;
+        operation.policy_mut().versions = Some(
             (1..=20)
                 .filter(|version| ![2, 5].contains(version))
                 .collect(),
@@ -629,7 +629,7 @@ async fn cleanup_keeps_one_per_period(
             .await
             .unwrap()
             .unwrap();
-        operation.policy.delete_unverified = delete_unverified;
+        operation.policy_mut().delete_unverified = delete_unverified;
         operation
     } else {
         dataset
@@ -726,7 +726,7 @@ async fn cleanup_separates_expiration_and_thinning(
             .unwrap()
     };
     if filtered {
-        operation.policy.versions = Some((2..14).filter(|version| *version != 6).collect());
+        operation.policy_mut().versions = Some((2..14).filter(|version| *version != 6).collect());
         expected_versions.extend([1, 6]);
         expected_versions.sort_unstable();
     }
@@ -1026,7 +1026,7 @@ async fn cleanup_thinning_requires_two_days(#[case] age: Duration) {
         .cleanup(CleanupPolicy::default())
         .with_keep_one(Duration::from_secs(1), MIN_THINNING_AGE)
         .unwrap();
-    operation.retention_policy = Some(vec![CleanupRule::KeepOne {
+    *operation.retention_policy_mut() = Some(vec![CleanupRule::KeepOne {
         per_interval: Duration::from_secs(1),
         older_than: age,
     }]);

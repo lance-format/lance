@@ -94,10 +94,10 @@ async fn prepare_scans(
     plan: &DistributedCleanupPlan,
 ) -> Result<Ready> {
     let header = CleanupPlanHeader::decode(&plan.header().encode()?)?;
-    assert_eq!(header.read_version(), op.dataset.version_id());
+    assert_eq!(header.read_version(), op.dataset().version_id());
     let mut controls = Vec::new();
     let mut groups: Vec<Vec<CleanupRecord>> = vec![vec![]; PARTITIONS as usize];
-    let workers = [op.dataset; 3];
+    let workers = [op.dataset(); 3];
     let mut tasks = plan
         .work()
         .enumerate()
@@ -147,7 +147,7 @@ async fn prepare_scans(
             &header,
             &summary,
             partition as u32,
-            op.payload_merge,
+            op.payload_merge(),
             input(group),
         );
         while let Some(output) = merged.try_next().await? {
@@ -181,7 +181,7 @@ async fn parity(
     inventory: Option<Inventory>,
     no_lists: Option<&MockDatasetFixture>,
 ) -> Result<CleanupReport> {
-    let dataset = op.dataset;
+    let dataset = op.dataset();
     let store = &dataset.state().storage;
     let files = || {
         store
@@ -290,21 +290,15 @@ async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<
     config
         .config
         .insert("lance.auto_cleanup.retain_versions".into(), "2".into());
-    let operation = policy::build_cleanup_operation_at(
-        ds.table_view(),
-        &config,
-        true,
-        now,
-        Some(&captured),
-        None,
-    )
-    .await?
-    .unwrap();
+    let operation =
+        build_cleanup_operation_at(ds.table_view(), &config, true, now, Some(&captured), None)
+            .await?
+            .unwrap();
     assert_eq!(
-        operation.policy.before_timestamp,
+        operation.policy().before_timestamp,
         Some(now - TimeDelta::hours(1))
     );
-    assert_eq!(operation.policy.before_version, Some(1));
+    assert_eq!(operation.policy().before_version, Some(1));
     let task = CleanupTask::new(&operation, CleanupAction::DistributedScan)?;
     let discovery = task
         .discover_at(
@@ -1482,7 +1476,7 @@ async fn retention_must_not_finalize_a_staged_commit(
         .cleanup(expire_below(1, false))
         .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
     assert_eq!(op.explain().await?.stats, RemovalStats::default());
-    let tip = super::super::branches::checkout(ds.table_view(), "main").await?;
+    let tip = checkout(ds.table_view(), "main").await?;
     assert_eq!(tip.manifest_location().path, staged);
     if is_unlisted {
         assert_eq!(op.execute().await?, RemovalStats::default());

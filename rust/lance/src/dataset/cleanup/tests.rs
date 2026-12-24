@@ -4,20 +4,19 @@
 //! Shared cleanup fixtures and scenario modules.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     env,
     fmt::Debug,
     future,
+    path::PathBuf,
     process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
-use super::deletion::{BULK_DELETE_BATCH_FILES, BULK_DELETE_MIN_FILES, expired_manifest_size};
-use super::locations::{may_be_same_location, remove_prefix};
-use super::test_util::{FAIL_CHILD_PLAN, FAIL_CHILD_SPILL, FULL_BLOB_CACHES};
 use super::*;
 use crate::blob::{BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
 use crate::dataset::TRANSACTIONS_DIR;
@@ -42,6 +41,7 @@ use arrow_array::{
     Int32Array, RecordBatch, RecordBatchIterator, RecordBatchReader, UInt64Array, types::Int32Type,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use chrono::{DateTime, TimeDelta, Utc};
 use datafusion::common::assert_contains;
 use detached::commit_detached_delete;
 use futures::stream::BoxStream;
@@ -57,19 +57,27 @@ use lance_io::storage::{
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions,
     PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
-use lance_io::storage::{Storage, StorageParams, StorageRegistry};
+use lance_io::storage::{Path, Storage, StorageParams, StorageRegistry};
 use lance_io::utils::testing::{DelayConfig, DelayedBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
-use lance_table::cleanup::retention::MIN_THINNING_AGE;
-use lance_table::format::{BasePath, Fragment};
+use lance_table::cleanup::{
+    expiry::VersionExpiry,
+    file_verdict::{ReferencedFiles, staging_manifest_version},
+    retention::MIN_THINNING_AGE,
+};
+use lance_table::format::{BasePath, Fragment, IndexMetadata, is_detached_version};
 use lance_table::io::commit::{
-    RenameCommitHandler, read_version_hint, uses_version_hint, write_version_hint,
+    ManifestLocation, RenameCommitHandler, read_version_hint, uses_version_hint, write_version_hint,
 };
 use lance_table::io::deletion::deletion_file_path;
+use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
+use lance_table_runtime::cleanup::internals::*;
+use lance_table_runtime::{AsTableView, TableView};
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector, some_batch};
 use mock_instant::thread_local::MockClock;
 use rstest::rstest;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 mod auto_cleanup;
@@ -838,9 +846,7 @@ fn expire_below(version: u64, delete_unverified: bool) -> CleanupPolicy {
 }
 
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{
-    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
-};
+use lance_table::io::commit::{ManifestNamingScheme, VersionTagResolver, VersionTags};
 
 /// `(path, size, identity)` per version.
 #[derive(Debug, Default)]
@@ -1134,7 +1140,6 @@ async fn cleanup_counts_branch_checkout_only_on_cache_miss(
 #[cfg(feature = "metrics")]
 #[test]
 fn cleanup_records_phase_metrics() {
-    use super::telemetry;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     let recorder = DebuggingRecorder::new();

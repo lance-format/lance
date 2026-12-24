@@ -5,6 +5,7 @@
 
 use super::deletion::validate_delete_rate_limit;
 use super::{CleanupOperation, CleanupPolicy, CleanupPolicyBuilder, Clock};
+use crate::{AsTableView, TableView, cleanup::MemWalBlobProtection};
 use chrono::{DateTime, TimeDelta, Utc};
 use humantime::parse_duration;
 use lance_core::{Error, Result};
@@ -12,7 +13,6 @@ use lance_table::cleanup::retention::{MIN_THINNING_AGE, parse_cleanup_policy};
 use lance_table::feature_flags::validate_auto_cleanup_config;
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
-use lance_table_runtime::{AsTableView, TableView, cleanup::MemWalBlobProtection};
 use std::sync::Arc;
 
 impl CleanupPolicyBuilder {
@@ -151,7 +151,7 @@ impl<'a> CleanupOperation<'a> {
     }
 }
 
-pub(super) async fn build_cleanup_operation_at<'a>(
+pub async fn build_cleanup_operation_at<'a>(
     dataset: TableView<'a>,
     manifest: &Manifest,
     cascade: bool,

@@ -9,6 +9,10 @@ use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
     DeleteExecution, ExpiredManifest,
 };
+use crate::blob::is_local_scheme;
+use crate::cleanup::blob_protection::MemWalBlobsGuard;
+use crate::refs::REFS_DIR;
+use crate::version_retention::{calculate_duration, ensure_storage_cleanup_supported};
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance_core::utils::tracing::{
@@ -19,12 +23,6 @@ use lance_core::{Error, Result};
 use lance_io::storage::{ListOptions, Path, Storage};
 use lance_table::cleanup::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
-use lance_table_runtime::blob::is_local_scheme;
-use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
-use lance_table_runtime::refs::REFS_DIR;
-use lance_table_runtime::version_retention::{
-    calculate_duration, ensure_storage_cleanup_supported,
-};
 
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -36,10 +34,10 @@ use tracing::{Span, debug, info, warn};
 
 /// Paths handed to one bulk-delete request. S3's `DeleteObjects` accepts up to
 /// 1000 keys per request; other stores may split or process them individually.
-pub(super) const BULK_DELETE_BATCH_FILES: usize = 1_000;
+pub const BULK_DELETE_BATCH_FILES: usize = 1_000;
 /// Below this many paths a single-object delete per path issues no more requests than
 /// a bulk request, while preserving precise per-path outcomes.
-pub(super) const BULK_DELETE_MIN_FILES: usize = 100;
+pub const BULK_DELETE_MIN_FILES: usize = 100;
 
 /// Size of an expired manifest, for `bytes_removed`.
 ///
@@ -50,7 +48,7 @@ pub(super) const BULK_DELETE_MIN_FILES: usize = 100;
 /// first and acts after, so a concurrent cleanup can remove one in between - and that is
 /// the outcome this sweep wanted. Propagating `NotFound` here would abandon an entire
 /// sweep over a single file that is already in the desired state.
-pub(super) async fn expired_manifest_size(
+pub async fn expired_manifest_size(
     storage: &Storage,
     path: &Path,
     known: Option<u64>,
@@ -75,7 +73,7 @@ pub(super) fn create_delete_limiter(
     })
 }
 
-pub(super) fn validate_delete_concurrency(value: usize) -> Result<()> {
+pub fn validate_delete_concurrency(value: usize) -> Result<()> {
     if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&value) {
         return Err(Error::invalid_input(format!(
             "delete_concurrency must be between 1 and {}, got {value}",
@@ -315,7 +313,7 @@ impl<'a> CleanupTask<'a> {
         local_root: &OnceCell<Option<PathBuf>>,
     ) -> Result<Option<String>> {
         let store = &self.dataset.state().storage;
-        let Some(key) = lance_table_runtime::blob::payload_key(store, &file.path).await? else {
+        let Some(key) = crate::blob::payload_key(store, &file.path).await? else {
             return Ok(None);
         };
         if is_local_scheme(store.scheme()) {
@@ -650,7 +648,7 @@ impl<'a> CleanupTask<'a> {
             }
         }
         drop(data);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if self.phase_barrier.is_some()
             && self.dataset.manifest.branch.is_some()
             && let Ok(ready) = super::test_util::FAIL_CHILD_SPILL.try_with(Arc::clone)
@@ -865,7 +863,7 @@ impl<'a> CleanupTask<'a> {
                 // Poll the merge and tag checks for the first batch before
                 // releasing any branch, including when this step is empty.
                 if let Some(barrier) = barrier.take() {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-util"))]
                     if self.dataset.manifest.branch.is_none() {
                         let _ =
                             super::test_util::FAIL_CHILD_PLAN.try_with(|ready| ready.notify_one());

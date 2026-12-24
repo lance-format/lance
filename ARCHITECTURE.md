@@ -17,6 +17,7 @@ Java API -----> JNI bindings ---+-> lance (Dataset and query orchestration)
                                 |                          +-> lance-index
                                 |                          +-> lance-file / lance-io
                                 |
+                                +-> lance-table-runtime (table reads, writes, and maintenance)
                                 +-> lance-table (manifest and transactions)
                                 +-> lance-index (index algorithms and storage)
                                 +-> lance-file / lance-encoding / lance-io
@@ -58,6 +59,7 @@ lance/
 |   |           |-- prewarm.rs         # cache residency and diagnostics
 |   |           |-- segment.rs         # segment metadata/capability rules
 |   |           `-- remap.rs           # streaming row-address remapping
+|   |-- lance-table-runtime/           # table handle, local reads/writes, maintenance
 |   |-- lance-table/                   # manifests, transactions, format metadata
 |   |-- lance-index/                   # index formats, builders, scorers, search
 |   |-- lance-file/                    # Lance file reader/writer
@@ -151,6 +153,22 @@ public compaction contracts. The adjacent modules separate the lifecycle:
 Blob rewrite is a Blob-domain capability shared by compaction, updates,
 merge-insert, scans, and managed clones. A caller supplies a schema, a batch,
 and row addresses; it does not duplicate Blob traversal or descriptor logic.
+
+### Version retention and cleanup
+
+Cleanup is split by what each part needs, so a caller without DataFusion can run
+it:
+
+- `lance-table/src/cleanup/` owns the decisions that need only values in memory:
+  which versions a policy expires and what happens to each listed file.
+- `lance-table-runtime/src/version_retention.rs` and `expire.rs` own which
+  versions are protected and how expired manifests are removed.
+- `lance-table-runtime/src/cleanup/` lists files, reads manifests, and deletes,
+  in one process or split across workers.
+- `lance/src/dataset/cleanup.rs` holds the `Dataset` entry points.
+  `cleanup/mem_wal.rs` implements `MemWalBlobProtection`, which reports the
+  managed blobs MemWAL shards may still need. Without an implementation, cleanup
+  keeps every managed blob of a table that has a MemWAL index.
 
 ### Dataset index lifecycle
 
@@ -260,6 +278,7 @@ Tests stay with the contract they protect:
 | Compaction | `dataset/optimize/tests/` grouped by planning, execution, commit, overlays, lineage, indexes, vectors, and Blob behavior |
 | Blob rewrite | Unit tests in `dataset/blob/rewrite.rs` and compaction-path tests in `dataset/optimize/tests/blob.rs` |
 | Dataset indexes | Private-state tests beside each index owner module; cross-module behavior in `index/tests/` grouped by create, lifecycle, loading, merge, nested fields, optimize, and statistics |
+| Version retention and cleanup | Decision tests in `lance-table/src/cleanup/`; end-to-end behavior in `lance/src/dataset/cleanup/tests/` and `lance/src/dataset/expire.rs` |
 | Merge-insert | Job-owned planning, unit-state, indexed, and lineage tests in `dataset/write/merge_insert/job/tests/`; public operation, concurrency, semantics, deferred-condition, subcolumn, and type tests in `dataset/write/merge_insert/tests/` |
 | MemWAL writes | Tests beside owner modules plus `dataset/mem_wal/write/tests/` for end-to-end writes, WAL replay, schema evolution, and integration |
 | Python API and PyO3 | Python tests grouped by user capability, plus Rust binding tests where FFI conversion or lifetime behavior is the contract |
