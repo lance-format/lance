@@ -13,7 +13,7 @@ use roaring::RoaringTreemap;
 pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantization> {
     pub dataset: Option<Dataset>,
     pub column: String,
-    pub store: ObjectStore,
+    pub store: Storage,
     pub index_dir: Path,
     pub distance_type: DistanceType,
     /// Automatic updates may omit this until the final partition count is known.
@@ -88,7 +88,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         // a fresh build's domain.
         let address_domain = fresh_vector_build_address_domain(&dataset, ivf_params.as_ref());
         Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.table_state.storage.as_ref().clone(),
             format_version: dataset_format_version(&dataset),
             dataset: Some(dataset),
             column,
@@ -2070,7 +2070,7 @@ pub(in crate::index::vector) mod tests {
     ) -> Arc<IVFIndex<S, FlatQuantizer>> {
         Arc::new(
             IVFIndex::try_new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir(),
                 id,
                 None,
@@ -3002,7 +3002,7 @@ pub(in crate::index::vector) mod tests {
         .await?;
         let open = |id| {
             IVFIndex::<FlatIndex, ProductQuantizer>::try_new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir(),
                 id,
                 None,
@@ -3175,7 +3175,7 @@ pub(in crate::index::vector) mod tests {
         };
         let open = |id| {
             IVFIndex::<S, Q>::try_new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir(),
                 id,
                 None,

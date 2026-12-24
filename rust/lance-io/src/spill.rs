@@ -341,7 +341,7 @@ impl DiskQuota {
 /// The byte sink handed out by [`SpillStore::new_spill`].
 ///
 /// It optionally reserves a [`DiskQuota`] as bytes are written (keeping cap
-/// enforcement inside the spill store rather than in [`ObjectStore`], and
+/// enforcement inside the spill store rather than in [`Storage`], and
 /// working for any backend the store opens), and flips a shared `finished` flag
 /// on shutdown so the paired [`Spill`] knows the bytes are complete.
 struct SpillWriter {
@@ -1256,7 +1256,7 @@ impl Reader for SpillReader {
     }
 
     fn io_parallelism(&self) -> usize {
-        crate::object_store::DEFAULT_LOCAL_IO_PARALLELISM
+        crate::storage::DEFAULT_LOCAL_IO_PARALLELISM
     }
 
     fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
@@ -1337,9 +1337,9 @@ impl Reader for SpillReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_store::ObjectStore;
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     use crate::scheduler::{ScanScheduler, SchedulerConfig, SubmittedRequest};
+    use crate::storage::Storage;
     #[cfg(feature = "metrics")]
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use rstest::rstest;
@@ -2139,14 +2139,17 @@ mod tests {
         #[async_trait]
         impl Spill for MemSpill {
             async fn reader(&self) -> Result<Box<dyn Reader>> {
-                ObjectStore::memory().open(&Path::from("/mem")).await
+                Storage::memory()
+                    .open(&Path::from("/mem"))
+                    .await
+                    .map_err(Into::into)
             }
         }
 
         #[async_trait]
         impl SpillStore for MemStore {
             async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
-                let writer = ObjectStore::memory().create(&Path::from("/mem")).await?;
+                let writer = Storage::memory().create(&Path::from("/mem")).await?;
                 Ok((writer, Box::new(MemSpill)))
             }
         }
@@ -2299,7 +2302,7 @@ mod tests {
                 assert_eq!(streamed, data);
 
                 let scheduler = ScanScheduler::new(
-                    Arc::new(ObjectStore::memory()),
+                    Arc::new(Storage::memory()),
                     SchedulerConfig::default_for_testing(),
                 );
                 let dyn_reader: Arc<dyn Reader> = reader.clone();

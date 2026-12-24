@@ -84,7 +84,7 @@ use lance::index::DatasetIndexExt;
 use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -394,7 +394,7 @@ async fn write_dataset(dir: &TempDir, counters: Arc<DeleteCounters>, versions: u
     let uri = file_object_store_uri(&dir.path().join("db"));
     let write_params = || WriteParams {
         mode: WriteMode::Overwrite,
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             backend_wrappers: vec![Arc::new(CountingStoreWrapper {
                 counters: Arc::clone(&counters),
             })],
@@ -427,7 +427,7 @@ async fn setup_orphans(orphans: usize) -> (TempDir, Dataset, Arc<DeleteCounters>
     let counters = Arc::new(DeleteCounters::default());
     let dataset = write_dataset(&dir, Arc::clone(&counters), 1).await;
     let data_dir = dataset.data_dir();
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
 
     let writes = futures::stream::iter(0..orphans).map(move |i| {
         let store = Arc::clone(&store);
@@ -721,7 +721,7 @@ fn bench_expired_manifests(c: &mut Criterion) {
     group.sample_size(env_usize("CLEANUP_BENCH_SAMPLE_SIZE", 10, 10));
     for versions in sizes {
         let (dir, dataset, _) = runtime.block_on(setup_versions(versions));
-        let store = runtime.block_on(dataset.object_store(None)).unwrap();
+        let store = runtime.block_on(dataset.storage(None)).unwrap();
         let policy = CleanupPolicy {
             before_version: Some(dataset.version().version),
             error_if_tagged_old_versions: false,
@@ -836,7 +836,7 @@ async fn setup_with_list_delay(versions: usize, delay: std::time::Duration) -> (
     let uri = file_object_store_uri(&dir.path().join("db"));
     let params = || WriteParams {
         mode: WriteMode::Overwrite,
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             backend_wrappers: vec![Arc::new(SlowListWrapper { delay })],
             ..Default::default()
         }),

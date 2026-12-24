@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::{Storage, StorageParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{ClusteringDefinition, IndexMetadata};
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
@@ -35,6 +35,7 @@ pub struct CommitBuilder<'a> {
 
 pub use lance_table_runtime::commit::{
     CommitArtifacts, CommitDecision, CommitStats, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+    ReadSnapshot,
 };
 
 impl<'a> CommitBuilder<'a> {
@@ -137,8 +138,8 @@ impl<'a> CommitBuilder<'a> {
     }
 
     /// Pass an object store to use.
-    pub fn with_object_store(mut self, object_store: Arc<ObjectStore>) -> Self {
-        self.inner = self.inner.with_object_store(object_store);
+    pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
+        self.inner = self.inner.with_storage(storage);
         self
     }
 
@@ -151,7 +152,7 @@ impl<'a> CommitBuilder<'a> {
     /// store, the source URI is opened with its own provider defaults. Supply
     /// the source store whenever it needs custom configuration, even when both
     /// URIs share an authority.
-    pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
+    pub fn with_source_store(mut self, source_store: Arc<Storage>) -> Self {
         self.inner = self.inner.with_source_store(source_store);
         self
     }
@@ -161,7 +162,7 @@ impl<'a> CommitBuilder<'a> {
     /// The source dataset's commit handler is not used.
     #[deprecated(since = "12.0.0-beta.12", note = "use with_source_store instead")]
     pub fn with_source_dataset(self, source: &Dataset) -> Self {
-        self.with_source_store(source.table_state.object_store.clone())
+        self.with_source_store(source.table_state.storage.clone())
     }
 
     /// Pass a commit handler to use for the dataset.
@@ -213,7 +214,7 @@ impl<'a> CommitBuilder<'a> {
     /// Pass store parameters to use for the dataset.
     ///
     /// If an object store is passed, these parameters will be ignored.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.inner = self.inner.with_store_params(store_params);
         self
     }
@@ -222,7 +223,7 @@ impl<'a> CommitBuilder<'a> {
     /// and retain them on the committed handle.
     pub fn with_base_store_params(
         mut self,
-        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+        base_store_params: Option<HashMap<String, StorageParams>>,
     ) -> Self {
         self.inner = self.inner.with_base_store_params(base_store_params);
         self
@@ -476,6 +477,37 @@ impl<'a> CommitBuilder<'a> {
     /// ```
     pub fn with_experimental_composite_operations(mut self, allow: bool) -> Self {
         self.inner = self.inner.with_experimental_composite_operations(allow);
+        self
+    }
+
+    /// Commit only to the table and branch that `snapshot` was read from.
+    ///
+    /// A transaction names the version it read by number. If the table or branch
+    /// was deleted and recreated since, that number can name a version the writer
+    /// never saw. With a snapshot, the commit then fails. Versions committed since
+    /// the snapshot are handled as in any other commit.
+    ///
+    /// # Errors
+    ///
+    /// - [`crate::Error::DatasetNotFound`] if the table was deleted or recreated, or
+    ///   [`crate::Error::RefConflict`] if only one of the two tables has a table UUID.
+    /// - [`crate::Error::RefNotFound`] if the branch was deleted or recreated. This includes
+    ///   a branch that was deleted with its table.
+    /// - [`crate::Error::VersionNotFound`] if the version that was read was removed. If the
+    ///   table has no table UUID, this can also mean that it was recreated.
+    /// - [`crate::Error::InvalidInput`] if the transaction read another version, or the
+    ///   destination is another branch.
+    /// - [`crate::Error::NotSupported`] for [`Self::with_detached`], [`Self::execute_batch`]
+    ///   and [`Self::execute_with_decision`].
+    ///
+    /// Storage cannot check the history and write the manifest in one step. If the
+    /// branch is recreated between the two, the version can be written although the
+    /// commit returns [`crate::Error::RefNotFound`]. If the table is recreated between
+    /// the two, a commit to the main branch can succeed.
+    ///
+    /// See [`Dataset::read_snapshot`] for an example.
+    pub fn with_read_snapshot(mut self, snapshot: ReadSnapshot) -> Self {
+        self.inner = self.inner.with_read_snapshot(snapshot);
         self
     }
 
@@ -755,14 +787,14 @@ mod tests {
         let session = Arc::new(Session::default());
         let base_store_params = HashMap::from([(
             base_uri.to_owned(),
-            ObjectStoreParams {
+            StorageParams {
                 block_size: Some(8192),
                 ..Default::default()
             },
         )]);
         // The registry holds weak references, so keep the in-memory base alive
         // across the write and reopen.
-        let (_base_store, _) = ObjectStore::from_uri_and_params(
+        let (_base_store, _) = Storage::from_uri_and_params(
             session.store_registry(),
             base_uri,
             &base_store_params[base_uri],
@@ -924,7 +956,7 @@ mod tests {
             _manifest: &mut Manifest,
             _indices: Option<Vec<IndexMetadata>>,
             _base_path: &lance_io::storage::Path,
-            _object_store: &ObjectStore,
+            _storage: &Storage,
             _manifest_writer: ManifestWriter,
             _naming_scheme: ManifestNamingScheme,
             _transaction: Option<TableTransaction>,
@@ -960,11 +992,7 @@ mod tests {
             .unwrap();
         let dataset = Arc::new(dataset);
 
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_gt!(io_stats, read_iops, 0);
         assert_io_gt!(io_stats, write_iops, 0);
 
@@ -980,11 +1008,7 @@ mod tests {
             // we shouldn't need to read anything from disk. Except we do need
             // to check for the latest version to see if we need to do conflict
             // resolution.
-            let io_stats = dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_stats_incremental();
+            let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
             assert_io_eq!(io_stats, read_iops, 1, "check latest version, i = {} ", i);
             // Should see 2 IOPs:
             // 1. Write the transaction files
@@ -1005,11 +1029,7 @@ mod tests {
         // The read version's manifest body is served from the session cache (it
         // was cached when v1 was first created), so the checkout only pays the
         // version-resolution head, not a manifest read.
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(io_stats, read_iops, 3, "load dataset + check version");
         assert_io_eq!(io_stats, write_iops, 2, "write txn + manifest");
 
@@ -1024,11 +1044,7 @@ mod tests {
         assert_eq!(new_ds.manifest().version, 8);
         // Now we have to load all previous transactions.
 
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_gt!(io_stats, read_iops, 10);
         assert_io_eq!(io_stats, write_iops, 2, "write txn + manifest");
     }
@@ -1058,11 +1074,7 @@ mod tests {
             .await
             .unwrap();
 
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental(); // Reset the stats
+        dataset.table_state.storage.as_ref().io_stats_incremental(); // Reset the stats
         let read_version = dataset.manifest().version;
         let new_ds = CommitBuilder::new(Arc::new(dataset))
             .execute(sample_transaction(read_version))
@@ -1070,11 +1082,7 @@ mod tests {
             .unwrap();
 
         // Assert io requests
-        let io_stats = new_ds
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = new_ds.table_state.storage.as_ref().io_stats_incremental();
         // This could be zero, if we decided to be optimistic. However, that
         // would mean wasted write requests (txn + manifest) if there was
         // a conflict. We choose to be pessimistic for more consistent performance.
@@ -1101,7 +1109,7 @@ mod tests {
             },
         });
         let write_params = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
@@ -1132,22 +1140,14 @@ mod tests {
                 .await
                 .unwrap();
         }
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        dataset.table_state.storage.as_ref().io_stats_incremental();
 
         let new_ds = CommitBuilder::new(original_dataset.clone())
             .execute(sample_transaction(original_dataset.manifest().version))
             .await
             .unwrap();
 
-        let io_stats = new_ds
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = new_ds.table_state.storage.as_ref().io_stats_incremental();
 
         // List the intervening versions and write the new transaction and
         // manifest. Cache hits avoid reading the intervening manifests.
@@ -1256,7 +1256,7 @@ mod tests {
             },
         });
         let write_params = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
@@ -1295,7 +1295,7 @@ mod tests {
             },
         });
         let write_params = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
@@ -1339,7 +1339,7 @@ mod tests {
             },
         });
         let write_params = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
@@ -1420,7 +1420,7 @@ mod tests {
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &lance_io::storage::Path,
-            object_store: &ObjectStore,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<TableTransaction>,
@@ -1436,7 +1436,7 @@ mod tests {
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,
@@ -1460,7 +1460,7 @@ mod tests {
             },
         });
         let write_params = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![throttled],
                 ..Default::default()
             }),
@@ -1676,7 +1676,7 @@ mod tests {
         });
         let session = Arc::new(Session::default());
         let write_params = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![throttled],
                 list_is_lexically_ordered: Some(false),
                 ..Default::default()
@@ -1715,11 +1715,7 @@ mod tests {
         }
         assert_eq!(dataset.manifest().version, 51);
 
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        dataset.table_state.storage.as_ref().io_stats_incremental();
 
         let start = std::time::Instant::now();
         let new_ds = CommitBuilder::new(dataset.clone())
@@ -1734,11 +1730,7 @@ mod tests {
             "commit took {elapsed:?}; the version hint path was likely not used"
         );
 
-        let io_stats = new_ds
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = new_ds.table_state.storage.as_ref().io_stats_incremental();
         assert!(
             io_stats.read_iops < 10,
             "read_iops = {}; a full listing was likely used",
@@ -1772,7 +1764,7 @@ mod tests {
         assert!(
             !dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(index_dir.clone())
                 .await
                 .unwrap()
@@ -1804,7 +1796,7 @@ mod tests {
         assert!(
             !dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(index_dir.clone())
                 .await
                 .unwrap()
@@ -1887,7 +1879,7 @@ mod tests {
         ));
 
         let tx_key = lance_table_runtime::caches::ManifestTransactionKey::new(
-            &committed.table_state.object_store,
+            &committed.table_state.storage,
             &committed.table_state.manifest_location,
         )
         .unwrap();

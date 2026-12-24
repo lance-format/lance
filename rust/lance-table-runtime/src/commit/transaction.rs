@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, strong_etag};
+use lance_io::storage::{Storage, strong_etag};
 use lance_select::RowAddrTreeMap;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
@@ -90,7 +90,7 @@ pub(super) async fn build_config_for_attempt(
             });
         }
         let rows = stream::iter(reads)
-            .buffered(dataset.state.object_store.io_parallelism())
+            .buffered(dataset.state.storage.io_parallelism())
             .try_collect()
             .await?;
         config = config.with_replacement_rows(rows);
@@ -314,11 +314,35 @@ struct CachedCommit {
     indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
+/// Map a branch check error after a manifest write was submitted.
+///
+/// `RefNotFound` means the branch was deleted or recreated and stays a
+/// refusal. Any other failure leaves the commit outcome uncertain, so return
+/// `CommitStatusUnknown` rather than a plain error after the manifest may have
+/// landed.
+pub(super) fn map_branch_error_after_publish(version: u64, error: Error) -> Error {
+    match error {
+        error @ Error::RefNotFound { .. } => error,
+        error => Error::commit_status_unknown_source(version, Box::new(error)),
+    }
+}
+
+pub(super) async fn ensure_branch_exists_after_publish(
+    dataset: &Table,
+    version: u64,
+) -> Result<()> {
+    dataset
+        .view()
+        .ensure_branch_exists()
+        .await
+        .map_err(|error| map_branch_error_after_publish(version, error))
+}
+
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
 async fn record_successful_commit(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     transaction: &Transaction,
     manifest: &Manifest,
     location: &ManifestLocation,
@@ -326,10 +350,10 @@ async fn record_successful_commit(
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
 ) -> Result<CachedCommit> {
-    dataset.view().ensure_branch_exists().await?;
+    ensure_branch_exists_after_publish(dataset, manifest.version).await?;
     let cached_transaction = Arc::new(transaction.clone());
     let cached_manifest = Arc::new(manifest.clone());
-    if let Some(key) = ManifestTransactionKey::new(object_store, location) {
+    if let Some(key) = ManifestTransactionKey::new(storage, location) {
         dataset
             .state
             .metadata_cache
@@ -361,7 +385,7 @@ async fn record_successful_commit(
         }) {
         let key = IndexMetadataKey {
             version: manifest.version,
-            store_identity: &dataset.state.object_store.store_prefix,
+            store_identity: &dataset.state.storage.store_prefix,
             e_tag: location.e_tag.as_deref(),
         };
         let contract = CoveringContract::of(manifest);
@@ -383,7 +407,7 @@ async fn record_successful_commit(
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
-    dataset.view().ensure_branch_exists().await?;
+    ensure_branch_exists_after_publish(dataset, manifest.version).await?;
     Ok(CachedCommit {
         transaction: cached_transaction,
         manifest: cached_manifest,
@@ -403,18 +427,14 @@ async fn record_successful_commit(
 /// must not remove a live index.
 /// If that read fails, nothing is removed: leaving an orphaned directory for
 /// GC is always safer than deleting a referenced one.
-async fn cleanup_minted_index_dirs(
-    dataset: &Table,
-    object_store: &ObjectStore,
-    candidates: &HashSet<Uuid>,
-) {
+async fn cleanup_minted_index_dirs(dataset: &Table, storage: &Storage, candidates: &HashSet<Uuid>) {
     if candidates.is_empty() {
         return;
     }
     let location = match dataset
         .state
         .commit_handler
-        .resolve_latest_location(&dataset.state.base, &dataset.state.object_store)
+        .resolve_latest_location(&dataset.state.base, &dataset.state.storage)
         .await
     {
         Ok(location) => location,
@@ -429,37 +449,37 @@ async fn cleanup_minted_index_dirs(
     // Read without touching the dataset caches: loading a manifest through
     // `Table` also decodes its inline transaction into the session cache,
     // which would replace the caller's in-memory transaction for that version.
-    let manifest =
-        match read_manifest(&dataset.state.object_store, &location.path, location.size).await {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                log::warn!(
-                    "Failed to read the latest manifest while reclaiming index directories from a \
+    let manifest = match read_manifest(&dataset.state.storage, &location.path, location.size).await
+    {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            log::warn!(
+                "Failed to read the latest manifest while reclaiming index directories from a \
                  failed commit; leaving them for GC: {error}"
-                );
-                return;
-            }
-        };
-    let referenced =
-        match read_manifest_indexes(&dataset.state.object_store, &location, &manifest).await {
-            Ok(indices) => indices
-                .into_iter()
-                .map(|index| index.uuid)
-                .collect::<HashSet<_>>(),
-            Err(error) => {
-                log::warn!(
-                    "Failed to read the index list of the latest manifest while reclaiming index \
+            );
+            return;
+        }
+    };
+    let referenced = match read_manifest_indexes(&dataset.state.storage, &location, &manifest).await
+    {
+        Ok(indices) => indices
+            .into_iter()
+            .map(|index| index.uuid)
+            .collect::<HashSet<_>>(),
+        Err(error) => {
+            log::warn!(
+                "Failed to read the index list of the latest manifest while reclaiming index \
                  directories from a failed commit; leaving them for GC: {error}"
-                );
-                return;
-            }
-        };
+            );
+            return;
+        }
+    };
     for uuid in candidates.difference(&referenced) {
         let path = dataset.indices_dir().join(uuid.to_string());
         // A missing directory is the normal case: a fragment reuse entry, for
         // instance, is inline and never writes a directory.
-        if let Err(error) = object_store.remove_dir_all(path.clone()).await
-            && !error.is_not_found()
+        if let Err(error) = storage.remove_dir_all(path.clone()).await
+            && !matches!(error, lance_io::storage::Error::NotFound { .. })
         {
             log::warn!(
                 "Failed to reclaim index directory '{}' from a failed commit; leaving it for \
@@ -552,6 +572,7 @@ pub struct CommitTransactionOptions<'a> {
     reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    read_snapshot: Option<&'a super::ReadSnapshot>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -574,6 +595,7 @@ impl<'a> CommitTransactionOptions<'a> {
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
             pending_data_uploads: None,
+            read_snapshot: None,
             publication: None,
         }
     }
@@ -622,6 +644,12 @@ impl<'a> CommitTransactionOptions<'a> {
 
     pub(super) fn with_allow_overwrite_rebase(mut self, allow_overwrite_rebase: bool) -> Self {
         self.allow_overwrite_rebase = allow_overwrite_rebase;
+        self
+    }
+
+    /// The snapshot that the committed table was checked out from.
+    pub(super) fn with_read_snapshot(mut self, snapshot: Option<&'a super::ReadSnapshot>) -> Self {
+        self.read_snapshot = snapshot;
         self
     }
 
@@ -701,13 +729,26 @@ fn clustering_identity_fence(
 
 fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
     let expected = dataset.manifest();
-    if expected.table_uuid != observed.table_uuid {
+    ensure_same_table_uuid(
+        dataset.uri(),
+        (expected.version, expected.table_uuid),
+        (observed.version, observed.table_uuid),
+    )
+}
+
+/// Refuse a commit that read one table and would write to another. Each side is
+/// a version and the table UUID it carries.
+pub(super) fn ensure_same_table_uuid(
+    uri: &str,
+    (expected_version, expected): (u64, Option<Uuid>),
+    (observed_version, observed): (u64, Option<Uuid>),
+) -> Result<()> {
+    if expected != observed {
         let message = format!(
-            "Cannot commit across a change in table identity: version {} has table_uuid {:?}, version {} has table_uuid {:?}",
-            expected.version, expected.table_uuid, observed.version, observed.table_uuid
+            "Cannot commit across a change in table identity: version {expected_version} has table_uuid {expected:?}, version {observed_version} has table_uuid {observed:?}"
         );
-        if expected.table_uuid.is_some() && observed.table_uuid.is_some() {
-            return Err(Error::dataset_not_found(dataset.uri(), message.into()));
+        if expected.is_some() && observed.is_some() {
+            return Err(Error::dataset_not_found(uri, message.into()));
         }
         return Err(Error::RefConflict { message });
     }
@@ -717,7 +758,7 @@ fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
 /// Validate a head that we did not already load during rebase.
 async fn validate_commit_location(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     location: &ManifestLocation,
 ) -> Result<()> {
     let base = dataset.manifest_location();
@@ -744,9 +785,9 @@ async fn validate_commit_location(
         && let (Some(previous), Some(current)) = (&base.e_tag, &location.e_tag)
         && strong_etag(previous)
         && strong_etag(current)
-        && !etags_match(object_store.scheme(), previous, current)
+        && !etags_match(storage.scheme(), previous, current)
     {
-        let head = read_manifest(object_store, &location.path, location.size).await?;
+        let head = read_manifest(storage, &location.path, location.size).await?;
         validate_manifest_location(dataset, location, &head)?;
         ensure_can_write_manifest(&head)?;
         ensure_same_table(dataset, &head)?;
@@ -788,7 +829,7 @@ async fn check_commit_window<'a>(
     // V1 already includes the base to detect naming migrations. An ordered
     // listing sees it for free, but probing a V2 base by hint can add a HEAD.
     let include_base = dataset.manifest_location().naming_scheme == ManifestNamingScheme::V1
-        || !uses_version_hint(&dataset.state.object_store);
+        || !uses_version_hint(&dataset.state.storage);
     let since_version = checked_since
         .version
         .saturating_sub(u64::from(include_base));
@@ -798,7 +839,7 @@ async fn check_commit_window<'a>(
 
     match &latest_location {
         Some(location) if location.version == checked_since.version => {
-            validate_commit_location(&dataset, &dataset.state.object_store, location).await?;
+            validate_commit_location(&dataset, &dataset.state.storage, location).await?;
         }
         Some(_) => ensure_same_table(original_dataset, &dataset.manifest)?,
         None if include_base => {
@@ -864,6 +905,9 @@ async fn check_commit_window<'a>(
         read_version_dataset.schema(),
         dataset.schema(),
     )?;
+    rebase
+        .check_missing_index_changes(&missing, read_version_dataset, &dataset)
+        .await?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
     if checked_since.version == read_version && missing.is_empty() {
@@ -981,7 +1025,7 @@ pub struct CommitStats {
 /// Attempt to commit a transaction, with retries and conflict resolution.
 pub async fn commit_transaction(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
@@ -989,7 +1033,7 @@ pub async fn commit_transaction(
 ) -> Result<(Manifest, ManifestLocation)> {
     let (manifest, location, _) = commit_transaction_with_stats(
         dataset,
-        object_store,
+        storage,
         commit_handler,
         transaction,
         options,
@@ -1003,7 +1047,7 @@ pub async fn commit_transaction(
 /// rebasing.
 pub async fn commit_transaction_with_stats(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     mut options: CommitTransactionOptions<'_>,
@@ -1020,7 +1064,7 @@ pub async fn commit_transaction_with_stats(
     };
     let result = Box::pin(commit_transaction_inner(
         dataset,
-        object_store,
+        storage,
         commit_handler,
         transaction,
         options,
@@ -1040,7 +1084,7 @@ pub async fn commit_transaction_with_stats(
         && reclaim == ReclaimOnLoss::MintedIndexDirs
         && attempt.publication == ManifestPublication::NotPublished
     {
-        cleanup_minted_index_dirs(dataset, object_store, &attempt.uuids).await;
+        cleanup_minted_index_dirs(dataset, storage, &attempt.uuids).await;
     }
     #[cfg(feature = "metrics")]
     if attempt.manifest_submissions > 0 {
@@ -1089,7 +1133,7 @@ pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<
 
 async fn commit_transaction_inner(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
@@ -1108,6 +1152,7 @@ async fn commit_transaction_inner(
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
         pending_data_uploads,
+        read_snapshot,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1140,15 +1185,14 @@ async fn commit_transaction_inner(
         ));
     }
     dataset.view().ensure_branch_exists().await?;
-    // Note: object_store has been configured with WriteParams, but dataset.object_store.as_ref()
-    // has not necessarily. So for anything involving writing, use `object_store`.
+    // Only the supplied storage is guaranteed to use the current WriteParams.
     let read_version = transaction.read_version;
     let mut target_version = read_version + 1;
     let original_dataset = dataset.clone();
     // Read-side locations are authoritative for publication only when both
     // bindings match; callers may override the write handler or store.
     let reuse_read_location = std::ptr::eq(commit_handler, dataset.state.commit_handler.as_ref())
-        && std::ptr::eq(object_store, dataset.state.object_store.as_ref());
+        && std::ptr::eq(storage, dataset.state.storage.as_ref());
     let conditional_commit = expected_latest_version.is_some();
     if let Some(expected) = expected_latest_version
         && expected != read_version
@@ -1258,7 +1302,7 @@ async fn commit_transaction_inner(
                 head.clone()
             } else {
                 commit_handler
-                    .resolve_latest_location(&dataset.state.base, object_store)
+                    .resolve_latest_location(&dataset.state.base, storage)
                     .await?
             };
             if location.version != expected_version {
@@ -1274,17 +1318,12 @@ async fn commit_transaction_inner(
             // The registered head pins the version even if the writer overrides
             // the reader's bindings. Only use a write-side location for publication.
             if registered_head.is_none() || reuse_read_location {
-                validate_commit_location(&dataset, object_store, &location).await?;
+                validate_commit_location(&dataset, storage, &location).await?;
                 latest_location = Some(location);
             }
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
-            let CommitWindow {
-                dataset: loaded_dataset,
-                mut rebase,
-                other_transactions,
-                latest_location: location,
-            } = check_commit_window(
+            let window = check_commit_window(
                 &original_dataset,
                 &dataset,
                 &read_version_dataset,
@@ -1296,7 +1335,23 @@ async fn commit_transaction_inner(
                 identity_fence.as_ref(),
                 registered.take(),
             )
-            .await?;
+            .await;
+            // A replacement table can reuse the same path and version numbers. Only
+            // interpret newer versions, or retry, if the original is still there.
+            if let Some(snapshot) = read_snapshot
+                && (backoff.attempt() > 0
+                    || !window
+                        .as_ref()
+                        .is_ok_and(|window| window.dataset.manifest.version == read_version))
+            {
+                snapshot.recheck_main(&read_version_dataset).await?;
+            }
+            let CommitWindow {
+                dataset: loaded_dataset,
+                mut rebase,
+                other_transactions,
+                latest_location: location,
+            } = window?;
             dataset = loaded_dataset;
             latest_location = location.filter(|_| reuse_read_location);
 
@@ -1345,9 +1400,9 @@ async fn commit_transaction_inner(
                 Some(location) => location.naming_scheme,
                 None => {
                     let location = commit_handler
-                        .resolve_latest_location(&dataset.state.base, object_store)
+                        .resolve_latest_location(&dataset.state.base, storage)
                         .await?;
-                    validate_commit_location(&dataset, object_store, &location).await?;
+                    validate_commit_location(&dataset, storage, &location).await?;
                     location.naming_scheme
                 }
             };
@@ -1416,7 +1471,7 @@ async fn commit_transaction_inner(
                 // A restore reinstates its snapshot's index list and entry
                 // whole; nothing is prepared or withdrawn a second time.
                 Transaction::restore_old_manifest(
-                    object_store,
+                    storage,
                     commit_handler,
                     &dataset.state.base,
                     version,
@@ -1515,7 +1570,7 @@ async fn commit_transaction_inner(
         original_dataset.view().ensure_branch_exists().await?;
         if !current_transaction_file.is_empty() {
             put_transaction_file(
-                object_store,
+                storage,
                 &dataset.state.base,
                 &current_transaction_file,
                 &pb_transaction,
@@ -1537,7 +1592,7 @@ async fn commit_transaction_inner(
         let mut submitted = false;
         let result = write_manifest_file_for_transaction_with_barrier(
             || dataset.state.to_storage(),
-            object_store,
+            storage,
             commit_handler,
             &dataset.state.base,
             &mut manifest,
@@ -1565,10 +1620,10 @@ async fn commit_transaction_inner(
         }
         let error = match result {
             Ok(manifest_location) => {
-                original_dataset.view().ensure_branch_exists().await?;
+                ensure_branch_exists_after_publish(&original_dataset, manifest.version).await?;
                 let cached = record_successful_commit(
                     &dataset,
-                    object_store,
+                    storage,
                     &attempt_transaction,
                     &manifest,
                     &manifest_location,
@@ -1579,7 +1634,7 @@ async fn commit_transaction_inner(
                 .await?;
                 attempt.publication = ManifestPublication::Published(manifest.version);
                 if commit_handler.returns_written_manifest_etag()
-                    && object_store.same_backend(&dataset.state.object_store)
+                    && storage.same_backend(&dataset.state.storage)
                 {
                     cache_catch_up_transaction(
                         &dataset,
@@ -1594,12 +1649,8 @@ async fn commit_transaction_inner(
             }
             Err(error) if !submitted => {
                 attempt.publication = prior_publication;
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
+                cleanup_transaction_file(storage, &dataset.state.base, &current_transaction_file)
+                    .await;
                 return Err(error.into());
             }
             Err(error) => error,
@@ -1607,7 +1658,7 @@ async fn commit_transaction_inner(
 
         // Even a reported conflict can be a lost acknowledgement of our PUT.
         let outcome = verify_commit_outcome(
-            object_store,
+            storage,
             commit_handler,
             &dataset.state.base,
             target_version,
@@ -1618,7 +1669,7 @@ async fn commit_transaction_inner(
         .await;
         // A replacement branch can reuse the same path and version number.
         // Only interpret the verification read for the original generation.
-        original_dataset.view().ensure_branch_exists().await?;
+        ensure_branch_exists_after_publish(&original_dataset, target_version).await?;
         match outcome {
             CommitOutcome::Ours {
                 manifest: committed_manifest,
@@ -1627,7 +1678,7 @@ async fn commit_transaction_inner(
                 let committed_manifest = *committed_manifest;
                 record_successful_commit(
                     &dataset,
-                    object_store,
+                    storage,
                     &attempt_transaction,
                     &committed_manifest,
                     &location,
@@ -1648,13 +1699,16 @@ async fn commit_transaction_inner(
                 if commit_handler.is_manifest_write_once() {
                     attempt.publication = prior_publication;
                     cleanup_transaction_file(
-                        object_store,
+                        storage,
                         &dataset.state.base,
                         &current_transaction_file,
                     )
                     .await;
                 }
                 if duplicate_append {
+                    if let Some(snapshot) = read_snapshot {
+                        snapshot.recheck_main(&read_version_dataset).await?;
+                    }
                     return Err(Error::append_already_committed(target_version));
                 }
             }

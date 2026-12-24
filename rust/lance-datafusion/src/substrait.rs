@@ -11,7 +11,8 @@ use datafusion::{
         string_agg::StringAgg,
     },
     logical_expr::{
-        Expr, ExprSchemable, LogicalPlan, ScalarUDF, expr::ScalarFunction,
+        BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF,
+        expr::{InList, ScalarFunction},
         registry::FunctionRegistry,
     },
 };
@@ -21,6 +22,7 @@ use crate::aggregate::Aggregate;
 use crate::signed_zero::COMPARE_FLOATS_UDF;
 use datafusion_common::{
     Column, DFSchema, ScalarValue, TableReference, not_impl_err, plan_datafusion_err, plan_err,
+    tree_node::{Transformed, TreeNode, TreeNodeRecursion},
 };
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_substrait::extensions::Extensions;
@@ -1284,6 +1286,45 @@ impl SubstraitConsumer for ExpressionConsumer<'_> {
     }
 }
 
+/// Give every `IN` in a filter from Acero the result of Arrow's `is_in`, which is false
+/// for a null value where SQL `IN` is null.
+///
+/// A filter drops the row for either result, and AND/OR keep it that way, so an `IN` in
+/// those positions stays as it is. Any other parent, such as NOT, can tell them apart.
+fn restore_arrow_in_list_nulls(filter: Expr) -> datafusion_common::Result<Expr> {
+    fn false_for_null(expr: Expr) -> datafusion_common::Result<Transformed<Expr>> {
+        let Expr::InList(list) = &expr else {
+            return Ok(Transformed::no(expr));
+        };
+        let is_field = match list.expr.as_ref() {
+            Expr::Column(_) => true,
+            Expr::ScalarFunction(function) => function.name() == "get_field",
+            _ => false,
+        };
+        Ok(Transformed::yes(if is_field {
+            list.expr.as_ref().clone().is_not_null().and(expr)
+        } else {
+            // Use a computed operand only once. Repeating it would double the filter at
+            // every level of nested lists.
+            expr.is_true()
+        }))
+    }
+
+    let restored = filter.transform_down(|expr| {
+        if let Expr::BinaryExpr(BinaryExpr {
+            op: Operator::And | Operator::Or,
+            ..
+        }) = &expr
+        {
+            return Ok(Transformed::no(expr));
+        }
+        let mut restored = expr.map_children(|child| child.transform_up(false_for_null))?;
+        restored.tnr = TreeNodeRecursion::Jump;
+        Ok(restored)
+    })?;
+    Ok(restored.data)
+}
+
 /// The single-expression case of `from_substrait_extended_expr`, decoded with
 /// [`ExpressionConsumer`].
 async fn decode_filter(
@@ -1296,10 +1337,7 @@ async fn decode_filter(
     }
     let consumer = ExpressionConsumer {
         inner: DefaultSubstraitConsumer::new(&extensions, state),
-        is_acero: extended_expr
-            .version
-            .as_ref()
-            .is_some_and(|version| version.producer.starts_with("Acero ")),
+        is_acero: is_acero(extended_expr),
     };
     let Some(base_schema) = &extended_expr.base_schema else {
         return plan_err!(
@@ -1316,10 +1354,109 @@ async fn decode_filter(
     else {
         return plan_err!("Substrait filter must contain exactly one scalar expression");
     };
-    let expr = consumer.consume_expression(expr, &input_schema).await?;
+    let mut expr = consumer.consume_expression(expr, &input_schema).await?;
+    if consumer.is_acero {
+        expr = restore_arrow_in_list_nulls(expr)?;
+    }
     // Type-check against the input, as `from_substrait_extended_expr` does.
     expr.to_field(&input_schema)?;
     Ok(expr)
+}
+
+/// Whether PyArrow (Acero) produced the message.
+fn is_acero(extended_expr: &ExtendedExpression) -> bool {
+    extended_expr
+        .version
+        .as_ref()
+        .is_some_and(|version| version.producer.starts_with("Acero "))
+}
+
+/// The stored type of a column, or of a struct field selected from one.
+fn stored_type<'a>(expr: &Expr, schema: &'a ArrowSchema) -> Option<&'a DataType> {
+    match expr {
+        Expr::Column(column) => Some(schema.field_with_name(&column.name).ok()?.data_type()),
+        Expr::ScalarFunction(ScalarFunction { func, args }) if func.name() == "get_field" => {
+            let [parent, Expr::Literal(ScalarValue::Utf8(Some(name)), _)] = args.as_slice() else {
+                return None;
+            };
+            let DataType::Struct(children) = stored_type(parent, schema)? else {
+                return None;
+            };
+            children.find(name).map(|(_, child)| child.data_type())
+        }
+        _ => None,
+    }
+}
+
+/// A float from an `is_in` value set as a value of the column's type, or `None`
+/// if that type does not hold it.
+///
+/// An integer column holds a whole number in its range. A `float32` column takes
+/// the nearest `float32`, but not when that turns a finite value into an infinity
+/// or a nonzero value into zero.
+fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<ScalarValue> {
+    let float = match value {
+        ScalarValue::Float32(Some(value)) => f64::from(*value),
+        ScalarValue::Float64(Some(value)) => *value,
+        _ => return None,
+    };
+    if *column_type == DataType::Float32 {
+        let nearest = float as f32;
+        let same_kind =
+            nearest.is_finite() == float.is_finite() && (nearest == 0.0) == (float == 0.0);
+        return same_kind.then_some(ScalarValue::Float32(Some(nearest)));
+    }
+    if !column_type.is_integer() {
+        return None;
+    }
+    // The cast drops a fraction, so keep only a value that survives the round trip.
+    let whole = ScalarValue::Float64(Some(float))
+        .cast_to(column_type)
+        .ok()?;
+    let round_trip = whole.cast_to(&DataType::Float64).ok()?;
+    (round_trip == ScalarValue::Float64(Some(float))).then_some(whole)
+}
+
+/// Compare each PyArrow `is_in` value set in the type of its column.
+///
+/// PyArrow writes `is_in` as a column, or a struct field of one, and a list of
+/// literals in the value set's type, with no cast. Left alone, a `float32` or
+/// integer column is widened to `float64` to meet a float list, so `0.1` misses
+/// the `float32` nearest to it and an integer above 2^53 matches its neighbors.
+/// PyArrow itself casts the value set to the column's type. Do the same when
+/// every value fits that type, and leave the list as it is otherwise.
+fn narrow_is_in_lists(filter: Expr, schema: &ArrowSchema) -> datafusion_common::Result<Expr> {
+    filter
+        .transform(|expr| {
+            let Expr::InList(InList {
+                expr: column,
+                list,
+                negated,
+            }) = &expr
+            else {
+                return Ok(Transformed::no(expr));
+            };
+            let Some(column_type) = stored_type(column, schema) else {
+                return Ok(Transformed::no(expr));
+            };
+            let narrowed = list
+                .iter()
+                .map(|item| match item {
+                    Expr::Literal(value, metadata) => narrow_is_in_value(value, column_type)
+                        .map(|value| Expr::Literal(value, metadata.clone())),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(narrowed) = narrowed else {
+                return Ok(Transformed::no(expr));
+            };
+            Ok(Transformed::yes(Expr::InList(InList::new(
+                column.clone(),
+                narrowed,
+                *negated,
+            ))))
+        })
+        .map(|transformed| transformed.data)
 }
 
 /// Convert a Substrait ExtendedExpressions message into a DF Expr
@@ -1394,7 +1531,11 @@ pub async fn parse_substrait(
         ..envelope
     };
 
-    Ok(decode_filter(&decode_state(state)?, &extended_expr).await?)
+    let filter = decode_filter(&decode_state(state)?, &extended_expr).await?;
+    if is_acero(&extended_expr) {
+        return Ok(narrow_is_in_lists(filter, &input_schema)?);
+    }
+    Ok(filter)
 }
 
 /// The number of names Substrait lists for the struct fields inside a value of
@@ -1566,6 +1707,12 @@ async fn parse_groupings(
     schema: &DFSchema,
     consumer: &DefaultSubstraitConsumer<'_>,
 ) -> Result<Vec<Expr>> {
+    if agg_rel.groupings.len() > 1 {
+        return Err(Error::not_supported(format!(
+            "Substrait aggregates with multiple grouping sets are not supported (got {})",
+            agg_rel.groupings.len()
+        )));
+    }
     let mut group_exprs = Vec::new();
 
     // First, handle the new-style grouping_expressions + expression_references
@@ -1709,15 +1856,20 @@ async fn parse_measures(
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Float64Array, ListArray, RecordBatch, cast::AsArray, types::Float64Type};
+    use arrow_array::{
+        Array, Float64Array, Int32Array, ListArray, RecordBatch, cast::AsArray, types::Float64Type,
+    };
     use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
     use datafusion::{
         execution::SessionState,
         functions::expr_fn::starts_with,
         logical_expr::{BinaryExpr, Case, Operator},
-        prelude::{Expr, SessionContext, col, lit},
+        prelude::{Expr, SessionContext, col, lit, not},
     };
-    use datafusion_common::{Column, ScalarValue};
+    use datafusion_common::{
+        Column, ScalarValue,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    };
     use datafusion_functions::core::expr_ext::FieldAccessor;
     use datafusion_substrait::logical_plan::producer::to_substrait_plan;
     use datafusion_substrait::substrait::proto::{
@@ -1743,6 +1895,7 @@ mod tests {
     use prost::Message;
     use rstest::rstest;
 
+    use crate::planner::Planner;
     use crate::substrait::{encode_substrait, parse_substrait, validate_substrait_expr};
 
     fn session_state() -> SessionState {
@@ -2489,6 +2642,59 @@ mod tests {
     }
 
     #[rstest]
+    #[case::float32(DataType::Float32, vec![0.1, 0.7], Some(vec![
+        ScalarValue::Float32(Some(0.1_f64 as f32)),
+        ScalarValue::Float32(Some(0.7_f64 as f32)),
+    ]))]
+    #[case::float32_infinity(DataType::Float32, vec![f64::INFINITY], Some(vec![
+        ScalarValue::Float32(Some(f32::INFINITY)),
+    ]))]
+    #[case::float32_overflow(DataType::Float32, vec![0.1, 1e300], None)]
+    #[case::float32_underflow(DataType::Float32, vec![1e-50], None)]
+    #[case::int64(DataType::Int64, vec![9_007_199_254_740_992.0], Some(vec![
+        ScalarValue::Int64(Some(1 << 53)),
+    ]))]
+    #[case::int64_fraction(DataType::Int64, vec![1.0, 1.5], None)]
+    #[case::int64_out_of_range(DataType::Int64, vec![9_223_372_036_854_775_808.0], None)]
+    #[case::int64_nan(DataType::Int64, vec![f64::NAN], None)]
+    #[case::uint8(DataType::UInt8, vec![255.0], Some(vec![ScalarValue::UInt8(Some(255))]))]
+    #[case::uint8_negative(DataType::UInt8, vec![-1.0], None)]
+    #[case::float64(DataType::Float64, vec![0.1], None)]
+    #[tokio::test]
+    async fn test_arrow_in_list_uses_column_type(
+        #[case] column_type: DataType,
+        #[case] values: Vec<f64>,
+        #[case] narrowed: Option<Vec<ScalarValue>>,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", column_type, true)]));
+        let in_list = |values: Vec<ScalarValue>| {
+            col("x").in_list(values.into_iter().map(lit).collect(), false)
+        };
+        let expr = in_list(
+            values
+                .into_iter()
+                .map(|value| ScalarValue::Float64(Some(value)))
+                .collect(),
+        );
+        let state = session_state();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+
+        // Lance's own expressions keep the list as it was written.
+        let decoded = parse_substrait(&bytes, schema.clone(), &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+
+        // PyArrow casts the value set to the column's type when every value fits.
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        let decoded = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, narrowed.map_or(expr, in_list));
+    }
+
+    #[rstest]
     #[case::mixed(vec![Some(1), None])]
     #[case::all_null(vec![None])]
     #[case::non_null(vec![Some(1)])]
@@ -2522,6 +2728,82 @@ mod tests {
         } else {
             assert_eq!(result.unwrap(), expr);
         }
+    }
+
+    fn x_in_one() -> Expr {
+        col("x").in_list(vec![lit(1_i32)], false)
+    }
+
+    async fn decode_from_acero(filter: Expr, schema: Arc<Schema>) -> Expr {
+        let state = session_state();
+        let bytes = encode_substrait(filter, schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::not(not(x_in_one()), &[1, 2])]
+    #[case::not_and(not(x_in_one().and(col("x").is_null())), &[0, 1, 2])]
+    #[case::below_or(x_in_one().or(not(x_in_one())), &[0, 1, 2])]
+    #[case::equals_false(x_in_one().eq(lit(false)), &[1, 2])]
+    #[case::is_null(x_in_one().is_null(), &[])]
+    #[case::in_list(x_in_one().in_list(vec![lit(false)], false), &[1, 2])]
+    #[case::not_in_list(not(x_in_one().in_list(vec![lit(false)], false)), &[0])]
+    #[case::computed(not((col("x") + lit(1_i32)).in_list(vec![lit(2_i32)], false)), &[1, 2])]
+    #[tokio::test]
+    async fn test_arrow_in_list_is_false_for_null(
+        #[case] filter: Expr,
+        #[case] expected_rows: &[usize],
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let decoded = decode_from_acero(filter, schema.clone()).await;
+
+        let x = Int32Array::from(vec![Some(1), Some(2), None]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(x)]).unwrap();
+        let mask = Planner::new(schema)
+            .create_physical_expr(&decoded)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        let mask = mask.as_boolean();
+        let rows = (0..mask.len())
+            .filter(|&row| mask.is_valid(row) && mask.value(row))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected_rows, "{decoded}");
+    }
+
+    #[tokio::test]
+    async fn test_arrow_in_list_is_unchanged_below_and_or() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let filter = x_in_one().or(col("x").gt(lit(5_i32)).and(x_in_one()));
+
+        assert_eq!(decode_from_acero(filter.clone(), schema).await, filter);
+    }
+
+    #[tokio::test]
+    async fn test_nested_arrow_in_lists_grow_linearly() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let mut filter = x_in_one();
+        let mut sizes = Vec::new();
+        for _ in 0..8 {
+            filter = filter.in_list(vec![lit(false)], false);
+            let mut size = 0;
+            decode_from_acero(filter.clone(), schema.clone())
+                .await
+                .apply(|_| {
+                    size += 1;
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            sizes.push(size);
+        }
+        let growth = sizes.windows(2).map(|s| s[1] - s[0]).collect::<Vec<_>>();
+        assert!(growth.iter().all(|step| *step == growth[0]), "{sizes:?}");
     }
 
     /// PyArrow (Acero) encodes unsigned integer and large string/binary columns, and literals of

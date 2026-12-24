@@ -75,7 +75,7 @@ pub(super) async fn vector_open_concurrency(
     for metadata in indices {
         if !seen_bases.contains(&metadata.base_id) {
             seen_bases.push(metadata.base_id);
-            let store = dataset.object_store_for_index(metadata).await?;
+            let store = dataset.storage_for_index(metadata).await?;
             min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
         }
     }

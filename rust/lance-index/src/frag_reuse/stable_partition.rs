@@ -81,13 +81,13 @@ mod tests {
     use lance_core::Error;
     use lance_core::cache::LanceCache;
     use lance_core::utils::address::RowAddress;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
 
     #[tokio::test]
     async fn mapping_single_and_batch_translation_are_lazy() {
-        let (object_store, path) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (storage, path) = Storage::from_uri("memory://").await.unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             path,
             Arc::new(LanceCache::with_capacity(1024 * 1024)),
         ));

@@ -37,7 +37,14 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, BranchDeletionBlockers, Tag, Version, VersionRef
+from .._dataset.refs import (
+    Branch,
+    BranchDeletionBlockers,
+    Tag,
+    TransactionHistoryPage,
+    Version,
+    VersionRef,
+)
 from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
@@ -415,9 +422,9 @@ class LanceColumnStatistics:
     num_pages: int
     size_bytes: int
 
-class _ObjectStoreRegistry:
+class _StorageRegistry:
     """Resolves dataset URIs to object stores, exported as
-    ``lance.ObjectStoreRegistry``.
+    ``lance.StorageRegistry``.
 
     A new registry knows the built-in schemes. Pass it as
     ``Session(store_registry=...)`` to open URIs whose scheme is registered
@@ -431,7 +438,7 @@ class _ObjectStoreRegistry:
         Registering a scheme again replaces its provider. Registering a
         built-in scheme such as ``"memory"`` overrides the built-in one.
 
-        ``provider`` is an ``_ObjectStoreProvider`` or any object that
+        ``provider`` is an ``_StorageProvider`` or any object that
         implements the versioned provider protocol: a method
         ``__lance_object_store_provider__()`` that returns a ``PyCapsule``
         named ``lance_object_store_provider_abi_v1``, carrying a provider that
@@ -454,7 +461,7 @@ class _Session:
         metadata_cache_size_bytes: Optional[int] = None,
         index_cache_backend: Optional[str | Dict[str, Any]] = None,
         metadata_cache_backend: Optional[str | Dict[str, Any]] = None,
-        store_registry: Optional[_ObjectStoreRegistry] = None,
+        store_registry: Optional[_StorageRegistry] = None,
         read_memory_limit: Optional[int] = None,
     ) -> None:
         """Create a Lance session.
@@ -466,7 +473,7 @@ class _Session:
         ``index_cache_size_bytes``. ``metadata_cache_backend`` is mutually
         exclusive with ``metadata_cache_size_bytes``.
 
-        ``store_registry`` is a ``lance.ObjectStoreRegistry`` that resolves
+        ``store_registry`` is a ``lance.StorageRegistry`` that resolves
         the URIs of datasets opened with this session. It defaults to a registry
         with only the built-in schemes.
 
@@ -652,6 +659,9 @@ class _Dataset:
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
     ) -> list[IndexTermStatistics]: ...
+    def index_top_terms(
+        self, index_name: str, limit: int
+    ) -> list[IndexTermStatistics]: ...
     def index_label_statistics(
         self, index_name: str, labels: Sequence[Any]
     ) -> list[IndexLabelStatistics]: ...
@@ -818,14 +828,21 @@ class _Dataset:
     def versions_before(
         self, before_version: int, limit: Optional[int] = None
     ) -> List[Version]: ...
-    def _version_as_of(
+    def _checkout_as_of(
         self, matches_timestamp: Callable[[int], bool]
-    ) -> int | None: ...
+    ) -> _Dataset | None: ...
     def count_versions(self) -> int: ...
+    def transaction_history(
+        self,
+        limit: int,
+        before_version: Optional[int] = None,
+        property_keys: Optional[List[str]] = None,
+    ) -> TransactionHistoryPage: ...
     def version_refs(self) -> List[VersionRef]: ...
     def uuid(self) -> Optional[str]: ...
     def manifest_info(self) -> ManifestInfo: ...
     def version(self) -> int: ...
+    def read_snapshot(self) -> ReadSnapshot: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
     def checkout_version(
@@ -882,6 +899,9 @@ class _Dataset:
     def observe_tag(self, tag: str) -> TagSnapshot: ...
     def get_tag(self, tag: str) -> Tag: ...
     def tags(self) -> Dict[str, Tag]: ...
+    def tags_page(
+        self, limit: int, start_after: str | None
+    ) -> tuple[dict[str, Tag], str | None]: ...
     def tags_ordered(self, order: Optional[str]) -> List[Tuple[str, Tag]]: ...
     def create_tag(
         self,
@@ -905,6 +925,9 @@ class _Dataset:
     def get_branch(self, branch: str) -> Branch: ...
     def branch_deletion_blockers(self, branch: str) -> BranchDeletionBlockers: ...
     def branches(self) -> Dict[str, Branch]: ...
+    def branches_page(
+        self, limit: int, start_after: str | None
+    ) -> tuple[dict[str, Branch], str | None]: ...
     def branches_ordered(self, order: Optional[str]) -> List[Tuple[str, Branch]]: ...
     def create_branch(
         self,
@@ -988,6 +1011,7 @@ class _Dataset:
         commit_timeout: Optional[timedelta] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         enable_table_uuid: bool = False,
+        read_snapshot: Optional[ReadSnapshot] = None,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -1007,6 +1031,7 @@ class _Dataset:
         append_idempotency_property: Optional[str] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         enable_table_uuid: bool = False,
+        read_snapshot: Optional[ReadSnapshot] = None,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -1622,6 +1647,17 @@ class ManifestWriterVersion:
     def prerelease(self) -> Optional[str]: ...
     @property
     def build_metadata(self) -> Optional[str]: ...
+
+class ReadSnapshot:
+    @property
+    def version(self) -> int: ...
+    @property
+    def branch(self) -> Optional[str]: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    @staticmethod
+    def _from_json(json: str) -> ReadSnapshot: ...
+    def __reduce__(self) -> Tuple[Callable[[str], ReadSnapshot], Tuple[str]]: ...
 
 class ManifestInfo:
     @property

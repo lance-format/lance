@@ -1460,27 +1460,27 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
     true
 )]
 #[case::one_segment_adjusted_twice(
-    vec![adjust(SEGMENT, "idx", &[1], &[])],
+    vec![adjust(SEGMENT, "idx", &[1], &[0])],
     vec![adjust(SEGMENT, "idx", &[], &[0])],
     true
 )]
 #[case::different_segments_adjusted(
-    vec![adjust(SEGMENT, "idx", &[1], &[])],
+    vec![adjust(SEGMENT, "idx", &[1], &[0])],
     vec![adjust(Uuid::nil(), "idx", &[], &[0])],
     false
 )]
 #[case::a_widening_onto_a_fragment_a_segment_covers(
-    vec![adjust(SEGMENT, "idx", &[0], &[])],
+    vec![adjust(SEGMENT, "idx", &[0], &[1])],
     index_actions(&[0]),
     true
 )]
 #[case::a_widening_onto_another_fragment(
-    vec![adjust(SEGMENT, "idx", &[0], &[])],
+    vec![adjust(SEGMENT, "idx", &[0], &[1])],
     index_actions(&[1]),
     false
 )]
 #[case::a_widening_of_another_index(
-    vec![adjust(SEGMENT, "other", &[0], &[])],
+    vec![adjust(SEGMENT, "other", &[0], &[1])],
     index_actions(&[0]),
     false
 )]
@@ -2173,7 +2173,7 @@ fn widening(fields: &[i32], covering_fields: &[i32], fragment: u64) -> Action {
             uuid: SEGMENT,
             name: "idx".into(),
             add_fragments: vec![Ref::Committed(fragment)],
-            remove_fragments: vec![],
+            remove_fragments: vec![1],
             fields: fields.iter().copied().map(FieldRef::Committed).collect(),
             covering_fields: covering_fields
                 .iter()

@@ -20,8 +20,8 @@ use lance_encoding::{
 use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
-    object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::Storage,
 };
 use rstest::rstest;
 use tokio::sync::Notify;
@@ -35,7 +35,7 @@ use crate::{
 use super::super::Writer;
 
 async fn write_zipped_strings(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     num_pages: usize,
     rows_per_page: usize,
@@ -88,7 +88,7 @@ async fn take_zipped_row(reader: &FileReader, row: usize) -> Result<RecordBatch>
     Ok(batch)
 }
 
-fn read_ranges(store: &ObjectStore, path: &Path) -> Vec<Range<u64>> {
+fn read_ranges(store: &Storage, path: &Path) -> Vec<Range<u64>> {
     let stats = store.io_stats_incremental();
     let ranges = stats
         .requests
@@ -133,7 +133,7 @@ async fn zipped_takes_read_only_index_and_value_ranges(#[case] case: ZippedReadC
         ZippedReadCase::OversizedIndex => (2, 4096, 2),
         _ => (24, 8, 2),
     };
-    let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+    let (store, _) = Storage::from_uri("memory://").await.unwrap();
     let path = Path::from("zipped-takes.lance");
     let expected = write_zipped_strings(
         &store,
@@ -406,7 +406,7 @@ async fn zipped_index_prefetch_retries_and_shares_reads_across_reopens(
     #[case] is_corrupt_at_storage: bool,
 ) {
     const ROWS_PER_PAGE: usize = 8;
-    let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+    let (store, _) = Storage::from_uri("memory://").await.unwrap();
     let path = Path::from("zipped-prefetch-retry.lance");
     let expected = write_zipped_strings(&store, &path, 24, ROWS_PER_PAGE, true).await;
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
@@ -553,7 +553,7 @@ async fn test_blob_v2_mixed_direct_and_tile_take_through_chunked_io(#[case] use_
     )
     .unwrap();
 
-    let store = Arc::new(ObjectStore::memory());
+    let store = Arc::new(Storage::memory());
     let path = Path::from("blob_v2_chunked_overlap.lance");
     let mut writer = Writer::new_lazy(
         store.create(&path).await.unwrap(),

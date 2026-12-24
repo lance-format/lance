@@ -2850,7 +2850,7 @@ impl DecodeEngine {
                 && ranges.len() == 1
                 && let Some(single_get_index) = plan.single_get_index()
             {
-                let max_span = (*lance_io::object_store::DEFAULT_MAX_IOP_SIZE)
+                let max_span = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE)
                     .min(self.options.read_chunk_size)
                     .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
                 if let Some(span) = single_get_index.plan_span(

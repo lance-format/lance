@@ -63,11 +63,11 @@ pub struct AdjustIndexCoverageParts {
 /// index that relies on fragment reuse keeps its source coverage until its
 /// files are remapped.
 ///
-/// Adding a fragment of genuinely new rows is a writer error, even though nothing
-/// here can detect it: the segment has no entries for those rows, so a query
-/// served by the index would silently miss them. New rows are covered by building
-/// a segment over them ([`AddIndexSegment`](super::AddIndexSegment)), not by
-/// widening an existing one.
+/// Apply checks that the operation adds the destinations and removes the
+/// sources with `data_change = false`. The sources must be unmodified, and the
+/// action must release coverage of all of them. Without a mapping, any source
+/// could have contributed rows to each destination. Cover genuinely new rows
+/// with [`AddIndexSegment`](super::AddIndexSegment).
 ///
 /// Widening coverage is a claim about the segment's files, so it can only be
 /// built with [`try_new_unchecked`](Self::try_new_unchecked). A removal-only
@@ -83,11 +83,11 @@ impl AdjustIndexCoverage {
     ///
     /// # Contract
     ///
-    /// The caller certifies, and nothing downstream checks, that the segment's
-    /// existing index files already describe every row of each fragment in
-    /// `add_fragments`, as they stand after this operation. In practice that
-    /// means a rewrite moved rows the segment already covered into the
-    /// fragment while keeping the identifiers recorded in the index.
+    /// The caller certifies that the segment's existing index files already
+    /// describe every row of each fragment in `add_fragments` as it stands
+    /// after this operation. A rewrite must have moved already covered rows into the
+    /// fragment while keeping the identifiers recorded in the index. Apply
+    /// checks the shape of the rewrite but cannot verify the files' contents.
     /// Coverage available only through fragment reuse cannot be added
     /// directly. Adding a fragment of new rows breaks the contract.
     ///
@@ -96,8 +96,21 @@ impl AdjustIndexCoverage {
     ///
     /// # Errors
     ///
-    /// Rejects an empty `name`.
-    pub fn try_new_unchecked(mut parts: AdjustIndexCoverageParts) -> Result<Self> {
+    /// Rejects an empty `name` or additions without any `remove_fragments`.
+    pub fn try_new_unchecked(parts: AdjustIndexCoverageParts) -> Result<Self> {
+        let adjustment = Self::from_parts(parts)?;
+        let parts = &adjustment.parts;
+        if !parts.add_fragments.is_empty() && parts.remove_fragments.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "AdjustIndexCoverage for segment {} of index '{}' adds {:?} without any \
+                 remove_fragments. A rewrite must release its source coverage in the same action",
+                parts.uuid, parts.name, parts.add_fragments
+            )));
+        }
+        Ok(adjustment)
+    }
+
+    fn from_parts(mut parts: AdjustIndexCoverageParts) -> Result<Self> {
         parts.name = non_empty(parts.name, "AdjustIndexCoverage.name")?;
         Ok(Self { parts })
     }
@@ -115,18 +128,18 @@ impl AdjustIndexCoverage {
 
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("AdjustIndexCoverage", &self.parts.name)?;
-        let added = self
+        let mut added = self
             .parts
             .add_fragments
             .iter()
             .map(|fragment| self.coverage_id(state.resolve_fragment(*fragment)?))
-            .collect::<ApplyResult<Vec<_>>>()?;
+            .collect::<ApplyResult<RoaringBitmap>>()?;
         let removed = self
             .parts
             .remove_fragments
             .iter()
             .map(|fragment| self.coverage_id(state.resolve_fragment(Ref::Committed(*fragment))?))
-            .collect::<ApplyResult<Vec<_>>>()?;
+            .collect::<ApplyResult<RoaringBitmap>>()?;
         let resolve = |fields: &[FieldRef]| {
             fields
                 .iter()
@@ -156,14 +169,18 @@ impl AdjustIndexCoverage {
                 self.parts.uuid
             )));
         };
-        let added = added
-            .into_iter()
-            .filter(|&fragment| bitmap.insert(fragment))
-            .collect::<RoaringBitmap>();
-        for fragment in removed {
-            bitmap.remove(fragment);
+        // Removals win. Only coverage the segment actually gives up can
+        // justify extending it to a rewrite destination.
+        added -= &removed;
+        added -= &*bitmap;
+        if added.is_empty() {
+            *bitmap -= removed;
+            return Ok(());
         }
-        state.record_added_index_coverage(self.parts.uuid, added);
+        let released = &removed & &*bitmap;
+        *bitmap -= removed;
+        *bitmap |= &added;
+        state.record_index_coverage_swap(self.parts.uuid, added, released);
         Ok(())
     }
 
@@ -264,7 +281,9 @@ impl TryFrom<pb_actions::AdjustIndexCoverage> for AdjustIndexCoverage {
     type Error = Error;
 
     fn try_from(message: pb_actions::AdjustIndexCoverage) -> Result<Self> {
-        Self::try_new_unchecked(AdjustIndexCoverageParts {
+        // Committed transactions can predate the swap requirement. Reading
+        // them must still work. Applying an action checks the actual swap.
+        Self::from_parts(AdjustIndexCoverageParts {
             uuid: Uuid::try_from(&required(message.uuid, "AdjustIndexCoverage.uuid")?)?,
             name: message.name,
             add_fragments: message
@@ -292,14 +311,14 @@ mod tests {
     use super::*;
     use crate::format::{DataFile, IndexMetadata, Manifest};
     use crate::transaction::action::test_support::frag_reuse::{
-        btree_details, history, table, tagged_history, vector_details,
+        btree_details, compaction, history, table, tagged_history, vector_details,
     };
     use crate::transaction::action::test_support::{apply_with_indices, backed_manifest};
     use crate::transaction::action::{
-        Action, AddDataFile, AddFragment, AddFragmentParts, FieldRef, TombstoneFieldData,
-        TrimFragReuse,
+        Action, AddDataFile, AddFragment, AddFragmentParts, AddIndexSegmentParts, FieldRef,
+        RemoveFragment, TombstoneFieldData, TrimFragReuse, UserStep,
     };
-    use crate::transaction::test_support::sample_index_metadata;
+    use crate::transaction::test_support::{default_build_config, sample_index_metadata};
     use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
     use std::sync::Arc;
@@ -334,34 +353,153 @@ mod tests {
     }
 
     #[test]
-    fn test_adjust_index_coverage_adds_and_removes() {
-        let segment = covering("by_a", [0, 1]);
-        let (_, indices) = apply_with_indices(
-            &manifest_with_reserved_ids(),
-            vec![adjust(
-                segment.uuid,
-                "by_a",
-                vec![Ref::Committed(2)],
-                vec![1],
-            )],
-            vec![segment],
-        )
-        .unwrap();
+    fn test_coverage_requires_a_swap() {
+        let uuid = Uuid::new_v4();
+        let error = AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+            uuid,
+            name: "by_a".into(),
+            add_fragments: vec![Ref::Committed(4), Ref::Local(9)],
+            remove_fragments: Vec::new(),
+            fields: vec![FieldRef::Committed(0)],
+            covering_fields: Vec::new(),
+        })
+        .unwrap_err();
 
-        assert_eq!(
-            indices[0].fragment_bitmap,
-            Some([0, 2].into_iter().collect())
-        );
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("by_a"), "{message}");
+        assert!(message.contains("Committed(4)"), "{message}");
+        assert!(message.contains("Local(9)"), "{message}");
+        assert!(message.contains("remove_fragments"), "{message}");
     }
 
     #[test]
-    fn test_coverage_can_take_in_a_fragment_minted_in_the_same_operation() {
-        // Appending and extending an index's reach over what was appended is
-        // one operation, and the fragment has no committed id until apply.
+    fn test_reading_a_committed_addition_does_not_authorize_reapplying_it() {
         let segment = covering("by_a", [0]);
-        let (_, indices) = apply_with_indices(
+        let message = pb_actions::AdjustIndexCoverage {
+            uuid: Some((&segment.uuid).into()),
+            name: segment.name.clone(),
+            add_fragments: vec![Ref::Committed(1).into()],
+            fields: vec![FieldRef::Committed(0).into()],
+            ..Default::default()
+        };
+        let adjustment = AdjustIndexCoverage::try_from(message.clone()).unwrap();
+        assert_eq!(pb_actions::AdjustIndexCoverage::from(&adjustment), message);
+        let error = apply_with_indices(
+            &table(2, false),
+            vec![Action::AdjustIndexCoverage(adjustment)],
+            vec![segment],
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("fragment 1"), "{error}");
+    }
+
+    #[rstest]
+    #[case::source_first(vec![1], false, vec![0, 2])]
+    #[case::source_last(vec![1], true, vec![0, 2])]
+    #[case::merge(vec![0, 1], false, vec![2])]
+    fn test_adjust_index_coverage_adds_and_removes(
+        #[case] sources: Vec<u64>,
+        #[case] source_last: bool,
+        #[case] expected: Vec<u32>,
+    ) {
+        let segment = covering("by_a", [0, 1]);
+        let mut actions = compaction(&sources, 0, true, None);
+        actions.push(adjust(segment.uuid, "by_a", vec![Ref::Local(0)], sources));
+        if source_last {
+            actions.rotate_left(1);
+        }
+        let (_, indices) = apply_with_indices(&table(2, true), actions, vec![segment]).unwrap();
+
+        assert_eq!(
+            indices[0].fragment_bitmap,
+            Some(expected.into_iter().collect())
+        );
+    }
+
+    #[rstest]
+    #[case::wrong_removal(vec![0], vec![1], vec![0])]
+    #[case::uncovered_source(vec![0], vec![1], vec![1])]
+    #[case::partly_covered(vec![0], vec![0, 1], vec![0, 1])]
+    #[case::partly_released(vec![0, 1], vec![0, 1], vec![0])]
+    fn test_coverage_requires_the_rewritten_sources(
+        #[case] covered: Vec<u32>,
+        #[case] sources: Vec<u64>,
+        #[case] removed: Vec<u64>,
+    ) {
+        let segment = covering("by_a", covered);
+        let uuid = segment.uuid;
+        let mut actions = compaction(&sources, 0, true, None);
+        actions.push(adjust(uuid, "by_a", vec![Ref::Local(0)], removed));
+        let error = apply_with_indices(&table(2, true), actions, vec![segment]).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("source fragment 1"), "{message}");
+        assert!(message.contains("[2]"), "{message}");
+    }
+
+    #[test]
+    fn test_coverage_cannot_follow_a_source_changed_after_the_adjustment() {
+        let segment = covering("by_a", [0]);
+        let uuid = segment.uuid;
+        let mut actions = compaction(&[0], 0, true, None);
+        let removal = actions.remove(0);
+        actions.push(adjust(uuid, "by_a", vec![Ref::Local(0)], vec![0]));
+        actions.extend(rewrite(0, 0));
+        actions.push(removal);
+        let error = apply_with_indices(&table(1, true), actions, vec![segment]).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("source fragment 0"), "{message}");
+        assert!(message.contains("modified"), "{message}");
+    }
+
+    #[test]
+    fn test_checked_step_rejects_a_non_destination_among_valid_additions() {
+        let segment = covering("by_a", [0]);
+        let uuid = segment.uuid;
+        let mut actions = compaction(&[0], 0, true, None);
+        actions.push(adjust(
+            uuid,
+            "by_a",
+            vec![Ref::Local(0), Ref::Committed(1)],
+            vec![0],
+        ));
+        let state = WorkingManifest::at_read_version(
+            Arc::new(table(2, true)),
+            vec![segment],
+            &default_build_config(),
+        )
+        .unwrap();
+        let error = state
+            .apply_step_checked(&UserStep::new("compact", actions))
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("fragment 1"), "{message}");
+        assert!(message.contains("rewrite destination"), "{message}");
+        let (_, indices) = state.build_manifest().unwrap();
+        assert_eq!(indices[0].fragment_bitmap, Some([0].into_iter().collect()));
+    }
+
+    #[rstest]
+    #[case::append(true, "fragment 1")]
+    #[case::rearrangement_without_source(false, "without a rewrite removing")]
+    fn test_coverage_cannot_follow_a_delete(#[case] data_change: bool, #[case] expected: &str) {
+        let segment = covering("by_a", [0]);
+        let uuid = segment.uuid;
+        let error = apply_with_indices(
             &backed_manifest(),
             vec![
+                Action::RemoveFragment(RemoveFragment::new(Ref::Committed(0))),
                 Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                     id: Ref::Local(0),
                     physical_rows: 10,
@@ -370,18 +508,18 @@ mod tests {
                     created_at_version_meta: None,
                     clustering_id: None,
                     metadata: Default::default(),
-                    data_change: true,
+                    data_change,
                 })),
-                adjust(segment.uuid, "by_a", vec![Ref::Local(0)], vec![]),
+                adjust(uuid, "by_a", vec![Ref::Local(0)], vec![0]),
             ],
             vec![segment],
         )
-        .unwrap();
-
-        assert_eq!(
-            indices[0].fragment_bitmap,
-            Some([0, 1].into_iter().collect())
-        );
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains("rewrite"), "{message}");
     }
 
     #[test]
@@ -406,24 +544,19 @@ mod tests {
     /// one index may not describe the same fragment.
     #[test]
     fn test_widening_onto_a_fragment_a_sibling_segment_covers_is_rejected() {
-        let mut manifest = backed_manifest();
-        let mut second = manifest.fragments[0].clone();
-        second.id = 1;
-        second.files[0].path = "data/1.lance".into();
-        manifest.fragments = Arc::new(vec![manifest.fragments[0].clone(), second]);
         let widened = covering("by_a", [0]);
-        let sibling = covering("by_a", [1]);
-        let error = apply_with_indices(
-            &manifest,
-            vec![adjust(
-                widened.uuid,
-                "by_a",
-                vec![Ref::Committed(1)],
-                vec![],
-            )],
-            vec![widened, sibling],
-        )
-        .unwrap_err();
+        let mut actions = compaction(&[0], 0, true, None);
+        actions.push(Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid: Uuid::new_v4(),
+                covered_fragments: Some(vec![Ref::Local(0)]),
+                dataset_version: None,
+                ..AddIndexSegmentParts::try_from(&widened).unwrap()
+            })
+            .unwrap(),
+        ));
+        actions.push(adjust(widened.uuid, "by_a", vec![Ref::Local(0)], vec![0]));
+        let error = apply_with_indices(&table(1, true), actions, vec![widened]).unwrap_err();
 
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         let message = error.to_string();
@@ -432,7 +565,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::added(vec![Ref::Committed(u64::from(u32::MAX) + 1)], vec![])]
+    #[case::added(vec![Ref::Committed(u64::from(u32::MAX) + 1)], vec![0])]
     #[case::removed(vec![], vec![u64::from(u32::MAX) + 1])]
     fn test_a_fragment_id_no_manifest_can_hold_is_rejected(
         #[case] add: Vec<Ref>,
@@ -458,7 +591,7 @@ mod tests {
                 Uuid::from_u128(1),
                 "by_a",
                 vec![Ref::Committed(0)],
-                vec![],
+                vec![1],
             )],
             vec![covering("by_a", [0])],
         )
@@ -485,12 +618,13 @@ mod tests {
                 segment.uuid,
                 "system",
                 vec![Ref::Committed(0)],
-                vec![],
+                vec![1],
             )],
             vec![segment],
         )
         .unwrap_err();
 
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(
             error.to_string().contains("records no fragment coverage"),
             "unexpected error: {error}"
@@ -506,7 +640,7 @@ mod tests {
                 segment.uuid,
                 "by_b",
                 vec![Ref::Committed(2)],
-                vec![],
+                vec![0],
             )],
             vec![segment],
         )
@@ -519,13 +653,13 @@ mod tests {
         );
     }
 
-    fn widen_declaring(fields: Vec<i32>, covering_fields: Vec<i32>, onto: u64) -> Action {
+    fn widen_declaring(fields: Vec<i32>, covering_fields: Vec<i32>) -> Action {
         Action::AdjustIndexCoverage(
             AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
                 uuid: Uuid::from_u128(1),
                 name: "by_a".into(),
-                add_fragments: vec![Ref::Committed(onto)],
-                remove_fragments: Vec::new(),
+                add_fragments: vec![Ref::Local(0)],
+                remove_fragments: vec![1],
                 fields: fields.into_iter().map(FieldRef::Committed).collect(),
                 covering_fields: covering_fields
                     .into_iter()
@@ -590,7 +724,7 @@ mod tests {
         #[case] covering_fields: Vec<i32>,
         #[case] expected_error: Option<&str>,
     ) {
-        let mut manifest = manifest_with_reserved_ids();
+        let mut manifest = table(2, true);
         manifest.schema.fields.push({
             let mut carried = crate::transaction::action::test_support::added_field("carried");
             carried.id = 1;
@@ -600,14 +734,12 @@ mod tests {
             uuid: Uuid::from_u128(1),
             fields: segment_fields,
             covering_fields: segment_covering_fields,
-            ..covering("by_a", [0])
+            ..covering("by_a", [0, 1])
         };
 
-        let result = apply_with_indices(
-            &manifest,
-            vec![widen_declaring(fields, covering_fields, 2)],
-            vec![segment],
-        );
+        let mut actions = compaction(&[1], 0, true, None);
+        actions.push(widen_declaring(fields, covering_fields));
+        let result = apply_with_indices(&manifest, actions, vec![segment]);
 
         let Some(expected_error) = expected_error else {
             let (_, indices) = result.unwrap();
@@ -644,17 +776,21 @@ mod tests {
         };
         let uuid = segment.uuid;
 
-        let result = apply_with_indices(
-            &table(3, true),
-            vec![adjust(uuid, "idx", vec![Ref::Committed(1)], vec![0])],
+        let mut actions = compaction(&[0], 0, true, None);
+        actions.push(adjust(uuid, "idx", vec![Ref::Local(0)], vec![0]));
+        let state = WorkingManifest::at_read_version(
+            Arc::new(table(3, true)),
             vec![segment, tagged_history()],
-        );
+            &default_build_config(),
+        )
+        .unwrap();
+        let result = state.apply_step_checked(&UserStep::new("compact", actions));
 
         if is_allowed {
-            result.unwrap();
+            result.unwrap().into_manifest().unwrap();
             return;
         }
-        let error = result.unwrap_err();
+        let error = result.err().unwrap();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         let message = error.to_string();
         assert!(message.contains("stores stable row ids"), "{message}");
@@ -678,14 +814,10 @@ mod tests {
         };
         let uuid = segment.uuid;
 
-        let result = apply_with_indices(
-            &table(3, true),
-            vec![
-                adjust(uuid, "idx", vec![Ref::Committed(1)], vec![0]),
-                Action::TrimFragReuse(TrimFragReuse {}),
-            ],
-            vec![segment, history],
-        );
+        let mut actions = compaction(&[0], 0, true, None);
+        actions.push(adjust(uuid, "idx", vec![Ref::Local(0)], vec![0]));
+        actions.push(Action::TrimFragReuse(TrimFragReuse {}));
+        let result = apply_with_indices(&table(3, true), actions, vec![segment, history]);
 
         if is_allowed {
             result.unwrap();
@@ -704,9 +836,9 @@ mod tests {
     /// address.
     #[rstest]
     #[case::removal_only(true, Some(tagged_history()), vec![])]
-    #[case::no_history(true, None, vec![Ref::Committed(1)])]
-    #[case::legacy_history(true, Some(history(0, Vec::new(), Vec::new())), vec![Ref::Committed(1)])]
-    #[case::row_addresses(false, Some(tagged_history()), vec![Ref::Committed(1)])]
+    #[case::no_history(true, None, vec![Ref::Local(0)])]
+    #[case::legacy_history(true, Some(history(0, Vec::new(), Vec::new())), vec![Ref::Local(0)])]
+    #[case::row_addresses(false, Some(tagged_history()), vec![Ref::Local(0)])]
     fn test_a_row_id_segment_may_adjust_unless_widening_beside_a_tagged_history(
         #[case] stable_row_ids: bool,
         #[case] history: Option<IndexMetadata>,
@@ -721,11 +853,12 @@ mod tests {
         let mut indices = vec![segment];
         indices.extend(history);
 
-        apply_with_indices(
-            &table(3, stable_row_ids),
-            vec![adjust(uuid, "idx", add, vec![0])],
-            indices,
-        )
-        .unwrap();
+        let mut actions = if add.is_empty() {
+            Vec::new()
+        } else {
+            compaction(&[0], 0, stable_row_ids, None)
+        };
+        actions.push(adjust(uuid, "idx", add, vec![0]));
+        apply_with_indices(&table(3, stable_row_ids), actions, indices).unwrap();
     }
 }

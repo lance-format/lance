@@ -164,7 +164,7 @@ pub(super) async fn prefers_moving(
     let matched: Vec<(u32, usize)> = counts.fragments.iter().map(|(&id, &n)| (id, n)).collect();
     let prices: Vec<Option<(u128, u128)>> = stream::iter(matched)
         .map(|(fragment_id, matched)| price_fragment(dataset, fragment_id, matched, patched_ids))
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
         .await?;
 
@@ -380,7 +380,7 @@ where
     let (new_fragments, _) = write_fragments_internal_impl(
         write_version,
         Some(dataset.as_ref()),
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         &dataset.table_state.base,
         write_schema,
         lance_datafusion::utils::from_datafusion_stream(rows),
@@ -416,7 +416,7 @@ where
                 let _ = pending.wait_all().await;
             }
             cleanup_data_fragments(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.base,
                 target_bases_info.as_deref(),
                 &new_fragments,

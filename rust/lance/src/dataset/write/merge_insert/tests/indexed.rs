@@ -3550,7 +3550,7 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
     };
     use crate::dataset::{ReadParams, builder::DatasetBuilder};
     use arrow_array::types::Int64Type;
-    use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+    use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
     use lance_table::format::RowIdMeta;
 
     let tmp = TempStrDir::default();
@@ -3680,7 +3680,7 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
     let cold = Arc::new(
         DatasetBuilder::from_uri(&uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![io.clone()],
                     ..Default::default()
                 }),

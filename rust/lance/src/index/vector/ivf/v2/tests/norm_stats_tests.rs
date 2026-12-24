@@ -134,7 +134,7 @@ async fn read_file_norm_stats(
         .indices_dir()
         .join(index_uuid.to_string())
         .join(file_name);
-    let store = dataset.table_state.object_store.clone();
+    let store = dataset.table_state.storage.clone();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let fh = scheduler
         .open_file(&path, &CachedFileSize::unknown())
@@ -165,7 +165,7 @@ async fn strip_norm_stats_key_from_index_file(
         .indices_dir()
         .join(index_uuid.to_string())
         .join(file_name);
-    let store = dataset.table_state.object_store.clone();
+    let store = dataset.table_state.storage.clone();
     let mut bytes = store
         .open(&path)
         .await
@@ -802,7 +802,7 @@ async fn test_norm_stats_four_way_cache_reconstruction_parity() {
     let mem_recon = exported
         .state
         .reconstruct(
-            ds.table_state.object_store.clone(),
+            ds.table_state.storage.clone(),
             ds.table_state.metadata_cache.as_ref(),
             LanceCache::no_cache(),
             None,
@@ -826,7 +826,7 @@ async fn test_norm_stats_four_way_cache_reconstruction_parity() {
     let disk_recon = decoded
         .state
         .reconstruct(
-            ds.table_state.object_store.clone(),
+            ds.table_state.storage.clone(),
             ds.table_state.metadata_cache.as_ref(),
             LanceCache::no_cache(),
             None,
@@ -965,7 +965,7 @@ async fn test_norm_stats_distributed_merger_and_root_synthesis_flat_and_hnsw() {
             .join(INDEX_AUXILIARY_FILE_NAME);
         let idx0 = ds.indices_dir().join(u0.to_string()).join(INDEX_FILE_NAME);
         let idx1 = ds.indices_dir().join(u1.to_string()).join(INDEX_FILE_NAME);
-        let store = ds.table_state.object_store.clone();
+        let store = ds.table_state.storage.clone();
 
         // Case 1: Both shards have matching aux + index.idx -> preserved on unified aux & root index.idx
         let out_ok = Path::from(format!("_dist_merge_ok_{label}"));

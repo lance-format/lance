@@ -23,7 +23,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{IndexStore, registry::ScalarIndexPlugin};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{BackendWrapper, Path, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
@@ -40,7 +40,7 @@ impl BackendWrapper for RequestWrapper {
 }
 
 struct Fixture {
-    object_store: ObjectStore,
+    storage: Storage,
     metadata_cache: Arc<LanceCache>,
     index_cache: LanceCache,
     file_sizes: HashMap<String, u64>,
@@ -48,11 +48,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new(partitions: u64, with_file_sizes: bool) -> Self {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let metadata_cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let index_cache = LanceCache::with_capacity(64 * 1024 * 1024);
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(object_store.clone()),
+            Arc::new(storage.clone()),
             Path::from("index"),
             metadata_cache.clone(),
         ));
@@ -125,7 +125,7 @@ impl Fixture {
             file_sizes.clear();
         }
         Self {
-            object_store,
+            storage,
             metadata_cache,
             index_cache,
             file_sizes,
@@ -133,11 +133,11 @@ impl Fixture {
     }
 
     async fn open_request(&self) {
-        let mut object_store = self.object_store.clone();
-        object_store.apply_wrapper(&RequestWrapper);
+        let mut storage = self.storage.clone();
+        storage.apply_wrapper(&RequestWrapper);
         let store = Arc::new(
             LanceIndexStore::new(
-                Arc::new(object_store),
+                Arc::new(storage),
                 Path::from("index"),
                 self.metadata_cache.clone(),
             )
@@ -185,7 +185,7 @@ fn request_cache(c: &mut Criterion) {
                             try_join_all(tasks).await.unwrap();
                             // Test-util builds retain individual I/O records. Bound
                             // their lifetime to a batch on both compared revisions.
-                            black_box(fixture.object_store.io_stats_incremental());
+                            black_box(fixture.storage.io_stats_incremental());
                         });
                     },
                 );

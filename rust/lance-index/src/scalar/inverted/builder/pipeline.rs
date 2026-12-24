@@ -813,8 +813,8 @@ mod tests {
     use crate::scalar::lance_format::LanceIndexStore;
     use arrow_array::cast::AsArray;
     use lance_core::cache::LanceCache;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::oneshot;
 
@@ -878,7 +878,7 @@ mod tests {
             Result::Ok(())
         });
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(tails.len(), 3);
         assert!(output.files.is_empty() && output.partitions.is_empty());
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1054,7 +1054,7 @@ mod tests {
         }
         drop(sender);
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1184,7 +1184,7 @@ mod tests {
             Result::Ok(())
         });
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));

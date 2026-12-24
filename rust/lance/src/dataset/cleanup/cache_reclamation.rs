@@ -54,7 +54,7 @@ impl<'a> CleanupTask<'a> {
                 .metadata_cache
                 .invalidate_with_key(&ManifestKey { version, e_tag })
                 .await;
-            if let Some(key) = ManifestTransactionKey::new(&state.object_store, location) {
+            if let Some(key) = ManifestTransactionKey::new(&state.storage, location) {
                 state.metadata_cache.invalidate_with_key(&key).await;
             }
             state

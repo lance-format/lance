@@ -141,7 +141,7 @@ impl QuantizedRefinementCache {
             QuantizedRefinementKey::schema(),
         );
         builder.write_str(dataset.uri());
-        builder.write_str(&dataset.object_store(None).await?.store_prefix);
+        builder.write_str(&dataset.storage(None).await?.store_prefix);
         builder.write_str(location.path.as_ref());
         builder.write_u64(manifest.version);
         builder.write_u64(options.result_count as u64);
@@ -165,7 +165,7 @@ impl QuantizedRefinementCache {
                 None => builder.write_none(),
             }
         }
-        let store = dataset.object_store_for_index(index).await?;
+        let store = dataset.storage_for_index(index).await?;
         builder.write_str(&store.store_prefix);
         builder.write_str(dataset.indice_files_dir(index)?.as_ref());
         write_index_identity(&mut builder, &index.uuid, None);
@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn index_metadata_key_isolates_object_store_identity() {
+    fn index_metadata_key_isolates_storage_identity() {
         let first = IndexMetadataKey {
             version: 7,
             store_identity: "s3$first-options",

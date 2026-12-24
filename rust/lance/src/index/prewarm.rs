@@ -82,11 +82,11 @@ impl Dataset {
         let needs_legacy_fallback = Box::pin(self.index_cache.with_scoped_prewarm(policy, async {
             // Keep all concurrent futures on this task so `ScopedPrewarm`'s
             // `tokio::task_local!` stays active for every segment open.
-            // Share one `ScanScheduler` per resolved `ObjectStore` so parallel
+            // Share one `ScanScheduler` per resolved `Storage` so parallel
             // segment opens stay within the store's `io_parallelism` budget.
             let concurrency = self
                 .table_state
-                .object_store
+                .storage
                 .io_parallelism()
                 .clamp(1, indices.len());
             let open_schedulers = VectorOpenSchedulers::default();
@@ -137,7 +137,7 @@ impl Dataset {
         let state = &self.table_state;
         let latest = match state
             .commit_handler
-            .resolve_latest_location(&state.base, &state.object_store)
+            .resolve_latest_location(&state.base, &state.storage)
             .await
         {
             Ok(latest) => latest,

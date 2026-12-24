@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use futures::{StreamExt, TryStreamExt};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::{Storage, StorageParams};
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table_runtime::blob::locate::join_base_and_relative_path;
 
@@ -56,12 +56,12 @@ impl Dataset {
         &self,
         target_path: &str,
         version: impl Into<refs::Ref>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<DeepClonePreview> {
         let source = self.checkout_version(version).await?;
         refs::ensure_clone_source_attached(source.manifest.version)?;
         ensure_can_write_manifest(&source.manifest)?;
-        let (target_store, _) = ObjectStore::from_uri_and_params(
+        let (target_store, _) = Storage::from_uri_and_params(
             self.session.store_registry(),
             target_path,
             &store_params.unwrap_or_default(),
@@ -69,7 +69,7 @@ impl Dataset {
         .await?;
 
         let paths = source.collect_paths(&target_store).await?;
-        let concurrency = source.table_state.object_store.io_parallelism().max(1);
+        let concurrency = source.table_state.storage.io_parallelism().max(1);
         let mut preview = DeepClonePreview {
             version: source.version().version,
             branch: source.manifest.branch.clone(),
@@ -77,12 +77,15 @@ impl Dataset {
             source_bytes: 0,
             may_retain_external_blobs: source.schema().fields_pre_order().any(|f| f.is_blob_v2()),
         };
-        let sizes = futures::stream::iter(paths)
-            .map(|(_, path, base_id)| {
-                let source = &source;
-                async move { source.object_store(base_id).await?.size(&path).await }
-            })
-            .buffer_unordered(concurrency);
+        let sizes =
+            futures::stream::iter(paths)
+                .map(|(_, path, base_id)| {
+                    let source = &source;
+                    async move {
+                        Ok::<_, crate::Error>(source.storage(base_id).await?.size(&path).await?)
+                    }
+                })
+                .buffer_unordered(concurrency);
         futures::pin_mut!(sizes);
         while let Some(size) = sizes.try_next().await? {
             preview.add_copy(size)?;
@@ -96,7 +99,7 @@ impl Dataset {
                     async move {
                         let root = source.table_view().blob_base_path(base_id)?;
                         let path = join_base_and_relative_path(&root, &uri)?;
-                        let store = source.object_store(base_id).await?;
+                        let store = source.storage(base_id).await?;
                         if required || store.exists(&path).await? {
                             Ok::<_, crate::Error>(Some(store.size(&path).await?))
                         } else {

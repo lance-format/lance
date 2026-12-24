@@ -3940,18 +3940,15 @@ fn phrase_search_tail(
         .unwrap();
 
     let mut results = Vec::new();
+    // Reuse position-slice and frequency buffers across candidate documents.
+    let mut all_positions: Vec<&[u32]> = vec![&[]; tokens.len()];
+    let mut frequencies = vec![0u32; tokens.len()];
     for chunk in &per_token_chunks[smallest_idx] {
         for (doc_idx, &document_position) in chunk.row_positions.iter().enumerate() {
-            let Some(pos) = chunk
-                .positions
-                .as_ref()
-                .map(|p| p.doc_positions(doc_idx).to_vec())
-            else {
+            let Some(pos) = chunk.positions.as_ref().map(|p| p.doc_positions(doc_idx)) else {
                 continue;
             };
-            let mut all_positions: Vec<Vec<u32>> = vec![Vec::new(); tokens.len()];
             all_positions[smallest_idx] = pos;
-            let mut frequencies = vec![0u32; tokens.len()];
             frequencies[smallest_idx] = chunk.frequencies[doc_idx];
             let mut all_present = true;
             for (ti, chunks) in per_token_chunks.iter().enumerate() {
@@ -3964,7 +3961,7 @@ fn phrase_search_tail(
                         all_positions[ti] = c
                             .positions
                             .as_ref()
-                            .map(|p| p.doc_positions(other_idx).to_vec())
+                            .map(|p| p.doc_positions(other_idx))
                             .unwrap_or_default();
                     }
                     None => {
@@ -5829,7 +5826,7 @@ impl MemIndex for FtsMemIndex {
         let mut builder = self.to_index_builder(partition_id, generation.total_rows)?;
         let (uuid, dir) = generation.new_index_dir();
         let store = LanceIndexStore::new(
-            generation.object_store.clone(),
+            generation.storage.clone(),
             dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -7038,6 +7035,109 @@ mod tests {
         let entries = index2.search_phrase("goodbye world", 0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].row_position, 1);
+    }
+
+    #[test]
+    fn test_phrase_search_tail_reused_buffers_no_stale_state() {
+        let schema = create_test_schema();
+        let index = position_index(1, "description");
+
+        // Interleave matching docs (with differing term frequencies), docs with
+        // all tokens present but non-adjacent/wrong order, and docs missing a
+        // token (causing early `break` with `!all_present`) across multiple
+        // chunks so any stale position or frequency slot would leak.
+        let patterns: [&str; 6] = [
+            // 0: exact match, tf = (1, 1, 1), dl = 4
+            "alpha beta gamma pad",
+            // 1: missing `beta` (triggers early break)
+            "alpha gamma pad pad",
+            // 2: all present, out of order
+            "gamma beta alpha pad",
+            // 3: exact match, repeated `alpha` and `gamma`, tf = (2, 1, 2), dl = 6
+            "alpha beta gamma alpha gamma pad",
+            // 4: missing `gamma` (triggers late break after overwriting `beta`)
+            "alpha beta pad pad",
+            // 5: non-adjacent for slop=0, matches for slop=1, tf = (1, 1, 1), dl = 4
+            "alpha pad beta gamma",
+        ];
+
+        let num_docs = 60usize;
+        let batch_size = 15usize;
+        for start in (0..num_docs).step_by(batch_size) {
+            let end = start + batch_size;
+            let ids: Vec<i32> = (start..end).map(|i| i as i32).collect();
+            let texts: Vec<&str> = (start..end).map(|i| patterns[i % patterns.len()]).collect();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap();
+            index.insert_batch(&batch, start as u64).unwrap();
+        }
+
+        let state = index.state.load();
+        let snap = state.tail.snapshot();
+        let tokens: Vec<String> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let query_groups: Vec<QueryPositionGroup> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| QueryPositionGroup {
+                position: i as u32,
+                tokens: vec![t.clone()],
+            })
+            .collect();
+        let scorer = build_scorer(&state, &snap, &tokens, true);
+        let qws: [f32; 3] = [
+            scorer.query_weight("alpha"),
+            scorer.query_weight("beta"),
+            scorer.query_weight("gamma"),
+        ];
+
+        let expected_score = |freqs: [u32; 3], dl: u32| -> f32 {
+            qws.iter()
+                .zip(freqs)
+                .map(|(&qw, f)| qw * scorer.doc_weight(f, dl))
+                .sum()
+        };
+
+        let exact =
+            phrase_search_tail(&snap, &state.tail.terms, &tokens, &query_groups, 0, &scorer);
+        let mut exact_by_row: HashMap<u64, f32> =
+            exact.iter().map(|e| (e.row_position, e.score)).collect();
+        let expected_exact_rows: Vec<u64> = (0..num_docs as u64)
+            .filter(|r| matches!(r % 6, 0 | 3))
+            .collect();
+        assert_eq!(exact.len(), expected_exact_rows.len());
+        for row in expected_exact_rows {
+            let score = exact_by_row
+                .remove(&row)
+                .expect("missing expected exact match");
+            let expected = if row % 6 == 0 {
+                expected_score([1, 1, 1], 4)
+            } else {
+                expected_score([2, 1, 2], 6)
+            };
+            assert!(
+                (score - expected).abs() < 1e-6,
+                "row {row}: got score {score}, expected {expected}"
+            );
+        }
+        assert!(exact_by_row.is_empty());
+
+        let with_slop =
+            phrase_search_tail(&snap, &state.tail.terms, &tokens, &query_groups, 1, &scorer);
+        let mut slop_rows: Vec<u64> = with_slop.iter().map(|e| e.row_position).collect();
+        slop_rows.sort_unstable();
+        let expected_slop_rows: Vec<u64> = (0..num_docs as u64)
+            .filter(|r| matches!(r % 6, 0 | 3 | 5))
+            .collect();
+        assert_eq!(slop_rows, expected_slop_rows);
     }
 
     #[test]

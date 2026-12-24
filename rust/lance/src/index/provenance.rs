@@ -884,7 +884,7 @@ impl OrderedCoverageVerifier {
                 });
             }
         }
-        let io_parallelism = current.table_state.object_store.io_parallelism();
+        let io_parallelism = current.table_state.storage.io_parallelism();
         let loaded: Vec<_> = stream::iter(loads)
             .buffer_unordered(io_parallelism)
             .try_collect()
@@ -1512,7 +1512,7 @@ async fn unverified_coverage(
         .filter(|&version| version > segment.dataset_version && version <= current)
         .collect();
     let read_ahead = MAX_WALK_READ_AHEAD
-        .min(dataset.table_state.object_store.io_parallelism())
+        .min(dataset.table_state.storage.io_parallelism())
         .max(1);
     // Manifest reads overlap; comparisons stay in version order.
     let mut snapshots = stream::iter(versions)

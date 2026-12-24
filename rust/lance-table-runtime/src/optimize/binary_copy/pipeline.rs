@@ -621,8 +621,7 @@ pub(super) async fn run_binary_copy_pipeline(
 
     if let Err(err) = res {
         if !out.is_empty() {
-            cleanup_data_fragments(&dataset.state.object_store, &dataset.state.base, None, &out)
-                .await;
+            cleanup_data_fragments(&dataset.state.storage, &dataset.state.base, None, &out).await;
         }
         return Err(err);
     }

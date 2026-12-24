@@ -247,12 +247,7 @@ async fn test_legacy_btree_index_reports_key_type_from_metadata() {
     let plugin = index_details.get_plugin().unwrap();
     assert_eq!(plugin.name(), "BTree");
 
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     let store = Arc::new(
         LanceIndexStore::from_dataset_for_existing(&dataset, &index)
             .await
@@ -635,7 +630,7 @@ async fn assert_json_scan_coverage(
         .await
         .unwrap();
     assert_eq!(cold.manifest().version, dataset.manifest().version);
-    let io = cold.table_state.object_store.io_tracker();
+    let io = cold.table_state.storage.io_tracker();
     let options = IndexScanStatisticsOptions::default();
     let mut cold_stats: Option<IndexScanStatistics> = None;
     for (warm, detail) in [(false, false), (true, false), (true, true)] {
@@ -762,7 +757,7 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
         .join("page_lookup.lance");
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1360,7 +1355,7 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
         .join(lance_index::scalar::ngram::POSTINGS_FILENAME);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&postings_path)
         .await
         .unwrap();
@@ -1525,7 +1520,7 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
         .join("page_lookup.lance");
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1618,12 +1613,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     // The baseline: the same index with its type recorded reads nothing at
     // planning time.
     let recorded = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = recorded
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = recorded.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     recorded.scalar_index_info().await.unwrap();
     let recorded_planning = io.incremental_stats();
@@ -1650,7 +1640,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         .join("page_lookup.lance");
     let lookup_size = dataset
         .table_state
-        .object_store
+        .storage
         .size(&lookup_path)
         .await
         .unwrap();
@@ -1666,7 +1656,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 
         // Sizing cannot open the lookup file to recover the missing JSON type.
         let cold = Dataset::open(test_uri.as_str()).await.unwrap();
-        let store = cold.object_store(None).await.unwrap();
+        let store = cold.storage(None).await.unwrap();
         let mut scan = cold.scan();
         scan.filter("json_get_int(json, 'v') = 7").unwrap();
         let policy = IndexSplitPolicy::default().with_unindexed_max_rows(1_000);
@@ -1681,12 +1671,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 
     // A fresh session, so planning starts with no cached index metadata.
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let cold = io.incremental_stats();
@@ -1781,12 +1766,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     );
 
     let dataset = Dataset::open(multi_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let multi_cold = io.incremental_stats();
@@ -1866,12 +1846,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .unwrap();
 
     let recorded = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = recorded
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = recorded.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     recorded.scalar_index_info().await.unwrap();
     let recorded_planning = io.incremental_stats();
@@ -1896,7 +1871,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .join("zonemap.lance");
     let zonemap_size = dataset
         .table_state
-        .object_store
+        .storage
         .size(&zonemap_path)
         .await
         .unwrap();
@@ -1907,12 +1882,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     );
 
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let cold = io.incremental_stats();

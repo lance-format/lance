@@ -12,6 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from lance.commit import CommitConflictError
 from lance.dataset import ColumnOrdering
 from lance.mem_wal import (
     CompactedSsTable,
@@ -1345,6 +1346,17 @@ def _mem_wal_dataset(tmp_path, name: str = "ds"):
     return lance.write_dataset(
         _lookup_table([1, 2, 3], "base"), ds_path, schema=_LOOKUP_SCHEMA
     )
+
+
+def test_initialize_mem_wal_conflict_after_overwrite(tmp_path):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    ds.insert(data, mode="overwrite")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.initialize_mem_wal()
+    assert exc_info.value.retryable is False
 
 
 def test_initialize_mem_wal_manual(tmp_path):

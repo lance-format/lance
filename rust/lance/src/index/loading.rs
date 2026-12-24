@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
+use datafusion::common::Column;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
 use lance_core::cache::{CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache};
@@ -102,32 +103,28 @@ struct PendingLiveVectorIndex {
     aux_key: lance_index::vector::storage::IndexFileKey,
 }
 
-/// Shared `ScanScheduler`s (one per resolved `ObjectStore`) for opening
+/// Shared `ScanScheduler`s (one per resolved `Storage`) for opening
 /// multiple vector index segments within a single query's I/O budget.
 #[derive(Default)]
 pub(crate) struct VectorOpenSchedulers {
-    schedulers:
-        tokio::sync::Mutex<Vec<(Arc<lance_io::object_store::ObjectStore>, Arc<ScanScheduler>)>>,
+    schedulers: tokio::sync::Mutex<Vec<(Arc<lance_io::storage::Storage>, Arc<ScanScheduler>)>>,
     pending_live: tokio::sync::Mutex<Vec<PendingLiveVectorIndex>>,
 }
 
 impl VectorOpenSchedulers {
     pub(crate) async fn scheduler_for(
         &self,
-        object_store: &Arc<lance_io::object_store::ObjectStore>,
+        storage: &Arc<lance_io::storage::Storage>,
     ) -> Arc<ScanScheduler> {
         let mut guard = self.schedulers.lock().await;
-        if let Some((_, scheduler)) = guard
-            .iter()
-            .find(|(store, _)| Arc::ptr_eq(store, object_store))
-        {
+        if let Some((_, scheduler)) = guard.iter().find(|(store, _)| Arc::ptr_eq(store, storage)) {
             return scheduler.clone();
         }
         let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(object_store.as_ref()),
+            storage.clone(),
+            SchedulerConfig::max_bandwidth(storage.as_ref()),
         );
-        guard.push((object_store.clone(), scheduler.clone()));
+        guard.push((storage.clone(), scheduler.clone()));
         scheduler
     }
 
@@ -258,7 +255,7 @@ pub(crate) struct OpenedVectorIndexEntry {
     resident_weak: Option<Weak<lance_index::vector::storage::ResidentColumnsEntry>>,
     manifest_ptr: usize,
     manifest_version: u64,
-    object_store_ptr: usize,
+    storage_ptr: usize,
     session_ptr: usize,
     index_cache_ptr: usize,
     env: OpenedVectorIndexEnvKey,
@@ -460,7 +457,9 @@ pub struct ScalarIndexInfo {
     /// The value pairs the column's data type with a [`MultiQueryParser`]
     /// that fans out to every per-index parser registered for that column.
     /// When a column carries more than one index (e.g. BTree + bitmap), the
-    /// `MultiQueryParser` tries each in order and the first match wins; the
+    /// `MultiQueryParser` tries each in order and the first match wins, unless
+    /// a later index answers exactly and covers at least the same fragments
+    /// (see [`MultiQueryParser::set_fragment_bitmap`]); the
     /// resulting [`crate::scalar::expression::ScalarIndexSearch`] records
     /// which specific index was chosen. So *which* index served the query is
     /// an output of parsing, not an input — that's why this map is keyed only
@@ -474,8 +473,9 @@ pub struct ScalarIndexInfo {
     /// [`IndexMetadata`] at construction time. Used by the optimizer rule for
     /// aggregate pushdown to reason about index coverage synchronously.
     /// Indices that omit `fragment_bitmap` (legacy or unsupported) simply
-    /// don't appear here and so report coverage as unknown.
-    fragment_bitmaps: HashMap<(String, String), RoaringBitmap>,
+    /// don't appear here and so report coverage as unknown. Each column's
+    /// `MultiQueryParser` shares these bitmaps.
+    fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>>,
     /// One planner per index keyed on more than one column.
     planners: Vec<Box<dyn ScalarIndexPlanner>>,
 }
@@ -490,7 +490,7 @@ impl IndexInformationProvider for ScalarIndexInfo {
     fn fragment_bitmap(&self, column: &str, index_name: &str) -> Option<RoaringBitmap> {
         self.fragment_bitmaps
             .get(&(column.to_string(), index_name.to_string()))
-            .cloned()
+            .map(|fragment_bitmap| fragment_bitmap.as_ref().clone())
     }
 
     fn planners(&self) -> &[Box<dyn ScalarIndexPlanner>] {
@@ -600,6 +600,25 @@ pub(crate) async fn find_frag_reuse_index_meta(dataset: &Dataset) -> Result<Opti
         .iter()
         .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
         .cloned())
+}
+
+/// Open the legacy remapper from already resolved metadata without restarting index discovery.
+pub(super) async fn open_v0_fri(
+    dataset: &Dataset,
+    fri: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<CompactFragReuseIndex>> {
+    let identity = frag_reuse::v0_cache_identity(dataset, fri);
+    dataset
+        .index_cache
+        .get_or_insert_with_key(FragReuseIndexKey { uuid: &identity }, || async {
+            let details = load_frag_reuse_index_details(dataset, fri).await?;
+            let index = open_frag_reuse_index(fri.uuid, details.as_ref()).await?;
+            info!(target: TRACE_IO_EVENTS, index_uuid=%fri.uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
+            metrics.record_index_load();
+            Ok(index)
+        })
+        .await
 }
 
 /// A trait for internal dataset utilities
@@ -1023,6 +1042,22 @@ pub(crate) enum ScalarIndexPlanning<'a> {
 }
 
 impl Dataset {
+    pub(super) fn index_key_referenced(
+        &self,
+        index: &IndexMetadata,
+        columns: &HashSet<&Column>,
+    ) -> bool {
+        index.keyed_fields().iter().any(|field| {
+            let root = self.schema().field_ancestry_by_id(*field);
+            let path = self.schema().field_path(*field).ok();
+            columns.iter().any(|column| {
+                root.as_ref()
+                    .is_some_and(|ancestry| column.name == ancestry[0].name)
+                    || path.as_ref() == Some(&column.name)
+            })
+        })
+    }
+
     pub(crate) async fn scalar_index_info_for_filter(
         &self,
         expr: &Expr,
@@ -1090,16 +1125,7 @@ impl Dataset {
         let referenced_names = indices
             .iter()
             .filter(|index| {
-                scoped_names.contains(&index.name)
-                    && index.keyed_fields().iter().any(|field| {
-                        let root = self.schema().field_ancestry_by_id(*field);
-                        let path = self.schema().field_path(*field).ok();
-                        columns.iter().any(|column| {
-                            root.as_ref()
-                                .is_some_and(|ancestry| column.name == ancestry[0].name)
-                                || path.as_ref() == Some(&column.name)
-                        })
-                    })
+                scoped_names.contains(&index.name) && self.index_key_referenced(index, &columns)
             })
             .map(|index| &index.name)
             .collect();
@@ -1371,10 +1397,16 @@ impl Dataset {
                 });
         }
         // Drop entries we couldn't pin to a known bitmap.
-        let fragment_bitmaps = fragment_bitmaps
+        let fragment_bitmaps: HashMap<(String, String), Arc<RoaringBitmap>> = fragment_bitmaps
             .into_iter()
-            .filter_map(|(k, v)| v.map(|bm| (k, bm)))
+            .filter_map(|(k, v)| v.map(|bm| (k, Arc::new(bm))))
             .collect();
+        // A column with several indices uses coverage to choose between them.
+        for ((column, index_name), fragment_bitmap) in &fragment_bitmaps {
+            if let Some((_, parser)) = index_info_map.get_mut(column) {
+                parser.set_fragment_bitmap(index_name.clone(), fragment_bitmap.clone());
+            }
+        }
         Ok(ScalarIndexInfo {
             indexed_columns: index_info_map,
             fragment_bitmaps,
@@ -1492,7 +1524,7 @@ impl Dataset {
         let directory = self
             .indice_files_dir(segment)?
             .join(segment.uuid.to_string());
-        let store = self.object_store_for_index(segment).await?;
+        let store = self.storage_for_index(segment).await?;
         for name in names {
             if store.exists(&directory.clone().join(*name)).await? {
                 return Ok(true);
@@ -1710,7 +1742,7 @@ impl Dataset {
             let env = OpenedVectorIndexEnvKey::current();
             let manifest_ptr = Arc::as_ptr(&self.manifest) as usize;
             let manifest_version = self.manifest.version;
-            let object_store_ptr = Arc::as_ptr(&self.table_state.object_store) as usize;
+            let storage_ptr = Arc::as_ptr(&self.table_state.storage) as usize;
             let session_ptr = Arc::as_ptr(&self.session) as usize;
             let index_cache_ptr = Arc::as_ptr(&self.index_cache) as usize;
             let stale = {
@@ -1722,7 +1754,7 @@ impl Dataset {
                     if cached.is_live()
                         && cached.manifest_ptr == manifest_ptr
                         && cached.manifest_version == manifest_version
-                        && cached.object_store_ptr == object_store_ptr
+                        && cached.storage_ptr == storage_ptr
                         && cached.session_ptr == session_ptr
                         && cached.index_cache_ptr == index_cache_ptr
                         && cached.env == env
@@ -1952,7 +1984,7 @@ impl Dataset {
         inspection_only: bool,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
-        let object_store = self.object_store_for_index(index_meta).await?;
+        let storage = self.storage_for_index(index_meta).await?;
         let index_dir = self.indice_files_dir(index_meta)?;
         let index_file = index_dir
             .clone()
@@ -1963,7 +1995,7 @@ impl Dataset {
         // Physical file keys also let shallow clones share immutable columns.
         // Translated partitions remain scoped to the dataset and FRI below.
         let file_cache = self.session.index_cache.with_key_prefix("ivf-file");
-        let aux_key = aux_file_key(&object_store, &index_dir, uuid);
+        let aux_key = aux_file_key(&storage, &index_dir, uuid);
         let resident_columns_probe = ResidentColumns::shared(&aux_key);
         let resident_columns_handle = admit_to_cache.then(|| resident_columns_probe.clone());
         let file_cache_for_live = file_cache.clone();
@@ -2033,7 +2065,7 @@ impl Dataset {
 
         let state_key = state_cache.prepare_key(IvfIndexStateCacheKey::new(
             uuid,
-            &object_store.store_prefix,
+            &storage.store_prefix,
             index_file.as_ref(),
         ));
         let cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
@@ -2100,7 +2132,7 @@ impl Dataset {
             let index = entry
                 .state
                 .reconstruct(
-                    object_store,
+                    storage,
                     file_metadata_cache,
                     partition_cache,
                     remapping,
@@ -2156,7 +2188,7 @@ impl Dataset {
         const AUX_DEFAULT_METADATA_READ_BYTES: u64 = 512 * 1024;
         const AUX_METADATA_SLACK_BYTES: u64 = 128 * 1024;
 
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
+        let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
         let io_buffer_size = scheduler_config.io_buffer_size_bytes;
         let bound_read_size = |bytes: u64| -> Option<usize> {
             let bounded = if io_buffer_size > 0 {
@@ -2168,8 +2200,8 @@ impl Dataset {
         };
 
         let scheduler = match shared_schedulers {
-            Some(shared) => shared.scheduler_for(&object_store).await,
-            None => ScanScheduler::new(object_store.clone(), scheduler_config),
+            Some(shared) => shared.scheduler_for(&storage).await,
+            None => ScanScheduler::new(storage.clone(), scheduler_config),
         };
         let index_known_size = file_sizes.get(INDEX_FILE_NAME).copied();
         let index_can_dispatch = index_known_size.is_none_or(|s| s >= FOOTER_LEN as u64);
@@ -2186,13 +2218,13 @@ impl Dataset {
                 {
                     meta_size
                 } else {
-                    (object_store.block_size() as u64)
+                    (storage.block_size() as u64)
                         .max(FOOTER_LEN as u64)
                         .min(size)
                 };
                 bound_read_size(target.max(FOOTER_LEN as u64).min(size))
             }
-            None if object_store.block_size() < FOOTER_LEN => bound_read_size(FOOTER_LEN as u64),
+            None if storage.block_size() < FOOTER_LEN => bound_read_size(FOOTER_LEN as u64),
             _ => None,
         };
 
@@ -2289,7 +2321,7 @@ impl Dataset {
                 // Files shorter than FOOTER_LEN (40 B) fail v2 footer decode;
                 // fall back to legacy 16-byte `read_version` to handle v0.1.
                 let reader: Arc<dyn Reader> = vector::open_index_file(
-                    object_store.as_ref(),
+                    storage.as_ref(),
                     &index_file,
                     INDEX_FILE_NAME,
                     &file_sizes,
@@ -2312,7 +2344,7 @@ impl Dataset {
             Some(Err(err)) => Err(err),
             None => {
                 let reader: Arc<dyn Reader> = vector::open_index_file(
-                    object_store.as_ref(),
+                    storage.as_ref(),
                     &index_file,
                     INDEX_FILE_NAME,
                     &file_sizes,
@@ -2366,7 +2398,7 @@ impl Dataset {
                     // holds an entry for them. Anything stored in the cached index must
                     // therefore reopen the file per read instead of pinning a descriptor.
                     let lazy_reader = vector::open_cache_reader(
-                        object_store.clone(),
+                        storage.clone(),
                         &index_file,
                         INDEX_FILE_NAME,
                         &file_sizes,
@@ -2377,7 +2409,7 @@ impl Dataset {
                         (0, 1) | (0, 0) => {
                             info!(target: TRACE_IO_EVENTS, index_uuid=%uuid, r#type=IO_TYPE_OPEN_VECTOR, prepare_us=i64::try_from(prepare_start.elapsed().as_micros()).unwrap_or(i64::MAX), version="0.1", index_type="IVF_PQ");
                             let reader: Arc<dyn Reader> = vector::open_index_file(
-                                object_store.as_ref(),
+                                storage.as_ref(),
                                 &index_file,
                                 INDEX_FILE_NAME,
                                 &file_sizes,
@@ -2470,7 +2502,7 @@ impl Dataset {
                             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
                                 let ivf =
                                     IVFIndex::<FlatIndex, FlatQuantizer>::try_new_with_readers(
-                                        object_store.clone(),
+                                        storage.clone(),
                                         index_dir,
                                         uuid.to_owned(),
                                         remapping,
@@ -2487,7 +2519,7 @@ impl Dataset {
                             DataType::UInt8 => {
                                 let ivf =
                                     IVFIndex::<FlatIndex, FlatBinQuantizer>::try_new_with_readers(
-                                        object_store.clone(),
+                                        storage.clone(),
                                         index_dir,
                                         uuid.to_owned(),
                                         remapping,
@@ -2510,7 +2542,7 @@ impl Dataset {
                         "IVF_PQ" => {
                             let ivf =
                                 IVFIndex::<FlatIndex, ProductQuantizer>::try_new_with_readers(
-                                    object_store.clone(),
+                                    storage.clone(),
                                     index_dir,
                                     uuid.to_owned(),
                                     remapping,
@@ -2527,7 +2559,7 @@ impl Dataset {
 
                         "IVF_SQ" => {
                             let ivf = IVFIndex::<FlatIndex, ScalarQuantizer>::try_new_with_readers(
-                                object_store.clone(),
+                                storage.clone(),
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
@@ -2544,7 +2576,7 @@ impl Dataset {
 
                         "IVF_RQ" => {
                             let ivf = IVFIndex::<FlatIndex, RabitQuantizer>::try_new_with_readers(
-                                object_store.clone(),
+                                storage.clone(),
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
@@ -2562,7 +2594,7 @@ impl Dataset {
                         "IVF_HNSW_FLAT" => match element_type {
                             DataType::UInt8 => {
                                 let ivf = IVFIndex::<HNSW, FlatBinQuantizer>::try_new_with_readers(
-                                    object_store.clone(),
+                                    storage.clone(),
                                     index_dir,
                                     uuid.to_owned(),
                                     remapping,
@@ -2578,7 +2610,7 @@ impl Dataset {
                             }
                             _ => {
                                 let ivf = IVFIndex::<HNSW, FlatQuantizer>::try_new_with_readers(
-                                    object_store.clone(),
+                                    storage.clone(),
                                     index_dir,
                                     uuid.to_owned(),
                                     remapping,
@@ -2596,7 +2628,7 @@ impl Dataset {
 
                         "IVF_HNSW_RQ" => {
                             let ivf = IVFIndex::<HNSW, RabitQuantizer>::try_new_with_readers(
-                                object_store.clone(),
+                                storage.clone(),
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
@@ -2613,7 +2645,7 @@ impl Dataset {
 
                         "IVF_HNSW_SQ" => {
                             let ivf = IVFIndex::<HNSW, ScalarQuantizer>::try_new_with_readers(
-                                object_store.clone(),
+                                storage.clone(),
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
@@ -2630,7 +2662,7 @@ impl Dataset {
 
                         "IVF_HNSW_PQ" => {
                             let ivf = IVFIndex::<HNSW, ProductQuantizer>::try_new_with_readers(
-                                object_store.clone(),
+                                storage.clone(),
                                 index_dir,
                                 uuid.to_owned(),
                                 remapping,
@@ -2695,7 +2727,7 @@ impl Dataset {
                             state_entry: entry_arc,
                             state_cache,
                             state_uuid: *uuid,
-                            state_store: object_store.store_prefix.clone(),
+                            state_store: storage.store_prefix.clone(),
                             state_path: index_file.as_ref().to_owned(),
                             resident_probe: resident_columns_probe,
                             file_cache: file_cache_for_live,
@@ -2781,7 +2813,7 @@ impl Dataset {
                 resident_weak,
                 manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
                 manifest_version: self.manifest.version,
-                object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
+                storage_ptr: Arc::as_ptr(&self.table_state.storage) as usize,
                 session_ptr: Arc::as_ptr(&self.session) as usize,
                 index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
                 env: OpenedVectorIndexEnvKey::current(),
@@ -2791,14 +2823,12 @@ impl Dataset {
 
     pub(super) async fn open_vector_index_metadata_reader(
         &self,
-        object_store: &Arc<lance_io::object_store::ObjectStore>,
+        storage: &Arc<lance_io::storage::Storage>,
         index_file: &lance_io::storage::Path,
         file_sizes: &HashMap<String, u64>,
     ) -> Result<FileReader> {
-        let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(object_store),
-        );
+        let scheduler =
+            ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(storage));
         let cached_size = file_sizes
             .get(INDEX_FILE_NAME)
             .map(|&size| CachedFileSize::new(size))
@@ -2984,27 +3014,9 @@ impl DatasetIndexInternalExt for Dataset {
                     ))),
                 };
             }
-            let frag_reuse_uuid = frag_reuse_index_meta.uuid;
-            let identity = frag_reuse::v0_cache_identity(self, &frag_reuse_index_meta);
-            let frag_reuse_key = FragReuseIndexKey { uuid: &identity };
-
-            let index = self
-                .index_cache
-                .get_or_insert_with_key(frag_reuse_key, || async move {
-                    let index_details =
-                        load_frag_reuse_index_details(self, &frag_reuse_index_meta).await?;
-                    let index =
-                        open_frag_reuse_index(frag_reuse_index_meta.uuid, index_details.as_ref())
-                            .await?;
-
-                    info!(target: TRACE_IO_EVENTS, index_uuid=%frag_reuse_uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
-                    metrics.record_index_load();
-
-                    Ok(index)
-                })
-                .await?;
-
-            Ok(Some(index))
+            Ok(Some(
+                open_v0_fri(self, &frag_reuse_index_meta, metrics).await?,
+            ))
         } else {
             Ok(None)
         }

@@ -80,7 +80,7 @@ impl DeepSizeOf for UringReader {
 impl UringReader {
     /// Open a file with io_uring.
     ///
-    /// This is the internal constructor used by ObjectStore.
+    /// This is the internal constructor used by Storage.
     #[instrument(level = "debug")]
     pub(crate) async fn open(
         path: &Path,

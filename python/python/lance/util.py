@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import operator
 import uuid
 from datetime import datetime, timedelta
 from typing import (
@@ -72,6 +73,21 @@ def _check_take_indices(indices, name: str = "indices") -> None:
             )
             if is_integer and i < 0:
                 raise ValueError(f"{name} must be non-negative integers, got {i}")
+
+
+def _check_io_parallelism(io_parallelism) -> Optional[int]:
+    """Return a take's ``io_parallelism`` as an int, or raise if it is invalid."""
+    if io_parallelism is None:
+        return None
+    if isinstance(io_parallelism, bool):
+        raise TypeError("io_parallelism must be an integer, not bool")
+    try:
+        io_parallelism = operator.index(io_parallelism)
+    except TypeError as err:
+        raise TypeError("io_parallelism must be an integer") from err
+    if io_parallelism <= 0:
+        raise ValueError("io_parallelism must be greater than 0")
+    return io_parallelism
 
 
 def _normalize_metric_type(metric_type: str) -> MetricType:

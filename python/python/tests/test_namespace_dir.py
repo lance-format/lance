@@ -1451,6 +1451,30 @@ def test_managed_tag_retention_rebound_table(
     assert fresh.to_table()["id"].to_pylist() == [99]
 
 
+def test_managed_asof_current_branch(managed_tag_history, monkeypatch):
+    namespace, _, main = managed_tag_history
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [5]}), dev, mode="append")
+    requests = []
+
+    def list_versions(request):
+        requests.append(("list", request.model_dump().get("branch")))
+        return namespace._inner.list_table_versions(request)
+
+    def describe_version(request):
+        requests.append(("describe", request.model_dump().get("branch")))
+        return namespace._inner.describe_table_version(request)
+
+    monkeypatch.setattr(namespace, "list_table_versions", list_versions)
+    monkeypatch.setattr(namespace, "describe_table_version", describe_version)
+    snapshot = dev.checkout_asof(dev.get_version()["timestamp"])
+    assert snapshot.version == 4
+    assert snapshot.uri == dev.uri
+    assert snapshot.to_table()["id"].to_pylist() == [4]
+    assert ("list", "dev") in requests
+    assert ("describe", "dev") in requests
+
+
 def test_versions_before_managed_history(managed_tag_history, monkeypatch):
     namespace, table, dataset = managed_tag_history
     request = DescribeTableVersionRequest(id=table["table_id"], version=4)
