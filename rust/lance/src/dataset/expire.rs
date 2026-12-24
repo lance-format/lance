@@ -778,7 +778,7 @@ mod tests {
         dataset
             .table_state
             .storage
-            .read_dir_all(&dataset.table_state.base.clone().join("data"), None)
+            .list(Some(&dataset.table_state.base.clone().join("data")))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()

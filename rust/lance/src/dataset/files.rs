@@ -221,7 +221,7 @@ async fn get_index_files(
                     async move {
                         let prefix = base.join(INDICES_DIR).join(uuid.to_string());
                         let files: Vec<lance_io::storage::ObjectMeta> =
-                            os.list(Some(prefix)).try_collect().await?;
+                            os.list(Some(&prefix)).try_collect().await?;
                         lance_core::Result::Ok((uuid, files))
                     }
                 })
@@ -830,7 +830,7 @@ impl Dataset {
         let storage = self.table_state.storage.clone();
 
         let stream = storage
-            .list(Some(base.clone()))
+            .list(Some(&base))
             .try_chunks(4000)
             .map_err(|err| Error::from(err.1))
             .and_then(

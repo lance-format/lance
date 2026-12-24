@@ -135,24 +135,13 @@ impl Storage {
             ListRetryStream::with_initial_stream(
                 self.inner.clone(),
                 Some(dir),
+                None,
                 LIST_MAX_RETRIES,
                 pages,
             )
             .with_lexical_ordering(self.list_is_lexically_ordered)
             .boxed(),
         )
-    }
-
-    /// Recursive listing with the error behavior of [`Self::read_dir_all`]. Only
-    /// the first request uses the supplied limit. Returns `None` when the store
-    /// cannot safely change the page size between requests.
-    #[doc(hidden)]
-    pub fn try_read_dir_all_with_first_page_limit(
-        &self,
-        dir: Path,
-        limit: NonZeroUsize,
-    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
-        self.list_with_bounded_first_page(dir, limit)
     }
 
     fn list_with_bounded_first_page(

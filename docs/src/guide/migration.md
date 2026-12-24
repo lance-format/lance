@@ -124,7 +124,13 @@ keys, and `LANCE_OBJECT_STORE_*` environment variables are unchanged.
 | --- | --- |
 | `lance_io::object_store` | [`lance_io::storage`](https://docs.rs/lance-io/latest/lance_io/storage/) |
 | `ObjectStore` | `Storage` |
-| `ObjectStoreExt` | `StorageExt` |
+| `ObjectStoreExt` | `StorageExt` (for `exists`) |
+| `ObjectStore::list`, `ObjectStore::list_objects` | `Storage::list(prefix)` with `Option<&Path>` |
+| `ObjectStore::read_dir_all(dir, None)` | `Storage::list(Some(dir))` |
+| `ObjectStore::read_dir_all(dir, cutoff)` | `Storage::list_with_options(Some(dir), ListOptions::default().with_unmodified_since(cutoff))` |
+| `ObjectStore::list_with_offset(prefix, &key)` | `Storage::list_with_options(prefix, ListOptions::default().with_offset(key))` |
+| `ObjectStore::read_one_range` | `Storage::read_range` with `Range<u64>` |
+| `ObjectStore::read_range` | `Storage::read_range_raw` |
 | `ObjectStoreParams` | `StorageParams` |
 | `ObjectStoreProvider` | `StorageProvider` |
 | `ObjectStoreRegistry` | `StorageRegistry` |
@@ -147,6 +153,21 @@ keys, and `LANCE_OBJECT_STORE_*` environment variables are unchanged.
 | `StorageOptions::object_store_cache_prune_threshold` | `StorageOptions::storage_cache_prune_threshold` |
 | `lance_io::utils::testing::TestObjectStoreProvider` | `lance_io::utils::testing::TestStorageProvider` |
 | `OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION` | `STORAGE_CACHE_PRUNE_THRESHOLD_OPTION` |
+
+Import `ListOptions` from `lance_io::storage`. Both recursive listings return
+a stream of files that owns its prefix. They retry transient failures from
+the initial offset until the first file arrives. After that, ordered stores
+resume after the last scanned key. Unordered stores propagate the error to
+avoid skipping files. The offset is an exclusive full key. The modification
+cutoff includes files modified exactly at the cutoff. Use
+`Storage::list_with_delimiter` for immediate children and directory prefixes.
+
+Both range methods take half-open byte ranges. **Existing calls to
+`read_range` can still compile with different behavior.** Use `read_range_raw`
+to preserve the backend response, including possible short reads at EOF.
+The new `read_range` uses `Storage::open` for native local reads, remote
+reader retries and reader I/O accounting. For repeated reads, reuse the
+reader returned by `open` and call `get_range_u64`.
 
 All fallible `Storage` methods now return `lance_io::storage::Result<T>`.
 Listing and removal streams yield that result for each item. Match

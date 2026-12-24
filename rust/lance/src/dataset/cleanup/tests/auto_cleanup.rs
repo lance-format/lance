@@ -392,7 +392,7 @@ async fn dont_cleanup_recent_unverified_files() {
         let staging_manifests = dataset
             .table_state
             .storage
-            .read_dir_all(&dataset.versions_dir(), None)
+            .list(Some(&dataset.versions_dir()))
             .try_filter_map(|meta| {
                 let relative_path = remove_prefix(&meta.location, &dataset.table_state.base);
                 future::ready(Ok(staging_manifest_version(&relative_path)

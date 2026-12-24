@@ -831,7 +831,7 @@ pub fn log_unregistered_base_scoped_options(
 /// Whether anything at all lives under `prefix`. Stops at the first entry, so this stays
 /// cheap even on a storage root holding millions of objects.
 pub async fn has_any_entry(storage: &Storage, prefix: &Path) -> Result<bool> {
-    match storage.list(Some(prefix.clone())).try_next().await {
+    match storage.list(Some(prefix)).try_next().await {
         Ok(entry) => Ok(entry.is_some()),
         // Local filesystems report a missing directory as an error where object stores
         // return an empty listing. Neither has anything to protect.

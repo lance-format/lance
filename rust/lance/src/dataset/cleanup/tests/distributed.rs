@@ -185,7 +185,7 @@ async fn parity(
     let store = &dataset.table_state.storage;
     let files = || {
         store
-            .read_dir_all(&dataset.table_state.base, None)
+            .list(Some(&dataset.table_state.base))
             .map_ok(|m| m.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -1203,7 +1203,7 @@ async fn row_map_and_scalar_index_survive_cross_worker_join() -> Result<()> {
     assert!(!store.exists(&orphan).await?);
     assert!(
         store
-            .read_dir_all(&root.join(map), None)
+            .list(Some(&root.join(map)))
             .try_next()
             .await?
             .is_some()

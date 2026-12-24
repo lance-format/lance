@@ -674,7 +674,7 @@ impl MockDatasetFixture {
         let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
             Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
-        let mut file_stream = os.read_dir_all(&path, None);
+        let mut file_stream = os.list(Some(&path));
         let mut file_count = FileCounts {
             num_data_files: 0,
             num_delete_files: 0,
@@ -701,7 +701,7 @@ impl MockDatasetFixture {
         let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
             Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params()).await?;
-        let mut file_stream = os.read_dir_all(&path, None);
+        let mut file_stream = os.list(Some(&path));
         let mut blob_count = 0usize;
         while let Some(path) = file_stream.try_next().await? {
             if path.location.extension() == Some("blob") {

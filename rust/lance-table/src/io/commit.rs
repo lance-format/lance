@@ -43,7 +43,7 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use lance_io::storage::{
-    Error as StorageError, GetOptions, ObjectMeta, Path, PutMode, PutOptions,
+    Error as StorageError, GetOptions, ListOptions, ObjectMeta, Path, PutMode, PutOptions,
     Result as StorageResult,
 };
 use tracing::{debug, info};
@@ -192,7 +192,7 @@ impl ManifestNamingScheme {
 /// And it should also run until completion before resuming other operations.
 pub async fn migrate_scheme_to_v2(storage: &Storage, dataset_base: &Path) -> Result<()> {
     storage
-        .list_objects(Some(&dataset_base.clone().join(VERSIONS_DIR)))
+        .list(Some(&dataset_base.clone().join(VERSIONS_DIR)))
         .try_filter(|res| {
             let res = if let Some(filename) = res.location.filename() {
                 ManifestNamingScheme::detect_scheme(filename) == Some(ManifestNamingScheme::V1)
@@ -649,8 +649,7 @@ async fn resolve_version_from_listing(storage: &Storage, base: &Path) -> Result<
     let versions_dir = base.clone().join(VERSIONS_DIR);
     let probe =
         storage.try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_FIRST_PAGE_LIMIT);
-    let mut manifests =
-        list_manifests_with_v2_probe(probe, || storage.list(Some(versions_dir.clone())));
+    let mut manifests = list_manifests_with_v2_probe(probe, || storage.list(Some(&versions_dir)));
     let mut latest = manifests
         .try_next()
         .await?
@@ -752,7 +751,7 @@ fn list_manifests<'a>(
     base_path: &Path,
     storage: &'a Storage,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    attached_manifest_locations(storage.read_dir_all(&base_path.clone().join(VERSIONS_DIR), None))
+    attached_manifest_locations(storage.list(Some(&base_path.clone().join(VERSIONS_DIR))))
 }
 
 fn attached_manifest_locations(
@@ -814,7 +813,10 @@ pub fn list_detached_manifests<'a>(
     // stores that support a start offset skip those on the server.
     let offset = versions_dir.clone().join(DETACHED_VERSION_PREFIX);
     storage
-        .list_with_offset(Some(&versions_dir), &offset)
+        .list_with_options(
+            Some(&versions_dir),
+            ListOptions::default().with_offset(offset),
+        )
         .map_err(Error::from)
         .filter_map(|obj_meta| {
             futures::future::ready(
@@ -931,12 +933,10 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     if !uses_version_hint(storage) {
         let versions_dir = base_path.clone().join(VERSIONS_DIR);
-        let probe = storage.try_read_dir_all_with_first_page_limit(
-            versions_dir.clone(),
-            MANIFEST_CATCH_UP_PAGE_LIMIT,
-        );
+        let probe = storage
+            .try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_CATCH_UP_PAGE_LIMIT);
         let manifests =
-            list_manifests_with_v2_probe(probe, move || storage.read_dir_all(&versions_dir, None));
+            list_manifests_with_v2_probe(probe, move || storage.list(Some(&versions_dir)));
         return latest_first(manifests, storage.list_is_lexically_ordered)
             .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
             .boxed();
@@ -2760,7 +2760,7 @@ mod tests {
             versions_dir.clone().join("irrelevant"),
         ];
         let actual_files = storage
-            .list_objects(Some(&versions_dir))
+            .list(Some(&versions_dir))
             .map_ok(|res| res.location)
             .try_collect::<Vec<_>>()
             .await
@@ -3964,7 +3964,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let leftover: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4066,7 +4066,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let leftover: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4134,7 +4134,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let entries: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();
@@ -4187,7 +4187,7 @@ mod tests {
 
         let versions_prefix = base.clone().join(VERSIONS_DIR);
         let entries: Vec<_> = storage
-            .list(Some(versions_prefix))
+            .list(Some(&versions_prefix))
             .try_collect()
             .await
             .unwrap();

@@ -116,7 +116,7 @@ pub(super) async fn protection(
         let mut physical = dataset
             .table_state
             .storage
-            .read_dir_all(&base.clone().join("_versions"), None);
+            .list(Some(&base.clone().join("_versions")));
         while let Some(result) = physical.next().await {
             let meta = result?;
             // External handlers without bulk enumeration list only canonical

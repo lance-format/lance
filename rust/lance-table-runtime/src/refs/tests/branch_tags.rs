@@ -168,7 +168,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
         .await
         .unwrap();
     let directory = refs.base().clone().join(REFS_DIR).join("intents");
-    let mut files = refs.storage.list(Some(directory));
+    let mut files = refs.storage.list(Some(&directory));
     let marker = files.try_next().await.unwrap().unwrap().location;
     assert!(files.try_next().await.unwrap().is_none());
     assert!(futures::poll!(Box::pin(intent.write(std::future::pending()))).is_pending());

@@ -22,6 +22,8 @@ pub struct ListRetryStream {
     backend: Arc<dyn StorageBackend>,
     current_stream: BoxStream<'static, StorageResult<ObjectMeta>>,
     prefix: Option<Path>,
+    // An initial offset is safe to replay even on an unordered store.
+    initial_offset: Option<Path>,
     last_successful_key: Option<Path>,
     is_lexically_ordered: bool,
     is_done: bool,
@@ -33,14 +35,31 @@ pub struct ListRetryStream {
 }
 
 impl ListRetryStream {
-    pub fn new(backend: Arc<dyn StorageBackend>, prefix: Option<Path>, max_retries: usize) -> Self {
-        let current_stream = backend.list(prefix.as_ref());
-        Self::with_initial_stream(backend, prefix, max_retries, current_stream)
+    pub fn new(
+        backend: Arc<dyn StorageBackend>,
+        prefix: Option<Path>,
+        offset: Option<Path>,
+        max_retries: usize,
+    ) -> Self {
+        let current_stream = Self::list_from(backend.as_ref(), prefix.as_ref(), offset.as_ref());
+        Self::with_initial_stream(backend, prefix, offset, max_retries, current_stream)
+    }
+
+    fn list_from(
+        backend: &dyn StorageBackend,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        match offset {
+            Some(offset) => backend.list_with_offset(prefix, offset),
+            None => backend.list(prefix),
+        }
     }
 
     pub(super) fn with_initial_stream(
         backend: Arc<dyn StorageBackend>,
         prefix: Option<Path>,
+        initial_offset: Option<Path>,
         max_retries: usize,
         current_stream: BoxStream<'static, StorageResult<ObjectMeta>>,
     ) -> Self {
@@ -48,6 +67,7 @@ impl ListRetryStream {
             backend,
             current_stream,
             prefix,
+            initial_offset,
             last_successful_key: None,
             is_lexically_ordered: false,
             is_done: false,
@@ -77,7 +97,7 @@ impl ListRetryStream {
         base_retry_delay: Duration,
         max_retry_delay: Duration,
     ) -> Self {
-        let mut stream = Self::new(backend, prefix, max_retries);
+        let mut stream = Self::new(backend, prefix, None, max_retries);
         stream.base_retry_delay = base_retry_delay;
         stream.max_retry_delay = max_retry_delay;
         stream
@@ -109,11 +129,13 @@ impl ListRetryStream {
     }
 
     fn recreate_stream(&mut self) {
-        self.current_stream = if let Some(offset) = self.last_successful_key.as_ref() {
-            self.backend.list_with_offset(self.prefix.as_ref(), offset)
-        } else {
-            self.backend.list(self.prefix.as_ref())
-        };
+        self.current_stream = Self::list_from(
+            self.backend.as_ref(),
+            self.prefix.as_ref(),
+            self.last_successful_key
+                .as_ref()
+                .or(self.initial_offset.as_ref()),
+        );
     }
 }
 
@@ -187,8 +209,9 @@ mod tests {
     use object_store::memory::InMemory;
 
     use crate::storage::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PaginatedListOptions,
-        PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        CopyOptions, GetOptions, GetResult, ListOptions, ListResult, MultipartUpload,
+        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult, RenameOptions, Storage,
     };
 
     fn assert_send<T: Send>() {}
@@ -396,14 +419,9 @@ mod tests {
             vec![vec![Ok(object_meta("prefix/a")), Err(retryable_error())]],
             vec![vec![Ok(object_meta("prefix/b"))]],
         ));
-        let stream = ListRetryStream::new_with_backoff(
-            store.clone(),
-            Some(Path::from("prefix")),
-            1,
-            Duration::from_millis(1),
-            Duration::from_millis(1),
-        )
-        .with_lexical_ordering(true);
+        let mut storage = Storage::memory().with_test_backend(store.clone());
+        storage.list_is_lexically_ordered = true;
+        let stream = storage.list(Some(&Path::from("prefix")));
 
         let items = stream.collect::<Vec<_>>().await;
 
@@ -413,6 +431,61 @@ mod tests {
         assert_eq!(store.list_calls(), 1);
         assert_eq!(store.offset_calls(), 1);
         assert_eq!(store.last_offset(), Some(Path::from("prefix/a")));
+    }
+
+    #[tokio::test]
+    async fn retry_before_first_file_preserves_initial_offset_on_unordered_store() {
+        let backend = Arc::new(ScriptedListBackend::new(
+            vec![],
+            vec![
+                vec![Err(retryable_error())],
+                vec![Ok(object_meta("prefix/b"))],
+            ],
+        ));
+        let mut storage = Storage::memory().with_test_backend(backend.clone());
+        storage.list_is_lexically_ordered = false;
+        let options = ListOptions::default().with_offset(Path::from("prefix/a"));
+        let mut files = storage.list_with_options(Some(&Path::from("prefix")), options);
+        assert_eq!(
+            files.try_next().await.unwrap().unwrap().location,
+            Path::from("prefix/b")
+        );
+        assert_eq!(backend.offset_calls(), 2);
+        assert_eq!(backend.last_offset(), Some(Path::from("prefix/a")));
+    }
+
+    #[tokio::test]
+    async fn retry_resumes_after_filtered_file_and_keeps_inclusive_cutoff() {
+        let cutoff = chrono::DateTime::UNIX_EPOCH;
+        let file = |key: &str, seconds| {
+            let mut meta = object_meta(key);
+            meta.last_modified = cutoff + chrono::Duration::seconds(seconds);
+            Ok(meta)
+        };
+        let backend = Arc::new(ScriptedListBackend::new(
+            vec![],
+            vec![
+                vec![
+                    file("prefix/b", 0),
+                    file("prefix/c", 1),
+                    Err(retryable_error()),
+                ],
+                vec![file("prefix/d", 1), file("prefix/e", -1)],
+            ],
+        ));
+        let mut storage = Storage::memory().with_test_backend(backend.clone());
+        storage.list_is_lexically_ordered = true;
+        let options = ListOptions::default()
+            .with_offset(Path::from("prefix/a"))
+            .with_unmodified_since(cutoff);
+        let keys = storage
+            .list_with_options(Some(&Path::from("prefix")), options)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(keys, ["prefix/b", "prefix/e"]);
+        assert_eq!(backend.last_offset(), Some(Path::from("prefix/c")));
     }
 
     #[tokio::test]
@@ -533,7 +606,7 @@ mod tests {
             .put(&Path::from("prefix/b"), PutPayload::from_static(b"b"))
             .await
             .unwrap();
-        let items: Vec<_> = ListRetryStream::new(backend, Some(Path::from("prefix")), 3)
+        let items: Vec<_> = ListRetryStream::new(backend, Some(Path::from("prefix")), None, 3)
             .with_lexical_ordering(true)
             .try_collect()
             .await
