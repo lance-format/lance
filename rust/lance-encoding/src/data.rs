@@ -367,13 +367,20 @@ struct FixedWidthDataBlockBuilder {
 }
 
 impl FixedWidthDataBlockBuilder {
-    fn new(bits_per_value: u64, estimated_size_bytes: u64) -> Self {
-        assert!(bits_per_value.is_multiple_of(8));
-        Self {
+    fn new(bits_per_value: u64, estimated_size_bytes: u64) -> Result<Self> {
+        if bits_per_value == 0 || !bits_per_value.is_multiple_of(8) {
+            return Err(Error::corrupt_file_named(
+                "data block",
+                format!(
+                    "fixed-width data block width {bits_per_value} bits must be positive and byte-aligned"
+                ),
+            ));
+        }
+        Ok(Self {
             bits_per_value,
             bytes_per_value: bits_per_value / 8,
             values: Vec::with_capacity(estimated_size_bytes as usize),
-        }
+        })
     }
 }
 
@@ -2534,8 +2541,8 @@ impl DataBlock {
         }
     }
 
-    fn make_builder(&self, estimated_size_bytes: u64) -> Box<dyn DataBlockBuilderImpl> {
-        match self {
+    fn make_builder(&self, estimated_size_bytes: u64) -> Result<Box<dyn DataBlockBuilderImpl>> {
+        Ok(match self {
             Self::FixedWidth(inner) => {
                 if inner.bits_per_value == 1 {
                     Box::new(BitmapDataBlockBuilder::new(estimated_size_bytes))
@@ -2543,7 +2550,7 @@ impl DataBlock {
                     Box::new(FixedWidthDataBlockBuilder::new(
                         inner.bits_per_value,
                         estimated_size_bytes,
-                    ))
+                    )?)
                 }
             }
             Self::VariableWidth(inner) => {
@@ -2560,7 +2567,7 @@ impl DataBlock {
                 }
             }
             Self::FixedSizeList(inner) => {
-                let inner_builder = inner.child.make_builder(estimated_size_bytes);
+                let inner_builder = inner.child.make_builder(estimated_size_bytes)?;
                 Box::new(FixedSizeListBlockBuilder::new(
                     inner_builder,
                     inner.dimension,
@@ -2572,7 +2579,7 @@ impl DataBlock {
                 let estimated_validity_size_bytes = estimated_size_bytes / 16;
                 let inner_builder = nullable
                     .data
-                    .make_builder(estimated_size_bytes - estimated_validity_size_bytes);
+                    .make_builder(estimated_size_bytes - estimated_validity_size_bytes)?;
                 Box::new(NullableDataBlockBuilder::new(
                     inner_builder,
                     estimated_validity_size_bytes as usize,
@@ -2589,12 +2596,12 @@ impl DataBlock {
                     .children
                     .iter()
                     .map(|child| child.make_builder(per_child_estimate))
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 Box::new(StructDataBlockBuilder::new(child_builders))
             }
             Self::AllNull(_) => Box::new(AllNullDataBlockBuilder::default()),
             _ => todo!("make_builder for {:?}", self),
-        }
+        })
     }
 }
 
@@ -3493,15 +3500,15 @@ impl DataBlockBuilder {
         }
     }
 
-    fn get_builder(&mut self, block: &DataBlock) -> &mut dyn DataBlockBuilderImpl {
+    fn get_builder(&mut self, block: &DataBlock) -> Result<&mut dyn DataBlockBuilderImpl> {
         if self.builder.is_none() {
-            self.builder = Some(block.make_builder(self.estimated_size_bytes));
+            self.builder = Some(block.make_builder(self.estimated_size_bytes)?);
         }
-        self.builder.as_mut().unwrap().as_mut()
+        Ok(self.builder.as_mut().unwrap().as_mut())
     }
 
     pub fn append(&mut self, data_block: &DataBlock, selection: Range<u64>) -> Result<()> {
-        self.get_builder(data_block).append(data_block, selection)
+        self.get_builder(data_block)?.append(data_block, selection)
     }
 
     fn append_ranges(
@@ -3510,7 +3517,7 @@ impl DataBlockBuilder {
         selections: impl IntoIterator<Item = Range<u64>>,
     ) -> Result<()> {
         let full_selection = 0..data_block.num_values();
-        let builder = self.get_builder(data_block);
+        let builder = self.get_builder(data_block)?;
         builder.validate_append(data_block, &full_selection)?;
         for selection in selections {
             if selection.start > selection.end || selection.end > full_selection.end {
@@ -3538,8 +3545,8 @@ mod tests {
     use std::{cell::Cell, sync::Arc};
 
     use arrow_array::{
-        ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int8Array, LargeBinaryArray,
-        LargeStringArray, StringArray, StringViewArray, UInt8Array, UInt16Array,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Int8Array,
+        LargeBinaryArray, LargeStringArray, StringArray, StringViewArray, UInt8Array, UInt16Array,
         cast::AsArray,
         make_array, new_null_array,
         types::{Int8Type, Int32Type, UInt8Type, UInt16Type},
@@ -5143,6 +5150,78 @@ mod tests {
             dictionary: Box::new(dict),
         });
         assert!(with_invalid.into_arrow(DataType::Utf8, true).is_err());
+    }
+
+    #[rstest]
+    #[case::zero_width(0)]
+    #[case::non_byte_width(22)]
+    fn dictionary_rejects_invalid_fixed_width(
+        #[case] bits_per_value: u64,
+        #[values(false, true)] nullable: bool,
+        #[values(false, true)] fixed_size_list: bool,
+    ) {
+        let mut dictionary = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::from(vec![0_u8; 16]),
+            bits_per_value,
+            num_values: 4,
+            block_info: BlockInfo::new(),
+        });
+        if fixed_size_list {
+            dictionary = DataBlock::FixedSizeList(super::FixedSizeListBlock {
+                child: Box::new(dictionary),
+                dimension: 2,
+            });
+        }
+        if nullable {
+            dictionary = DataBlock::Nullable(NullableDataBlock {
+                data: Box::new(dictionary),
+                nulls: LanceBuffer::from(vec![0xff]),
+                block_info: BlockInfo::new(),
+            });
+        }
+        let error = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::from(vec![1_u8, 0, 1]),
+                bits_per_value: 8,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(dictionary),
+        }
+        .decode()
+        .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }));
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("{bits_per_value} bits")),
+            "{message}"
+        );
+        assert!(message.contains("positive and byte-aligned"), "{message}");
+    }
+
+    #[rstest]
+    fn dictionary_decode_preserves_bitmaps(#[values(false, true)] nullable: bool) {
+        let values = BooleanArray::from(vec![
+            Some(false),
+            if nullable { None } else { Some(true) },
+            Some(true),
+        ]);
+        let indices = vec![2_u8, 0, 1, 2];
+        let expected =
+            arrow_select::take::take(&values, &UInt8Array::from(indices.clone()), None).unwrap();
+        let decoded = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::from(indices),
+                bits_per_value: 8,
+                num_values: 4,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(values)),
+        }
+        .decode()
+        .unwrap();
+        let actual = make_array(decoded.into_arrow(DataType::Boolean, true).unwrap());
+        assert_eq!(actual.as_ref(), expected.as_ref());
     }
 
     #[test]
