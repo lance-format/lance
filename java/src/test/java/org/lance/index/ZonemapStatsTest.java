@@ -675,6 +675,28 @@ public class ZonemapStatsTest {
   }
 
   @Test
+  public void testGetZonemapStatsIgnoresAllocatorLimit(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("allocator_limit").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
+      try (Dataset dataset = writeIntFragment(allocator, path, 1, 0, 50)) {
+        ScalarIndexParams params = ScalarIndexParams.create("zonemap", "{}");
+        dataset.createIndex(
+            Collections.singletonList("value"),
+            IndexType.ZONEMAP,
+            Optional.of("value_zm"),
+            IndexParams.builder().setScalarIndexParams(params).build(),
+            true);
+      }
+    }
+    try (BufferAllocator limited = new RootAllocator(64);
+        Dataset dataset = Dataset.open(path, limited)) {
+      assertEquals(1, dataset.getZonemapStats("value").size());
+      assertEquals(1, dataset.getAllZonemapStats("value").size());
+    }
+  }
+
+  @Test
   public void testGetZonemapStatsNullArgument(@TempDir Path tempDir) {
     String path = tempDir.resolve("null_arg").toString();
     try (BufferAllocator allocator = new RootAllocator()) {

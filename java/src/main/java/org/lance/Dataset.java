@@ -2835,9 +2835,10 @@ public class Dataset implements Closeable {
         columnName != null && !columnName.isEmpty(), "columnName cannot be null or empty");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      try (BufferAllocator zoneAllocator = new RootAllocator();
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(zoneAllocator)) {
         nativeGetZonemapStats(columnName, stream.memoryAddress());
-        return readZoneStats(stream);
+        return readZoneStats(zoneAllocator, stream);
       }
     }
   }
@@ -2885,9 +2886,10 @@ public class Dataset implements Closeable {
         columnName != null && !columnName.isEmpty(), "columnName cannot be null or empty");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      try (BufferAllocator zoneAllocator = new RootAllocator();
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(zoneAllocator)) {
         nativeGetAllZonemapStats(columnName, stream.memoryAddress());
-        return readZoneStats(stream);
+        return readZoneStats(zoneAllocator, stream);
       }
     }
   }
@@ -2898,10 +2900,13 @@ public class Dataset implements Closeable {
    * Builds the zones from the Arrow columns they cross JNI in, one batch per index segment.
    * Creating them on the native side takes several JNI calls per zone, which dominates the read of
    * a large index.
+   *
+   * <p>The allocator must have no limit: an import that fails on one leaks the native zones.
    */
-  private List<ZoneStats> readZoneStats(ArrowArrayStream stream) {
+  private static List<ZoneStats> readZoneStats(
+      BufferAllocator zoneAllocator, ArrowArrayStream stream) {
     List<ZoneStats> stats = new ArrayList<>();
-    try (ArrowReader reader = Data.importArrayStream(allocator, stream)) {
+    try (ArrowReader reader = Data.importArrayStream(zoneAllocator, stream)) {
       VectorSchemaRoot segment = reader.getVectorSchemaRoot();
       while (reader.loadNextBatch()) {
         String indexName = segment.getVector("index_name").getObject(0).toString();
