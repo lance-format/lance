@@ -12,6 +12,25 @@ increments the shared major version number.
 
 ## Unreleased
 
+* A write no longer enables a table feature on its own. Features are enabled with
+  `update_features`, an edition, or an option that asks for one by name; see
+  [Table Features and Editions](table_features.md). Tables keep the features they
+  have. These operations used to enable a feature and now fail on a table that does
+  not have it:
+
+    | Operation | Feature to enable |
+    |-----------|-------------------|
+    | Writing data files of another version than the table's default | `mixed_data_file_versions` |
+    | Adding a `decimal32` or `decimal64` column to an existing table | `decimal32_and_decimal64` |
+    | Setting metadata on a fragment or an index segment | `object_metadata` |
+    | Creating a full-text index with covering columns | `object_metadata` and `independent_covering_fields` |
+    | Committing another index whose covering columns are not the last of its `fields` | `independent_covering_fields` |
+    | Committing an index segment with local fragment aliases | `local_fragment_aliases` |
+
+    ```python
+    ds.update_features(enable=["mixed_data_file_versions"])
+    ```
+
 * The `simple` and `code` full-text tokenizers now keep Unicode combining marks
   inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word

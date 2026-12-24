@@ -200,6 +200,9 @@ message Manifest {
    *   recognize.
    * * 1 << 26: table_uuid is present. Writers must preserve the UUID across
    *   versions and branches. This bit must never be set in reader_feature_flags.
+   * * 1 << 27: the enabled features were chosen explicitly. A writer must not
+   *   derive the flags from the content of the table. This bit must never be
+   *   set in reader_feature_flags.
    */
   uint64 writer_feature_flags = 10;
 

@@ -9,6 +9,25 @@ Readers should check the `reader_feature_flags` to see if there are any flag it 
 Writers should check `writer_feature_flags`. If either sees a flag they don't know,
 they should return an "unsupported" error on any read or write operation.
 
+A set flag means that the feature is *enabled*, not that the table uses it. Writers must follow
+these rules:
+
+- A commit may only use features that are enabled. If it uses another feature, the writer must
+  refuse it.
+- Only an explicit request enables or disables a feature. All other commits, including restores,
+  keep the flags of the version they replace.
+- A clone starts with the flags of its source.
+- `FLAG_DELETION_FILES`, `FLAG_TABLE_CONFIG`, `FLAG_BASE_PATHS`, `FLAG_COVERED_INDEX_METADATA` and
+  `FLAG_ROW_ADDR_INDICES` belong to the oldest edition, so they are enabled in every table. A
+  writer sets their flags in every version that uses them, and clears them in the others.
+- A feature may only be disabled when no data that the table keeps depends on it.
+
+Writers that predate these rules recompute the flags from the content of the table. They can
+drop a flag of a feature that is enabled but unused. A table with `FLAG_PINNED_FEATURES` refuses
+such writers.
+
+[Table Features](../features.md) lists the editions, and how each feature is enabled and disabled.
+
 ## Current Feature Flags
 
 <style>
@@ -50,10 +69,11 @@ they should return an "unsupported" error on any read or write operation.
 | `2^24`   | `FLAG_INDEX_FEATURE_FLAGS`     | Yes             | Yes             | Some retained index segment declares a nonzero `IndexMetadata.index_feature_flags`, the segment-level word naming the capabilities a client needs to use that segment.  See [Index feature flags](../index/index.md#index-feature-flags). |
 | `2^25`   | `FLAG_INDEX_MINOR_VERSIONS`    | No              | Yes             | The table records index [minor versions](../index/index.md#minor-version) (`IndexMetadata.minor_version`). Set only on request, never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Readers ignore minor versions. |
 | `2^26`   | `FLAG_TABLE_UUID`              | No              | Yes             | The table opted into a persistent [table UUID](index.md#table-uuid) at creation. A writer that does not preserve `table_uuid` would make the table look like one created without a UUID. |
+| `2^27`   | `FLAG_PINNED_FEATURES`         | No              | Yes             | The enabled features were chosen explicitly. A writer must follow the rules above and must not derive the flags from the content of the table. |
 
 </div>
 
-Bits 12, 22, and 24 are reserved and remain unsupported. Bits 13, 16, 17, 20, 23, 25, and 26 are supported. Bits at positions 27 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. For every flag that both readers and writers must understand, the reader and writer bits must either both be set or both be clear. A half-set manifest is invalid. The one exception is `FLAG_DELETION_FILE_PATHS`, whose writer bit may be set alone; its reader bit still requires the writer bit. This exception is a historical accident, kept only so that existing tables stay valid. It is not a precedent: new flags must not rely on a half-set state.
+Bits 12, 22, and 24 are reserved and remain unsupported. Bits 13, 16, 17, 20, 23, 25, 26, and 27 are supported. Bits at positions 28 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. For every flag that both readers and writers must understand, the reader and writer bits must either both be set or both be clear. A half-set manifest is invalid. The one exception is `FLAG_DELETION_FILE_PATHS`, whose writer bit may be set alone; its reader bit still requires the writer bit. This exception is a historical accident, kept only so that existing tables stay valid. It is not a precedent: new flags must not rely on a half-set state.
 
 Lance writers before 12.0.0 did not check writer flags on every commit path. Operations such
 as restore and compaction can silently clear unknown flags. Upgrade all writers, including
