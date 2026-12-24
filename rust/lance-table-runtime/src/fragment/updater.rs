@@ -1262,8 +1262,8 @@ impl Updater {
         }
         // Read a blob as its description, as a scan does. The reader cannot
         // decode a blob field that is still in its logical form.
-        let project = |leaf_ids: &[i32]| {
-            let mut projection = read_schema.project_by_ids(leaf_ids, true);
+        let project = |schema: &Schema, leaf_ids: &[i32]| {
+            let mut projection = schema.project_by_ids(leaf_ids, true);
             projection.fields = projection
                 .fields
                 .into_iter()
@@ -1271,7 +1271,10 @@ impl Updater {
                 .collect();
             projection
         };
-        let (stored_projection, added_projection) = (project(&stored_leaf_ids), project(&leaf_ids));
+        // The stored leaves were picked from the fragment's schema, so project them
+        // from it.
+        let stored_projection = project(self.fragment.schema(), &stored_leaf_ids);
+        let added_projection = project(&read_schema, &leaf_ids);
         // The table's schema does not have the new fields yet, and a reader opens a
         // data file only for the fields its context knows.
         let context = self
