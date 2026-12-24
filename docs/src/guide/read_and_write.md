@@ -2202,8 +2202,10 @@ native reconstruction checks, not total heap, candidate batches or tie replay.
 
 External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree, Bitmap, and LabelList, for predicates with a complete exact native
-index plan. Segment assignment and output fragment scope are
+families are B-tree, Bitmap, LabelList, and ZoneMap. B-tree, Bitmap, and
+LabelList require a complete exact native index plan; ZoneMap returns
+conservative pruning bounds (and exact `IS NULL` / `IS NOT NULL` when a null
+bitmap is stored). Segment assignment and output fragment scope are
 separate: disjoint UUID lists do not establish disjoint row ownership, and every
 contributor to an evaluated fragment may be required.
 
@@ -2283,7 +2285,6 @@ Scalar equality, ranges, non-NULL literal `IN`, NULL tests and fully indexable
 Boolean combinations reuse the native planner. Unsupported expressions, partial
 coverage and omitted contributors require external residual completion; a
 missing match in a fully evaluated scope is instead an exact-empty result.
-
 LabelList uses the same API and exact-result contract for supported membership
 predicates over compatible segments (format version 1 or newer, which carry
 list-null metadata; legacy version 0 segments are rejected):
@@ -2329,7 +2330,15 @@ Boolean combinations (`AND`, `OR`, `NOT`) over non-nested `List` or
 `LargeList` item types. Whole-list equality, NULL literals, empty query arrays,
 and unsupported expressions return conservative unknown bounds requiring
 residual evaluation. Partial contributor assignments likewise remain unknown.
-Conservative scalar families remain unsupported by this operation.
+
+ZoneMap uses the same API and returns pruned `AtMost` candidate bounds with
+`evaluated_fragments == scope_fragments` and `requires_residual == True` when
+contributor coverage and overlays are valid. When an index stores a null bitmap,
+standalone `IS NULL` and `IS NOT NULL` predicates return exact bounds; mixed
+conjuncts with unindexed filters clamp to `AtMost` so no false positives occur.
+Unsupported disjunctions and `NOT` over non-exact ZoneMap predicates return
+conservative unknown bounds (`evaluated_fragments` empty). Other conservative
+scalar families remain unsupported by this operation.
 
 `ScalarIndexEvaluation` retains native lower/upper membership bounds and index
 evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW
