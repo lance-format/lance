@@ -4405,6 +4405,11 @@ impl Dataset {
     ///
     /// Returns the updated metadata map after the operation.
     ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::transaction::UpdateMapEntry;
@@ -4438,6 +4443,11 @@ impl Dataset {
     ///
     /// Returns the updated config map after the operation.
     ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::transaction::UpdateMapEntry;
@@ -4469,6 +4479,9 @@ impl Dataset {
     /// This sets writer flag `FLAG_INDEX_MINOR_VERSIONS`, which is never cleared:
     /// writers from before minor versions existed can no longer commit to the
     /// table. Call it once every writer of the table is new enough.
+    ///
+    /// This is a config update, so a concurrent commit can make it fail as it
+    /// can make [`Self::update_config`] fail.
     pub async fn start_tracking_index_minor_versions(&mut self) -> Result<()> {
         self.update_config([(lance_table::feature_flags::INDEX_MINOR_VERSIONS_KEY, "true")])
             .await?;
@@ -4482,6 +4495,11 @@ impl Dataset {
     /// Use `.replace()` to replace the entire schema metadata map instead of merging.
     ///
     /// Returns the updated schema metadata map after the operation.
+    ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -4524,6 +4542,11 @@ impl Dataset {
 
     /// Update field metadata
     ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::transaction::UpdateMapEntry;
@@ -4558,6 +4581,11 @@ impl Dataset {
     }
 
     /// Update field metadata
+    ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
     pub async fn replace_field_metadata(
         &mut self,
         new_values: impl IntoIterator<Item = (u32, HashMap<String, String>)>,

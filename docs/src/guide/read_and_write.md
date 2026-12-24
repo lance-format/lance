@@ -889,6 +889,10 @@ session caches are neither read nor filled, and `_rowoffset` is rejected.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.
+`serialize_partial_state` rejects a slice of a fragment that is not in the
+snapshot. It also rejects a slice that ends past its fragment when the
+manifest has a trusted physical row count for it, which needs a writer
+version; otherwise the worker does.
 
 ### Aggregate scan splits in Rust
 
@@ -910,6 +914,17 @@ final variances. Nulls do not count: all four return null for no values;
 one value gives zero for population measures and null for sample measures.
 These split measures do not accept `DISTINCT` or aggregate `ORDER BY`.
 Floating-point rounding can differ from a single scan.
+
+To measure relationships between columns, use `CORR(x, y)` (Pearson
+correlation), `COVAR_SAMP(x, y)` (sample covariance), and
+`COVAR_POP(x, y)` (population covariance). Workers exchange fixed-size
+statistical states, not raw pairs. Covariance supports grouping, but split
+correlation is only supported without `GROUP BY`. A row contributes only when
+both arguments are non-null. With no pairs, all three return null. With one
+pair, only population covariance returns zero; correlation also returns null
+when either argument is constant. These split measures do not accept
+`DISTINCT` or aggregate `ORDER BY`. Floating-point rounding can differ
+from a single scan.
 
 `FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
 For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`

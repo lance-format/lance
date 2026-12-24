@@ -639,21 +639,36 @@ def test_lsm_fts_filter_on_stored_score_and_missing_label(tmp_path):
 
 def test_lsm_scanner_json_column(tmp_path):
     """Every LsmScanner read method returns a JSON column as Arrow JSON, the
-    same as Dataset.to_table, not as Lance's stored JSONB bytes."""
+    same as Dataset.to_table, not as Lance's stored JSONB bytes. A writer
+    takes Arrow JSON back, at the top level and inside a struct or a list."""
+    json_type = pa.json_(pa.utf8())
     schema = pa.schema(
         [
             pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
-            pa.field("doc", pa.json_(pa.utf8())),
+            pa.field("doc", json_type),
+            pa.field("payload", pa.struct([pa.field("doc", json_type)])),
+            pa.field("items", pa.list_(json_type)),
         ]
     )
-    docs = pa.array(['{"a": 1}', '{"b": 2}'], pa.json_(pa.utf8()))
-    data = pa.table({"id": pa.array([1, 2], pa.int64()), "doc": docs}, schema=schema)
+
+    def rows(ids, docs, schema):
+        docs = pa.array(docs, json_type)
+        payload = pa.StructArray.from_arrays(
+            [docs], fields=[schema.field("payload").type.field(0)]
+        )
+        items = pa.ListArray.from_arrays(list(range(len(ids) + 1)), docs)
+        columns = [pa.array(ids, pa.int64()), docs, payload, items]
+        return pa.Table.from_arrays(columns, schema=schema)
+
+    data = rows([1, 2], ['{"a": 1}', '{"b": 2}'], schema)
     base_ds = lance.write_dataset(data, str(tmp_path / "base"), schema=schema)
     base_ds.initialize_mem_wal()
     snap = ShardSnapshot(str(uuid.uuid4())).with_current_generation(1)
 
     expected = base_ds.to_table().sort_by("id")
-    assert expected.schema.field("doc").type == pa.json_(pa.utf8())
+    assert expected.schema.field("doc").type == json_type
+    assert expected.schema.field("payload").type.field(0).type == json_type
+    assert expected.schema.field("items").type.value_type == json_type
 
     def scanner():
         return LsmScanner.from_snapshots(base_ds, [snap])
@@ -661,6 +676,17 @@ def test_lsm_scanner_json_column(tmp_path):
     assert scanner().to_table().sort_by("id") == expected
     assert pa.Table.from_batches(scanner().to_batches()).sort_by("id") == expected
     assert scanner().count_rows() == 2
+
+    with base_ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(base_ds.to_table())
+        extra = rows([3, 4], ['{"c":3}', None], base_ds.schema)
+        writer.put(extra)
+        combined = pa.concat_tables([expected, extra])
+        assert writer.lsm_scanner().to_table().sort_by("id") == combined
+        writer.flush()
+        assert LsmScanner.latest(base_ds).to_table().sort_by("id") == combined
 
 
 def test_shard_writer_flush_publishes_pending_writes(tmp_path):

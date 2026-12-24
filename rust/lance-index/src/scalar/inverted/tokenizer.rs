@@ -1290,7 +1290,12 @@ impl InvertedIndexParams {
         let limited = self.limit_token_length(base);
         // Check the byte limit on the source spelling. Compose words before stemming
         // and folding so both spellings of an accented word pass through the same filters.
-        if self.ascii_folding && matches!(self.base_tokenizer.as_str(), "simple" | "code") {
+        if self.ascii_folding
+            && matches!(
+                self.base_tokenizer.as_str(),
+                "simple" | "code" | "icu/split"
+            )
+        {
             self.apply_term_filters(ComposeWordMarks.transform(limited))
         } else {
             self.apply_term_filters(limited)
@@ -2093,6 +2098,18 @@ mod tests {
             tokens,
             vec!["hello", "world", "こんにちは", "世界", "alpha", "beta"]
         );
+    }
+
+    #[rstest]
+    #[case::hindi("हिन्दी_गीत", &["हिन्दी", "गीत"])]
+    #[case::precomposed("naïve_parser", &["naive", "parser"])]
+    #[case::decomposed("nai\u{308}ve_parser", &["naive", "parser"])]
+    fn test_icu_split_combining_marks(#[case] text: &str, #[case] expected: &[&str]) {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer("icu/split".to_string())
+            .stem(false)
+            .remove_stop_words(false);
+        assert_eq!(tokenize(&params, text).unwrap(), expected);
     }
 
     #[test]

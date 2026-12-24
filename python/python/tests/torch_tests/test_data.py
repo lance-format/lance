@@ -1627,6 +1627,28 @@ def test_loader_shards_only_saved_filter(tmp_path, granularity):
     assert rows == [7, 8, 9, 10, 11]
 
 
+@pytest.mark.filterwarnings("ignore:rank and world_size:DeprecationWarning")
+@pytest.mark.parametrize("granularity", [None, "fragment"])
+def test_loader_shards_saved_window_by_fragment(tmp_path, granularity):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=3)
+    view = lance.dataset(uri, default_scan_options={"offset": 2, "limit": 7})
+    rows = [
+        row
+        for rank in range(2)
+        for batch in LanceDataset(
+            view,
+            batch_size=2,
+            columns=["id"],
+            rank=rank,
+            world_size=2,
+            shard_granularity=granularity,
+        )
+        for row in batch.tolist()
+    ]
+    assert sorted(rows) == list(range(2, 9))
+
+
 @pytest.mark.parametrize("samples", [0, 3, 12])
 @pytest.mark.parametrize("scope", ["filter", "fragments", "slices", "empty"])
 def test_loader_samples_only_from_saved_scan(tmp_path, scope, samples):

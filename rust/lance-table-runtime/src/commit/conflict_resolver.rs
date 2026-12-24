@@ -348,6 +348,7 @@ mod check;
 mod finish;
 mod init;
 pub(crate) mod message;
+mod missing_config;
 mod staged_update;
 
 impl<'a> TransactionRebase<'a> {
