@@ -81,6 +81,7 @@ Shared contracts stay with the layer that can enforce them:
 | Contract | Owner |
 | --- | --- |
 | Stable logical row IDs, physical row addresses, deleted rows, and system columns | `lance-core` types plus `lance-table` metadata; callers pass those types rather than re-encoding the bit layout |
+| Resolution of stable row IDs to addresses | `rust/lance-table/src/rowids/` for lookups over loaded sequences and deletions; `rust/lance-table-runtime/src/rowids/` for loading, caching, and the resolver that takes, scans, and index results share |
 | Manifest, fragment, transaction, and index metadata | `rust/lance-table/src/format/` and `rust/lance-table/src/transaction/` |
 | Row masks and selection algebra | `rust/lance-select/src/` |
 | Index query, build, persistence, scoring, and posting-list algorithms | `rust/lance-index/src/` |

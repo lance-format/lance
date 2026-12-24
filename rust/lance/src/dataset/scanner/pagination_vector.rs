@@ -50,10 +50,10 @@ use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
 use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table_runtime::rowids::resolve::resolve_take_row_ids;
 use roaring::RoaringBitmap;
 
 use crate::dataset::SnapshotIdentity;
-use crate::dataset::rowids::resolve_take_row_ids;
 use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
@@ -2160,8 +2160,9 @@ impl Scanner {
         let row_ids: Vec<u64> = rows.iter().map(|r| r.row_id).collect();
         let distances: Vec<f32> = rows.iter().map(|r| r.distance()).collect();
 
+        let view = self.dataset.table_view();
         let addrs: Vec<u64> =
-            if let Some(resolved) = resolve_take_row_ids(&self.dataset, &row_ids, true).await? {
+            if let Some(resolved) = resolve_take_row_ids(view, &row_ids, true).await? {
                 let mut out = Vec::with_capacity(row_ids.len());
                 for (idx, addr_opt) in resolved.into_iter().enumerate() {
                     let addr = addr_opt.ok_or_else(|| {
