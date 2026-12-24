@@ -293,13 +293,16 @@ impl ShiftedBitpacking {
         let num_blocks = num_values / BLOCK_ITEMS;
         let (blocks, remainder) = packed.split_at(num_blocks * block_bytes);
         output.reserve(num_values);
-        let mut aligned = [T::zero(); BLOCK_ITEMS];
+        // Lazily allocated scratch for rows whose packed bytes are not `T`-aligned.
+        // Aligned rows read directly and never allocate or zero it.
+        let mut aligned: Option<Vec<T>> = None;
         for block in blocks.chunks_exact(block_bytes) {
             let words = if let Ok(words) = bytemuck::try_cast_slice::<u8, T>(block) {
                 words
             } else {
                 // Rows after their validity bytes can start at any byte offset.
-                let words = &mut aligned[..block.len() / size_of::<T>()];
+                let scratch = aligned.get_or_insert_with(|| vec![T::zero(); BLOCK_ITEMS]);
+                let words = &mut scratch[..block.len() / size_of::<T>()];
                 bytemuck::cast_slice_mut(words).copy_from_slice(block);
                 &*words
             };
@@ -360,7 +363,7 @@ impl ShiftedBitpacking {
     }
 
     /// Decodes one sequence of `num_values` elements.
-    pub(crate) fn decompress(&self, packed: &[u8], num_values: u64) -> Result<FixedWidthDataBlock> {
+    pub fn decompress(&self, packed: &[u8], num_values: u64) -> Result<FixedWidthDataBlock> {
         self.decompress_rows(std::iter::once(packed), num_values)
     }
 

@@ -39,5 +39,25 @@ fn bench_pack(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_pack);
+fn bench_decompress(c: &mut Criterion) {
+    let codec = ShiftedBitpacking::try_new(32, 19, 13).unwrap();
+    let values = sample_words(1_000_000, 19, 13);
+    let mut packed = Vec::new();
+    codec.pack(&values, &mut packed).unwrap();
+
+    let mut group = c.benchmark_group("shifted_bitpacking_decompress");
+    group.throughput(Throughput::Elements(values.len() as u64));
+    group.bench_function("fp16_in_f32_1m_values", |b| {
+        b.iter(|| {
+            black_box(
+                codec
+                    .decompress(black_box(&packed), values.len() as u64)
+                    .unwrap(),
+            )
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_pack, bench_decompress);
 criterion_main!(benches);

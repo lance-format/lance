@@ -91,6 +91,10 @@ name = "scheme_comparison"
 harness = false
 
 [[bench]]
+name = "shifted_bitpacking"
+harness = false
+
+[[bench]]
 name = "synthetic_distributions"
 harness = false
 
