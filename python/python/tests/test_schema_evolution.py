@@ -1129,6 +1129,41 @@ def test_add_columns_rejects_list_child_with_other_lengths(
     assert dataset.to_table() == stored
 
 
+# One side has only null lists. A read fills its fields with nulls in the items of
+# the other side, which it cannot do for a required field.
+@pytest.mark.parametrize("batch_size", [None, 1])
+@pytest.mark.parametrize("source", ["reader", "udf", "fragments"])
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("null_side", ["stored", "new"])
+def test_add_columns_list_child_beside_null_lists(
+    tmp_path, null_side, required, source, batch_size
+):
+    def lists(name, side):
+        nullable = not (required and side == null_side)
+        child = pa.struct([pa.field(name, pa.int64(), nullable=nullable)])
+        values = [None, None] if side == null_side else [None, [{name: 1}]]
+        return pa.array(values, pa.list_(child))
+
+    stored = pa.table({"id": [0, 1], "s": lists("p", "stored")})
+    dataset = lance.write_dataset(stored, tmp_path)
+    data_files = sorted(os.listdir(tmp_path / "data"))
+    new_child = lists("z", "new")
+
+    if not required:
+        _add_list_child(dataset, source, new_child, batch_size)
+        item = {"p": None, "z": 1} if null_side == "stored" else {"p": 1, "z": None}
+        merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+        assert merged == [None, [item]]
+        return
+
+    with pytest.raises((OSError, ValueError), match="do not line up with the lists"):
+        _add_list_child(dataset, source, new_child, batch_size)
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert sorted(os.listdir(tmp_path / "data")) == data_files
+    assert dataset.to_table() == stored
+
+
 @pytest.mark.parametrize("source", ["reader", "udf"])
 def test_add_columns_rejects_list_child_in_a_later_fragment(tmp_path, source):
     lists = [[{"p": 1}], [{"p": 2}], [{"p": 3}], [{"p": 4}]]

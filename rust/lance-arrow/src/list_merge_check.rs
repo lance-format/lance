@@ -7,6 +7,8 @@
 //! updater, which lives in another crate, uses it, and it may change without
 //! notice.
 
+mod required;
+
 use std::collections::BTreeMap;
 
 use arrow_array::{
@@ -14,8 +16,9 @@ use arrow_array::{
     StructArray, cast::AsArray,
 };
 use arrow_buffer::NullBuffer;
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Fields};
 
+use self::required::{first_unfilled_row, list_items_type};
 use crate::{adjust_child_validity, hide_items_revealed_by, holds_struct, trim_list};
 
 /// Two lists that [`RecordBatchExt::merge`](crate::RecordBatchExt::merge) cannot
@@ -38,6 +41,10 @@ struct ListLevel {
     /// Whether a list is valid on the left, or on the right, in any row.
     left_valid: bool,
     right_valid: bool,
+    /// The lengths of the first two lists that fail the merge if the left side, or
+    /// the right one, is null in every row. See [`first_unfilled_row`].
+    left_unfilled: Option<(usize, usize)>,
+    right_unfilled: Option<(usize, usize)>,
 }
 
 impl ListLevel {
@@ -45,6 +52,18 @@ impl ListLevel {
     /// and takes the lengths of the other side.
     fn has_placeholder(&self) -> bool {
         !(self.left_valid && self.right_valid)
+    }
+
+    /// The lengths of the first two lists that fail the merge at this level. The
+    /// merge looks for a null left side first.
+    fn failure(&self) -> Option<(usize, usize)> {
+        if !self.left_valid {
+            self.left_unfilled
+        } else if !self.right_valid {
+            self.right_unfilled
+        } else {
+            self.mismatch
+        }
     }
 }
 
@@ -54,8 +73,9 @@ impl ListLevel {
 ///
 /// The merge needs the same list lengths on both sides, unless one side is null
 /// in every row of the batch, in which case that side takes the lengths of the
-/// other. So a slice can merge when the whole does not: a slice where one side
-/// happens to be all null passes. A slice of two tables that merge as a whole
+/// other. Its own fields are then null in those items, which fails if one of them is
+/// required. A slice can merge when the whole does not: a slice where one side
+/// happens to be all null can pass. A slice of two tables that merge as a whole
 /// always merges. The answer for the whole is therefore the one that holds for
 /// every way of slicing the rows.
 ///
@@ -73,6 +93,8 @@ impl ListLevel {
 /// Internal to Lance, see the [module documentation](self).
 #[derive(Default)]
 pub struct ListMergeCheck {
+    /// All fields of the left table, if the batches hold only some of them.
+    left_fields: Option<Fields>,
     levels: BTreeMap<Vec<String>, ListLevel>,
 }
 
@@ -91,20 +113,30 @@ fn holds_struct_list(data_type: &DataType) -> bool {
 }
 
 impl ListMergeCheck {
+    /// A check for left batches that hold only some of `left_fields`, the fields of
+    /// the left table. One leaf of a list is enough to compare its lengths, but a
+    /// left list that is null in every row lacks a value for every required field.
+    pub fn with_left_fields(left_fields: Fields) -> Self {
+        Self {
+            left_fields: Some(left_fields),
+            levels: BTreeMap::new(),
+        }
+    }
+
     /// Take in the same rows of the left and the right table.
     ///
     /// A row that is null in `live` is a deleted row, whose lists never reach
     /// the merge with different lengths: a fragment reader empties the lists of
     /// a deleted row where its files disagree, and nulls a struct or a fixed
-    /// size list that only some of them have. Such a row cannot fail the merge,
-    /// but a valid list in it still keeps its side from standing in as all
-    /// null. That covers the lists of the row down to the first list on each
-    /// path. The items of a deleted row's list are not read, so the lists
-    /// inside them are not counted. The caller therefore has to pass rows in
-    /// which such a list is empty or null on both sides, or has another length
-    /// on each side, which is what a fragment holds after an update: no items
-    /// of a deleted row then reach the merge. Without `live` every row is
-    /// merged as it is.
+    /// size list that only some of them have. Such a row is not compared, but a
+    /// valid list in it still keeps its side from standing in as all null. That
+    /// covers the lists of the row down to the first list on each path. The items
+    /// of a deleted row's list are not read, so the lists inside them are not
+    /// counted, and neither is a required field that a side which is all null
+    /// lacks there. The caller therefore has to pass rows in which such a list is
+    /// empty or null on both sides, or has another length on each side, which is
+    /// what a fragment holds after an update. Without `live` every row is merged
+    /// as it is.
     pub fn observe(&mut self, left: &RecordBatch, right: &RecordBatch, live: Option<&NullBuffer>) {
         debug_assert_eq!(left.num_rows(), right.num_rows());
         debug_assert!(live.is_none_or(|live| live.len() == left.num_rows()));
@@ -119,12 +151,12 @@ impl ListMergeCheck {
     /// The first pair of lists that fails the merge of everything observed.
     pub fn mismatch(&self) -> Option<ListMismatch> {
         self.levels.iter().find_map(|(path, level)| {
-            let (left_len, right_len) = level.mismatch?;
+            let (left_len, right_len) = level.failure()?;
             // Below a placeholder the merge has only one side to read.
             let reached = self
                 .levels
                 .iter()
-                .filter(|(above, _)| path.starts_with(above))
+                .filter(|(above, _)| above.len() < path.len() && path.starts_with(above))
                 .all(|(_, level)| !level.has_placeholder());
             reached.then(|| ListMismatch {
                 path: path.join("."),
@@ -245,6 +277,25 @@ impl ListMergeCheck {
                 .map(|row| (length(left_offsets, row), length(right_offsets, row)))
                 .find(|(left, right)| left != right)
         });
+        let (DataType::List(left_item) | DataType::LargeList(left_item)) = left.data_type() else {
+            unreachable!()
+        };
+        let (DataType::List(right_item) | DataType::LargeList(right_item)) = right.data_type()
+        else {
+            unreachable!()
+        };
+        // A side that is null here may be null in every row, and then stands in.
+        let lengths_at = |row| (length(left_offsets, row), length(right_offsets, row));
+        if level.left_unfilled.is_none() && left.null_count() == left.len() {
+            let all_fields = self.left_fields.as_ref();
+            let absent = all_fields.and_then(|fields| list_items_type(fields, path));
+            let absent = absent.unwrap_or(left_item.data_type());
+            level.left_unfilled = first_unfilled_row(absent, right, &runs).map(lengths_at);
+        }
+        if level.right_unfilled.is_none() && right.null_count() == right.len() {
+            level.right_unfilled =
+                first_unfilled_row(right_item.data_type(), left, &runs).map(lengths_at);
+        }
         let mismatch = mismatch.or_else(|| {
             (left.len() != right.len()).then(|| {
                 let (left, right) = (trim_list(left), trim_list(right));
@@ -257,13 +308,6 @@ impl ListMergeCheck {
             level.mismatch.get_or_insert(mismatch);
             return;
         }
-        let (DataType::List(left_item) | DataType::LargeList(left_item)) = left.data_type() else {
-            unreachable!()
-        };
-        let (DataType::List(right_item) | DataType::LargeList(right_item)) = right.data_type()
-        else {
-            unreachable!()
-        };
         // Only a list further down has anything to record. The items of the
         // deleted rows differ between the sides, so each run is walked on its own.
         if !holds_struct_list(left_item.data_type()) || !holds_struct_list(right_item.data_type()) {
@@ -365,6 +409,10 @@ mod tests {
         nested: bool,
         /// Whether the lists are large lists.
         large: bool,
+        /// Whether the leaves are required. The items then have no nulls: the merge
+        /// also fails where one side has an item that the other hides, and the check
+        /// does not look for that.
+        required: bool,
     }
 
     fn mix(values: &[u64]) -> u64 {
@@ -404,7 +452,7 @@ mod tests {
             let lengths = lengths.collect::<Vec<_>>();
             let leaf = Arc::new(Int32Array::from_iter_values(0..items.len() as i32)) as ArrayRef;
             let leaf_name = format!("leaf{}", self.side);
-            let mut fields = vec![Field::new(leaf_name, DataType::Int32, true)];
+            let mut fields = vec![Field::new(leaf_name, DataType::Int32, !self.required)];
             let mut columns = vec![leaf];
             if self.nested && depth == 0 {
                 let inner = self.list(1, &items);
@@ -414,7 +462,7 @@ mod tests {
             let structs = StructArray::new(
                 Fields::from(fields),
                 columns,
-                self.validity(30, depth, &items),
+                self.validity(30, depth, &items).filter(|_| !self.required),
             );
             self.list_of(Arc::new(structs), lengths, nulls)
         }
@@ -504,14 +552,20 @@ mod tests {
     /// Two random tables with the same rows, in one of four containers.
     fn random_tables(seed: u64) -> (StructArray, StructArray) {
         let pick = |what: u64, of: u64| mix(&[seed, 99, what]) % of;
+        let required = pick(10, 3) == 0;
         let side = |side: u64| Side {
             seed,
             side,
-            nulls: [0, 0, 2, 8][pick(side, 4) as usize],
+            nulls: if required {
+                [0, 8][pick(side, 2) as usize]
+            } else {
+                [0, 0, 2, 8][pick(side, 4) as usize]
+            },
             noise: [0, 0, 1][pick(2 + side, 3) as usize],
             null_lists_keep_items: pick(4, 2) == 0,
             nested: pick(5 + side, 3) > 0,
             large: pick(9, 2) == 0,
+            required,
         };
         let (rows, container) = (1 + pick(7, 7), pick(8, 4));
         (
@@ -524,15 +578,20 @@ mod tests {
     /// `merge` says about the whole table, however the rows are sliced.
     #[test]
     fn test_list_merge_check_agrees_with_merging_the_whole() {
-        let mut refused = 0;
+        let (mut refused, mut unfilled) = (0, 0);
         for seed in 0..4000 {
             let (left, right) = random_tables(seed);
 
             let whole = merge(&left, &right);
             if let Err(error) = &whole {
                 let error = error.to_string();
-                assert!(error.contains("different offsets"), "seed {seed}: {error}");
+                let required = error.contains("Cannot merge non-nullable field 'leaf");
+                assert!(
+                    required || error.contains("different offsets"),
+                    "seed {seed}: {error}"
+                );
                 refused += 1;
+                unfilled += usize::from(required);
             }
             for slice in [left.len(), 1, 2, 3] {
                 assert_eq!(
@@ -549,6 +608,7 @@ mod tests {
         }
         // Both answers have to be common, or the test says little.
         assert!((400..3600).contains(&refused), "{refused} refused");
+        assert!(unfilled > 200, "{unfilled} refused for a required field");
     }
 
     /// Deleted rows marked in a batch count as they do when every row is
@@ -644,6 +704,55 @@ mod tests {
                 right_len: 1,
             })
         );
+    }
+
+    /// One list of one item, or a null list, with `child` in the items.
+    fn one_list(child: Field, valid: bool) -> RecordBatch {
+        let length = usize::from(valid);
+        let values = arrow_array::new_null_array(child.data_type(), length);
+        let values = match child.data_type() {
+            DataType::Int32 => Arc::new(Int32Array::from(vec![1; length])) as ArrayRef,
+            _ => values,
+        };
+        let items = StructArray::new(Fields::from(vec![child]), vec![values], None);
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        table_of(Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::<i32>::from_lengths([length]),
+            Arc::new(items),
+            Some(NullBuffer::from(vec![valid])),
+        )))
+    }
+
+    #[test]
+    fn test_list_merge_check_knows_left_fields_that_are_not_in_the_batch() {
+        let int = |name: &str, nullable| Field::new(name, DataType::Int32, nullable);
+        let left_table = |fields: Vec<Field>| {
+            let item = Field::new("item", DataType::Struct(Fields::from(fields)), true);
+            let list = DataType::List(Arc::new(item));
+            Fields::from(vec![Field::new("c", list, true)])
+        };
+        let mismatch = |left_fields: Vec<Field>, right: &RecordBatch| {
+            let mut check = ListMergeCheck::with_left_fields(left_table(left_fields));
+            check.observe(&one_list(int("a", true), false), right, None);
+            check
+                .mismatch()
+                .map(|lists| (lists.left_len, lists.right_len))
+        };
+        let in_struct = |child| Field::new("s", DataType::Struct(Fields::from(vec![child])), true);
+
+        let right = one_list(int("b", true), true);
+        assert_eq!(mismatch(vec![int("a", true), int("d", true)], &right), None);
+        // `d` is not in the left batch, and has no value beside the right item.
+        let with_required = vec![int("a", true), int("d", false)];
+        assert_eq!(mismatch(with_required.clone(), &right), Some((0, 1)));
+        let no_items = one_list(int("b", true), false);
+        assert_eq!(mismatch(with_required, &no_items), None);
+        // A struct that only the left side has, or that is null on the right, is null.
+        let in_left_struct = vec![int("a", true), in_struct(int("d", false))];
+        assert_eq!(mismatch(in_left_struct.clone(), &right), None);
+        let null_struct = one_list(in_struct(int("b", true)), true);
+        assert_eq!(mismatch(in_left_struct, &null_struct), None);
     }
 
     #[test]

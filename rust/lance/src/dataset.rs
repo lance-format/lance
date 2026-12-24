@@ -4190,7 +4190,9 @@ impl Dataset {
     ///
     /// A reader, a UDF or a SQL expression can also add a child to a stored
     /// `list<struct>` column. The new lists must have the same length as the
-    /// stored lists in every row.
+    /// stored lists in every row. If all stored lists or all new lists of a
+    /// fragment are null, the others can have items only if the null side has no
+    /// required (non-nullable) field in them.
     /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
