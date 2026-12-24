@@ -697,4 +697,15 @@ async fn publish_manifest(
                 .await
         }
     }
+    .map_err(|error| match error {
+        // Only the handler knows the storage operation is a manifest publication.
+        // The runtime can now resolve it by verifying the attempted version.
+        CommitError::OtherError(error) if error.is_storage_outcome_unknown() => {
+            CommitError::OtherError(Error::commit_status_unknown_source(
+                manifest.version,
+                Box::new(error),
+            ))
+        }
+        error => error,
+    })
 }

@@ -215,6 +215,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
 enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
+    AfterUnknownPut,
     MissingTableUuid,
     AfterWriteWithoutVerification,
     /// Report a write error and hide the manifest from verification to model
@@ -323,6 +324,13 @@ impl CommitHandler for ConflictHandler {
             return match self.conflict {
                 // The write landed, but the caller saw a transport-style
                 // failure whose outcome must be verified.
+                InjectedConflict::AfterUnknownPut => Err(CommitError::OtherError(
+                    lance_io::storage::Error::OutcomeUnknown {
+                        path: location.path.to_string(),
+                        source: "lost response after publication".into(),
+                    }
+                    .into(),
+                )),
                 InjectedConflict::AfterWriteErrorHidden => Err(CommitError::OtherError(Error::io(
                     "injected manifest write failure",
                 ))),
@@ -477,7 +485,7 @@ fn manifest_commit_logs_in_isolated_process() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("test result: ok. 6 passed;"), "{stdout}");
+    assert!(stdout.contains("test result: ok. 7 passed;"), "{stdout}");
 }
 
 thread_local! {
@@ -1255,6 +1263,7 @@ async fn detached_zero_retries_makes_a_single_attempt() {
 #[rstest::rstest]
 #[case::uncontended(InjectedConflict::BeforeWrite, 0)]
 #[case::verified(InjectedConflict::AfterWrite, 1)]
+#[case::verified_after_unknown_put(InjectedConflict::AfterUnknownPut, 1)]
 #[case::unverifiable(InjectedConflict::AfterWriteWithoutVerification, 1)]
 #[tokio::test]
 async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decision(

@@ -290,6 +290,169 @@ async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     assert!(leaked.is_none(), "unexpected transaction file: {leaked:?}");
 }
 
+/// Hold the serialized PUT until after the runtime verifies the missing target.
+#[derive(Debug, Default)]
+struct DelayedManifestPut {
+    pending: Mutex<Option<(Path, WritePayload)>>,
+    verified_absent: AtomicBool,
+}
+
+#[lance_derive::async_trait]
+impl CommitHandler for DelayedManifestPut {
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
+    async fn resolve_version_location(
+        &self,
+        base: &Path,
+        version: u64,
+        storage: &Storage,
+    ) -> lance_core::Result<ManifestLocation> {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(path, _)| path.clone());
+        if let Some(path) = pending {
+            assert!(matches!(
+                storage.stat(&path).await,
+                Err(lance_io::storage::Error::NotFound { .. })
+            ));
+            self.verified_absent.store(true, Ordering::Relaxed);
+            return Err(Error::not_found(path.to_string()));
+        }
+        ConditionalPutCommitHandler
+            .resolve_version_location(base, version, storage)
+            .await
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base: &Path,
+        _storage: &Storage,
+        writer: ManifestWriter,
+        scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> Result<ManifestLocation, CommitError> {
+        let stage = Storage::memory();
+        let path = scheme.manifest_path(base, manifest.version);
+        writer(&stage, manifest, indices, &path, transaction).await?;
+        let bytes = stage.read_one_all(&path).await.map_err(Error::from)?;
+        assert!(
+            self.pending
+                .lock()
+                .unwrap()
+                .replace((path.clone(), bytes.into()))
+                .is_none()
+        );
+        Err(CommitError::OtherError(
+            lance_io::storage::Error::OutcomeUnknown {
+                path: path.to_string(),
+                source: "lost manifest PUT response".into(),
+            }
+            .into(),
+        ))
+    }
+}
+
+#[rstest::rstest]
+#[case::ordinary(false, false, false)]
+#[case::conditional(true, false, false)]
+#[case::detached(false, true, false)]
+#[case::create(false, false, true)]
+#[tokio::test]
+async fn delayed_manifest_put_preserves_commit_artifacts(
+    #[case] conditional: bool,
+    #[case] detached: bool,
+    #[case] create: bool,
+) {
+    let table = test_commit_table(2, 1).await;
+    let store = table.state.storage.clone();
+    let handler = Arc::new(DelayedManifestPut::default());
+    let (mut builder, mut transaction, base) = if create {
+        let base = Path::from("new");
+        let batch = initial_batch(1);
+        let file = write_file(
+            &store,
+            &base,
+            "late.lance",
+            &batch,
+            ConcreteFileVersion::V2_1,
+        )
+        .await;
+        let tx = Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema: Schema::try_from(batch.schema().as_ref()).unwrap(),
+                fragments: vec![Fragment {
+                    files: vec![file],
+                    physical_rows: Some(1),
+                    ..Fragment::new(0)
+                }],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        );
+        (
+            CommitBuilder::new("memory:///new").with_storage(store.clone()),
+            tx,
+            base,
+        )
+    } else {
+        (
+            CommitBuilder::new(Arc::new(table.clone())).with_detached(detached),
+            append_transaction(&table, "late.lance", &[1]).await,
+            table.state.base.clone(),
+        )
+    };
+    if conditional {
+        builder = builder.with_expected_latest_version(table.version_id());
+    }
+    transaction.transaction_properties = Some(Arc::new(HashMap::from([(
+        "payload".into(),
+        "x".repeat(crate::commit::MAX_INLINE_TRANSACTION_BYTES + 1),
+    )])));
+    let uuid = transaction.uuid.clone();
+    let (Operation::Append { fragments } | Operation::Overwrite { fragments, .. }) =
+        &transaction.operation
+    else {
+        unreachable!()
+    };
+    let artifacts = crate::commit::CommitArtifacts::new().with_data_fragments(fragments.clone());
+    let mut publication = ManifestPublication::NotPublished;
+    let error = builder
+        .with_commit_handler(handler.clone())
+        .with_artifacts(artifacts)
+        .execute_with_publication(transaction, None, Some(&mut publication))
+        .await
+        .unwrap_err();
+    assert!(error.is_commit_status_unknown(), "{error:?}");
+    assert_eq!(publication, ManifestPublication::Unknown);
+    assert!(handler.verified_absent.load(Ordering::Relaxed));
+    let (path, payload) = handler.pending.lock().unwrap().take().unwrap();
+    store.put_if_absent(&path, payload).await.unwrap();
+    let landed = read_manifest(&store, &path, None).await.unwrap();
+    let recorded =
+        read_transaction_file(&store, &base, landed.transaction_file.as_deref().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(recorded.uuid, uuid);
+    assert!(
+        store
+            .exists(&base.join("data").join("late.lance"))
+            .await
+            .unwrap()
+    );
+}
+
 #[derive(Debug)]
 struct AmbiguousMissingHandler;
 

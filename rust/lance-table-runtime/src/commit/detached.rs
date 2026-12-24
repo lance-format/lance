@@ -328,7 +328,9 @@ async fn do_commit_detached_transaction(
                         location,
                     } => {
                         *publication = ManifestPublication::Published(committed_manifest.version);
-                        if commit_handler.propagate_commit_error_after_success() {
+                        if !err.is_commit_status_unknown()
+                            && commit_handler.propagate_commit_error_after_success()
+                        {
                             return Err(err);
                         }
                         return Ok((*committed_manifest, location));
@@ -338,6 +340,7 @@ async fn do_commit_detached_transaction(
                             *publication = prior_publication;
                         }
                     }
+                    _ if err.is_commit_status_unknown() => return Err(err),
                     CommitOutcome::Absent => {
                         may_still_land = true;
                         uncertain_version.get_or_insert(manifest.version);
@@ -350,6 +353,12 @@ async fn do_commit_detached_transaction(
                     }
                 }
                 cleanup_if_unpublished(may_still_land).await;
+                if err.is_commit_status_unknown() {
+                    return Err(Error::commit_conflict_source(
+                        manifest.version,
+                        Box::new(err),
+                    ));
+                }
                 return Err(err);
             }
         }

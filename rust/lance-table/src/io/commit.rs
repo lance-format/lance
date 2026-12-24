@@ -2337,8 +2337,9 @@ impl RenameCommitHandler {
                 Err(CommitError::CommitConflict)
             }
             Err(e) => {
-                // Clean up the staging object on any failed publication.
-                if let Err(cleanup_err) = storage.delete(tmp_path).await
+                // An outstanding copy may still need its staging object.
+                if !matches!(e, StorageError::OutcomeUnknown { .. })
+                    && let Err(cleanup_err) = storage.delete(tmp_path).await
                     && !matches!(cleanup_err, StorageError::NotFound { .. })
                 {
                     debug!(
@@ -3932,6 +3933,36 @@ mod tests {
             })
         }));
         storage
+    }
+
+    #[tokio::test]
+    async fn uncertain_copy_keeps_the_staging_manifest() {
+        let storage = store_with_publication_error(false, || StorageError::OutcomeUnknown {
+            path: "target".into(),
+            source: "lost response".into(),
+        });
+        let base = Path::from("base");
+        let mut manifest = test_manifest();
+        let err = RenameCommitHandler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &storage,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(Error::from(err).is_storage_outcome_unknown());
+        let staging = storage
+            .list(Some(&base.join(VERSIONS_DIR)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(staging.len(), 1);
+        assert!(staging[0].location.as_ref().contains(".manifest-"));
     }
 
     #[rstest::rstest]

@@ -822,6 +822,22 @@ impl Error {
         Self::wrapped(box_error(CommitStatusUnknownError { version, source }))
     }
 
+    /// Whether a storage mutation may have taken effect despite the error.
+    ///
+    /// A missing object on a subsequent read cannot rule out late publication.
+    ///
+    /// ```
+    /// let error = lance_core::Error::from(lance_core::storage::Error::OutcomeUnknown {
+    ///     path: "manifest".into(), source: "lost response".into(),
+    /// });
+    /// assert!(error.is_storage_outcome_unknown());
+    /// ```
+    pub fn is_storage_outcome_unknown(&self) -> bool {
+        matches!(self.find_root(), Self::IO { source, .. }
+            if matches!(source.downcast_ref::<crate::storage::Error>(),
+                Some(crate::storage::Error::OutcomeUnknown { .. })))
+    }
+
     /// Return whether this error represents a commit whose final outcome could
     /// not be determined safely.
     pub fn is_commit_status_unknown(&self) -> bool {
@@ -897,6 +913,9 @@ fn error_source_is_not_found(source: &(dyn std::error::Error + 'static)) -> bool
         return error.is_not_found();
     }
     if let Some(error) = source.downcast_ref::<crate::storage::Error>() {
+        if matches!(error, crate::storage::Error::OutcomeUnknown { .. }) {
+            return false;
+        }
         return matches!(error, crate::storage::Error::NotFound { .. })
             || std::error::Error::source(error).is_some_and(error_source_is_not_found);
     }
@@ -1497,6 +1516,17 @@ mod test {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
         let converted: Error = io_err.into();
         assert!(matches!(converted, Error::IO { .. }));
+    }
+
+    #[test]
+    fn storage_outcome_unknown_survives_conversion() {
+        let error = Error::from(crate::storage::Error::OutcomeUnknown {
+            path: "manifest".into(),
+            source: Box::new(Error::not_found("upload")),
+        });
+        assert!(error.is_storage_outcome_unknown());
+        assert!(!error.is_not_found());
+        assert!(!Error::io("outcome unknown").is_storage_outcome_unknown());
     }
 
     #[test]
