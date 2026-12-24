@@ -322,8 +322,8 @@ increments the shared major version number.</p>
 <h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
 <ul>
 <li>
-<p>The <code>simple</code> and <code>code</code> full-text tokenizers now keep Unicode combining marks
-  inside words. If your indexed text contains such marks, rebuild each affected
+<p>The <code>simple</code>, <code>code</code>, and <code>icu/split</code> full-text tokenizers now keep Unicode combining
+  marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
   fragments, so searches can miss older rows until the rebuild. For example,
   searching for <code>नमस्ते</code> now looks for one term where an older index stored two.

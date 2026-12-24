@@ -332,8 +332,8 @@ code analyzer:</p>
 the code analyzer disables stemming and stop-word removal unless explicitly
 overridden. The exception is <code>max_token_length</code>: omitting it keeps the default
 length limit of 40 UTF-8 bytes, while <code>max_token_length=None</code> disables the limit.</p>
-<p>The <code>simple</code> and <code>code</code> tokenizers keep combining marks attached to the preceding
-word. For example, each treats <code>नमस्ते</code> as one word. With ASCII folding enabled,
+<p>The <code>simple</code>, <code>code</code>, and <code>icu/split</code> tokenizers keep combining marks attached to the
+preceding word. For example, each treats <code>नमस्ते</code> as one word. With ASCII folding enabled,
 both <code>"naïve"</code> and <code>"nai\u0308ve"</code> (an <code>i</code> followed by a combining diaeresis) produce
 the search term <code>naive</code>. The length limit applies to the original UTF-8 spelling.</p>
 <h3 id="token-length-limit">Token length limit<a class="headerlink" href="#token-length-limit" title="Permanent link">&para;</a></h3>
