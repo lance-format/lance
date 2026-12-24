@@ -25,6 +25,7 @@ use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
     read_manifest_indexes_selective,
 };
+use lance_table_runtime::cleanup::blob_protection::MemWalBlobsGuard;
 use lance_table_runtime::frag_reuse::{
     decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
@@ -868,7 +869,7 @@ impl<'a> CleanupTask<'a> {
                     .verified_mem_wal_uuids
                     .contains(&index.summary.uuid)
             {
-                if super::mem_wal::MemWalBlobsGuard::check_retained_manifest_index(
+                if MemWalBlobsGuard::check_retained_manifest_index(
                     inspection.inspected_mem_wal_dir_id.as_deref(),
                     index,
                 ) {

@@ -29,6 +29,12 @@ async fn new_mem_wal_dataset(
     dir_id: &str,
     compacted: Vec<CompactedSsTable>,
 ) -> Result<(MockDatasetFixture, Dataset)> {
+    let (fixture, ds) = new_managed_blob_dataset().await?;
+    let ds = commit_mem_wal_index(ds, dir_id, compacted).await?;
+    Ok((fixture, ds))
+}
+
+async fn new_managed_blob_dataset() -> Result<(MockDatasetFixture, Dataset)> {
     set_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new_in_memory()?;
     let batch = managed_blob_batch();
@@ -39,7 +45,6 @@ async fn new_mem_wal_dataset(
         ))
         .await?;
     let ds = fixture.load().await?;
-    let ds = commit_mem_wal_index(ds, dir_id, compacted).await?;
     Ok((fixture, ds))
 }
 
@@ -263,6 +268,40 @@ async fn uncompacted_wal_and_sstable_blobs_survive_cleanup(
     assert!(exists(&ds, &wal_blob).await?);
     assert!(!exists(&ds, &ancient_blob).await?);
     assert!(!exists(&ds, &between_flushed_and_live).await?);
+    assert!(!exists(&ds, &ancient_data).await?);
+    Ok(())
+}
+
+/// A caller that cannot read MemWAL shards must keep every managed blob of a
+/// table with a MemWAL index, whatever their age. Without the index, nothing
+/// but the run-start floor protects them.
+#[rstest]
+#[tokio::test]
+async fn cleanup_without_mem_wal_protection_keeps_every_blob(
+    #[values(false, true)] has_mem_wal: bool,
+    #[values(false, true)] delete_unverified: bool,
+) -> Result<()> {
+    let (_fixture, mut ds) = new_managed_blob_dataset().await?;
+    if has_mem_wal {
+        ds = commit_mem_wal_index(ds, "d_unprotected", vec![]).await?;
+    }
+    let ancient_blob = put_object(&ds, "_blobs/ancient.blob").await?;
+    let ancient_data = put_object(&ds, "data/ancient.lance").await?;
+
+    set_time(12 * DAY);
+    let fresh_blob = put_object(&ds, "_blobs/fresh.blob").await?;
+    CleanupOperation::new(
+        ds.table_view(),
+        CleanupPolicyBuilder::default()
+            .delete_unverified(delete_unverified)
+            .build(),
+        None,
+    )
+    .execute()
+    .await?;
+
+    assert_eq!(exists(&ds, &ancient_blob).await?, has_mem_wal);
+    assert!(exists(&ds, &fresh_blob).await?);
     assert!(!exists(&ds, &ancient_data).await?);
     Ok(())
 }
@@ -817,8 +856,9 @@ async fn guard_reads_only_the_wal_entry_header(
     ds.table_state.storage.put(&path, &bytes).await?;
 
     let before = ds.table_state.storage.io_stats_snapshot().requests.len();
-    let guard = super::super::mem_wal::MemWalBlobsGuard::inspect(
+    let guard = MemWalBlobsGuard::inspect(
         ds.table_view(),
+        mem_wal_blob_protection().as_deref(),
         utc_now(),
         TimeDelta::days(7),
     )

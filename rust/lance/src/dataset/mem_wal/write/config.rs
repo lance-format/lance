@@ -27,7 +27,7 @@ use crate::session::Session;
 pub const MAX_WAL_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Default for [`ShardWriterConfig::blob_upload_deadline`].
-pub const DEFAULT_BLOB_UPLOAD_DEADLINE: Duration = Duration::from_secs(5 * 60);
+pub use lance_table::system_index::mem_wal::DEFAULT_BLOB_UPLOAD_DEADLINE;
 
 /// Table-default keys read by writers and by base-table cleanup alike, so a
 /// writer cannot override them.

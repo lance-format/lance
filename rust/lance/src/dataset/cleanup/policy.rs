@@ -14,7 +14,8 @@ use lance_table::cleanup::retention::{MIN_THINNING_AGE, parse_cleanup_policy};
 use lance_table::feature_flags::validate_auto_cleanup_config;
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::ManifestLocation;
-use lance_table_runtime::TableView;
+use lance_table_runtime::{TableView, cleanup::MemWalBlobProtection};
+use std::sync::Arc;
 
 impl CleanupPolicyBuilder {
     /// If auto clean referenced branches.
@@ -137,8 +138,9 @@ pub(super) async fn build_cleanup_operation<'a>(
     dataset: TableView<'a>,
     manifest: &Manifest,
     cascade: bool,
+    blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
 ) -> Result<Option<CleanupOperation<'a>>> {
-    build_cleanup_operation_at(dataset, manifest, cascade, utc_now(), None).await
+    build_cleanup_operation_at(dataset, manifest, cascade, utc_now(), None, blob_protection).await
 }
 
 pub(super) async fn build_cleanup_operation_at<'a>(
@@ -147,6 +149,7 @@ pub(super) async fn build_cleanup_operation_at<'a>(
     cascade: bool,
     now: DateTime<Utc>,
     captured: Option<&[ManifestLocation]>,
+    blob_protection: Option<Arc<dyn MemWalBlobProtection>>,
 ) -> Result<Option<CleanupOperation<'a>>> {
     validate_auto_cleanup_config(manifest)?;
     let interval_key = if manifest
@@ -244,7 +247,7 @@ pub(super) async fn build_cleanup_operation_at<'a>(
         builder = builder.delete_rate_limit(rate)?;
     }
 
-    let mut operation = CleanupOperation::new(dataset, builder.build());
+    let mut operation = CleanupOperation::new(dataset, builder.build(), blob_protection);
     if let Some(value) = manifest.config.get("lance.auto_cleanup.policy") {
         operation = operation.with_retention_policy(parse_cleanup_policy(value)?)?;
     }

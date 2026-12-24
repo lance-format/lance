@@ -195,7 +195,7 @@ impl Output<'_> {
                     let is_blob = file.path.prefix_matches(&blobs_dir);
                     let young = is_blob
                         && last_modified.is_none_or(|ts| {
-                            mem_wal::MemWalBlobsGuard::protects_blob(
+                            MemWalBlobsGuard::protects_blob(
                                 owner.mem_wal_blobs_watermark,
                                 owner.mem_wal_skip_blobs_orphan_gc,
                                 ts,
@@ -451,7 +451,7 @@ enum Source {
 
 impl Owner {
     fn vetoes_verified(&self, last_modified: DateTime<Utc>) -> bool {
-        mem_wal::MemWalBlobsGuard::vetoes_verified(
+        MemWalBlobsGuard::vetoes_verified(
             self.mem_wal_dir_id.as_deref(),
             self.mem_wal_blobs_watermark,
             self.mem_wal_skip_blobs_orphan_gc,

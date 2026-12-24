@@ -290,10 +290,16 @@ async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<
     config
         .config
         .insert("lance.auto_cleanup.retain_versions".into(), "2".into());
-    let operation =
-        policy::build_cleanup_operation_at(ds.table_view(), &config, true, now, Some(&captured))
-            .await?
-            .unwrap();
+    let operation = policy::build_cleanup_operation_at(
+        ds.table_view(),
+        &config,
+        true,
+        now,
+        Some(&captured),
+        None,
+    )
+    .await?
+    .unwrap();
     assert_eq!(
         operation.policy.before_timestamp,
         Some(now - TimeDelta::hours(1))
