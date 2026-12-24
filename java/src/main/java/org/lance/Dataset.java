@@ -133,6 +133,7 @@ public class Dataset implements Closeable {
   private OwnedAllocator ownedAllocator;
   private Session session;
   private boolean ownsSession = false;
+  private final Object sessionLock = new Object();
 
   /**
    * Serializes index builds that commit on this handle. Acquire the lifecycle read lock first so a
@@ -2269,7 +2270,14 @@ public class Dataset implements Closeable {
   public Session session() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return session;
+      // Many native calls return a dataset without its session, so read it on first use. Concurrent
+      // readers hold the lifecycle lock together, so this needs its own lock.
+      synchronized (sessionLock) {
+        if (session == null) {
+          initializeSession();
+        }
+        return session;
+      }
     }
   }
 
