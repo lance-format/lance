@@ -1995,3 +1995,204 @@ async fn id_val_map(dataset: &Dataset) -> BTreeMap<i32, Option<i32>> {
     }
     out
 }
+
+#[tokio::test]
+async fn test_size_tiered_compaction_wide_rows_reduces_rewrite_io_and_time() {
+    use arrow_array::StringArray;
+    use std::time::Instant;
+
+    fn sum_data_bytes(base_dir: &str) -> u64 {
+        let data_dir = std::path::Path::new(base_dir).join("data");
+        if !data_dir.exists() {
+            return 0;
+        }
+        std::fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("prompt_context", DataType::Utf8, false),
+    ]));
+
+    // Build realistic ~230 KiB semi-compressible wide rows (8 rows/tick ≈ 1.8 MiB raw, ~400 KiB compressed).
+    let make_tick_batch = |tick: usize, rows_per_tick: usize| -> RecordBatch {
+        let mut ids = Vec::with_capacity(rows_per_tick);
+        let mut payloads = Vec::with_capacity(rows_per_tick);
+        for r in 0..rows_per_tick {
+            let id = (tick * rows_per_tick + r) as i64;
+            ids.push(id);
+            let mut s = String::with_capacity(230 * 1024);
+            for k in 0..2300 {
+                // Mix varying hex digits so ZSTD compression resembles real LLM prompt logs (~3-4x).
+                let h = ((id as u64).wrapping_mul(6364136223846793005)
+                    ^ (k as u64).wrapping_mul(1442695040888963407))
+                .rotate_left(17);
+                s.push_str(&format!(
+                    "tok={:016x},role=assistant,ctx=call_log_payload_{:04},seq={:04};",
+                    h,
+                    id % 997,
+                    k
+                ));
+            }
+            payloads.push(s);
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )
+        .unwrap()
+    };
+
+    let ticks = 24;
+    let rows_per_tick = 4;
+    let total_rows = ticks * rows_per_tick;
+
+    let modes: &[(&str, CompactionOptions)] = &[
+        (
+            "flat_reencode",
+            CompactionOptions {
+                target_rows_per_fragment: 1_000_000,
+                max_bytes_per_file: Some(8 * 1024 * 1024),
+                compaction_mode: Some(CompactionMode::Reencode),
+                ..Default::default()
+            },
+        ),
+        (
+            "flat_binary_copy",
+            CompactionOptions {
+                target_rows_per_fragment: 1_000_000,
+                max_bytes_per_file: Some(8 * 1024 * 1024),
+                compaction_mode: Some(CompactionMode::TryBinaryCopy),
+                ..Default::default()
+            },
+        ),
+        (
+            "tiered_binary_copy",
+            CompactionOptions {
+                target_rows_per_fragment: 1_000_000,
+                max_bytes_per_file: Some(8 * 1024 * 1024),
+                compaction_mode: Some(CompactionMode::TryBinaryCopy),
+                min_fragments_to_compact: Some(4),
+                compaction_size_ratio: Some(1.2),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let mut flat_reencode_written = 0_u64;
+    let mut flat_binary_copy_written = 0_u64;
+    let mut tiered_written = 0_u64;
+    let mut tiered_runs = 0_usize;
+    let mut tiered_fragments_removed = 0_usize;
+    let mut tiered_final_frags = 0_usize;
+
+    for (label, opts) in modes {
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str();
+        let mut ingested_bytes = 0_u64;
+        let mut compaction_written_bytes = 0_u64;
+        let mut compaction_ms = 0.0_f64;
+        let mut compaction_runs = 0_usize;
+        let mut fragments_removed = 0_usize;
+
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_tick_batch(0, rows_per_tick))], schema.clone()),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ingested_bytes += sum_data_bytes(uri);
+
+        for tick in 1..ticks {
+            let before_ingest = sum_data_bytes(uri);
+            ds = Dataset::write(
+                RecordBatchIterator::new(
+                    vec![Ok(make_tick_batch(tick, rows_per_tick))],
+                    schema.clone(),
+                ),
+                uri,
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let after_ingest = sum_data_bytes(uri);
+            ingested_bytes += after_ingest.saturating_sub(before_ingest);
+
+            // Simulate periodic background compaction every 2 ticks.
+            if tick % 2 == 1 {
+                let before_compact = sum_data_bytes(uri);
+                let t0 = Instant::now();
+                let metrics = compact_files(&mut ds, opts.clone(), None).await.unwrap();
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let after_compact = sum_data_bytes(uri);
+                if metrics.fragments_removed > 0 {
+                    compaction_runs += 1;
+                    compaction_ms += dt;
+                    fragments_removed += metrics.fragments_removed;
+                    compaction_written_bytes += after_compact.saturating_sub(before_compact);
+                }
+            }
+        }
+
+        let live_rows = ds.count_rows(None).await.unwrap();
+        assert_eq!(live_rows, total_rows);
+        let final_frags = ds.get_fragments().len();
+        let amp = compaction_written_bytes as f64 / ingested_bytes.max(1) as f64;
+        tracing::info!(
+            mode = label,
+            ingested_mib = ingested_bytes as f64 / (1024.0 * 1024.0),
+            compact_written_mib = compaction_written_bytes as f64 / (1024.0 * 1024.0),
+            rewrite_amp = amp,
+            compact_ms = compaction_ms,
+            runs = compaction_runs,
+            frags_removed = fragments_removed,
+            final_frags,
+            "wide-row compaction benchmark metrics"
+        );
+        match *label {
+            "flat_reencode" => flat_reencode_written = compaction_written_bytes,
+            "flat_binary_copy" => flat_binary_copy_written = compaction_written_bytes,
+            "tiered_binary_copy" => {
+                tiered_written = compaction_written_bytes;
+                tiered_runs = compaction_runs;
+                tiered_fragments_removed = fragments_removed;
+                tiered_final_frags = final_frags;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        tiered_runs > 0 && tiered_fragments_removed > 0 && tiered_written > 0,
+        "expected size-tiered compaction to actually run and remove fragments: runs={tiered_runs}, removed={tiered_fragments_removed}, written={tiered_written}"
+    );
+    assert!(
+        tiered_final_frags < ticks,
+        "expected size-tiered compaction to reduce fragment count below {ticks}, got {tiered_final_frags}"
+    );
+    assert!(
+        tiered_written < flat_binary_copy_written / 2,
+        "expected size-tiered TryBinaryCopy to cut compaction write I/O by >50% vs flat TryBinaryCopy: flat_binary_copy={flat_binary_copy_written}, tiered={tiered_written}"
+    );
+    assert!(
+        tiered_written < flat_reencode_written / 2,
+        "expected size-tiered TryBinaryCopy to cut compaction write I/O by >50% vs flat Reencode: flat_reencode={flat_reencode_written}, tiered={tiered_written}"
+    );
+}
