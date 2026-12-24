@@ -305,7 +305,7 @@ breaking change across the Rust crates (<code>lance*</code>), Python package (<c
 increments the shared major version number.</p>
 <h3 id="release-and-format-versioning">Release and Format Versioning<a class="headerlink" href="#release-and-format-versioning" title="Permanent link">&para;</a></h3>
 <ul>
-<li><strong>Shared package versions (<code>1.0.0</code> and later)</strong>: Following <code>0.39</code>, Lance adopted strict <a href="../../community/release/#release-versioning">semantic versioning</a> starting at <code>1.0.0</code>. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the <a href="https://github.com/lance-format/lance/releases">GitHub Releases</a> for full changelogs).</li>
+<li><strong>Shared package versions (<code>1.0.0</code> and later)</strong>: Following <code>0.39</code>, Lance adopted strict <a href="../../community/release/#release-versioning">semantic versioning</a> starting at <code>1.0.0</code>. All language SDKs share the same release version. This guide highlights changes that require action. For complete changelogs, see the <a href="https://github.com/lance-format/lance/releases">GitHub Releases</a>.</li>
 <li><strong>On-disk format versions (<code>2.0</code>, <code>2.1</code>, <code>2.2</code>, <code>2.3</code>)</strong>: Package release versions are independent of the dataset <code>data_storage_version</code>. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See <a href="../read_and_write/#choosing-a-data-file-version">Choosing a data file version</a> for format compatibility details.</li>
 </ul>
 <h3 id="upgrade-writers-before-using-newer-indices">Upgrade Writers Before Using Newer Indices<a class="headerlink" href="#upgrade-writers-before-using-newer-indices" title="Permanent link">&para;</a></h3>
@@ -610,12 +610,150 @@ C ABI v1 protocol retains <code>__lance_object_store_provider__()</code> and
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="k">assert</span> <span class="n">described</span><span class="o">.</span><span class="n">version</span><span class="o">.</span><span class="n">version</span> <span class="o">==</span> <span class="mi">1</span>
 </span></code></pre></div>
 </li>
+<li>
+<p>Before using <a href="https://github.com/lance-format/lance/pull/10662">independent covering fields</a>,
+  upgrade all readers and writers to Lance 15 or later. In Rust, a key on
+  field 7 that also carries field 11 can now use <code>fields: vec![7]</code> and
+  <code>covering_fields: vec![11]</code>. The <a href="#1300">13.0 suffix layout</a> remains
+  valid. Use <code>IndexMetadata::keyed_fields()</code> to get the keys and
+  <code>dependency_fields()</code> for all columns the index depends on.</p>
+</li>
+</ul>
+<h2 id="1400">14.0.0<a class="headerlink" href="#1400" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>On tables with <a href="../row_ids/">stable row IDs</a>, new <code>BTREE</code> indices store row
+  addresses. External builders must supply physical addresses in <code>_rowaddr</code>
+  in place of stable IDs in <code>_rowid</code>. Upgrade all writers to Lance 14 or
+  later, including compaction jobs, before building or replacing one.
+  If a Lance 12 or 13 writer already compacted the table, rebuild the
+  affected index after upgrading. See
+  <a href="#upgrade-writers-before-using-newer-indices">Upgrade Writers Before Using Newer Indices</a>.</p>
+</li>
+<li>
+<p>In a Rust <code>ScalarIndexPlugin</code>, add <code>index_version: u32</code> after
+  <code>index_details</code> in <code>load_index</code>. Use the supplied version to select the
+  reader for the stored index.</p>
+</li>
+<li>
+<p>Rust callers of <code>lance_linalg::distance</code> should replace
+  <code>l2_distance_batch</code> and <code>dot_distance_batch</code> with
+  <code>l2_distance_batch_into</code> and <code>dot_distance_batch_into</code>. Pass a mutable
+  <code>f32</code> slice with one slot per vector as the last argument. The corresponding
+  trait methods are <code>L2::l2_batch_into</code> and <code>Dot::dot_batch_into</code>. For
+  <code>lance_index::vector::kmeans::compute_partition</code>, provide one scratch slot
+  per centroid.</p>
+</li>
+<li>
+<p>If your Rust code names the type of a parsed JSON path, switch from
+  <code>jsonb::jsonpath::JsonPath</code> to <code>lance_jsonb::jsonpath::JsonPath</code> when
+  calling Lance's JSON functions.</p>
+</li>
+</ul>
+<h2 id="1300">13.0.0<a class="headerlink" href="#1300" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>Rust callers constructing <code>WriteParams</code> with a complete struct literal
+  should add <code>file_writer_options: None</code> to keep the previous defaults.
+  If you set <code>max_page_bytes</code>, use a positive value.</p>
+</li>
+<li>
+<p>Remove the <code>max_field_id</code> argument from Rust <code>FileFragment::merge_columns</code>.
+  Lance derives the field IDs from the dataset manifest. The Python and Java
+  calls are unchanged.</p>
+</li>
+<li>
+<p>When constructing Rust <code>IndexMetadata</code> in Lance 13 or 14, set
+  <code>covering_fields: vec![]</code> if the index carries no extra columns.
+  Otherwise append the carried column IDs after the keys in <code>fields</code> and
+  repeat that suffix in <code>covering_fields</code>. For example, an index keyed on
+  field 7 that carries field 11 needs <code>fields: vec![7, 11]</code> and
+  <code>covering_fields: vec![11]</code>. At least one key must precede the suffix.</p>
+</li>
+<li>
+<p>In Rust full-text extensions, replace <code>JsonTextStream::new</code> with
+  <code>JsonTextStream::try_new(stream, column)?</code>. It now rejects a column
+  that does not contain JSON. Add a <code>FtsQuery::CombinedFields</code> arm to
+  exhaustive matches on full-text queries.</p>
+</li>
+</ul>
+<h2 id="1200">12.0.0<a class="headerlink" href="#1200" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>Upgrade writers before creating indices that older writers cannot read.
+  Lance 12 is the first release that preserves these indices on commit.
+  See <a href="#upgrade-writers-before-using-newer-indices">Upgrade Writers Before Using Newer Indices</a>
+  for the limits of this protection.</p>
+</li>
+<li>
+<p>To use a JSON path index, compare a typed value. For an indexed string,
+  use <code>json_get_string(data, 'kind') = 'click'</code> in place of
+  <code>json_extract(data, 'kind') = '"click"'</code>. For an indexed integer, use
+  <code>json_get_int(data, 'age') = 25</code>. Keep <code>json_extract</code> if you need
+  serialized JSON text. Lance evaluates that expression without the path index.</p>
+</li>
+<li>
+<p>Namespace clients constructing a <code>MergeInsertIntoTableRequest</code> should pass
+  a nonempty list of distinct field paths in <code>on</code>, even for one key
+  (<code>["id"]</code>). In an HTTP query string, repeat the parameter for a composite
+  key, for example <code>on=region&amp;on=id</code>.</p>
+</li>
+<li>
+<p>Rust <code>WrappingObjectStore</code> implementations must provide <code>wrap_paginated</code>.
+  Return <code>Some(original)</code> if paginated listings can pass through unchanged.
+  Return <code>None</code> if the wrapper filters or rewrites paths so that listings go
+  through <code>wrap</code>.</p>
+</li>
+<li>
+<p>When constructing a Rust <code>ManifestLocation</code>, set <code>identity: None</code> if
+  the store does not issue record identities. Stores that issue identities
+  must check the predecessor atomically when reserving a new version in
+  <code>put_if_predecessor</code> and check the identity before removing a record in
+  <code>forget_version</code>.</p>
+</li>
+<li>
+<p>Rust distributed writers should replace <code>DataFileTarget::open_part</code> with
+  <code>Dataset::write_data_file_part</code> and assemble the returned parts with
+  <code>Dataset::concat_data_file_parts</code>. Keep the same dataset and base mapping
+  across workers. Stop all users of the parts before removing staging files.
+  After committing the file, call <code>target.finish(dataset).await?</code>.
+  Reserve <code>target.cleanup(dataset).await?</code> for abandoned writes because it
+  also removes the final file and blob payloads.</p>
+</li>
+<li>
+<p>Rust code reading MemWAL shard manifests should use
+  <code>ShardManifestStore::latest</code> for a cached read and <code>refresh_latest</code> for
+  a fresh one. Replace direct calls to <code>write</code> with <code>initialize_shard</code>,
+  <code>claim_epoch</code>, or <code>commit_update</code> as appropriate for the operation.</p>
+</li>
 </ul>
 <h2 id="1100">11.0.0<a class="headerlink" href="#1100" title="Permanent link">&para;</a></h2>
 <ul>
 <li><code>document_granularity="list_element"</code> requires v3 reader capability,
   independently of the posting format. See
   <a href="#upgrade-writers-before-using-newer-indices">Upgrade Writers Before Using Newer Indices</a>.</li>
+</ul>
+<h2 id="1000">10.0.0<a class="headerlink" href="#1000" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>Blob reads retain nulls and preserve request order by default. In Python, handle
+  <code>None</code> in the payload returned by <code>read_blobs</code> and <code>read_blob_ranges</code>,
+  and in the file list returned by <code>take_blobs</code>. A valid empty payload is
+  still <code>b""</code>. Use <code>data is None</code> instead of a truthiness check to tell
+  them apart. In Rust, handle <code>Option&lt;BlobFile&gt;</code> and <code>Option&lt;Bytes&gt;</code>.
+  In Java, check each element returned by <code>takeBlobs</code> for <code>null</code>.</p>
+</li>
+<li>
+<p>Rust compaction extensions must make <code>IndexRemapperOptions::create_remapper</code>
+  async. Await the result and handle <code>Ok(None)</code> when there are no indices to
+  remap. A rewrite can then omit <code>row_addrs</code>.</p>
+</li>
+<li>
+<p>Custom Rust cache backends should store <code>InternalCacheKey</code> directly or
+  persist the 16 bytes from <code>into_bytes()</code> and restore them with
+  <code>InternalCacheKey::from_bytes</code>. Replace <code>with_backend_and_prefix</code> with
+  <code>with_backend(...).with_key_prefix(...)</code>.</p>
+</li>
 </ul>
 <h2 id="900">9.0.0<a class="headerlink" href="#900" title="Permanent link">&para;</a></h2>
 <ul>
@@ -642,8 +780,52 @@ C ABI v1 protocol retains <code>__lance_object_store_provider__()</code> and
   version.</p>
 </li>
 </ul>
-<h2 id="720">7.2.0<a class="headerlink" href="#720" title="Permanent link">&para;</a></h2>
+<h2 id="800">8.0.0<a class="headerlink" href="#800" title="Permanent link">&para;</a></h2>
 <ul>
+<li>
+<p>Upgrade readers to Lance 8 or later before creating or rewriting an
+  <code>IVF_RQ</code> index, including a one-bit index. New indices use a raw-query
+  distance estimator at every bit width. An older reader can return an
+  incorrect ranking even when the query succeeds. Multi-bit indices
+  (<code>num_bits &gt;= 2</code>) also use a new blocked code layout. Lance 8 can still
+  read existing one-bit indices that use the residual-query estimator.</p>
+</li>
+<li>
+<p>In Rust <code>Query</code> literals, set <code>approx_mode: ApproxMode::Normal</code> for the
+  default search mode. Regenerate ANN protobuf bindings to include the
+  new <code>approx_mode</code> field.</p>
+</li>
+<li>
+<p>Before changing an indexed column's type with <code>alter_columns</code>, record its
+  index options and call <code>drop_index</code> for each attached index. Cast the
+  column, then recreate the indices with compatible options. The cast now
+  fails if an index is still attached.</p>
+</li>
+<li>
+<p>In Python, compare <code>describe_indices()</code> field names against full paths.
+  For a nested field, match <code>meta.lang</code> instead of <code>lang</code>. The deprecated
+  <code>list_indices()</code> reports these paths in each segment's <code>fields</code> list.</p>
+</li>
+<li>
+<p>For distributed <code>BTREE</code> and <code>BITMAP</code> builds, replace the shard and
+  <code>merge_index_metadata</code> workflow. On each worker, call
+  <code>create_index_uncommitted(column, index_type, fragment_ids=...)</code> for
+  disjoint fragments. Pass the returned segments to
+  <code>commit_existing_index_segments(index_name, column, segments)</code> on the driver.</p>
+</li>
+<li>
+<p>Rust file writers now return a summary. Replace
+  <code>let rows = writer.finish().await?;</code> with
+  <code>let rows = writer.finish().await?.num_rows;</code>. Python's
+  <code>lance.file.LanceFileWriter.close()</code> still returns the row count on the
+  first call. Subsequent calls return <code>None</code>. Custom Rust
+  <code>IndexWriter</code> implementations must return an <code>IndexFile</code> from both
+  <code>finish</code> and <code>finish_with_metadata</code>.</p>
+</li>
+<li>
+<p>Code using the generated FM index protobuf type should replace
+  <code>FMIndexIndexDetails</code> with <code>FMIndexDetails</code>.</p>
+</li>
 <li>
 <p>The <code>IndexSegmentBuilder</code> API has been removed from Rust, Python, and Java.
   This API was deprecated by the distributed indexing flow based on
@@ -663,6 +845,22 @@ C ABI v1 protocol retains <code>__lance_object_store_provider__()</code> and
   direct replacement. Distributed index drivers that used it should choose
   segment groups themselves, then pass each group to
   <code>merge_existing_index_segments(...)</code>.</p>
+</li>
+</ul>
+<h2 id="600">6.0.0<a class="headerlink" href="#600" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>When using the Rust <code>FileReader</code> API, await <code>read_tasks</code>,
+  <code>read_stream_projected</code>, and <code>read_stream</code> before consuming the stream.
+  For example, use
+  <code>reader.read_stream(params, batch_size, batch_readahead, filter).await?</code>.
+  Initialization now runs on the awaiting task.</p>
+</li>
+<li>
+<p>Rust code passing tokenizer types to Lance should import them from
+  <code>lance_tokenizer</code>, for example <code>lance_tokenizer::TextAnalyzer</code> and
+  <code>lance_tokenizer::Language</code>. Existing full-text indices need no rebuild
+  for this change.</p>
 </li>
 </ul>
 <h2 id="500">5.0.0<a class="headerlink" href="#500" title="Permanent link">&para;</a></h2>
@@ -720,12 +918,87 @@ C ABI v1 protocol retains <code>__lance_object_store_provider__()</code> and
 <p>To opt back to 2.0 format, set <code>data_storage_version="2.0"</code> when creating a dataset.</p>
 </li>
 </ul>
+<h2 id="400">4.0.0<a class="headerlink" href="#400" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>Distributed vector index builders should stop sharing a staging UUID
+  and merging worker metadata with <code>merge_index_metadata</code>. Each worker
+  writes a separate segment with <code>create_index_uncommitted</code>. In Lance 4,
+  the Python driver calls
+  <code>dataset.create_index_segment_builder().with_segments(segments).build_all()</code>
+  and passes the result to <code>commit_existing_index_segments</code>. If you are
+  upgrading to Lance 8 or later, use the <a href="#800">segment publishing steps for Lance 8</a>.</p>
+</li>
+<li>
+<p>If you tune full-text index builds, review the memory budget per worker.
+  The default <code>LANCE_FTS_PARTITION_SIZE</code> rose from 256 to 2048 MiB.
+  To retain the previous limit, set <code>LANCE_FTS_PARTITION_SIZE=256</code>.
+  The builder no longer uses <code>LANCE_FTS_TARGET_SIZE</code>.</p>
+</li>
+</ul>
+<h2 id="300">3.0.0<a class="headerlink" href="#300" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>In Java, pass a string instead of a <code>WriteParams.LanceFileVersion</code>
+  constant. For example, use
+  <code>builder.withDataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_2_0)</code>.
+  Read an existing dataset's version with <code>dataset.getLanceFileFormatVersion()</code>.</p>
+</li>
+<li>
+<p>Namespace implementations must support <code>declare_table</code> (Java
+  <code>declareTable</code>). Replace calls to <code>create_empty_table</code> and
+  <code>createEmptyTable</code>. The SDK no longer falls back to the old operation.</p>
+</li>
+<li>
+<p>Rust callers of index builders that now require a progress callback can
+  pass <code>Arc::new(lance::index::NoopIndexBuildProgress)</code> to keep progress
+  reporting disabled. Remove calls to <code>IvfShuffler::with_buffer_size</code>.
+  The shuffler no longer buffers batches for each partition.</p>
+</li>
+</ul>
+<h2 id="200">2.0.0<a class="headerlink" href="#200" title="Permanent link">&para;</a></h2>
+<ul>
+<li>
+<p>New datasets use V2 manifest paths by default. If a reader predates
+  Lance 0.17.0, upgrade it or create the dataset with
+  <code>lance.write_dataset(data, uri, enable_v2_manifest_paths=False)</code>.
+  Existing datasets keep their naming scheme.</p>
+</li>
+<li>
+<p>Vector searches with no distance metric use the index metric, or L2
+  without an index. An explicit metric that differs from the index metric
+  triggers a flat search. In Rust, set the <code>metric_type</code> field on
+  <code>Query</code> to <code>None</code> to use the default or
+  <code>Some(DistanceType::L2)</code> to require L2.</p>
+</li>
+<li>
+<p>If you rely on a generated index name, use the returned metadata or
+  specify a name when building the index. Rust <code>create_index</code> now returns
+  <code>IndexMetadata</code> and Java <code>createIndex</code> returns an <code>Index</code>. Python
+  <code>create_index</code> still returns the dataset.</p>
+</li>
+<li>
+<p>Update plan parsers that read <code>cumulative_cpu</code>. The new <code>elapsed</code>
+  field measures wall time, including I/O. Timings of parallel operators
+  can overlap.</p>
+</li>
+<li>
+<p>Rust scalar indices must return <code>NullableRowAddrSet::new(selected, nulls)</code>
+  in <code>SearchResult</code> variants. Include rows where the predicate evaluates
+  to null so that negating the predicate does not select them.</p>
+</li>
+<li>
+<p>When constructing Rust <code>ObjectStoreParams</code>, use
+  <code>storage_options_accessor</code> for static options and dynamic providers.
+  For example, set it to
+  <code>Some(Arc::new(StorageOptionsAccessor::with_static_options(options)))</code>
+  for a fixed set of options.</p>
+</li>
+</ul>
 <h2 id="100">1.0.0<a class="headerlink" href="#100" title="Permanent link">&para;</a></h2>
 <ul>
-<li>The <code>SearchResult</code> returned by scalar indices must now output information about null values.
-  Instead of containing a <code>RowIdTreeMap</code>, it now contains a <code>NullableRowIdSet</code>. Expressions that
-  resolve to null values must be included in search results in the null set. This ensures that
-  <code>NOT</code> can be applied to index search results correctly.</li>
+<li>Lance SDKs now use a <a href="../../community/release/#release-versioning">shared semantic version</a>.
+  Keep the package version separate from the on-disk format version.</li>
 </ul>
 <h2 id="039">0.39<a class="headerlink" href="#039" title="Permanent link">&para;</a></h2>
 <ul>
@@ -778,10 +1051,18 @@ The <code>DirectoryNamespace</code> also now uses Lance ObjectStore for IO inste
       <a class="ld-toc__h3" href="#refreshing-aws-credentials">Refreshing AWS credentials</a>
       <a class="ld-toc__h3" href="#python-provider-wheels">Python provider wheels</a>
       <a class="ld-toc__h2" href="#1500">15.0.0</a>
+      <a class="ld-toc__h2" href="#1400">14.0.0</a>
+      <a class="ld-toc__h2" href="#1300">13.0.0</a>
+      <a class="ld-toc__h2" href="#1200">12.0.0</a>
       <a class="ld-toc__h2" href="#1100">11.0.0</a>
+      <a class="ld-toc__h2" href="#1000">10.0.0</a>
       <a class="ld-toc__h2" href="#900">9.0.0</a>
-      <a class="ld-toc__h2" href="#720">7.2.0</a>
+      <a class="ld-toc__h2" href="#800">8.0.0</a>
+      <a class="ld-toc__h2" href="#600">6.0.0</a>
       <a class="ld-toc__h2" href="#500">5.0.0</a>
+      <a class="ld-toc__h2" href="#400">4.0.0</a>
+      <a class="ld-toc__h2" href="#300">3.0.0</a>
+      <a class="ld-toc__h2" href="#200">2.0.0</a>
       <a class="ld-toc__h2" href="#100">1.0.0</a>
       <a class="ld-toc__h2" href="#039">0.39</a>
     </aside>
