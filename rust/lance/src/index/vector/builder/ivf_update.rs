@@ -994,6 +994,7 @@ where
 mod tests {
     use super::*;
 
+    use arrow_array::types::Int8Type;
     use arrow_array::{Float32Array, Int8Array, RecordBatchIterator};
 
     #[rstest::rstest]
@@ -1050,6 +1051,8 @@ mod tests {
     #[case::float16(DataType::Float16, DistanceType::L2)]
     #[case::float32(DataType::Float32, DistanceType::L2)]
     #[case::float64(DataType::Float64, DistanceType::L2)]
+    #[case::int8_l2(DataType::Int8, DistanceType::L2)]
+    #[case::int8_dot(DataType::Int8, DistanceType::Dot)]
     #[case::cosine(DataType::Float32, DistanceType::Cosine)]
     #[case::cosine_float64(DataType::Float64, DistanceType::Cosine)]
     #[case::dot(DataType::Float32, DistanceType::Dot)]
@@ -1086,39 +1089,53 @@ mod tests {
         } else if metric == DistanceType::Hamming {
             (1, vec![0., 1., 2., 4., 8., 16.], vec![0., 255.])
         } else {
-            let values = (0..6)
-                .flat_map(|row| {
-                    let angle = row as f32 * 0.2;
-                    [angle.cos(), angle.sin()]
-                })
-                .collect();
+            let values = if element_type == DataType::Int8 {
+                // Six distinct Int8 points with equal norm (65.0) in the first
+                // quadrant so every point strictly wins its own centroid under
+                // both L2 and Dot.
+                vec![65., 0., 63., 16., 60., 25., 56., 33., 52., 39., 39., 52.]
+            } else {
+                (0..6)
+                    .flat_map(|row| {
+                        let angle = row as f32 * 0.2;
+                        [angle.cos(), angle.sin()]
+                    })
+                    .collect()
+            };
             let centers = if metric == DistanceType::Dot {
-                // Dot assigns these unit vectors to the large positive
-                // centroid; L2 would assign them to the small one instead.
+                // Dot assigns these vectors to the large positive centroid;
+                // L2 would assign them to the small one instead.
                 vec![0.5, 0., 100., 0.]
             } else {
                 vec![1., 0., -1., 0.]
             };
             (2, values, centers)
         };
-        let make_vectors = |values| -> Result<FixedSizeListArray> {
-            let values = arrow::compute::cast(&Float32Array::from(values), &element_type)?;
+        let centroid_type = if element_type == DataType::Int8 {
+            DataType::Float32
+        } else {
+            element_type.clone()
+        };
+        let make_vectors = |values, data_type: &DataType| -> Result<FixedSizeListArray> {
+            let values = arrow::compute::cast(&Float32Array::from(values), data_type)?;
             Ok(FixedSizeListArray::try_new(
-                Arc::new(Field::new("item", element_type.clone(), true)),
+                Arc::new(Field::new("item", data_type.clone(), true)),
                 dimension,
                 values,
                 None,
             )?)
         };
-        let batch =
-            RecordBatch::try_from_iter([("vec", Arc::new(make_vectors(values)?) as ArrayRef)])?;
+        let batch = RecordBatch::try_from_iter([(
+            "vec",
+            Arc::new(make_vectors(values, &element_type)?) as ArrayRef,
+        )])?;
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             "memory://",
             None,
         )
         .await?;
-        let model = IvfModel::new(make_vectors(centers)?, None);
+        let model = IvfModel::new(make_vectors(centers, &centroid_type)?, None);
         validate_reference(&dataset, "vec", &model).await?;
         let raw = RawVectorSource::Dataset {
             address_domain: true,
@@ -1141,6 +1158,10 @@ mod tests {
         if join {
             assert_eq!(updated.num_partitions(), 1);
             assert_eq!(updated.centroid(0), model.centroid(1));
+            assert_eq!(
+                updated.centroids_array().unwrap().value_type(),
+                centroid_type
+            );
             let assignment = result.join_assignment().unwrap();
             let output = assignment
                 .assign(raw.open().await?, raw.open().await?)
@@ -1195,9 +1216,173 @@ mod tests {
         assert_eq!(updated.centroid(unchanged), model.centroid(unchanged));
         assert_eq!(
             updated.centroids_array().unwrap().value_type(),
-            element_type
+            centroid_type
         );
         validate_reference(&dataset, "vec", &updated).await?;
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::single_split(false, false)]
+    #[case::single_join(false, true)]
+    #[case::multivector_split(true, false)]
+    #[case::multivector_join(true, true)]
+    #[tokio::test]
+    async fn int8_repartition_filters_nulls_and_supports_multivector(
+        #[case] multivector: bool,
+        #[case] join: bool,
+    ) -> Result<()> {
+        let item_field = Arc::new(Field::new("item", DataType::Int8, true));
+        let (raw_values, row_nulls, centers, expected_valid) = if join {
+            // 1 valid vector near [-100, 0], 5 valid vectors near [100, 0],
+            // plus 1 child-null vector and 1 row-null vector.
+            (
+                vec![
+                    Some(-128_i8),
+                    Some(0),
+                    Some(-128),
+                    None,
+                    Some(80),
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    Some(90),
+                    Some(10),
+                    Some(100),
+                    Some(-10),
+                    Some(110),
+                    Some(20),
+                    Some(127),
+                    Some(0),
+                ],
+                vec![true, true, true, false, true, true, true, true],
+                vec![-100.0_f32, 0.0, 100.0, 0.0],
+                vec![
+                    [-128_i8, 0],
+                    [80, 0],
+                    [90, 10],
+                    [100, -10],
+                    [110, 20],
+                    [127, 0],
+                ],
+            )
+        } else {
+            // 6 distinct valid Int8 vectors closer to [0, 0] than [-100, 0],
+            // including i8::MIN and i8::MAX, plus 1 child-null and 1 row-null.
+            (
+                vec![
+                    Some(10),
+                    Some(0),
+                    Some(20),
+                    Some(10),
+                    Some(10),
+                    None,
+                    Some(30),
+                    Some(-20),
+                    Some(0),
+                    Some(0),
+                    Some(40),
+                    Some(30),
+                    Some(80),
+                    Some(0),
+                    Some(127),
+                    Some(-128),
+                ],
+                vec![true, true, true, true, false, true, true, true],
+                vec![0.0, 0.0, -100.0, 0.0],
+                vec![[10, 0], [20, 10], [30, -20], [40, 30], [80, 0], [127, -128]],
+            )
+        };
+        let fsl = FixedSizeListArray::try_new(
+            item_field,
+            2,
+            Arc::new(Int8Array::from(raw_values)),
+            Some(arrow_buffer::NullBuffer::from(row_nulls)),
+        )?;
+        let column: ArrayRef = if multivector {
+            // Row 0 spans both valid and child-null vectors (and in join mode
+            // spans both the removed and kept partitions), row 1 is a null list,
+            // row 2 is an empty list, and row 3 holds the remaining vectors.
+            Arc::new(arrow_array::ListArray::new(
+                Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+                arrow_buffer::OffsetBuffer::new(vec![0_i32, 3, 3, 3, 8].into()),
+                Arc::new(fsl),
+                Some(arrow_buffer::NullBuffer::from(vec![
+                    true, false, true, true,
+                ])),
+            ))
+        } else {
+            Arc::new(fsl)
+        };
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            column.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![column])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await?;
+        let model = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(centers), 2)?,
+            None,
+        );
+        validate_reference(&dataset, "vec", &model).await?;
+        let raw = RawVectorSource::Dataset {
+            address_domain: true,
+            dataset: Arc::new(dataset.clone()),
+            column: "vec".into(),
+            fragments: None,
+            replay: Default::default(),
+        };
+        let (updated, result) = update_ivf(
+            &dataset,
+            "vec",
+            DistanceType::L2,
+            &model,
+            &[],
+            &raw,
+            if join { 8 } else { 1 },
+            F32L2Kernel::Standard,
+        )
+        .await?;
+        assert_eq!(
+            updated.centroids_array().unwrap().value_type(),
+            DataType::Float32
+        );
+        validate_reference(&dataset, "vec", &updated).await?;
+        if join {
+            assert_eq!(updated.num_partitions(), 1);
+            assert_eq!(updated.centroid(0), model.centroid(1));
+            let assignment = result.join_assignment().unwrap();
+            let outputs = assignment
+                .assign(raw.open().await?, raw.open().await?)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut emitted = Vec::new();
+            for output in outputs {
+                let vectors = output["vec"].as_fixed_size_list();
+                assert_eq!(vectors.value_type(), DataType::Int8);
+                let values = vectors.values().as_primitive::<Int8Type>();
+                assert_eq!(vectors.null_count(), 0);
+                assert_eq!(values.null_count(), 0);
+                for row in 0..vectors.len() {
+                    emitted.push([values.value(row * 2), values.value(row * 2 + 1)]);
+                }
+            }
+            emitted.sort_unstable();
+            let mut expected = expected_valid;
+            expected.sort_unstable();
+            assert_eq!(emitted, expected);
+        } else {
+            assert!(matches!(result, IvfUpdate::Split { .. }));
+            assert_eq!(updated.num_partitions(), 7);
+            assert_eq!(updated.centroid(1), model.centroid(1));
+        }
         Ok(())
     }
 
