@@ -434,7 +434,31 @@ keys, and <code>LANCE_OBJECT_STORE_*</code> environment variables are unchanged.
 </tr>
 <tr>
 <td><code>ObjectStoreExt</code></td>
-<td><code>StorageExt</code></td>
+<td><code>StorageExt</code> (for <code>exists</code>)</td>
+</tr>
+<tr>
+<td><code>ObjectStore::list</code>, <code>ObjectStore::list_objects</code></td>
+<td><code>Storage::list(prefix)</code> with <code>Option&lt;&amp;Path&gt;</code></td>
+</tr>
+<tr>
+<td><code>ObjectStore::read_dir_all(dir, None)</code></td>
+<td><code>Storage::list(Some(dir))</code></td>
+</tr>
+<tr>
+<td><code>ObjectStore::read_dir_all(dir, cutoff)</code></td>
+<td><code>Storage::list_with_options(Some(dir), ListOptions::default().with_unmodified_since(cutoff))</code></td>
+</tr>
+<tr>
+<td><code>ObjectStore::list_with_offset(prefix, &amp;key)</code></td>
+<td><code>Storage::list_with_options(prefix, ListOptions::default().with_offset(key))</code></td>
+</tr>
+<tr>
+<td><code>ObjectStore::read_one_range</code></td>
+<td><code>Storage::read_range</code> with <code>Range&lt;u64&gt;</code></td>
+</tr>
+<tr>
+<td><code>ObjectStore::read_range</code></td>
+<td><code>Storage::read_range_raw</code></td>
 </tr>
 <tr>
 <td><code>ObjectStoreParams</code></td>
@@ -526,6 +550,19 @@ keys, and <code>LANCE_OBJECT_STORE_*</code> environment variables are unchanged.
 </tr>
 </tbody>
 </table>
+<p>Import <code>ListOptions</code> from <code>lance_io::storage</code>. Both recursive listings return
+a stream of files that owns its prefix. They retry transient failures from
+the initial offset until the first file arrives. After that, ordered stores
+resume after the last scanned key. Unordered stores propagate the error to
+avoid skipping files. The offset is an exclusive full key. The modification
+cutoff includes files modified exactly at the cutoff. Use
+<code>Storage::list_with_delimiter</code> for immediate children and directory prefixes.</p>
+<p>Both range methods take half-open byte ranges. <strong>Existing calls to
+<code>read_range</code> can still compile with different behavior.</strong> Use <code>read_range_raw</code>
+to preserve the backend response, including possible short reads at EOF.
+The new <code>read_range</code> uses <code>Storage::open</code> for native local reads, remote
+reader retries and reader I/O accounting. For repeated reads, reuse the
+reader returned by <code>open</code> and call <code>get_range_u64</code>.</p>
 <p>All fallible <code>Storage</code> methods now return <code>lance_io::storage::Result&lt;T&gt;</code>.
 Listing and removal streams yield that result for each item. Match
 <code>storage::Error</code> before converting it to <code>lance_core::Error</code> if you need
