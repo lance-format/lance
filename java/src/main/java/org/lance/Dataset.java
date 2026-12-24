@@ -110,9 +110,10 @@ import java.util.stream.Collectors;
  * writes also accept these values when the target schema is supplied through {@link
  * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
  * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
- * Schema, Optional)}. A value outside the target precision throws {@link IllegalArgumentException}.
- * Input data that declares a Decimal32 or Decimal64 field throws {@link
- * UnsupportedOperationException}.
+ * Schema, Optional)}. So do {@link ShardWriter#put(ArrowReader, long)} and data overlays ({@link
+ * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}). A value
+ * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
+ * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
