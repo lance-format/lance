@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::Result;
-use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
+use lance_table::feature_flags::Feature;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{Fragment, RowDatasetVersionMeta, RowIdMeta};
 use lance_table::rowids::read_row_ids;
@@ -40,7 +40,10 @@ pub(super) async fn load_attempt_lineage(
     table: &Table,
     operation: &Operation,
 ) -> Result<Option<Arc<SpilledRowLineage>>> {
-    if table.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+    if !table
+        .manifest
+        .feature_set()
+        .contains(Feature::SpilledRowLineage)
         || !table.manifest.uses_stable_row_ids()
     {
         return Ok(None);
@@ -172,7 +175,10 @@ async fn load_last_updated_at_lineage(
     fragment_ids: &HashSet<u64>,
 ) -> Result<SpilledRowLineage> {
     if fragment_ids.is_empty()
-        || view.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+        || !view
+            .manifest
+            .feature_set()
+            .contains(Feature::SpilledRowLineage)
         || !view.manifest.uses_stable_row_ids()
     {
         return Ok(SpilledRowLineage::new());

@@ -36,7 +36,7 @@ fn is_mem_wal_index_entry(index: &IndexMetadata) -> bool {
 }
 
 #[cfg(test)]
-use lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+use lance_table::feature_flags::Feature;
 #[cfg(test)]
 pub use lance_table_runtime::frag_reuse::apply_frag_reuse_with_stable_row_ids_flag;
 pub use lance_table_runtime::frag_reuse::has_frag_reuse_with_stable_row_ids;
@@ -264,7 +264,7 @@ mod tests {
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::{IndexType, VECTOR_ROW_ADDR_DOMAIN_VERSION, pb, pbold};
     use lance_linalg::distance::MetricType;
-    use lance_table::feature_flags::{FLAG_FRAGMENT_REUSE_INDEX, FLAG_STABLE_ROW_IDS};
+    use lance_table::feature_flags::Feature;
     use lance_table::format::DataStorageFormat;
     use lance_table::io::commit::write_manifest_file_to_path;
     use lance_table::system_index::frag_reuse::{
@@ -455,8 +455,8 @@ mod tests {
             DataStorageFormat::default(),
             HashMap::new(),
         );
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.test_mask();
+        *manifest.writer_feature_word_mut() |= Feature::StableRowIds.test_mask();
         manifest
     }
 
@@ -480,8 +480,8 @@ mod tests {
         validate_frag_reuse_with_stable_row_ids(&manifest, &valid).unwrap();
 
         let mut without_stable_row_ids = manifest.clone();
-        without_stable_row_ids.reader_feature_flags = 0;
-        without_stable_row_ids.writer_feature_flags = 0;
+        *without_stable_row_ids.reader_feature_word_mut() = 0;
+        *without_stable_row_ids.writer_feature_word_mut() = 0;
         let bitmap = index_with("bitmap", details(&pbold::BitmapIndexDetails::default()), 0);
         validate_frag_reuse_with_stable_row_ids(
             &without_stable_row_ids,
@@ -528,8 +528,8 @@ mod tests {
             .unwrap();
 
         let mut flagged = manifest.clone();
-        flagged.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        flagged.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *flagged.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+        *flagged.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
         for (manifest, indices) in [(&flagged, vec![]), (&manifest, vec![frag_reuse_entry(1)])] {
             let error = ensure_frag_reuse_recording_allowed(manifest, &indices).unwrap_err();
             assert!(matches!(error, Error::NotSupported { .. }), "{error}");
@@ -610,7 +610,7 @@ mod tests {
         manifest.version += 1;
         manifest.transaction_file = None;
         manifest.transaction_section = None;
-        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, &indices);
+        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, &indices).unwrap();
         let location = dataset
             .table_state
             .commit_handler
@@ -629,9 +629,9 @@ mod tests {
     }
 
     fn has_flag(dataset: &Dataset) -> bool {
-        let flag = FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        let in_reader = dataset.manifest.reader_feature_flags & flag != 0;
-        let in_writer = dataset.manifest.writer_feature_flags & flag != 0;
+        let flag = Feature::FragReuseWithStableRowIds.test_mask();
+        let in_reader = dataset.manifest.reader_feature_word() & flag != 0;
+        let in_writer = dataset.manifest.writer_feature_word() & flag != 0;
         assert_eq!(in_reader, in_writer, "the flag must be set in both words");
         in_reader
     }

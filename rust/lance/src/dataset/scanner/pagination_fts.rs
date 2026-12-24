@@ -2883,15 +2883,15 @@ mod tests {
         // Stamp FLAG_FRAGMENT_REUSE_INDEX so deferred-remap compaction writes a
         // V1 tagged FRI (`ResolvedRemapping::V1Translate` -> `QueryRowIdRemapper`).
         {
-            use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+            use lance_table::feature_flags::Feature;
             let indices = crate::index::loading::load_all_indices(&ds)
                 .await
                 .unwrap()
                 .as_ref()
                 .clone();
             let manifest = Arc::make_mut(&mut ds.manifest);
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+            *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
+            *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.test_mask();
             manifest.version += 1;
             manifest.update_max_fragment_id();
             manifest.transaction_file = None;

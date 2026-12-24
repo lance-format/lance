@@ -389,7 +389,7 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField};
     use lance_core::datatypes::{Field, Schema};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{DataFile, DataStorageFormat};
 
@@ -458,8 +458,8 @@ mod tests {
     }
 
     fn enable_mixed_file_versions(manifest: &mut Manifest) {
-        manifest.reader_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
-        manifest.writer_feature_flags |= FLAG_MIXED_DATA_FILE_VERSIONS;
+        *manifest.reader_feature_word_mut() |= Feature::MixedDataFileVersions.test_mask();
+        *manifest.writer_feature_word_mut() |= Feature::MixedDataFileVersions.test_mask();
     }
 
     #[test]
@@ -500,11 +500,11 @@ mod tests {
             .unwrap();
 
         assert_ne!(
-            manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_ne!(
-            manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         check_storage_version(&mut manifest).unwrap();
@@ -521,11 +521,11 @@ mod tests {
 
         assert!(err.to_string().contains("cannot be mixed"), "{err}");
         assert_eq!(
-            manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_eq!(
-            manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
     }

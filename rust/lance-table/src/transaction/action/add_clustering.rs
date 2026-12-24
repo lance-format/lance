@@ -159,7 +159,7 @@ impl TryFrom<pb_actions::AddClustering> for AddClustering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::{FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA};
+    use crate::feature_flags::Feature;
     use crate::format::DataFile;
     use crate::transaction::action::test_support::{
         added_field, apply, apply_after_reading, one_column_file, unbacked_manifest,
@@ -259,9 +259,9 @@ mod tests {
         );
         assert_eq!(next.max_clustering_id, 1);
         assert_eq!(next.max_allocated_field_id, Some(read.max_field_id()));
-        let flags = FLAG_OBJECT_METADATA | FLAG_NON_REUSABLE_FIELD_IDS;
-        assert_eq!(next.writer_feature_flags & flags, flags);
-        assert_eq!(next.reader_feature_flags & flags, 0);
+        let flags = Feature::ObjectMetadata.mask() | Feature::NonReusableFieldIds.mask();
+        assert_eq!(next.writer_feature_word() & flags, flags);
+        assert_eq!(next.reader_feature_word() & flags, 0);
     }
 
     #[test]

@@ -17,9 +17,7 @@ use crate::session::Session;
 use crate::{Dataset, Result};
 use lance_file::version::LanceFileVersion;
 use lance_io::storage::Path;
-use lance_table::feature_flags::{
-    FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_ROW_ADDR_INDICES,
-};
+use lance_table::feature_flags::Feature;
 use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
@@ -3592,9 +3590,10 @@ async fn test_create_index_commits_independent_covering_fields(
         return;
     }
     committed.unwrap();
-    let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
-    assert_eq!(dataset.manifest.reader_feature_flags & covering, covering);
-    assert_eq!(dataset.manifest.writer_feature_flags & covering, covering);
+    let covering =
+        Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask();
+    assert_eq!(dataset.manifest.reader_feature_word() & covering, covering);
+    assert_eq!(dataset.manifest.writer_feature_word() & covering, covering);
     let reopened = DatasetBuilder::from_uri(uri).load().await.unwrap();
     let stored = reopened.load_indices().await.unwrap();
     assert_eq!(stored[0].keyed_fields(), [0, 1]);
@@ -3658,7 +3657,7 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         .await
         .unwrap();
     assert_ne!(
-        dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "precondition: the source table is fenced"
     );
@@ -3682,12 +3681,12 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         "precondition: the clone carries the covering declaration"
     );
     assert_ne!(
-        cloned.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        cloned.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "a clone of a covered table must stay fenced for readers"
     );
     assert_ne!(
-        cloned.manifest.writer_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        cloned.manifest.writer_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "a clone of a covered table must stay fenced for writers"
     );
@@ -3724,9 +3723,9 @@ async fn test_row_addr_index_writer_fence_survives_dataset_operations() {
         .unwrap();
     let indexed_version = dataset.version().version;
     let assert_fenced = |dataset: &Dataset| {
-        let flag = FLAG_ROW_ADDR_INDICES;
-        assert_ne!(dataset.manifest.writer_feature_flags & flag, 0);
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, 0);
+        let flag = Feature::RowAddrIndices.test_mask();
+        assert_ne!(dataset.manifest.writer_feature_word() & flag, 0);
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, 0);
     };
     let dataset = Dataset::open(dir.as_str()).await.unwrap();
     assert_fenced(&dataset);
@@ -3765,7 +3764,7 @@ async fn test_row_addr_index_writer_fence_survives_dataset_operations() {
 
     dataset.drop_index("id_idx").await.unwrap();
     assert_eq!(
-        dataset.manifest.writer_feature_flags & FLAG_ROW_ADDR_INDICES,
+        dataset.manifest.writer_feature_word() & Feature::RowAddrIndices.test_mask(),
         0
     );
 
@@ -3802,7 +3801,7 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
 
     assert_eq!(
-        dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "precondition: a plain dataset carries no covering fence"
     );
@@ -3845,12 +3844,12 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     // Both words: a reader would select the wrong index, a writer would
     // mismaintain it.
     assert_ne!(
-        dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "a covering commit must fence readers"
     );
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.writer_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "a covering commit must fence writers"
     );
@@ -3860,7 +3859,7 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     // resets both words.
     let reopened = Dataset::open(uri).await.unwrap();
     assert_ne!(
-        reopened.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        reopened.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "the fence must be persisted, not only set in memory"
     );
@@ -3887,12 +3886,12 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         .await
         .unwrap();
     assert_ne!(
-        dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "an ordinary append must not lift the covering fence"
     );
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.writer_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "an ordinary append must not lift the writer half of the fence"
     );
@@ -3917,7 +3916,7 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         .await
         .unwrap();
     assert_eq!(
-        dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+        dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
         "dropping the last covering index must clear the fence"
     );
@@ -3964,10 +3963,7 @@ mod composite {
         hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, sq::builder::SQBuildParams,
     };
     use lance_linalg::distance::DistanceType;
-    use lance_table::feature_flags::{
-        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA,
-        MANAGED_BLOBS_META_KEY,
-    };
+    use lance_table::feature_flags::{Feature, MANAGED_BLOBS_META_KEY};
     use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{
@@ -4122,7 +4118,7 @@ mod composite {
             .await
             .unwrap();
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+            dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
             0,
             "precondition: the covering commit fenced the table"
         );
@@ -4136,12 +4132,12 @@ mod composite {
         .await;
 
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_COVERED_INDEX_METADATA,
+            dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
             0,
             "an action commit must not lift the covering fence"
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_COVERED_INDEX_METADATA,
+            dataset.manifest.writer_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
             0,
             "an action commit must not lift the writer half of the fence"
         );
@@ -5477,7 +5473,7 @@ mod composite {
         let dataset = test_dataset(false).await;
         let version = dataset.version().version;
         assert_eq!(
-            dataset.manifest().reader_feature_flags & FLAG_MANAGED_BLOBS,
+            dataset.manifest().reader_feature_word() & Feature::ManagedBlobs.test_mask(),
             0
         );
         let opt_in = |value: &str| {
@@ -5510,11 +5506,11 @@ mod composite {
             Some("true")
         );
         for (word, flags) in [
-            ("reader", dataset.manifest().reader_feature_flags),
-            ("writer", dataset.manifest().writer_feature_flags),
+            ("reader", dataset.manifest().reader_feature_word()),
+            ("writer", dataset.manifest().writer_feature_word()),
         ] {
             assert_ne!(
-                flags & FLAG_MANAGED_BLOBS,
+                flags & Feature::ManagedBlobs.test_mask(),
                 0,
                 "the {word} flags do not fence the schema they publish"
             );
@@ -5739,11 +5735,11 @@ mod composite {
             vec![existing as u32, appended as u32]
         );
         assert_eq!(
-            reopened.manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            reopened.manifest.writer_feature_word() & Feature::ObjectMetadata.test_mask() != 0,
             has_metadata
         );
         assert_eq!(
-            reopened.manifest.reader_feature_flags & FLAG_OBJECT_METADATA,
+            reopened.manifest.reader_feature_word() & Feature::ObjectMetadata.test_mask(),
             0
         );
     }

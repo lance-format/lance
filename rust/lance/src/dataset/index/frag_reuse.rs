@@ -2724,9 +2724,9 @@ pub(crate) mod tests {
             // Fully drained: the entry is deleted outright.
             cleanup_frag_reuse_index(&mut dataset).await.unwrap();
             assert!(fri_entry(&dataset).await.is_none());
-            let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-            assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
-            assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
+            let flag = lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+            assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
+            assert_eq!(dataset.manifest.writer_feature_word() & flag, flag);
 
             // The (still-flagged) table keeps working: reads, filtered reads,
             // and new writes.

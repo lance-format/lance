@@ -299,7 +299,8 @@ async fn append_unreadable_manifest(namespace: &DirectoryNamespace, dataset: &Da
         .unwrap();
     let mut future = dataset.manifest().clone();
     future.version += 1;
-    future.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
+    *future.reader_feature_word_mut() |=
+        lance_table::feature_flags::test_util::UNKNOWN_FEATURE_MASK;
     let path = dataset
         .manifest_location()
         .naming_scheme

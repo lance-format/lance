@@ -113,14 +113,16 @@ impl ManifestInfo {
 }
 
 impl From<&Manifest> for ManifestInfo {
+    // Python exposes the stored integers.
+    #[allow(deprecated)]
     fn from(manifest: &Manifest) -> Self {
         Self {
             writer_version: manifest
                 .writer_version
                 .as_ref()
                 .map(ManifestWriterVersion::from),
-            reader_feature_flags: manifest.reader_feature_flags,
-            writer_feature_flags: manifest.writer_feature_flags,
+            reader_feature_flags: manifest.reader_feature_flags(),
+            writer_feature_flags: manifest.writer_feature_flags(),
             max_fragment_id: manifest.max_fragment_id,
             next_row_id: manifest.next_row_id,
             index_section: manifest.index_section,

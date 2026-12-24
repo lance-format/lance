@@ -788,7 +788,7 @@ mod tests {
         #[case] expect_active: bool,
     ) {
         use crate::dataset::NewColumnTransform;
-        use lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+        use lance_table::feature_flags::Feature;
 
         let tmp = TempStrDir::default();
         let uri = tmp.as_str();
@@ -819,7 +819,7 @@ mod tests {
             expect_active
         );
         assert_eq!(
-            dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS != 0,
+            dataset.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask() != 0,
             expect_active
         );
 
@@ -949,7 +949,7 @@ mod tests {
     #[tokio::test]
     async fn test_disable_transaction_file_applies_to_its_commit_only() {
         use crate::dataset::transaction::Operation;
-        use lance_table::feature_flags::FLAG_DISABLE_TRANSACTION_FILE;
+        use lance_table::feature_flags::Feature;
 
         let tmp = TempStrDir::default();
         let uri = tmp.as_str();
@@ -972,7 +972,7 @@ mod tests {
         assert!(dataset.manifest.transaction_file.is_none());
         assert!(dataset.manifest.transaction_section.is_some());
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_DISABLE_TRANSACTION_FILE,
+            dataset.manifest.writer_feature_word() & Feature::DisableTransactionFile.test_mask(),
             0
         );
         assert_eq!(transaction_file_count(), 0);
@@ -990,7 +990,7 @@ mod tests {
         let dataset = Dataset::write(data(), uri, Some(params)).await.unwrap();
         assert!(dataset.manifest.transaction_file.is_some());
         assert_eq!(
-            dataset.manifest.writer_feature_flags & FLAG_DISABLE_TRANSACTION_FILE,
+            dataset.manifest.writer_feature_word() & Feature::DisableTransactionFile.test_mask(),
             0
         );
         assert_eq!(transaction_file_count(), 1);

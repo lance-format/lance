@@ -380,7 +380,7 @@ pub fn covered_bare_rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    use crate::feature_flags::Feature;
     use crate::format::{BasePath, DataFile, Fragment};
     use crate::transaction::test_support::{
         overlay_with_field, sample_index_metadata, sample_manifest,
@@ -414,8 +414,8 @@ mod tests {
         )]);
         let mut indices = Vec::new();
         if state != Table::Untagged {
-            manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-            manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+            *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+            *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
             let mut entry = sample_index_metadata(FRAG_REUSE_INDEX_NAME);
             entry.fields.clear();
             entry.fragment_bitmap = Some([0u32, 5].into_iter().collect());
@@ -908,8 +908,8 @@ mod tests {
     #[test]
     fn composite_is_admitted_on_a_flagged_table_without_an_entry() {
         let (mut manifest, _) = table(Table::Untagged);
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
+        *manifest.writer_feature_word_mut() |= Feature::FragmentReuseIndex.mask();
         let got = verdict(classify(
             &sample("composite", &manifest),
             Some(&manifest),

@@ -466,12 +466,13 @@ async fn do_write_manifest(
             .is_some_and(|deletion_file| deletion_file.path.is_some())
     });
     if has_deletion_file_paths {
-        let paths_flag = crate::feature_flags::FLAG_DELETION_FILE_PATHS;
-        if manifest.reader_feature_flags & manifest.writer_feature_flags & paths_flag == 0 {
+        let paths_feature = crate::feature_flags::Feature::DeletionFilePaths;
+        if !manifest.feature_set.contains(paths_feature) {
             return Err(Error::internal(format!(
                 "Refusing to write manifest version {}: a deletion file has a path, \
-                 but feature flag {paths_flag} is not set in both feature words",
-                manifest.version
+                 but feature {} is not set in both feature words",
+                manifest.version,
+                paths_feature.name()
             )));
         }
     }
@@ -758,9 +759,7 @@ mod test {
         atomic::{AtomicBool, Ordering},
     };
 
-    use crate::feature_flags::{
-        FLAG_DELETION_FILE_PATHS, FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS,
-    };
+    use crate::feature_flags::Feature;
     use crate::format::SelfDescribingFileReader;
     use crate::format::{ClusteringDefinition, DeletionFile, DeletionFileType};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -993,8 +992,8 @@ mod test {
         indices: Vec<IndexMetadata>,
     ) -> Result<(ManifestLocation, Manifest)> {
         let mut manifest = crate::transaction::test_support::sample_manifest();
-        manifest.reader_feature_flags = flags;
-        manifest.writer_feature_flags = flags;
+        *manifest.reader_feature_word_mut() = flags;
+        *manifest.writer_feature_word_mut() = flags;
         let path = Path::from(format!("_versions/{flags}.manifest"));
         let written = crate::io::commit::write_manifest_file_to_path(
             store,
@@ -1020,7 +1019,7 @@ mod test {
     /// select, and the reader gives back the same keys and carried fields.
     #[tokio::test]
     async fn test_index_section_follows_the_covering_contract() {
-        use crate::feature_flags::{FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS};
+        use crate::feature_flags::Feature;
 
         let store = ObjectStore::memory();
         let index = |name: &str, fields: Vec<i32>, covering_fields: Vec<i32>| IndexMetadata {
@@ -1035,7 +1034,7 @@ mod test {
 
         let (location, manifest) = write_index_section(
             &store,
-            FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS,
+            Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask(),
             entries.clone(),
         )
         .await
@@ -1063,10 +1062,13 @@ mod test {
         }
 
         let suffix_entries = vec![suffix, composite];
-        let (location, manifest) =
-            write_index_section(&store, FLAG_COVERED_INDEX_METADATA, suffix_entries.clone())
-                .await
-                .unwrap();
+        let (location, manifest) = write_index_section(
+            &store,
+            Feature::CoveredIndexMetadata.mask(),
+            suffix_entries.clone(),
+        )
+        .await
+        .unwrap();
         let declarations = |indices: &[IndexMetadata]| {
             indices
                 .iter()
@@ -1083,15 +1085,19 @@ mod test {
             "without the flag, suffix entries are stored and read unchanged"
         );
 
-        let error = write_index_section(&store, FLAG_COVERED_INDEX_METADATA, vec![independent])
-            .await
-            .expect_err("a keys-only entry must not be written without the flag");
+        let error = write_index_section(
+            &store,
+            Feature::CoveredIndexMetadata.mask(),
+            vec![independent],
+        )
+        .await
+        .expect_err("a keys-only entry must not be written without the flag");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     }
 
     #[rstest]
     #[case::untracked(0, 0)]
-    #[case::tracked(crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS, 7)]
+    #[case::tracked(crate::feature_flags::Feature::IndexMinorVersions.mask(), 7)]
     #[tokio::test]
     async fn test_index_minor_versions_persist_only_with_the_flag(
         #[case] writer_flags: u64,
@@ -1172,8 +1178,8 @@ mod test {
             .unwrap_err();
         assert!(matches!(err, Error::Internal { .. }), "{err:?}");
 
-        manifest.reader_feature_flags = FLAG_DELETION_FILE_PATHS;
-        manifest.writer_feature_flags = FLAG_DELETION_FILE_PATHS;
+        *manifest.reader_feature_word_mut() = Feature::DeletionFilePaths.mask();
+        *manifest.writer_feature_word_mut() = Feature::DeletionFilePaths.mask();
         let mut writer = store.create(&path).await.unwrap();
         write_manifest(writer.as_mut(), &mut manifest, None, None)
             .await
@@ -1306,8 +1312,9 @@ mod test {
             version: 1,
         }];
         manifest.max_clustering_id = 1;
-        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
-        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS | FLAG_OBJECT_METADATA;
+        *manifest.reader_feature_word_mut() |= Feature::StableRowIds.mask();
+        *manifest.writer_feature_word_mut() |=
+            Feature::StableRowIds.mask() | Feature::ObjectMetadata.mask();
         manifest.version = 42;
         manifest.update_max_fragment_id();
         manifest

@@ -78,7 +78,7 @@ use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexP
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::utils::testing::DelayConfig;
 use lance_linalg::distance::MetricType;
-use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+use lance_table::feature_flags::Feature;
 use mock_instant::thread_local::MockClock;
 use roaring::RoaringBitmap;
 use std::collections::{HashMap, HashSet};

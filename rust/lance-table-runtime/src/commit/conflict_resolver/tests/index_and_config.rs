@@ -1150,7 +1150,8 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
                 Default::default(),
                 HashMap::new(),
             );
-            manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+            *manifest.reader_feature_word_mut() |=
+                lance_table::feature_flags::Feature::StableRowIds.test_mask();
             Box::new(UntaggedReuse {
                 groups: HashSet::from([Arc::from([1u64])]),
                 sources: HashMap::from([(2, Arc::from([1u64]))]),

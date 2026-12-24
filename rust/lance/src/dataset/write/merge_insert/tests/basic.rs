@@ -392,7 +392,7 @@ async fn merge_insert_uses_explicit_exact_version(
                 == target.unwrap_or(LanceFileVersion::V2_0).resolve())
     );
     assert_eq!(
-        dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0,
+        dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask() != 0,
         target.is_some()
     );
 }

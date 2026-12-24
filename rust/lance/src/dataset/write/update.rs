@@ -1889,7 +1889,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_io::utils::testing::DelayConfig;
     use lance_linalg::distance::MetricType;
-    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
     use rstest::rstest;
     use tokio::sync::Barrier;
@@ -1978,7 +1978,9 @@ mod tests {
                     == target.unwrap_or(LanceFileVersion::V2_0).resolve())
         );
         assert_eq!(
-            result.new_dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0,
+            result.new_dataset.manifest.reader_feature_word()
+                & Feature::MixedDataFileVersions.test_mask()
+                != 0,
             target.is_some()
         );
         assert_eq!(
@@ -2069,7 +2071,8 @@ mod tests {
             lance_file::version::ConcreteFileVersion::V2_0
         );
         assert_eq!(
-            result.new_dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            result.new_dataset.manifest.reader_feature_word()
+                & Feature::MixedDataFileVersions.test_mask(),
             0
         );
     }

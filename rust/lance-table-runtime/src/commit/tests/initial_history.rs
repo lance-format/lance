@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Child, Command};
 
-use lance_table::feature_flags::FLAG_TABLE_UUID;
+use lance_table::feature_flags::Feature;
 use lance_table::io::commit::InitialManifestPublication;
 
 use super::publication::{PauseNewHistory, create_local, initial_batch};
@@ -104,7 +104,10 @@ async fn local_initial_transaction_retry(
     assert_eq!(attached_manifest_count(directory.path()), 1);
     let reopened = read_winner(uri, 1, &[11]).await;
     let table_uuid = winner.manifest().table_uuid.unwrap();
-    assert_ne!(winner.manifest().writer_feature_flags & FLAG_TABLE_UUID, 0);
+    assert_ne!(
+        winner.manifest().writer_feature_word() & Feature::TableUuid.test_mask(),
+        0
+    );
     assert_eq!(retry.manifest().table_uuid, Some(table_uuid));
     assert_eq!(reopened.manifest().table_uuid, Some(table_uuid));
     assert_eq!(reopened.manifest().transaction_section.is_none(), spilled);

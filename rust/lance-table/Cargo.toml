@@ -66,6 +66,7 @@ tracing-mock.workspace = true
 dynamodb = ["dep:aws-sdk-dynamodb", "dep:aws-credential-types", "dep:object_store", "lance-io/aws"]
 # Retained for compatibility; protobuf sources are now checked in.
 protoc = []
+test-util = []
 
 [[bench]]
 name = "row_id_index"

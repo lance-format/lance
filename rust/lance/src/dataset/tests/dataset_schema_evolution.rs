@@ -1700,13 +1700,13 @@ async fn add_decimal32_and_decimal64_columns_requires_2_3(
 /// after the column is dropped and after restoring a version from before it.
 #[tokio::test]
 async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
-    use lance_table::feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
+    use lance_table::feature_flags::Feature;
 
     let has_flag = |dataset: &Dataset| {
         let manifest = dataset.manifest();
         (
-            manifest.reader_feature_flags & FLAG_DECIMAL32_AND_DECIMAL64 != 0,
-            manifest.writer_feature_flags & FLAG_DECIMAL32_AND_DECIMAL64 != 0,
+            manifest.reader_feature_word() & Feature::Decimal32AndDecimal64.test_mask() != 0,
+            manifest.writer_feature_word() & Feature::Decimal32AndDecimal64.test_mask() != 0,
         )
     };
     let ids =

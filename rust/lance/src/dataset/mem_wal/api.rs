@@ -1542,9 +1542,7 @@ mod tests {
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
     use lance_index::vector::hnsw::builder::HnswBuildParams;
-    use lance_table::feature_flags::{
-        FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS,
-    };
+    use lance_table::feature_flags::Feature;
     use lance_table::format::IndexMetadata;
     use rstest::rstest;
     use std::sync::Mutex;
@@ -3669,9 +3667,10 @@ mod tests {
             .await
             .unwrap();
         declare_carried_column(&mut other_session, "id_btree", "v", true).await;
-        let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+        let covering = Feature::CoveredIndexMetadata.test_mask()
+            | Feature::IndependentCoveringFields.test_mask();
         assert_eq!(
-            other_session.manifest.reader_feature_flags & covering,
+            other_session.manifest.reader_feature_word() & covering,
             covering
         );
         let v = other_session.schema().field_id("v").unwrap();
