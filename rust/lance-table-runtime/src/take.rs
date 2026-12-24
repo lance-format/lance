@@ -33,7 +33,7 @@ use lance_table::rowids::compute_row_offset_array;
 use roaring::RoaringBitmap;
 
 use crate::fragment::{BaseSchedulers, FragmentReadContext};
-use crate::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
+use crate::rowids::resolve::{RowIdLookup, require_all_row_ids, resolve_take_row_ids};
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
@@ -443,16 +443,8 @@ impl<'a> TableView<'a> {
         else {
             return Ok(Cow::Borrowed(row_ids));
         };
-        if options.missing_row_policy == MissingRowPolicy::Error
-            && let Some(first_missing_index) = resolved.iter().position(Option::is_none)
-        {
-            let resolved_count = resolved.iter().filter(|address| address.is_some()).count();
-            return Err(Error::invalid_input(format!(
-                "Could not resolve all requested row IDs: requested {}, resolved {}; first missing row ID {} was deleted or not found",
-                row_ids.len(),
-                resolved_count,
-                row_ids[first_missing_index]
-            )));
+        if options.missing_row_policy == MissingRowPolicy::Error {
+            require_all_row_ids(row_ids, &resolved)?;
         }
         Ok(Cow::Owned(
             resolved.into_iter().flatten().map(u64::from).collect(),

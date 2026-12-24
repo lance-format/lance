@@ -2541,3 +2541,19 @@ async fn table_take_caches_the_complete_index() {
     assert_eq!(batch.num_rows(), 2);
     assert!(resident().await.unwrap().is_some());
 }
+
+#[test]
+fn missing_row_ids_error_names_at_most_ten() {
+    let ids = (0..13).collect::<Vec<u64>>();
+    let mut resolved = vec![None; 13];
+    resolved[0] = Some(RowAddress::new_from_u64(0));
+    let error = require_all_row_ids(&ids, &resolved)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "12 of 13 requested row IDs are deleted or unknown; first missing: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"
+        ),
+        "{error}"
+    );
+}

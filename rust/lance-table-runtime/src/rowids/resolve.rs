@@ -167,6 +167,25 @@ async fn resolve_with_complete_index(
         .transpose()
 }
 
+/// Fail unless every requested ID resolved, naming the first ones that did not.
+pub fn require_all_row_ids(row_ids: &[u64], resolved: &[Option<RowAddress>]) -> Result<()> {
+    let missing = row_ids
+        .iter()
+        .zip(resolved)
+        .filter(|(_, address)| address.is_none())
+        .map(|(&id, _)| id)
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::invalid_input(format!(
+        "{} of {} requested row IDs are deleted or unknown; first missing: {:?}",
+        missing.len(),
+        row_ids.len(),
+        &missing[..missing.len().min(10)]
+    )))
+}
+
 /// Fast low-allocation resolution for small batches over bounded inline
 /// fragments, or from a complete index or group that is already cached. It
 /// validates the same metadata and applies the same `next_row_id` bound as

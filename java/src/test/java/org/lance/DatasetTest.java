@@ -3866,12 +3866,11 @@ public class DatasetTest {
           assertThrows(
               IllegalArgumentException.class,
               () -> current.takeBlobs(Arrays.asList(3L, 6L, 1L), "blobs"));
-      assertTrue(missingId.getMessage().contains("first missing row ID 6"));
+      assertTrue(missingId.getMessage().contains("first missing: [6]"));
       IllegalArgumentException addressAsId =
           assertThrows(
               IllegalArgumentException.class, () -> current.takeBlobs(originalAddresses, "blobs"));
-      assertTrue(
-          addressAsId.getMessage().contains("first missing row ID " + originalAddresses.get(0)));
+      assertTrue(addressAsId.getMessage().contains("first missing: [" + originalAddresses.get(0)));
       IllegalArgumentException missingIndex =
           assertThrows(
               IllegalArgumentException.class,
@@ -3888,7 +3887,7 @@ public class DatasetTest {
           assertThrows(
               IllegalArgumentException.class,
               () -> current.takeBlobs(Arrays.asList(3L, 0L, 1L), "blobs"));
-      assertTrue(deletedId.getMessage().contains("first missing row ID 0"));
+      assertTrue(deletedId.getMessage().contains("first missing: [0]"));
       UnsupportedOperationException deletedAddress =
           assertThrows(
               UnsupportedOperationException.class,

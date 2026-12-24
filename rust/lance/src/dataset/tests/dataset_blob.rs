@@ -2270,7 +2270,7 @@ async fn test_take_blobs_by_ids_rejects_deleted_stable_row_id() {
     assert!(matches!(err, Error::InvalidInput { .. }));
     assert!(
         err.to_string()
-            .contains("Could not resolve all requested row IDs")
+            .contains("1 of 3 requested row IDs are deleted or unknown")
     );
 }
 
@@ -2289,7 +2289,7 @@ async fn test_read_blobs_by_ids_rejects_deleted_stable_row_id() {
     assert!(matches!(err, Error::InvalidInput { .. }));
     assert!(
         err.to_string()
-            .contains("Could not resolve all requested row IDs")
+            .contains("1 of 3 requested row IDs are deleted or unknown")
     );
 }
 
@@ -2313,7 +2313,7 @@ async fn test_read_blob_ranges_by_ids_rejects_deleted_stable_row_id() {
     assert!(matches!(err, Error::InvalidInput { .. }));
     assert!(
         err.to_string()
-            .contains("Could not resolve all requested row IDs")
+            .contains("1 of 3 requested row IDs are deleted or unknown")
     );
 }
 
