@@ -165,6 +165,15 @@ def _rebase_nested_structs(
     return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
 
 
+def _rebase_reader(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    indices = _nested_struct_indices(reader.schema)
+    if not indices:
+        return reader
+    return pa.RecordBatchReader.from_batches(
+        reader.schema, (_rebase_nested_structs(batch, indices) for batch in reader)
+    )
+
+
 @dataclass(frozen=True)
 class _WriteSource:
     """Internal adapter for Python write inputs.
@@ -216,12 +225,7 @@ class _WriteSource:
                     "Write source reader schema does not match the declared schema."
                     f"\nExpected:\n{schema}\nGot:\n{actual}"
                 )
-            indices = _nested_struct_indices(schema)
-            if indices:
-                return pa.RecordBatchReader.from_batches(
-                    schema, (_rebase_nested_structs(batch, indices) for batch in reader)
-                )
-            return reader
+            return _rebase_reader(reader)
 
         object.__setattr__(self, "open_reader", checked_open_reader)
 
