@@ -3,7 +3,6 @@
 
 //! Branch retention and cascaded cleanup.
 
-use super::expiry::VersionExpiry;
 use super::inspection::{
     ManifestBudget, is_removed_detached_version, is_tagged_frag_reuse_index, read_listed_manifest,
 };
@@ -15,6 +14,7 @@ use futures::future::try_join_all;
 use lance_core::utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
+use lance_table::cleanup::expiry::VersionExpiry;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{IndexMetadata, is_detached_version};
 use lance_table::io::commit::ManifestLocation;

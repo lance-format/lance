@@ -17,7 +17,6 @@ use std::{
 
 use super::deletion::{BULK_DELETE_BATCH_FILES, BULK_DELETE_MIN_FILES, expired_manifest_size};
 use super::locations::{may_be_same_location, remove_prefix};
-use super::retention::MIN_THINNING_AGE;
 use super::*;
 use crate::blob::{BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
 use crate::dataset::TRANSACTIONS_DIR;
@@ -61,6 +60,7 @@ use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_io::utils::testing::{DelayConfig, DelayedBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_linalg::distance::MetricType;
+use lance_table::cleanup::retention::MIN_THINNING_AGE;
 use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::{
     RenameCommitHandler, read_version_hint, uses_version_hint, write_version_hint,

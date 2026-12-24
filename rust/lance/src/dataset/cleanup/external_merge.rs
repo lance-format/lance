@@ -5,7 +5,7 @@
 //! the size, an expired descriptor verifies a young object, and retention wins
 //! regardless of the order in which manifests and listings arrive.
 
-use super::{CleanupFile, CleanupFileKind, file_verdict::Verdict};
+use super::{CleanupFile, CleanupFileKind};
 use chrono::{DateTime, Utc};
 use futures::{
     StreamExt, TryStreamExt,
@@ -13,6 +13,7 @@ use futures::{
 };
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
+use lance_table::cleanup::file_verdict::Verdict;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, hash_map::DefaultHasher};
 use std::fs::File;
@@ -732,7 +733,7 @@ impl Iterator for Merge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dataset::cleanup::{ReferencedFiles, file_verdict::ListedFile};
+    use lance_table::cleanup::file_verdict::{ListedFile, ReferencedFiles};
     use std::collections::HashSet;
 
     async fn wait_for_cleanup(path: PathBuf) {

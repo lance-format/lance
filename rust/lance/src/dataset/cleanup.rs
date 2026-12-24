@@ -50,9 +50,7 @@ mod branches;
 mod cache_reclamation;
 mod deletion;
 pub mod distributed;
-mod expiry;
 mod external_merge;
-mod file_verdict;
 mod inspection;
 mod inventory;
 pub use inventory::{InventoryEntry, InventoryStream};
@@ -62,17 +60,21 @@ pub(super) use managed_blobs::payload_key;
 mod managed_blobs;
 mod mem_wal;
 mod policy;
-pub mod retention;
+/// Rules that expire and thin versions.
+pub mod retention {
+    #[allow(deprecated)]
+    pub use lance_table::cleanup::retention::{
+        CleanupPolicy, CleanupRule, RetentionPolicy, parse_cleanup_policy,
+    };
+}
 mod telemetry;
 
 use branches::cascade_branch_task;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
-use expiry::VersionExpiry;
 pub use external_merge::PayloadMergeConfig;
 use inspection::ManifestBudget;
 use managed_blobs::ManagedScanKey;
 use policy::build_cleanup_operation;
-use retention::validate_retention_policy;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
 
 use super::version_retention::RetentionTags;
@@ -88,9 +90,15 @@ use lance_core::{
 };
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
+pub use lance_table::cleanup::{CleanupFileKind, CleanupPolicy};
 use lance_table::{
+    cleanup::{
+        expiry::VersionExpiry,
+        file_verdict::{ReferencedFiles, staging_manifest_version},
+        retention::validate_retention_policy,
+    },
     format::{IndexMetadata, Manifest, is_detached_version},
-    io::commit::{ManifestLocation, ManifestNamingScheme},
+    io::commit::ManifestLocation,
 };
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -100,20 +108,6 @@ use std::{
 };
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::info;
-
-#[derive(Clone, Debug, Default)]
-struct ReferencedFiles {
-    // A zero length means no manifest reported the file size.
-    data_paths: HashMap<Path, u64>,
-    sidecar_owners: HashSet<Path>,
-    delete_paths: HashSet<Path>,
-    tx_paths: HashSet<Path>,
-    index_uuids: HashSet<String>,
-    /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged
-    /// fragment-reuse-index entries. Resolved from
-    /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
-    frag_reuse_map_ids: HashSet<String>,
-}
 
 #[derive(Default)]
 struct BaseDataReferences {
@@ -202,22 +196,6 @@ pub struct CleanupReferencedBranch {
     pub referenced_version: u64,
     /// True if this branch would be cleaned when cascading cleanup is enabled.
     pub cleanup_candidate: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum CleanupFileKind {
-    Manifest,
-    Data,
-    Transaction,
-    Index,
-    Deletion,
-    /// A leftover manifest from a failed transaction, either under
-    /// `_versions/.tmp`, named `<manifest>-<uuid>`, or a local object-store
-    /// staging file ending in `#<digits>`. These are deleted but
-    /// excluded from per-kind `RemovalStats` counts and audit logs to match the
-    /// long-standing cleanup behavior. Their bytes are still included in
-    /// `bytes_removed`.
-    TemporaryManifest,
 }
 
 impl CleanupCandidateFile {
@@ -367,19 +345,6 @@ impl CleanupAction {
             } => Some(max_candidate_files),
         }
     }
-}
-
-fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
-    let mut parts = relative_path.parts();
-    let (Some(versions_dir), Some(filename), None) = (parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    if versions_dir.as_ref() != "_versions" {
-        return None;
-    }
-
-    ManifestNamingScheme::parse_staging_version(filename.as_ref())
 }
 
 struct DeleteExecution {
@@ -728,7 +693,7 @@ impl<'a> CleanupOperation<'a> {
     /// # }
     /// ```
     pub fn with_retention_policy(mut self, policy: RetentionPolicy) -> Result<Self> {
-        let rules = policy.rules;
+        let rules = policy.rules().to_vec();
         validate_retention_policy(&rules)?;
         self.retention_policy = Some(rules);
         Ok(self)
@@ -1248,47 +1213,6 @@ impl<'a> CleanupTask<'a> {
         final_result.merge(deleted, self.action.candidate_file_limit());
         Ok(final_result)
     }
-}
-
-/// Dataset-level cleanup filters and file-cleanup options.
-///
-/// This selects which manifests cleanup may consider and controls how files are
-/// removed. It is distinct from [`RetentionPolicy`], which describes ordered
-/// version expiry and thinning rules.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct CleanupPolicy {
-    /// If not none, cleanup all versions before the specified timestamp.
-    pub before_timestamp: Option<DateTime<Utc>>,
-    /// If not none, cleanup all versions before the specified version.
-    pub before_version: Option<u64>,
-    /// If not none, cleanup only the specified versions.
-    pub versions: Option<HashSet<u64>>,
-    /// If true, delete files that no manifest references, such as the data,
-    /// transaction and deletion files of a failed commit, even if they are recent.
-    /// Only safe when no other operation is in progress on the dataset.
-    ///
-    /// Exception: objects under `_blobs/` modified within the Blob v2 upload
-    /// deadline (five minutes by default) before cleanup starts are kept
-    /// regardless of this flag or the unverified minimum age, because a MemWAL
-    /// writer may not have recorded them yet. On a table with a MemWAL, cleanup
-    /// also keeps those that may belong to data not yet compacted into the
-    /// table. Compact the MemWAL and run cleanup again to reclaim them.
-    pub delete_unverified: bool,
-    /// If true, return an Error if a tagged version is old
-    pub error_if_tagged_old_versions: bool,
-    /// If clean the referenced branches
-    pub clean_referenced_branches: bool,
-    /// Maximum number of delete paths per second. If None, no rate limiting is applied.
-    ///
-    /// Use this to avoid hitting S3 (or other object store) request rate limits during
-    /// cleanup. Cleanup may coalesce paths into a bulk request (for example S3
-    /// `DeleteObjects`), so this bounds the paths removed per second; the HTTP request
-    /// rate can be lower. For example, `Some(100)` limits deletions to 100
-    /// delete paths per second.
-    /// The budget is shared by this cleanup and all cascaded branches, ignoring
-    /// their own rate settings. `None` leaves deletes unthrottled unless overridden.
-    /// An explicit [`CleanupOperation::with_delete_rate_limit`] overrides this value.
-    pub delete_rate_limit: Option<u64>,
 }
 
 #[derive(Default)]

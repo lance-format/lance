@@ -3,9 +3,6 @@
 
 //! Manifest retention and collection of referenced dataset files.
 
-use super::expiry::{
-    ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
-};
 use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
@@ -17,6 +14,9 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
+use lance_table::cleanup::expiry::{
+    ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
+};
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
@@ -25,7 +25,7 @@ use lance_table::io::manifest::{
     IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
     read_manifest_indexes_selective,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -287,42 +287,6 @@ impl RecordedReferences {
         self.referenced
             .fold_into(&mut inspection.referenced_files)?;
         self.verified.fold_into(&mut inspection.verified_files)
-    }
-}
-
-fn union<T: Eq + Hash>(into: &mut HashSet<T>, mut other: HashSet<T>) {
-    if into.len() < other.len() {
-        std::mem::swap(into, &mut other);
-    }
-    into.extend(other);
-}
-
-fn union_max(into: &mut HashMap<Path, u64>, mut other: HashMap<Path, u64>) {
-    if into.len() < other.len() {
-        std::mem::swap(into, &mut other);
-    }
-    for (path, size) in other {
-        let known = into.entry(path).or_default();
-        *known = (*known).max(size);
-    }
-}
-
-impl ReferencedFiles {
-    fn extend(&mut self, other: Self) {
-        let Self {
-            data_paths,
-            sidecar_owners,
-            delete_paths,
-            tx_paths,
-            index_uuids,
-            frag_reuse_map_ids,
-        } = other;
-        union_max(&mut self.data_paths, data_paths);
-        union(&mut self.sidecar_owners, sidecar_owners);
-        union(&mut self.delete_paths, delete_paths);
-        union(&mut self.tx_paths, tx_paths);
-        union(&mut self.index_uuids, index_uuids);
-        union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
     }
 }
 
@@ -1064,6 +1028,7 @@ mod tests {
     use lance_table::format::{
         DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment,
     };
+    use std::collections::HashMap;
     use std::time::Duration;
     use tokio::time::timeout;
 

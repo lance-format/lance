@@ -4,12 +4,65 @@
 //! Cleanup tests for managed blobs.
 
 use super::*;
+use crate::dataset::DataFileTarget;
 use crate::dataset::fragment::FragReadConfig;
 use arrow_array::{LargeBinaryArray, cast::AsArray};
 use lance_arrow::BLOB_META_KEY;
 use lance_core::datatypes::BlobHandling;
+use lance_core::utils::blob::blob_path;
+use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
+use lance_table::cleanup::file_verdict::{FileReference, ListedFile, Verdict};
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+
+#[rstest]
+#[case::within_unverified_retention(true, Verdict::Keep)]
+#[case::without_unverified_retention(false, Verdict::Delete { unverified: true })]
+fn current_ordinary_sidecar_retention_before_publication(
+    #[case] maybe_in_progress: bool,
+    #[case] expected: Verdict,
+) {
+    // Model the current classifier before the target appears in a manifest.
+    // The delete verdict is a policy characterization. A collector that can
+    // identify an active target may retain it.
+    let schema =
+        lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![blob_field("blob", false)]))
+            .unwrap();
+    let target = DataFileTarget::new(None, Arc::new(schema), ConcreteFileVersion::V2_2).unwrap();
+    let data_dir = Path::from("data");
+    let sidecar = blob_path(&data_dir, target.data_file_key(), 1);
+    let file = ListedFile::classify(&sidecar).unwrap();
+    assert!(matches!(file.reference, FileReference::BlobSidecar { .. }));
+
+    let mut retained = ReferencedFiles {
+        data_paths: [(Path::from("data/abc.lance"), 0)].into(),
+        sidecar_owners: [Path::from("data/nested.lance")].into(),
+        delete_paths: [Path::from("_deletions/0-1-2.arrow")].into(),
+        tx_paths: [Path::from("_transactions/1-abc.txn")].into(),
+        index_uuids: ["0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90".to_string()].into(),
+        frag_reuse_map_ids: ["map-1".to_string()].into(),
+    };
+    let expiring = ReferencedFiles::default();
+    assert!(!retained.contains(&file.reference));
+    assert_eq!(
+        Verdict::decide(
+            retained.contains(&file.reference),
+            expiring.contains(&file.reference),
+            maybe_in_progress,
+        ),
+        expected
+    );
+
+    retained.data_paths.insert(target.object_path(&data_dir), 0);
+    assert_eq!(
+        Verdict::decide(
+            retained.contains(&file.reference),
+            expiring.contains(&file.reference),
+            maybe_in_progress,
+        ),
+        Verdict::Keep
+    );
+}
 
 #[cfg(unix)]
 #[rstest]

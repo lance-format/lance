@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+#[doc(hidden)]
+pub mod cleanup;
 pub mod feature_flags;
 pub mod format;
 pub mod io;

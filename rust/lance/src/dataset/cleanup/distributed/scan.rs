@@ -4,10 +4,10 @@
 //! Convert the ordinary inspection's references and admitted objects into join facts.
 use super::super::{
     external_merge::{Entry, LISTED, LIVE, OLD, VERIFIED},
-    file_verdict::FileReference,
     locations::relative_local_data_path,
 };
 use super::*;
+use lance_table::cleanup::file_verdict::FileReference;
 
 use std::sync::Mutex;
 

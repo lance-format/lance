@@ -4,6 +4,7 @@
 //! Attempt-local binary frames. The version covers both framing and the
 //! typed metadata encoding. There is no compatibility promise across versions.
 use super::*;
+use lance_table::io::commit::ManifestNamingScheme;
 use prost::Message;
 use serde::{Deserializer, Serializer, de::DeserializeOwned};
 

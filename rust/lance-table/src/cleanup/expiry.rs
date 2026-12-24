@@ -15,7 +15,7 @@
 //!   is cut down to one version per hour.
 //!
 //! Thinning splits history into windows of `per_interval`, aligned to the Unix
-//! epoch. One window of one rule is a [`Bucket`]. The newest version in a bucket
+//! epoch. One window of one rule is a `Bucket`. The newest version in a bucket
 //! is its *survivor* and is kept; every other version in the bucket is removed.
 //!
 //! ```text
@@ -44,7 +44,7 @@ use super::retention::CleanupRule;
 /// The commit `KeepOne` ages are measured from: the hinted commit, or the
 /// dataset's own commit when no hint exists.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ThinningAnchor {
+pub struct ThinningAnchor {
     pub timestamp: DateTime<Utc>,
     /// This version and all later ones are never thinned, even with disordered clocks.
     pub version: u64,
@@ -82,7 +82,7 @@ struct Bucket {
 
 /// Whether a version is kept, given its commit time. See [`VersionExpiry::classify`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Verdict {
+pub enum Verdict {
     Retained,
     /// Old enough to expire, but kept for its tag.
     TaggedOld,
@@ -93,14 +93,14 @@ pub(super) enum Verdict {
 }
 
 impl Verdict {
-    pub(super) fn is_retained(self) -> bool {
+    pub fn is_retained(self) -> bool {
         matches!(self, Self::Retained | Self::TaggedOld)
     }
 }
 
 /// A version in a thinning bucket, waiting to learn whether it is the survivor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ThinningCandidate {
+pub struct ThinningCandidate {
     bucket: Bucket,
     timestamp: DateTime<Utc>,
     version: u64,
@@ -113,7 +113,7 @@ pub(super) struct ThinningCandidate {
 /// to act on a survivor afterwards. Cleanup passes the manifest location, so it
 /// can re-read each survivor's manifest and keep its files.
 #[derive(Debug)]
-pub(super) struct ThinningSurvivors<Handle> {
+pub struct ThinningSurvivors<Handle> {
     newest: HashMap<Bucket, (ThinningCandidate, Handle)>,
 }
 
@@ -126,7 +126,7 @@ impl<Handle> Default for ThinningSurvivors<Handle> {
 }
 
 impl<Handle> ThinningSurvivors<Handle> {
-    pub(super) fn offer(&mut self, candidate: ThinningCandidate, handle: Handle) {
+    pub fn offer(&mut self, candidate: ThinningCandidate, handle: Handle) {
         match self.newest.entry(candidate.bucket) {
             Entry::Occupied(mut occupied) => {
                 let (newest, _) = occupied.get();
@@ -140,7 +140,7 @@ impl<Handle> ThinningSurvivors<Handle> {
         }
     }
 
-    pub(super) fn into_survivors(self) -> impl Iterator<Item = Handle> {
+    pub fn into_survivors(self) -> impl Iterator<Item = Handle> {
         self.newest.into_values().map(|(_, handle)| handle)
     }
 }
@@ -156,7 +156,7 @@ impl<Handle> ThinningSurvivors<Handle> {
 /// learns them after it must already know which versions are old: [`Self::is_old`]
 /// ignores them so it can pick the branches to clean first.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct VersionExpiry {
+pub struct VersionExpiry {
     legacy_policy: CleanupPolicy,
     expiration: Expiration,
     /// Ordered by increasing age, like the `KeepOne` rules they come from.
@@ -172,7 +172,7 @@ pub(super) struct VersionExpiry {
 impl VersionExpiry {
     /// `RemoveAll` ages are measured from `now`. `anchor` is required when
     /// `rules` contains `KeepOne`.
-    pub(super) fn new(
+    pub fn new(
         policy: &CleanupPolicy,
         rules: Option<&[CleanupRule]>,
         now: DateTime<Utc>,
@@ -235,16 +235,16 @@ impl VersionExpiry {
         })
     }
 
-    pub(super) fn is_tagged(&self, version: u64) -> bool {
+    pub fn is_tagged(&self, version: u64) -> bool {
         self.tagged.contains(&version)
     }
 
-    pub(super) fn needs_thinning(&self) -> bool {
+    pub fn needs_thinning(&self) -> bool {
         !self.thinning.is_empty()
     }
 
     // Keep version sets on the coordinator, even for policies selecting an entire history.
-    pub(super) fn for_version(&self, version: u64) -> Self {
+    pub fn for_version(&self, version: u64) -> Self {
         let p = &self.legacy_policy;
         let mut scoped = Self {
             expiration: self.expiration,
@@ -271,7 +271,7 @@ impl VersionExpiry {
         scoped
     }
 
-    pub(super) fn valid_for(&self, version: u64, read_version: u64) -> bool {
+    pub fn valid_for(&self, version: u64, read_version: u64) -> bool {
         self.read_version == read_version
             && self.first_unthinned_version <= read_version
             && self
@@ -286,13 +286,13 @@ impl VersionExpiry {
                 .all(|&v| v == version)
     }
 
-    pub(super) fn with_tagged(mut self, tagged: HashSet<u64>) -> Self {
+    pub fn with_tagged(mut self, tagged: HashSet<u64>) -> Self {
         self.tagged = tagged;
         self
     }
 
     /// Versions whose files descendant branches still use.
-    pub(super) fn with_branch_held(mut self, branch_held: HashSet<u64>) -> Self {
+    pub fn with_branch_held(mut self, branch_held: HashSet<u64>) -> Self {
         self.branch_held = branch_held;
         self
     }
@@ -317,7 +317,7 @@ impl VersionExpiry {
 
     /// True when the policy would expire or thin this version, ignoring every
     /// protection (tags, branches, the read version).
-    pub(super) fn is_old(&self, version: u64, timestamp: DateTime<Utc>) -> bool {
+    pub fn is_old(&self, version: u64, timestamp: DateTime<Utc>) -> bool {
         self.legacy_policy.matches_version_filters(version)
             && (self.is_hard_expired(timestamp) || self.thinning_rule(version, timestamp).is_some())
     }
@@ -329,12 +329,12 @@ impl VersionExpiry {
     /// there also drops the `verified_files` evidence the main sweep collects.
     /// Here the read only supplies the commit time, so a version-only policy
     /// can skip it.
-    pub(super) fn is_old_by_version(&self, version: u64) -> bool {
+    pub fn is_old_by_version(&self, version: u64) -> bool {
         matches!(self.expiration, Expiration::All)
             && self.legacy_policy.matches_version_filters(version)
     }
 
-    pub(super) fn classify(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
+    pub fn classify(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
         // Versions at or above the read version are current, in progress, or
         // committed since this cleanup started. Detached versions set the high
         // bit, so they are above any attached read version and never expire.
@@ -371,7 +371,7 @@ impl VersionExpiry {
     ///
     /// Timestamp policies require the logical commit time: storage clocks and
     /// timestamp precision do not make object write time an upper bound.
-    pub(super) fn is_expired_by_version(&self, version: u64) -> bool {
+    pub fn is_expired_by_version(&self, version: u64) -> bool {
         matches!(self.expiration, Expiration::All)
             && (self.legacy_policy.before_version.is_some()
                 || self.legacy_policy.versions.is_some())
@@ -397,7 +397,7 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    use crate::dataset::cleanup::retention::MIN_THINNING_AGE;
+    use crate::cleanup::retention::MIN_THINNING_AGE;
 
     const HOUR: u64 = 3600;
     const DAY: u64 = 24 * HOUR;
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(expiry.classify(2, at_hour(0)), Verdict::Expired);
         assert_eq!(expiry.classify(3, at_hour(0)), Verdict::Retained);
         assert_eq!(expiry.classify(4, at_hour(0)), Verdict::Retained);
-        let detached = lance_table::format::DETACHED_VERSION_MASK | 1;
+        let detached = crate::format::DETACHED_VERSION_MASK | 1;
         assert_eq!(expiry.classify(detached, at_hour(0)), Verdict::Retained);
         assert!(!expiry.is_expired_by_version(detached));
         // The read-version check is a protection, not part of the age policy.
@@ -796,7 +796,6 @@ mod tests {
         assert!(!by_version.is_expired_by_version(10));
         assert!(!by_version.is_expired_by_version(11));
         let protected = by_version
-            .clone()
             .with_tagged(HashSet::from([2]))
             .with_branch_held(HashSet::from([3]));
         assert!(!protected.is_expired_by_version(2));

@@ -174,17 +174,6 @@ impl BaseDataReferences {
     }
 }
 
-impl ReferencedFiles {
-    pub(super) fn sidecar_directories(&self, base: &Path) -> Result<HashSet<Path>> {
-        self.data_paths
-            .keys()
-            .chain(&self.sidecar_owners)
-            .filter_map(|path| path.as_ref().strip_suffix(".lance"))
-            .map(|path| Ok(Path::parse(format!("{base}/{path}"))?))
-            .collect()
-    }
-}
-
 impl<'a> CleanupTask<'a> {
     /// Locate data referenced through registered bases within the primary listing.
     /// A foreign base must not verify an identically named primary-store object.

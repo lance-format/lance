@@ -10,16 +10,21 @@
 //! delete an unproven file that may belong to an in-progress write) lives in a
 //! single place.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
+use lance_core::Result;
 use lance_io::storage::Path;
 
-use super::{CleanupFileKind as Kind, ReferencedFiles, staging_manifest_version};
-use crate::dataset::TRANSACTIONS_DIR;
+use super::CleanupFileKind as Kind;
+use crate::io::commit::ManifestNamingScheme;
+use crate::paths::TRANSACTIONS_DIR;
 
 use FileReference as Ref;
 
 /// The key a manifest would reference a listed file by.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum FileReference {
+pub enum FileReference {
     /// Leftovers of a failed write that no manifest can name.
     Unreferenceable,
     /// The commit handler, not manifest contents, decides whether it is live.
@@ -39,8 +44,9 @@ pub(super) enum FileReference {
     RowMapId(String),
 }
 
+/// A file cleanup found in storage, with the key a manifest would name it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ListedFile {
+pub struct ListedFile {
     pub kind: Kind,
     pub reference: FileReference,
 }
@@ -48,7 +54,7 @@ pub(super) struct ListedFile {
 impl ListedFile {
     /// Returns `None` for paths outside the layouts cleanup manages; those are
     /// always kept.
-    pub(super) fn classify(relative_path: &Path) -> Option<Self> {
+    pub fn classify(relative_path: &Path) -> Option<Self> {
         let listed = |kind, reference| Some(Self { kind, reference });
 
         if relative_path.as_ref().starts_with("_versions/.tmp") {
@@ -136,8 +142,23 @@ impl ListedFile {
     }
 }
 
+/// The files a set of manifests names, keyed as [`FileReference`] looks them up.
+#[derive(Clone, Debug, Default)]
+pub struct ReferencedFiles {
+    // A zero length means no manifest reported the file size.
+    pub data_paths: HashMap<Path, u64>,
+    pub sidecar_owners: HashSet<Path>,
+    pub delete_paths: HashSet<Path>,
+    pub tx_paths: HashSet<Path>,
+    pub index_uuids: HashSet<String>,
+    /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged
+    /// fragment-reuse-index entries. Resolved from the cleanup inspection's
+    /// entries before deletion decisions.
+    pub frag_reuse_map_ids: HashSet<String>,
+}
+
 impl ReferencedFiles {
-    pub(super) fn contains(&self, reference: &FileReference) -> bool {
+    pub fn contains(&self, reference: &FileReference) -> bool {
         match reference {
             Ref::Unreferenceable | Ref::StagingManifest { .. } => false,
             Ref::DataFile(path) => self.data_paths.contains_key(path),
@@ -152,10 +173,39 @@ impl ReferencedFiles {
             Ref::RowMapId(map_id) => self.frag_reuse_map_ids.contains(map_id),
         }
     }
+
+    /// Add the files `other` names, keeping the larger of two known sizes.
+    pub fn extend(&mut self, other: Self) {
+        let Self {
+            data_paths,
+            sidecar_owners,
+            delete_paths,
+            tx_paths,
+            index_uuids,
+            frag_reuse_map_ids,
+        } = other;
+        union_max(&mut self.data_paths, data_paths);
+        union(&mut self.sidecar_owners, sidecar_owners);
+        union(&mut self.delete_paths, delete_paths);
+        union(&mut self.tx_paths, tx_paths);
+        union(&mut self.index_uuids, index_uuids);
+        union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
+    }
+
+    /// The directories under `base` that hold blob sidecars of the named data files.
+    pub fn sidecar_directories(&self, base: &Path) -> Result<HashSet<Path>> {
+        self.data_paths
+            .keys()
+            .chain(&self.sidecar_owners)
+            .filter_map(|path| path.as_ref().strip_suffix(".lance"))
+            .map(|path| Ok(Path::parse(format!("{base}/{path}"))?))
+            .collect()
+    }
 }
 
+/// What cleanup does with a listed file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Verdict {
+pub enum Verdict {
     Keep,
     /// `unverified` is set when no manifest proves the file belonged to a
     /// finished commit, so it is deleted only on age or `delete_unverified`.
@@ -169,7 +219,7 @@ impl Verdict {
     /// * `is_verified`: some manifest, possibly expiring, references the file,
     ///   so it is not part of an in-progress write.
     /// * `maybe_in_progress`: the file is young and `delete_unverified` is off.
-    pub(super) fn decide(is_referenced: bool, is_verified: bool, maybe_in_progress: bool) -> Self {
+    pub fn decide(is_referenced: bool, is_verified: bool, maybe_in_progress: bool) -> Self {
         if is_referenced {
             Self::Keep
         } else if is_verified {
@@ -182,17 +232,42 @@ impl Verdict {
     }
 }
 
+fn union<T: Eq + Hash>(into: &mut HashSet<T>, mut other: HashSet<T>) {
+    if into.len() < other.len() {
+        std::mem::swap(into, &mut other);
+    }
+    into.extend(other);
+}
+
+fn union_max(into: &mut HashMap<Path, u64>, mut other: HashMap<Path, u64>) {
+    if into.len() < other.len() {
+        std::mem::swap(into, &mut other);
+    }
+    for (path, size) in other {
+        let known = into.entry(path).or_default();
+        *known = (*known).max(size);
+    }
+}
+
+/// The version a staging manifest (`_versions/<name>.manifest-<uuid>`) was written for.
+pub fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
+    let mut parts = relative_path.parts();
+    let (Some(versions_dir), Some(filename), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if versions_dir.as_ref() != "_versions" {
+        return None;
+    }
+
+    ManifestNamingScheme::parse_staging_version(filename.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use arrow_schema::Schema as ArrowSchema;
-    use lance_core::{datatypes::Schema, utils::blob::blob_path};
-    use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
 
     use super::*;
-    use crate::{blob::blob_field, dataset::DataFileTarget};
 
     const UUID: &str = "0b5e2a7c-8a4f-4b8e-9d3a-2f1c6e7d8a90";
 
@@ -214,11 +289,11 @@ mod tests {
         listed(Kind::TemporaryManifest, Ref::StagingManifest { version: 3 })
     )]
     #[case::detached_staging_manifest(
-        &format!("_versions/d{}.manifest-{UUID}", lance_table::format::DETACHED_VERSION_MASK | 7),
+        &format!("_versions/d{}.manifest-{UUID}", crate::format::DETACHED_VERSION_MASK | 7),
         listed(
             Kind::TemporaryManifest,
             Ref::StagingManifest {
-                version: lance_table::format::DETACHED_VERSION_MASK | 7
+                version: crate::format::DETACHED_VERSION_MASK | 7
             },
         )
     )]
@@ -347,47 +422,6 @@ mod tests {
         let file = ListedFile::classify(&path(relative_path)).unwrap();
         assert!(manifests_naming_one_of_each().contains(&file.reference));
         assert!(!ReferencedFiles::default().contains(&file.reference));
-    }
-
-    #[rstest]
-    #[case::within_unverified_retention(true, Verdict::Keep)]
-    #[case::without_unverified_retention(false, Verdict::Delete { unverified: true })]
-    fn current_ordinary_sidecar_retention_before_publication(
-        #[case] maybe_in_progress: bool,
-        #[case] expected: Verdict,
-    ) {
-        // Model the current classifier before the target appears in a manifest.
-        // The delete verdict is a policy characterization. A collector that can
-        // identify an active target may retain it.
-        let schema = Schema::try_from(&ArrowSchema::new(vec![blob_field("blob", false)])).unwrap();
-        let target =
-            DataFileTarget::new(None, Arc::new(schema), ConcreteFileVersion::V2_2).unwrap();
-        let data_dir = path("data");
-        let sidecar = blob_path(&data_dir, target.data_file_key(), 1);
-        let file = ListedFile::classify(&sidecar).unwrap();
-        assert!(matches!(file.reference, Ref::BlobSidecar { .. }));
-
-        let mut retained = manifests_naming_one_of_each();
-        let expiring = ReferencedFiles::default();
-        assert!(!retained.contains(&file.reference));
-        assert_eq!(
-            Verdict::decide(
-                retained.contains(&file.reference),
-                expiring.contains(&file.reference),
-                maybe_in_progress,
-            ),
-            expected
-        );
-
-        retained.data_paths.insert(target.object_path(&data_dir), 0);
-        assert_eq!(
-            Verdict::decide(
-                retained.contains(&file.reference),
-                expiring.contains(&file.reference),
-                maybe_in_progress,
-            ),
-            Verdict::Keep
-        );
     }
 
     #[rstest]
