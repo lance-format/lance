@@ -498,9 +498,10 @@ impl<'a> CleanupTask<'a> {
                 |location| {
                     let (inspection, survivors, recorded) = (&inspection, &survivors, &recorded);
                     async move {
+                        let version = location.version;
                         if let Some(candidate) = self
                             .process_manifest_file_into(
-                                location.clone(),
+                                location,
                                 inspection,
                                 expiry,
                                 verification_threshold,
@@ -509,7 +510,7 @@ impl<'a> CleanupTask<'a> {
                             )
                             .await?
                         {
-                            survivors.lock().unwrap().offer(candidate, location);
+                            survivors.lock().unwrap().offer(candidate, version);
                         }
                         Ok(())
                     }
@@ -520,10 +521,22 @@ impl<'a> CleanupTask<'a> {
             return Err(invalid_cleanup_snapshot(self.dataset));
         }
         self.dataset.table_view().ensure_branch_exists().await?;
-        // Survivors are only known once every manifest has been seen. Re-read
-        // one manifest per occupied bucket, keeping the planning pass bounded by
-        // bucket count rather than retaining large manifests in memory.
-        stream::iter(survivors.into_inner().unwrap().into_survivors().map(Ok))
+        // Keep every copy of a winning version. Either the registered staging
+        // object or the canonical copy can finish its read first.
+        let winners: HashSet<_> = survivors.into_inner().unwrap().into_survivors().collect();
+        let mut retained = Vec::new();
+        if !winners.is_empty() {
+            let inspection = inspection.lock().unwrap();
+            for expired in inspection.old_manifests.values() {
+                if winners.contains(&expired.version) {
+                    let location = expired.cache_location.as_ref().ok_or_else(|| {
+                        Error::internal("Missing local manifest location for thinning")
+                    })?;
+                    retained.push(location.clone());
+                }
+            }
+        }
+        stream::iter(retained.into_iter().map(Ok))
             .try_for_each_concurrent(
                 self.dataset.table_state.storage.io_parallelism(),
                 |location| {

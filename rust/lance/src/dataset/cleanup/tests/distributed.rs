@@ -738,15 +738,29 @@ async fn retirement_is_fenced_after_manifest_removal(
     Ok(())
 }
 
+enum StagingCase {
+    MissingAuthority,
+    DistributedCopies,
+    LocalHint,
+    LocalCopies,
+    FinalizeDuringListing,
+}
+
 #[rstest]
-#[case::missing_authority_during_listing(false, false)]
-#[case::keep_one_with_canonical_copy(true, false)]
-#[case::local_unlisted_hint(false, true)]
+#[case::missing_authority_during_listing(StagingCase::MissingAuthority)]
+#[case::keep_one_with_canonical_copy(StagingCase::DistributedCopies)]
+#[case::local_unlisted_hint(StagingCase::LocalHint)]
+#[case::local_keep_one_with_both_copies(StagingCase::LocalCopies)]
+#[case::local_finalized_during_listing(StagingCase::FinalizeDuringListing)]
 #[tokio::test]
 async fn unlisted_attached_staging_manifest_keeps_older_data(
-    #[case] keep_one: bool,
-    #[case] local_hint: bool,
+    #[case] case: StagingCase,
 ) -> Result<()> {
+    let local_hint = matches!(case, StagingCase::LocalHint);
+    let both = matches!(
+        case,
+        StagingCase::LocalCopies | StagingCase::DistributedCopies
+    );
     MockClock::set_system_time(Duration::ZERO);
     let store = Arc::new(IdentifiedStore {
         is_unlisted: true,
@@ -795,44 +809,60 @@ async fn unlisted_attached_staging_manifest_keeps_older_data(
     let canonical = Path::parse(store.get("", 2).await?)?;
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
     objects.copy(&canonical, &staging).await?;
-    if !keep_one {
+    if !both {
         objects.delete(&canonical).await?;
     }
     store
         .put_if_exists("", 2, staging.as_ref(), objects.size(&staging).await?, None)
         .await?;
-    if local_hint {
-        let writes = store.updates.load(Ordering::Relaxed);
-        ds.cleanup(expire_below(2, true))
-            .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?
-            .execute()
-            .await?;
-        assert_eq!(store.updates.load(Ordering::Relaxed), writes);
-        assert_eq!(store.get("", 2).await?, staging.as_ref());
-        assert!(!objects.exists(&canonical).await?);
-        let retained = ds.checkout_version(2).await?;
-        assert_eq!(retained.scan().try_into_batch().await?.num_rows(), rows);
-        return Ok(());
-    }
-    let ready = if keep_one {
-        let op = ds
-            .cleanup(expire_below(3, true))
-            .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
-        prepare(&op, None).await?
-    } else {
-        let op = ds.cleanup(expire_below(2, true));
-        let plan = op.plan_distributed(partitions(), None).await?;
-        // Only the listing worker sees NotFound. Both protection snapshots agree.
-        let row = store.rows.lock().unwrap().remove(&2).unwrap();
-        let ready = prepare_scans(&op, None, &plan).await?;
-        store.rows.lock().unwrap().insert(2, row);
-        ready
+    let writes = store.updates.load(Ordering::Relaxed);
+    let stats = match case {
+        StagingCase::LocalHint => {
+            let stats = ds
+                .cleanup(expire_below(2, true))
+                .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?
+                .execute()
+                .await?;
+            assert_eq!(store.updates.load(Ordering::Relaxed), writes);
+            stats
+        }
+        StagingCase::FinalizeDuringListing => {
+            *store.finalize_on_lookup.lock().unwrap() =
+                Some((2, objects.clone(), canonical.clone()));
+            ds.cleanup(expire_below(2, true)).execute().await?
+        }
+        StagingCase::DistributedCopies | StagingCase::LocalCopies => {
+            let op = ds
+                .cleanup(expire_below(3, true))
+                .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+            if matches!(case, StagingCase::LocalCopies) {
+                op.execute().await?
+            } else {
+                prepare(&op, None)
+                    .await?
+                    .execute(&ds, Arc::new(Fence))
+                    .await?
+                    .stats
+            }
+        }
+        StagingCase::MissingAuthority => {
+            let op = ds.cleanup(expire_below(2, true));
+            let plan = op.plan_distributed(partitions(), None).await?;
+            // Only the listing worker sees NotFound. Both protection snapshots agree.
+            let row = store.rows.lock().unwrap().remove(&2).unwrap();
+            let ready = prepare_scans(&op, None, &plan).await?;
+            store.rows.lock().unwrap().insert(2, row);
+            ready.execute(&ds, Arc::new(Fence)).await?.stats
+        }
     };
-    let report = ready.execute(&ds, Arc::new(Fence)).await?;
-    assert!(objects.exists(&staging).await?);
-    assert_eq!(store.get("", 2).await?, staging.as_ref());
-    assert_eq!(objects.exists(&canonical).await?, keep_one);
-    assert_eq!(report.stats.old_versions, 1);
+    let finalized = matches!(case, StagingCase::FinalizeDuringListing);
+    assert_eq!(objects.exists(&staging).await?, !finalized);
+    assert_eq!(objects.exists(&canonical).await?, both || finalized);
+    let selected = if finalized { &canonical } else { &staging };
+    assert_eq!(store.get("", 2).await?, selected.as_ref());
+    if !local_hint {
+        assert_eq!(stats.old_versions, 1);
+    }
     assert!(objects.exists(&older_data).await?);
     let retained = ds.checkout_version(2).await?;
     assert_eq!(retained.scan().try_into_batch().await?.num_rows(), rows);

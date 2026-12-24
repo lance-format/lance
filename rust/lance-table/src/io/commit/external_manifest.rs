@@ -779,6 +779,12 @@ impl CommitHandler for ExternalManifestCommitHandler {
                             loc.e_tag = meta.e_tag;
                             Ok(Some(loc))
                         }
+                        // Finalization can move the registration after the listing
+                        // has passed its canonical key. Include the selected copy
+                        // even if it was not visible to that listing.
+                        Ok(loc) if loc.path == loc.naming_scheme.manifest_path(base, version) => {
+                            Ok(Some(loc))
+                        }
                         Ok(_) => Ok(None),
                         Err(error) if error.is_not_found() => Ok(None),
                         Err(error) => Err(error),
