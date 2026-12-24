@@ -61,9 +61,9 @@ use crate::index::vector::vector_segments_are_address_domain;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
-    ANNIvfBatchExec, BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
-    QuantizedBatchOptions, knn_empty_result_schema, new_knn_batch_exec, new_knn_exec,
-    new_knn_exec_with_refinement_cache, scale_distance,
+    ANNIvfBatchExec, BatchRefineExec, DistinctRowCandidatesExec, KnnBatchParams,
+    MultivectorScoringExec, QUERY_INDEX_COL, QuantizedBatchOptions, knn_empty_result_schema,
+    new_knn_batch_exec, new_knn_exec, new_knn_exec_with_refinement_cache, scale_distance,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
 use crate::io::exec::{
@@ -1919,6 +1919,7 @@ impl Scanner {
         // 2. scoring the candidates
 
         let over_fetch_factor = *DEFAULT_XTR_OVERFETCH;
+        let rows_per_input = q.k * over_fetch_factor as usize;
 
         let (_, ann_score_scale) = self.indexed_distance_scales(q, index).await?;
         let prefilter_source = self.ann_prefilter_source(filter_plan, index).await?;
@@ -1954,32 +1955,19 @@ impl Scanner {
             // The scoring reads its inputs closest first. Rescale below the sort: a
             // projection above it may run in parallel and lose that order.
             let ann_node = scale_distance(ann_node, ann_score_scale)?;
-            let sort_expr = PhysicalSortExpr {
-                expr: expressions::col(DIST_COL, ann_node.schema().as_ref())?,
-                options: SortOptions {
-                    descending: false,
-                    nulls_first: false,
-                },
-            };
-            let sort_expr_row_id = PhysicalSortExpr {
-                expr: expressions::col(ROW_ID, ann_node.schema().as_ref())?,
-                options: SortOptions {
-                    descending: false,
-                    nulls_first: false,
-                },
-            };
-            // Not limited here: the index returns one entry per vector of a row, so
-            // the scoring below limits each query vector's candidates by row.
-            let ann_node = Arc::new(SortExec::new(
-                [sort_expr, sort_expr_row_id].into(),
+            // The index returns one entry per vector of a row, so the candidates
+            // are limited by row: the sort keeps only the entries the scoring
+            // reads, without a full sort's merge memory for every query vector.
+            let ann_node: Arc<dyn ExecutionPlan> = Arc::new(DistinctRowCandidatesExec::try_new(
                 ann_node,
-            ));
+                rows_per_input,
+            )?);
             ann_nodes.push(ann_node);
         }
 
         let ann_node = Arc::new(
             MultivectorScoringExec::try_new(ann_nodes, q.clone())?
-                .with_rows_per_input(q.k * over_fetch_factor as usize),
+                .with_rows_per_input(rows_per_input),
         );
 
         let sort_expr = PhysicalSortExpr {

@@ -111,11 +111,13 @@ mod batch_quantized;
 mod direct_take;
 #[cfg(test)]
 mod direct_take_tests;
+mod distinct_rows;
 #[cfg(test)]
 mod empty_prefilter_tests;
 mod flat;
 mod refine;
 mod topk;
+pub use distinct_rows::DistinctRowCandidatesExec;
 pub use topk::AnnTopK;
 pub mod warp;
 

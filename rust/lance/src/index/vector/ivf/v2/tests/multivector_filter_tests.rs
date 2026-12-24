@@ -240,6 +240,66 @@ async fn test_multivector_xtr_scores_the_closest_candidates(
     );
 }
 
+/// A query with many vectors runs within a small spilling memory pool, as
+/// callers that execute the scanner's plan with spilling enabled do. The
+/// candidates of each query vector are limited by row without a full sort, so
+/// the query vectors do not each reserve a sort's merge memory.
+#[tokio::test]
+async fn test_multivector_xtr_many_query_vectors_in_a_small_spilling_pool() {
+    use futures::TryStreamExt;
+    use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
+
+    const DIM: usize = 16;
+    let rows = (0..200)
+        .map(|row| {
+            let cos = 0.6 + 0.001 * row as f32;
+            vec![
+                unit_vector(DIM, row % 4, cos, 8 + row % 4),
+                unit_vector(DIM, (row + 1) % 4, cos, 8 + (row + 1) % 4),
+            ]
+        })
+        .collect();
+    let centroids = (0..4)
+        .map(|axis| unit_vector(DIM, axis, 1.0, 8 + axis))
+        .collect();
+    let test_dir = TempStrDir::default();
+    let dataset = index_multivectors(&test_dir, rows, centroids, false).await;
+
+    let query = fixed_size_list(
+        (0..32).map(|i| unit_vector(DIM, i % 4, 0.9, 8 + (i + 1) % 4)),
+        DIM,
+    );
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vector", &query, 5)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine)
+        .nprobes(4);
+    let expected = scanner.try_into_batch().await.unwrap();
+    assert_eq!(expected.num_rows(), 5);
+
+    let plan = scanner.create_plan().await.unwrap();
+    let options = LanceExecutionOptions {
+        use_spilling: true,
+        mem_pool_size: Some(64 * 1024 * 1024),
+        ..Default::default()
+    };
+    let batches = execute_plan(plan, options)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let actual = arrow::compute::concat_batches(&expected.schema(), &batches).unwrap();
+    assert_eq!(
+        actual.column_by_name("id").unwrap().to_data(),
+        expected.column_by_name("id").unwrap().to_data()
+    );
+    assert_eq!(
+        actual.column_by_name(DIST_COL).unwrap().to_data(),
+        expected.column_by_name(DIST_COL).unwrap().to_data()
+    );
+}
+
 /// A matching row is not crowded out of the candidates of a query vector by
 /// another matching row with more vectors near that query vector than the
 /// query vector keeps candidates (`k` times `LANCE_XTR_OVERFETCH`, 50 by
