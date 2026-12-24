@@ -196,9 +196,16 @@ impl SimpleIndex {
             rq_graph_scoring: Default::default(),
         };
         let (res, _) = match &self.store {
-            SimpleStore::Float(store) => self
-                .index
-                .search_basic_with(query, 1, &params, None, visited, store)?,
+            SimpleStore::Float(store) => {
+                // Int8 vectors have Float32 centroids.
+                let query = if query.data_type() == &DataType::Int8 {
+                    cast(&query, &DataType::Float32).map_err(|e| Error::index(e.to_string()))?
+                } else {
+                    query
+                };
+                self.index
+                    .search_basic_with(query, 1, &params, None, visited, store)?
+            }
             SimpleStore::Binary(store) => {
                 let query = if query.data_type() == &DataType::UInt8 {
                     query

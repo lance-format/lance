@@ -161,7 +161,11 @@ pub(super) async fn update_ivf(
 
     if !matches!(
         element_type,
-        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
+        DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Int8
+            | DataType::UInt8
     ) {
         return Err(Error::invalid_input(format!(
             "unsupported split vector element type {element_type}"
@@ -215,6 +219,13 @@ pub(super) async fn update_ivf(
                     dimension.saturating_mul(vector_field_element_width(&Field::from(field)))
                 }
             };
+            // Int8 samples are widened to Float32, and both copies are live at once.
+            let copies = if element_type == DataType::Int8 {
+                1 + size_of::<f32>()
+            } else {
+                1
+            };
+            let single_vector_bytes = single_vector_bytes.saturating_mul(copies);
             Ok((budget / single_vector_bytes.max(1)).max(2))
         })
         .transpose()?;
@@ -281,6 +292,17 @@ pub(super) async fn update_ivf(
                     distance_type,
                     f32_l2,
                 ),
+                DataType::Int8 => {
+                    let widened = vectors.convert_to_floating_point()?;
+                    drop(vectors);
+                    train_split_centroids::<Float32Type>(
+                        widened,
+                        split,
+                        &model,
+                        distance_type,
+                        f32_l2,
+                    )
+                }
                 DataType::UInt8 => train_split_centroids::<UInt8Type>(
                     vectors,
                     split,
