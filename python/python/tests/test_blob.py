@@ -4181,6 +4181,27 @@ def test_to_pandas_returns_blob_files_for_projected_nested_fields(
     assert images[2].readall() == b"baz"
 
 
+@pytest.mark.parametrize("via", ["dataset", "fragment"])
+def test_to_pandas_returns_blob_files_for_projected_nested_blob_v2(tmp_path, via):
+    info_fields = [pa.field("name", pa.string()), lance.blob_field("blob")]
+    info = pa.StructArray.from_arrays(
+        [pa.array(["a", "b", "c"]), lance.blob_array([b"foo", None, b""])],
+        fields=info_fields,
+    )
+    ds = lance.write_dataset(
+        pa.table({"info": info}),
+        tmp_path / "nested_blob_v2",
+        data_storage_version="2.2",
+    )
+    source = ds if via == "dataset" else ds.get_fragments()[0]
+
+    expected = source.to_pandas(columns=["info.blob"], blob_mode="bytes")
+    assert expected["info.blob"].tolist() == [b"foo", None, b""]
+
+    images = source.to_pandas(columns=["info.blob"])["info.blob"].tolist()
+    assert [None if f is None else f.readall() for f in images] == [b"foo", None, b""]
+
+
 def test_to_pandas_reads_bytes_for_projected_nested_fields(dataset_with_nested_blobs):
     df = dataset_with_nested_blobs.scanner(columns=["info.blob"]).to_pandas(
         blob_mode="bytes"

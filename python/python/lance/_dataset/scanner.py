@@ -82,9 +82,15 @@ def _field_metadata_value(field: pa.Field, key: str) -> Optional[bytes]:
 
 
 def _is_blob_field(field: pa.Field) -> bool:
+    # PyArrow moves the name of a registered extension type, such as the Blob v2
+    # type of a dataset schema, from the field metadata onto the type.
     return (
         _field_metadata_value(field, "lance-encoding:blob") == b"true"
         or _field_metadata_value(field, "ARROW:extension:name") == b"lance.blob.v2"
+        or (
+            isinstance(field.type, pa.ExtensionType)
+            and field.type.extension_name == "lance.blob.v2"
+        )
     )
 
 
