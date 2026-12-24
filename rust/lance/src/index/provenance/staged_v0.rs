@@ -178,6 +178,7 @@ pub(super) struct ValidatedBuild {
     snapshot: Arc<Snapshot<Dataset>>,
     pub(super) physical: RoaringBitmap,
     recorded_version: u64,
+    allow_legacy_coverage: bool,
 }
 
 pub(super) fn is_zoned_details(details: Option<&prost_types::Any>) -> bool {
@@ -309,6 +310,10 @@ async fn validate_build_from_record(
     let physical = physical_coverage(dataset, segment, physical, &built).await?;
     Ok(Some(ValidatedBuild {
         recorded_version: record.snapshot_version,
+        allow_legacy_coverage: built.version_id() == record.snapshot_version
+            && record
+                .original_watermark()
+                .is_none_or(|version| version == segment.dataset_version),
         snapshot: Arc::new(Snapshot::new(built)),
         physical,
     }))
@@ -419,9 +424,9 @@ pub(super) fn add_build_sources(
     };
     *unverified |= &physical - &anchored;
     let legacy = coverage - &physical;
-    if build.snapshot.manifest().version != build.recorded_version {
-        // A newer receipt may have a surviving, older watermark. Its
-        // unproven inputs must not inherit that version's coverage.
+    if !build.allow_legacy_coverage {
+        // A substitute snapshot or a caller-supplied earlier version cannot
+        // prove membership for fragments absent from the build record.
         *unverified |= legacy;
     } else if !legacy.is_empty() {
         let mut legacy_source = segment.clone();

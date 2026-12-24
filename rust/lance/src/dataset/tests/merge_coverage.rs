@@ -1907,13 +1907,21 @@ async fn test_merge_after_build_cleanup_rejects_inflated_coverage(
 /// The file for fragment 0 cannot supply fragment 2, even when the
 /// coordinator did not send a file list or a remap bypasses normalization.
 #[rstest]
-#[case::same_snapshot(false)]
-#[case::deferred_compaction(true)]
+#[case::same_snapshot(false, false)]
+#[case::deferred_compaction(true, false)]
+#[case::older_watermark(true, true)]
 #[tokio::test]
-async fn test_merge_rejects_an_unindexed_sibling(#[case] compact: bool) {
+async fn test_merge_rejects_an_unindexed_sibling(#[case] compact: bool, #[case] backdate: bool) {
     let dir = TempStrDir::default();
     let mut dataset = val_table(dir.as_str(), 3).await;
+    let original = dataset.version_id();
+    if backdate {
+        dataset.update_config([("next", "batch")]).await.unwrap();
+    }
     let mut staged = stage_val(&dataset, vec![0, 1]).await;
+    if backdate {
+        staged[0].dataset_version = original;
+    }
     staged[0].fragment_bitmap.as_mut().unwrap().insert(2);
     let expected = if compact {
         RoaringBitmap::from_iter([compact_deferred(&mut dataset, &[0, 1]).await])

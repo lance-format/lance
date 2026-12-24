@@ -2836,7 +2836,7 @@ async fn verified_after_cleanup(
     if verified != claimed
         && let Some(record) = read_staged_coverage_record(dataset, metadata).await?
         && record.0.snapshot_version >= metadata.dataset_version
-        && record.0.proves_watermark(metadata)
+        && record.0.original_watermark() == Some(metadata.dataset_version)
     {
         verified |= check_staged_coverage_record(
             dataset,
