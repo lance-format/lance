@@ -42,7 +42,7 @@ try:
     save_reports("red-reports")
     report = out / "red-reports" / ("TEST-" + full_class + ".xml")
     suite = ET.parse(report).getroot()
-    cases = [c for c in suite.findall("testcase") if c.get("name") == method]
+    cases = [c for c in suite.findall("testcase") if c.get("name", "").split("(", 1)[0] == method]
     if rc == 0 or len(cases) != 1 or cases[0].find("failure") is None or suite.get("errors") != "0":
         raise RuntimeError("Baseline must fail the regression assertion, without infrastructure/test errors")
     print("RED CONFIRMED: " + method, flush=True)
@@ -56,7 +56,7 @@ if rc:
 report = out / "green-reports" / ("TEST-" + full_class + ".xml")
 suite = ET.parse(report).getroot()
 assert suite.get("failures") == "0" and suite.get("errors") == "0"
-assert any(c.get("name") == method and c.find("skipped") is None for c in suite.findall("testcase"))
+assert any(c.get("name", "").split("(", 1)[0] == method and c.find("skipped") is None for c in suite.findall("testcase"))
 result = {"project": project, "baseline": baseline, "candidate": subprocess.check_output(["git", "rev-parse", "HEAD"],text=True).strip(), "red": "assertion-failed-as-expected", "green_class_tests": int(suite.get("tests"))}
 (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
 print(json.dumps(result), flush=True)
