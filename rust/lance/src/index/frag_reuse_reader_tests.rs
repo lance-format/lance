@@ -11,14 +11,17 @@ use crate::dataset::scanner::QueryFilter;
 use crate::index::create::CreateIndexBuilder;
 use crate::index::frag_reuse::{FriQueryPlanKey, resolve_query_segment_coverages};
 use crate::index::frag_reuse_remapping::vector_supports_batch_remapping;
+use crate::index::vector::VectorIndexParams;
 use crate::index::vector::dedup::{DuplicatePairsOptions, find_duplicate_pairs_with_options};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 use crate::session::index_caches::{
     DerivedIndexListingKey, IndexMetadataKey, QueryIndexListing, QueryIndexListingKey,
 };
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-use arrow_array::types::Int32Type;
-use arrow_array::{RecordBatch, RecordBatchIterator, cast::AsArray};
+use arrow_array::types::{Float32Type, Int32Type};
+use arrow_array::{
+    Array, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, cast::AsArray,
+};
 use futures::TryStreamExt as _;
 #[cfg(feature = "geo")]
 use geo_types::line_string;
@@ -26,6 +29,7 @@ use geo_types::line_string;
 use geoarrow_array::{GeoArrowArray, builder::LineStringBuilder};
 #[cfg(feature = "geo")]
 use geoarrow_schema::{Dimension, LineStringType};
+use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
@@ -39,6 +43,83 @@ use lance_table::system_index::frag_reuse::ledger::Mapping;
 use prost::Message;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+
+/// Merge all source fragments (with no deletions) into one ordered destination.
+async fn merge_fragments(
+    dataset: &Dataset,
+    id: u64,
+) -> (Transition, Vec<lance_table::format::Fragment>) {
+    let sources: Vec<_> = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| FragmentDigest {
+            id: fragment.id,
+            physical_rows: fragment.physical_rows.unwrap() as u64,
+            num_deleted_rows: 0,
+        })
+        .collect();
+    let mut changed_row_addrs = Vec::new();
+    roaring::RoaringTreemap::from_iter(sources.iter().flat_map(|source| {
+        (0..source.physical_rows).map(move |offset| {
+            u64::from(RowAddress::new_from_parts(source.id as u32, offset as u32))
+        })
+    }))
+    .serialize_into(&mut changed_row_addrs)
+    .unwrap();
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    let rewrite = crate::dataset::InsertBuilder::new(Arc::new(dataset.clone()))
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap();
+    let lance_table::transaction::Operation::Append { mut fragments } = rewrite.operation else {
+        panic!("expected append fixture");
+    };
+    assert_eq!(fragments.len(), 1);
+    fragments[0].id = id;
+    let transition = Transition {
+        sources,
+        destinations: vec![FragmentDigest {
+            id,
+            physical_rows: fragments[0].physical_rows.unwrap() as u64,
+            num_deleted_rows: 0,
+        }],
+        mapping: Some(transition::Mapping::OrderedCompaction(
+            pb::fragment_reuse_index_details::OrderedCompaction { changed_row_addrs },
+        )),
+    };
+    (transition, fragments)
+}
+
+async fn commit_tagged_rewrite(
+    dataset: Dataset,
+    transition: Transition,
+    new_fragments: Vec<lance_table::format::Fragment>,
+) -> Dataset {
+    let version = dataset.manifest.version;
+    let old_fragments = dataset.fragments().as_ref().clone();
+    let fri = super::super::frag_reuse::frag_reuse_entry_appending(&dataset, vec![transition])
+        .await
+        .unwrap();
+    crate::dataset::CommitBuilder::new(Arc::new(dataset))
+        .execute(lance_table::transaction::Transaction::new(
+            version,
+            lance_table::transaction::Operation::Rewrite {
+                groups: vec![lance_table::transaction::RewriteGroup {
+                    old_fragments,
+                    new_fragments,
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: Some(fri),
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+}
 
 #[rstest::rstest]
 #[case::in_memory(DuplicatePairsOptions::default())]
@@ -85,29 +166,8 @@ async fn tagged_remapping_translates_pairwise_staged_ids(#[case] options: Duplic
 
     // A tagged rewrite moves every row, so the index opens with V1Translate
     // and its files still hold the pre-rewrite row ids.
-    let read_version = dataset.manifest.version;
-    let old_fragments = dataset.fragments().as_ref().clone();
     let (transition, new_fragments) = prepare(&dataset).await;
-    let frag_reuse_index = Some(
-        crate::index::frag_reuse::frag_reuse_entry_appending(&dataset, vec![transition])
-            .await
-            .unwrap(),
-    );
-    let dataset = crate::dataset::CommitBuilder::new(Arc::new(dataset))
-        .execute(lance_table::transaction::Transaction::new(
-            read_version,
-            lance_table::transaction::Operation::Rewrite {
-                groups: vec![lance_table::transaction::RewriteGroup {
-                    old_fragments,
-                    new_fragments,
-                }],
-                rewritten_indices: vec![],
-                frag_reuse_index,
-            },
-            None,
-        ))
-        .await
-        .unwrap();
+    let dataset = commit_tagged_rewrite(dataset, transition, new_fragments).await;
 
     let live: std::collections::HashSet<u64> =
         dataset.scan().with_row_id().try_into_batch().await.unwrap()[crate::dataset::ROW_ID]
@@ -137,6 +197,27 @@ async fn tagged_remapping_translates_pairwise_staged_ids(#[case] options: Duplic
         .collect();
     assert_eq!(pairs.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
     assert_eq!(paired, live);
+}
+
+async fn index_vector_fragments(dataset: &mut Dataset, params: &VectorIndexParams) -> Vec<Uuid> {
+    let fragments: Vec<_> = dataset.fragments().iter().map(|f| f.id as u32).collect();
+    let mut segments = Vec::with_capacity(fragments.len());
+    for fragment in fragments {
+        segments.push(
+            CreateIndexBuilder::new(dataset, &["vector"], IndexType::Vector, params)
+                .name("vector_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    let ids = segments.iter().map(|segment| segment.uuid).collect();
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", segments)
+        .await
+        .unwrap();
+    ids
 }
 
 #[rstest::rstest]
@@ -178,27 +259,7 @@ async fn vector_fragment_search_requires_every_contributor(
         1,
         lance_linalg::distance::DistanceType::Cosine,
     );
-    let fragments: Vec<_> = dataset
-        .fragments()
-        .iter()
-        .map(|fragment| fragment.id as u32)
-        .collect();
-    let mut segments = Vec::new();
-    for fragment in fragments {
-        segments.push(
-            CreateIndexBuilder::new(&mut dataset, &["vector"], IndexType::Vector, &params)
-                .name("vector_idx".into())
-                .fragments(vec![fragment])
-                .execute_uncommitted()
-                .await
-                .unwrap(),
-        );
-    }
-    let ids: Vec<_> = segments.iter().map(|segment| segment.uuid).collect();
-    dataset
-        .commit_existing_index_segments("vector_idx", "vector", segments)
-        .await
-        .unwrap();
+    let ids = index_vector_fragments(&mut dataset, &params).await;
     let original = dataset
         .scan()
         .filter("i = 6")
@@ -232,38 +293,7 @@ async fn vector_fragment_search_requires_every_contributor(
             .as_ref()
             .clone();
         indices.push(direct);
-        let sources: Vec<_> = dataset
-            .fragments()
-            .iter()
-            .map(|fragment| FragmentDigest {
-                id: fragment.id,
-                physical_rows: fragment.physical_rows.unwrap() as u64,
-                num_deleted_rows: 0,
-            })
-            .collect();
-        let mut changed_row_addrs = Vec::new();
-        roaring::RoaringTreemap::from_iter(sources.iter().flat_map(|source| {
-            (0..source.physical_rows).map(move |offset| {
-                u64::from(RowAddress::new_from_parts(source.id as u32, offset as u32))
-            })
-        }))
-        .serialize_into(&mut changed_row_addrs)
-        .unwrap();
-        let batch = dataset.scan().try_into_batch().await.unwrap();
-        let rewrite = crate::dataset::InsertBuilder::new(Arc::new(dataset.clone()))
-            .with_params(&WriteParams {
-                mode: crate::dataset::WriteMode::Append,
-                ..Default::default()
-            })
-            .execute_uncommitted(vec![batch])
-            .await
-            .unwrap();
-        let lance_table::transaction::Operation::Append { mut fragments } = rewrite.operation
-        else {
-            panic!("expected append fixture");
-        };
-        assert_eq!(fragments.len(), 1);
-        fragments[0].id = 20;
+        let (transition, fragments) = merge_fragments(&dataset, 20).await;
         let fri = indices
             .iter_mut()
             .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
@@ -276,17 +306,7 @@ async fn vector_fragment_search_requires_every_contributor(
         else {
             panic!("expected inline fixture");
         };
-        content.transitions.push(Transition {
-            sources,
-            destinations: vec![FragmentDigest {
-                id: 20,
-                physical_rows: 8,
-                num_deleted_rows: 0,
-            }],
-            mapping: Some(transition::Mapping::OrderedCompaction(
-                pb::fragment_reuse_index_details::OrderedCompaction { changed_row_addrs },
-            )),
-        });
+        content.transitions.push(transition);
         fri.uuid = Uuid::new_v4();
         fri.fragment_bitmap = Some(RoaringBitmap::from_iter([20]));
         fri.index_details = Some(Arc::new(prost_types::Any::from_msg(&details).unwrap()));
@@ -440,6 +460,170 @@ async fn vector_fragment_search_requires_every_contributor(
             result["i"].as_primitive::<Int32Type>().value(0),
             6,
             "{plan}"
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::bounded(2)]
+#[case::default_probes(64)]
+#[tokio::test]
+async fn adaptive_vector_search_in_shared_fragment(
+    #[case] partitions: usize,
+    #[values(false, true)] batch: bool,
+) {
+    let centers: Vec<f32> = (0..partitions).map(|n| n as f32 * 100.0).collect();
+    let mut text = vec!["other"; 2 * partitions];
+    text[1] = "selected";
+    text[partitions] = "unselected";
+    let mut dataset = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .col("text", lance_datagen::array::cycle_utf8_literals(&text))
+        .col(
+            "vector",
+            lance_datagen::array::cycle_vec(
+                lance_datagen::array::cycle::<Float32Type>(centers.clone()),
+                1.into(),
+            ),
+        )
+        .into_ram_dataset(2.into(), (partitions as u32).into())
+        .await
+        .unwrap();
+    let vectors =
+        |values| FixedSizeListArray::try_new_from_values(Float32Array::from(values), 1).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        lance_linalg::distance::DistanceType::L2,
+        lance_index::vector::ivf::IvfBuildParams::try_with_centroids(
+            partitions,
+            Arc::new(vectors(centers)),
+        )
+        .unwrap(),
+    );
+    let selected = index_vector_fragments(&mut dataset, &params).await[0];
+    let single = Float32Array::from(vec![0.0]);
+    let keys = vectors(vec![0.0, 0.0]);
+    let key: &dyn Array = if batch { &keys } else { &single };
+    let rows = if batch { 2 } else { 1 };
+    let scoped = |dataset: &Dataset| {
+        let mut scan = dataset.scan();
+        scan.nearest("vector", key, 1)
+            .unwrap()
+            .with_index_segments(vec![selected])
+            .unwrap()
+            .prefilter(true);
+        if partitions == 2 {
+            scan.minimum_nprobes(1)
+                .maximum_nprobes(2)
+                .search_effort(0.0)
+                .unwrap();
+        }
+        scan
+    };
+    if partitions == 2 {
+        // Before the rewrite, the fragment alone proves this row belongs to A.
+        let known = scoped(&dataset)
+            .filter("id = 1")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            known["id"].as_primitive::<Int32Type>().values(),
+            &vec![1; rows]
+        );
+        assert_eq!(
+            known["_distance"].as_primitive::<Float32Type>().values(),
+            &vec![f32::INFINITY; rows]
+        );
+    }
+    dataset
+        .apply_commit(
+            lance_table::transaction::Transaction::new(
+                dataset.manifest.version,
+                lance_table::transaction::Operation::ReserveFragments { num_fragments: 10 },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let (transition, fragments) = merge_fragments(&dataset, 10).await;
+    let mut dataset = commit_tagged_rewrite(dataset, transition, fragments).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &lance_index::scalar::InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let mut scan = scoped(&dataset);
+    let fts = |word: &str| {
+        QueryFilter::Fts(
+            FullTextSearchQuery::new(word.into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+    };
+    let mut sql = scan.clone();
+    scan.filter_query(fts("unselected")).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains(if batch { "ANNIvfBatch" } else { "ANNSubIndex" }),
+        "{plan}"
+    );
+    let mut fragment_scan = scan.clone();
+    fragment_scan.with_fragments(dataset.fragments().as_ref().clone());
+    let allowed = fragment_scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        allowed["id"].as_primitive::<Int32Type>().values(),
+        &vec![partitions as i32; rows]
+    );
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 0);
+    // The equivalent SQL prefilter isolates IVF probes: the FTS plan also
+    // contributes its inverted index partition to the aggregate scan metric.
+    let probed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = probed.clone();
+    let result = sql
+        .filter(&format!("id = {partitions}"))
+        .unwrap()
+        .scan_stats_callback(Arc::new(move |stats| {
+            count.store(
+                stats.all_counts[lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC],
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }))
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 0);
+    assert_eq!(
+        probed.load(std::sync::atomic::Ordering::Relaxed),
+        partitions
+    );
+    if partitions == 2 {
+        let mut fast = scan.clone();
+        let mut refined = scan.clone();
+        for variant in [fast.fast_search(), refined.refine(1)] {
+            assert_eq!(variant.try_into_batch().await.unwrap().num_rows(), 0);
+        }
+        // A real hit in the late partition must still be found and scored.
+        let result = scan
+            .filter_query(fts("selected"))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            result["id"].as_primitive::<Int32Type>().values(),
+            &vec![1; rows]
+        );
+        assert_eq!(
+            result["_distance"].as_primitive::<Float32Type>().values(),
+            &vec![10000.0; rows]
         );
     }
 }

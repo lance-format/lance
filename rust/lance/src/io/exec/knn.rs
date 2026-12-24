@@ -76,11 +76,13 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::dataset::rowids::RowAddrToRowId;
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
+use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::details::vector_index_distance_scales;
@@ -1921,6 +1923,7 @@ struct ANNIvfEarlySearchResults {
     deltas_remaining: AtomicUsize,
     all_deltas_done: Notify,
     took_no_rows_shortcut: AtomicBool,
+    unseen_rows: Option<UnseenRowSource>,
 }
 
 impl ANNIvfEarlySearchResults {
@@ -1935,6 +1938,7 @@ impl ANNIvfEarlySearchResults {
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
             took_no_rows_shortcut: AtomicBool::new(false),
+            unseen_rows: None,
         }
     }
 
@@ -2010,6 +2014,96 @@ impl ANNIvfEarlySearchResults {
     }
 }
 
+/// A filter row can stand in for an unprobed index entry only if fragment
+/// coverage establishes its owner. After a fragment rewrite, several physical
+/// segments of a logical index can each contribute part of the same fragment.
+struct UnseenRowSource {
+    dataset: Arc<Dataset>,
+    segments: Arc<Vec<IndexMetadata>>,
+    address_domain: bool,
+    exclusive_coverage: tokio::sync::OnceCell<bool>,
+}
+
+impl UnseenRowSource {
+    fn new(dataset: Arc<Dataset>, segments: Arc<Vec<IndexMetadata>>, address_domain: bool) -> Self {
+        Self {
+            dataset,
+            segments,
+            address_domain,
+            exclusive_coverage: Default::default(),
+        }
+    }
+
+    /// The prefilter already restricts rows to the selected segments' coverage.
+    /// That establishes row ownership only for fragments with a unique contributor
+    /// in the *whole* logical index, including segments the caller left out.
+    /// Check once per search, and only for a small, enumerable mask.
+    async fn has_exclusive_coverage(&self, mask: &RowAddrMask) -> bool {
+        *self
+            .exclusive_coverage
+            .get_or_init(|| async {
+                let Some(first) = self.segments.first() else {
+                    return false;
+                };
+                let Ok(indices) = self.dataset.load_indices().await else {
+                    return false;
+                };
+                let mut siblings = indices
+                    .iter()
+                    .filter(|idx| idx.name == first.name)
+                    .peekable();
+                let Some(head) = siblings.next() else {
+                    return false;
+                };
+                let physical = self.address_domain || !self.dataset.manifest.uses_stable_row_ids();
+                if siblings.peek().is_none() {
+                    let Some(bitmap) = &head.fragment_bitmap else {
+                        return false;
+                    };
+                    return self.segments.len() == 1
+                        && first.uuid == head.uuid
+                        && (!physical
+                            || mask.allow_list().is_some_and(|rows| {
+                                rows.iter().all(|(&id, _)| bitmap.contains(id))
+                            }));
+                }
+                // In the physical domain, overlaps outside the allow-list cannot
+                // affect this search. Stable row IDs do not name physical fragments.
+                let scope: RoaringBitmap = if physical {
+                    let Some(rows) = mask.allow_list() else {
+                        return false;
+                    };
+                    rows.iter().map(|(&id, _)| id).collect()
+                } else {
+                    let mut scope = RoaringBitmap::new();
+                    for segment in self.segments.iter() {
+                        let Some(bitmap) = &segment.fragment_bitmap else {
+                            return false;
+                        };
+                        scope |= bitmap;
+                    }
+                    scope & self.dataset.fragment_bitmap().as_ref()
+                };
+                let selected: HashSet<_> = self.segments.iter().map(|idx| idx.uuid).collect();
+                let mut claimed = RoaringBitmap::new();
+                for sibling in std::iter::once(head).chain(siblings) {
+                    let Some(bitmap) = &sibling.fragment_bitmap else {
+                        return false;
+                    };
+                    if scope.is_disjoint(bitmap) {
+                        continue;
+                    }
+                    if !selected.contains(&sibling.uuid) || !claimed.is_disjoint(bitmap) {
+                        return false;
+                    }
+                    claimed |= &scope & bitmap;
+                }
+                claimed == scope
+            })
+            .await
+    }
+}
+
 /// When late search stops for one query, given how many rows the prefilter allows.
 ///
 /// Shared by the single-query and batch paths so both stop at the same row count
@@ -2044,15 +2138,26 @@ impl LateSearchBudget {
         self.prefilter_rows.unwrap_or(usize::MAX).min(self.k)
     }
 
-    /// Whether fewer than `k` rows match the prefilter and the query has not yet
-    /// found them all, so the remaining allowed rows can be returned unscored
-    /// instead of probing further. A query with a distance range has to probe
-    /// for them instead, since an unscored row can lie outside the range.
-    fn emits_unseen_rows(&self, found: usize) -> bool {
+    /// An unbounded query can fit the entire mask, but probing hasn't found
+    /// every allowed row. This is a cardinality test, not an ownership proof.
+    fn has_small_unbounded_remainder(&self, found: usize) -> bool {
         !self.has_distance_range
             && self
                 .prefilter_rows
                 .is_some_and(|rows| found < rows && rows <= self.k)
+    }
+
+    async fn can_emit_from_mask(
+        &self,
+        found: usize,
+        mask: &RowAddrMask,
+        source: Option<&UnseenRowSource>,
+    ) -> bool {
+        self.has_small_unbounded_remainder(found)
+            && match source {
+                Some(source) => source.has_exclusive_coverage(mask).await,
+                None => cfg!(test), // Only synthetic test indices have no backing dataset.
+            }
     }
 }
 
@@ -3431,16 +3536,9 @@ impl ANNIvfSubIndexExec {
             result_cache,
             None,
             None,
-            None,
-            // These tests build row-id-domain fixtures; the address-domain
-            // shortcut is covered end to end through the scanner.
-            false,
         )
     }
 
-    /// `vector_column` names the dataset and column the indexed vectors come
-    /// from. The fewer-than-k shortcut reads it to drop rows without a vector;
-    /// `None` skips that check, for indices with no backing dataset.
     #[allow(clippy::too_many_arguments)]
     fn late_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
@@ -3456,9 +3554,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
-        vector_column: Option<(Arc<Dataset>, String)>,
         memory: Option<SegmentSearchMemory>,
-        address_domain: bool,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
             let max_nprobes = query
@@ -3504,10 +3600,11 @@ impl ANNIvfSubIndexExec {
                 LateSearchBudget::new(&prefilter_mask, query.k).with_distance_range_of(&query);
             budget.has_distance_range |= state.deferred_upper_bound.is_some();
 
-            if budget.emits_unseen_rows(found_so_far)
-                // Quantized refinement must score every returned row and apply its
-                // distance bounds, so it cannot emit unscored rows from this shortcut.
-                && quantized_refine_factor.is_none()
+            // Quantized refinement must score every returned row.
+            if quantized_refine_factor.is_none()
+                && budget
+                    .can_emit_from_mask(found_so_far, &prefilter_mask, state.unseen_rows.as_ref())
+                    .await
             {
                 // In this case there are fewer than k results matching the prefilter so
                 // just return the prefilter ids and don't bother searching any further
@@ -3546,13 +3643,13 @@ impl ANNIvfSubIndexExec {
                             })
                             .collect::<Vec<_>>();
                         if state.distinct_rows.is_some()
-                            && let Some((dataset, column)) = &vector_column
+                            && let Some(source) = &state.unseen_rows
                         {
                             let scored = score_unseen_multivectors(
-                                dataset,
-                                column,
+                                &source.dataset,
+                                &query.column,
                                 not_found_addrs,
-                                address_domain,
+                                source.address_domain,
                                 index.as_ref(),
                                 &query,
                             )
@@ -3560,12 +3657,12 @@ impl ANNIvfSubIndexExec {
                             .map_err(DataFusionError::from);
                             return stream::once(async move { scored }).boxed();
                         }
-                        if let Some((dataset, column)) = &vector_column {
+                        if let Some(source) = &state.unseen_rows {
                             not_found_addrs = match retain_rows_with_vectors(
-                                dataset,
-                                column,
+                                &source.dataset,
+                                &query.column,
                                 not_found_addrs,
-                                address_domain,
+                                source.address_domain,
                                 index.metric_type(),
                             )
                             .await
@@ -3719,9 +3816,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
-        vector_column: Option<(Arc<Dataset>, String)>,
         memory: Option<SegmentSearchMemory>,
-        address_domain: bool,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         stream::once(async move {
             let searched = query.minimum_nprobes.min(partitions.len());
@@ -3768,9 +3863,7 @@ impl ANNIvfSubIndexExec {
                 quantized_refine_factor,
                 result_cache,
                 rq_query_context,
-                vector_column,
                 memory,
-                address_domain,
             );
             Ok::<_, DataFusionError>(stream::iter(additional_search).flatten().chain(late_search))
         })
@@ -4227,7 +4320,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             && self.external_mask.is_none();
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
-        let indices = self.indices.clone();
+        let indices = Arc::new(self.indices.clone());
         // Per-segment fragment restriction, applied to every partition result before
         // the shared search accounting sees it. Only enabled when every segment has a
         // fragment_bitmap, mirroring the `all_have_bitmaps` gate in
@@ -4321,6 +4414,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
         let mut state = ANNIvfEarlySearchResults::new(indices.len(), query.k)
             .with_deferred_upper_bound(deferred_upper_bound);
+        state.unseen_rows = Some(UnseenRowSource::new(
+            ds.clone(),
+            indices.clone(),
+            address_domain,
+        ));
         if matches!(
             get_vector_type(ds.schema(), &query.column),
             Ok((DataType::List(_), _))
@@ -4454,7 +4552,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         {
                             let budget = LateSearchBudget::new(&mask, original_query.k)
                                 .with_distance_range_of(&original_query);
-                            if !budget.emits_unseen_rows(0)
+                            if !budget.has_small_unbounded_remainder(0)
                                 && let Some(take_io) = direct_take::estimate_take_io(
                                     ds.as_ref(),
                                     mask.as_ref(),
@@ -4716,7 +4814,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                         );
                                     }
 
-                                    if !budget.emits_unseen_rows(found_so_far) {
+                                    if !budget.has_small_unbounded_remainder(found_so_far) {
                                         let needed =
                                             budget.stop_at().saturating_sub(found_so_far);
                                         let rem_matching = m.saturating_sub(found_so_far).max(1);
@@ -4832,9 +4930,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 None,
                                                 None,
                                                 None,
-                                                Some((ds.clone(), column.clone())),
                                                 ws.seg_memory,
-                                                address_domain,
                                             )
                                             .boxed()
                                         })
@@ -4864,7 +4960,6 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 )
                     .and_then(move |seg| {
                         let ds = ds.clone();
-                        let column = column.clone();
                         let metrics = metrics.clone();
                         let pre_filter = pre_filter.clone();
                         let state = state.clone();
@@ -4968,9 +5063,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 None,
                                 None,
                                 None,
-                                Some((ds, column)),
                                 memory,
-                                address_domain,
                             );
                             DataFusionResult::Ok(early_search.chain(late_search).boxed())
                         }
@@ -5157,9 +5250,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache,
                             rq_query_context,
-                            Some((ds, column)),
                             memory,
-                            address_domain,
                         );
                         let hits = early_search.chain(late_search);
                         let hits = match row_addr_to_row_id {
@@ -7709,8 +7800,6 @@ mod tests {
             None,
             None,
             None,
-            None,
-            false,
         )
         .try_collect::<Vec<_>>()
         .await
@@ -9201,28 +9290,28 @@ mod tests {
 
         let few = LateSearchBudget::new(&allow(&[1, 2]), k);
         assert_eq!(few.stop_at(), 2);
-        assert!(few.emits_unseen_rows(0));
-        assert!(few.emits_unseen_rows(1));
+        assert!(few.has_small_unbounded_remainder(0));
+        assert!(few.has_small_unbounded_remainder(1));
         assert!(
-            !few.emits_unseen_rows(2),
+            !few.has_small_unbounded_remainder(2),
             "every allowed row is already found"
         );
 
         let exactly_k = LateSearchBudget::new(&allow(&[1, 2, 3, 4]), k);
         assert_eq!(exactly_k.stop_at(), k);
-        assert!(exactly_k.emits_unseen_rows(3));
-        assert!(!exactly_k.emits_unseen_rows(4));
+        assert!(exactly_k.has_small_unbounded_remainder(3));
+        assert!(!exactly_k.has_small_unbounded_remainder(4));
 
         let many = LateSearchBudget::new(&allow(&[1, 2, 3, 4, 5]), k);
         assert_eq!(many.stop_at(), k);
         assert!(
-            !many.emits_unseen_rows(0),
+            !many.has_small_unbounded_remainder(0),
             "more than k rows must be ranked"
         );
 
         let nothing = LateSearchBudget::new(&RowAddrMask::allow_nothing(), k);
         assert_eq!(nothing.stop_at(), 0);
-        assert!(!nothing.emits_unseen_rows(0));
+        assert!(!nothing.has_small_unbounded_remainder(0));
 
         let mut whole_fragment = RowAddrTreeMap::new();
         whole_fragment.insert_fragment(0);
@@ -9232,7 +9321,7 @@ mod tests {
         ] {
             let budget = LateSearchBudget::new(&uncounted, k);
             assert_eq!(budget.stop_at(), k);
-            assert!(!budget.emits_unseen_rows(0));
+            assert!(!budget.has_small_unbounded_remainder(0));
         }
     }
 

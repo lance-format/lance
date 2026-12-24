@@ -34,9 +34,9 @@ use super::batch_quantized::{
     vector_open_concurrency,
 };
 use super::{
-    AnnIndexMetrics, LateSearchBudget, SegmentPreFilter, batch_probe, check_segment_contract,
-    explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
-    segment_ownership_mask,
+    AnnIndexMetrics, LateSearchBudget, SegmentPreFilter, UnseenRowSource, batch_probe,
+    check_segment_contract, explicit_target_partitions, knn_empty_result_schema,
+    normalize_batch_query_for_index, segment_ownership_mask,
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -394,7 +394,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
         }
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
-        let indices = self.indices.clone();
+        let indices = Arc::new(self.indices.clone());
         let query = self.query.clone();
         let query_count = self.query_count;
         let metrics = Arc::new(
@@ -556,7 +556,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 pre_filter.clone(),
                 &mut candidates,
                 &metrics,
-                Some((ds.as_ref(), column.as_str(), address_domain)),
+                Some(&UnseenRowSource::new(
+                    ds.clone(),
+                    indices.clone(),
+                    address_domain,
+                )),
             )
             .await?;
             // Per-query top-k merge across deltas, tagged with query_index.
