@@ -37,12 +37,12 @@ pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
 use crate::format::key_existence::KeyExistenceFilter;
-use crate::format::{BasePath, Manifest};
+use crate::format::{BasePath, DeletionFile, Manifest};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
 use roaring::RoaringTreemap;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -72,6 +72,10 @@ pub enum Part {
     RowVersions(u64),
     /// One fragment's deletion file.
     Deletions(u64),
+    /// One fragment's deletion file, which may have gained deletions: they
+    /// merge with the transaction's own row by row ([`Overlap::Deletions`]).
+    /// Any other change to it is a conflict.
+    MergedDeletions(u64),
     /// The data file and column backing one field in one fragment.
     FieldData { fragment: u64, field: i32 },
     /// What a reader sees of one field in one fragment: its data and the
@@ -146,8 +150,10 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
-    /// Committed fragments whose deletion file changed.
-    modified_deletions: HashSet<u64>,
+    /// Committed fragments whose deletion file changed, with the file it set.
+    /// `None` when it cleared the file, or set one under a base path of its
+    /// own, whose id is not known yet.
+    modified_deletions: HashMap<u64, Option<DeletionFile>>,
     /// Committed fields it removed from the schema.
     removed_fields: HashSet<i32>,
     /// Added a field. Every field it removed then counts as replaced, as by a
@@ -435,6 +441,8 @@ pub struct Rebase {
     /// that removed them, not from the ids the latest schema has, since a
     /// field added since may reuse a removed field's id.
     pub dropped_fields: HashSet<i32>,
+    /// Where it overlaps what committed since and the caller has to merge.
+    pub overlaps: Vec<Overlap>,
 }
 
 /// Why a pending transaction cannot land, in terms a user can be told: which
@@ -505,6 +513,23 @@ pub enum Collision {
     FieldsRedefined,
 }
 
+/// A change the pending transaction can be rewritten around.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlap {
+    /// Both sides only added deletions to `fragment`. They merge where the
+    /// rows they delete differ: the pending deletion file is rewritten to hold
+    /// its own rows and every row deleted by the time it lands. Which rows
+    /// each side deleted is not in a manifest, so the caller checks them while
+    /// rewriting the file.
+    Deletions {
+        fragment: u64,
+        /// The files committed in the window that the latest one replaced. A
+        /// commit may have dropped deletions one of them held, which only
+        /// reading them shows.
+        superseded: Vec<DeletionFile>,
+    },
+}
+
 impl Footprint {
     /// Whether an operation explicitly writes schema fields or metadata,
     /// including changes undone by later actions in the same operation.
@@ -566,6 +591,31 @@ impl Footprint {
     /// conflicts with everything.
     pub fn is_opaque(&self) -> bool {
         self.did.opaque
+    }
+
+    /// This footprint with deletions it would merge taken as replaced, for a
+    /// transaction that does not say which rows it deletes: without them a
+    /// concurrent deletion cannot be merged, so it conflicts.
+    pub fn without_merged_deletions(mut self) -> Self {
+        let fragments: Vec<u64> = self
+            .parts
+            .keys()
+            .filter_map(|part| match part {
+                Part::MergedDeletions(fragment) => Some(*fragment),
+                _ => None,
+            })
+            .collect();
+        for fragment in fragments {
+            let steps = self
+                .parts
+                .remove(&Part::MergedDeletions(fragment))
+                .unwrap_or_default();
+            self.parts
+                .entry(Part::Deletions(fragment))
+                .or_default()
+                .extend(steps);
+        }
+        self
     }
 
     /// Record that this transaction needs `part` unchanged since it read.
@@ -697,11 +747,13 @@ impl Footprint {
     }
 
     /// Record that this transaction adds deletions to `fragment` and removes
-    /// none, and needs the rest of the fragment only to still be there.
-    pub(super) fn add_deletions(&mut self, fragment: u64) {
+    /// none, and needs the rest of the fragment only to still be there. See
+    /// [`Overlap::Deletions`]. `file` is the deletion file it sets, if its
+    /// base path is known.
+    pub(super) fn add_deletions(&mut self, fragment: u64, file: Option<DeletionFile>) {
         self.require_fragment(fragment);
-        self.touch(Part::Deletions(fragment));
-        self.did.modified_deletions.insert(fragment);
+        self.touch(Part::MergedDeletions(fragment));
+        self.did.modified_deletions.insert(fragment, file);
     }
 
     /// Record that this transaction deletes `fragment` outright. Concurrent

@@ -476,6 +476,7 @@ fn test_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -726,6 +727,7 @@ fn test_data_overlay_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -796,6 +798,7 @@ fn test_rewrite_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -949,6 +952,7 @@ fn test_update_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -1180,6 +1184,7 @@ fn test_delete_conflicts_with_data_overlay(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1408,6 +1413,7 @@ fn test_delete_only_update_conflicts_with_data_overlay(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1488,6 +1494,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -1514,6 +1521,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -1608,6 +1616,7 @@ fn test_non_null_claim_barrier() {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    superseded_deletions: Vec::new(),
                     delete_row_overlap_requires_retry: false,
                     coverage_repair: Default::default(),
                 };
@@ -1670,6 +1679,7 @@ fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1769,6 +1779,158 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
     }
 }
 
+/// Which form a side of [`test_overlay_against_a_row_moving_update_across_forms`]
+/// takes.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    LegacyOverlay,
+    ActionOverlay,
+    LegacyUpdate,
+    ActionUpdate,
+}
+
+/// The mixed-form counterparts of
+/// `test_data_overlay_finish_conflicts_with_row_moving_update`: an overlay
+/// and an update that moves row 0 of fragment 0 out to a new fragment
+/// collide whichever side is an action set and whichever commits first.
+/// Unlike two named operations, which rows moved is not checked against the
+/// overlay's coverage: any move out of an overlaid fragment conflicts.
+#[tokio::test]
+#[rstest::rstest]
+async fn test_overlay_against_a_row_moving_update_across_forms(
+    #[values(
+        (Side::LegacyOverlay, Side::ActionUpdate),
+        (Side::ActionOverlay, Side::LegacyUpdate),
+        (Side::ActionOverlay, Side::ActionUpdate),
+        (Side::ActionUpdate, Side::LegacyOverlay),
+        (Side::ActionUpdate, Side::ActionOverlay)
+    )]
+    sides: (Side, Side),
+    #[values(vec![0u32], vec![3u32])] coverage: Vec<u32>,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::{
+        Action as TxnAction, AddDataFile, AddFragment, AddFragmentParts, AddOverlays,
+        CompositeOperation, FieldRef, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+    use lance_table::transaction::{DataOverlayGroup, UpdateMode};
+
+    let (ours, theirs) = sides;
+    let dataset = test_dataset(5, 1).await;
+    let mut fragment = dataset.fragments().as_slice()[0].clone();
+    let deleted = apply_deletion(&[0], &mut fragment, &dataset).await;
+    let data_file = |path: &str| {
+        Fragment::new(0)
+            .with_file(
+                path,
+                vec![0],
+                vec![0],
+                LanceFileVersion::Stable.resolve(),
+                NonZero::new(10),
+            )
+            .files
+            .remove(0)
+    };
+    let moved_file = data_file("moved.lance");
+    let overlay = DataOverlayFile {
+        data_file: data_file("overlay.lance"),
+        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter(coverage)),
+        committed_version: 0,
+    };
+
+    let stage = |side: Side| {
+        let operation = match side {
+            Side::LegacyOverlay => Operation::DataOverlay {
+                groups: vec![DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![overlay.clone()],
+                }],
+            },
+            Side::ActionOverlay => {
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "overlay",
+                    vec![TxnAction::AddOverlays(AddOverlays::new_unchecked(
+                        ActionRef::Committed(0),
+                        vec![overlay.clone()],
+                    ))],
+                )]))
+            }
+            Side::LegacyUpdate => Operation::Update {
+                updated_fragments: vec![deleted.clone()],
+                removed_fragment_ids: vec![],
+                new_fragments: vec![{
+                    let mut moved = Fragment::new(0).with_physical_rows(1);
+                    moved.files.push(moved_file.clone());
+                    moved
+                }],
+                fields_modified: vec![],
+                compacted_sstables: Vec::new(),
+                mem_wal_dir_id: None,
+                fields_for_preserving_frag_bitmap: vec![],
+                update_mode: Some(UpdateMode::RewriteRows),
+                inserted_rows_filter: None,
+                updated_fragment_offsets: None,
+            },
+            Side::ActionUpdate => {
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "update",
+                    vec![
+                        TxnAction::SetDeletionFile(
+                            SetDeletionFile::try_new_unchecked(
+                                ActionRef::Committed(0),
+                                deleted.deletion_file.clone().expect("row 0 is deleted"),
+                                None,
+                                true,
+                            )
+                            .unwrap(),
+                        ),
+                        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                            id: ActionRef::Local(0),
+                            physical_rows: 1,
+                            row_id_meta: None,
+                            last_updated_at_version_meta: None,
+                            created_at_version_meta: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
+                            data_change: true,
+                        })),
+                        TxnAction::AddDataFile(
+                            AddDataFile::try_new_unchecked(
+                                ActionRef::Local(0),
+                                DataFile {
+                                    fields: Default::default(),
+                                    ..moved_file.clone()
+                                },
+                                vec![FieldRef::Committed(0)],
+                                None,
+                                true,
+                            )
+                            .unwrap(),
+                        ),
+                    ],
+                )]))
+            }
+        };
+        Transaction::new_from_version(dataset.manifest.version, operation)
+    };
+    let commit = |dataset: &Table, side: Side, transaction: Transaction| {
+        let mut builder = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true);
+        if matches!(side, Side::LegacyUpdate | Side::ActionUpdate) {
+            builder = builder.with_affected_rows(RowAddrTreeMap::from_iter([0u64]));
+        }
+        builder.execute(transaction)
+    };
+
+    commit(&dataset, theirs, stage(theirs)).await.unwrap();
+    let result = commit(&dataset, ours, stage(ours)).await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{ours:?} over {theirs:?}: an overlay on a fragment rows moved out of conflicts, got \
+         {result:?}"
+    );
+}
+
 #[rstest::rstest]
 #[test]
 #[case::indexed_field_updated(0, vec![0])]
@@ -1817,6 +1979,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        superseded_deletions: Vec::new(),
         delete_row_overlap_requires_retry: false,
         coverage_repair: Default::default(),
     };
@@ -1923,6 +2086,7 @@ impl CoveringConflictSite {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -2127,6 +2291,7 @@ fn test_update_config_conflicts_with_restore(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -2620,6 +2785,7 @@ async fn test_conflicts_data_replacement() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            superseded_deletions: Vec::new(),
             delete_row_overlap_requires_retry: false,
             coverage_repair: Default::default(),
         };
@@ -2654,4 +2820,484 @@ async fn test_conflicts_data_replacement() {
             }
         }
     }
+}
+
+/// A deletion file a rebase merged on one attempt is what the next attempt
+/// merges onto: a retry meeting another concurrent deletion of the same
+/// fragment merges that one too, rather than finding its file adds rows it
+/// did not delete. That holds whether the set says which rows it deletes or
+/// leaves them to be taken from its file.
+#[tokio::test]
+#[rstest::rstest]
+async fn test_an_action_delete_merges_deletions_again_on_a_retry(
+    #[values(false, true)] passes_affected_rows: bool,
+) {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, SetDeletionFile, UserStep,
+    };
+
+    let read = test_dataset(5, 1).await;
+    let delete_legacy = |dataset: Table, row: u32| async move {
+        let mut fragment = dataset.fragments()[0].clone();
+        let updated = apply_deletion(&[row], &mut fragment, &dataset).await;
+        CommitBuilder::new(Arc::new(dataset.clone()))
+            .execute(Transaction::new_from_version(
+                dataset.manifest.version,
+                Operation::Delete {
+                    updated_fragments: vec![updated],
+                    deleted_fragment_ids: vec![],
+                    predicate: format!("a = {row}"),
+                },
+            ))
+            .await
+            .unwrap()
+    };
+    let mut ours_fragment = read.fragments()[0].clone();
+    let ours_deleted = apply_deletion(&[0], &mut ours_fragment, &read).await;
+    let mut ours = Transaction::new_from_version(
+        read.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete",
+            vec![TxnAction::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(
+                    lance_table::transaction::action::Ref::Committed(0),
+                    ours_deleted.deletion_file.clone().unwrap(),
+                    None,
+                    true,
+                )
+                .unwrap(),
+            )],
+        )])),
+    );
+    let affected = passes_affected_rows.then(|| RowAddrTreeMap::from_iter([0u64]));
+
+    let mut checked_since = read.clone();
+    for row in [1, 2] {
+        let latest = delete_legacy(checked_since.clone(), row).await;
+        let (_, transactions) = crate::commit::load_and_sort_new_transactions(
+            &checked_since,
+            crate::commit::TransactionReadSource::Storage,
+        )
+        .await
+        .unwrap();
+        let mut rebase = TransactionRebase::try_new(&read, ours, affected.as_ref())
+            .await
+            .unwrap()
+            .with_read_version_dataset(&read);
+        let committed: Vec<(u64, &Transaction)> = transactions
+            .iter()
+            .map(|(version, transaction)| (*version, transaction.as_ref()))
+            .collect();
+        rebase
+            .check_txns(&checked_since.manifest, &latest.manifest, &committed)
+            .unwrap();
+        ours = Box::pin(rebase.finish(&latest))
+            .await
+            .unwrap_or_else(|error| panic!("attempt merging row {row}'s deletion: {error}"));
+        checked_since = latest;
+    }
+
+    let Operation::CompositeOperation(composite_operation) = &ours.operation else {
+        unreachable!()
+    };
+    let Some(TxnAction::SetDeletionFile(set)) = composite_operation.iter_actions().next() else {
+        panic!("expected the merged deletion file")
+    };
+    let merged =
+        crate::io::deletion::read_table_deletion_file(&checked_since, 0, set.deletion_file())
+            .await
+            .unwrap();
+    assert_eq!(
+        RoaringBitmap::from(merged.as_ref()),
+        RoaringBitmap::from_iter([0u32, 1, 2])
+    );
+}
+
+/// An action set's deletion file lives under the action's base, not the
+/// dataset root: the rebase reads it from there to merge a concurrent
+/// deletion of the same fragment.
+#[tokio::test]
+async fn test_an_action_delete_under_another_base_merges_concurrent_deletions() {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::UpdateBases {
+                new_bases: vec![lance_table::format::BasePath {
+                    id: 1,
+                    path: "memory:///other".to_string(),
+                    name: None,
+                    is_dataset_root: true,
+                }],
+            },
+        ))
+        .await
+        .unwrap();
+
+    let ours_file = write_deletion_file(
+        &dataset.state.base.clone().join("other"),
+        0,
+        dataset.manifest.version,
+        &DeletionVector::from_iter([0u32]),
+        dataset.state.object_store.as_ref(),
+        0,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ours = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete",
+            vec![TxnAction::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(
+                    ActionRef::Committed(0),
+                    ours_file,
+                    Some(ActionRef::Committed(1)),
+                    true,
+                )
+                .unwrap(),
+            )],
+        )])),
+    );
+
+    let mut fragment = dataset.fragments()[0].clone();
+    let theirs = apply_deletion(&[1], &mut fragment, &dataset).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![theirs],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter([0u64]))
+        .execute(ours)
+        .await
+        .unwrap();
+    let deletion_file = committed.fragments()[0].deletion_file.clone().unwrap();
+    let merged = crate::io::deletion::read_table_deletion_file(&committed, 0, &deletion_file)
+        .await
+        .unwrap();
+    assert_eq!(
+        RoaringBitmap::from(merged.as_ref()),
+        RoaringBitmap::from_iter([0u32, 1])
+    );
+}
+
+/// How merging an action set's deletions with a concurrent delete of the same
+/// fragment settles: what the set overlays must survive, its file must add
+/// exactly the rows it deletes and only rows the fragment has, and a fragment
+/// left with no rows is removed. A set committed without its affected rows
+/// deletes the ones its file adds. `expected` is the rows left deleted.
+#[tokio::test]
+#[rstest::rstest]
+#[case::overlaid_row_deleted(Some(3), vec![1], Some(vec![1]), vec![3], Err("deleted or moved overlaid rows"))]
+#[case::file_adds_other_rows(None, vec![0, 1], Some(vec![0]), vec![2], Err("does not add exactly"))]
+#[case::affected_rows_miss_the_fragment(None, vec![0], Some(vec![1 << 32]), vec![2], Err("does not add exactly"))]
+#[case::affected_rows_not_passed(None, vec![0, 1], None, vec![2], Ok(vec![0, 1, 2]))]
+#[case::same_row_without_affected_rows(None, vec![0, 1], None, vec![1], Err("also deleted the rows at offsets [1]"))]
+#[case::offset_past_the_fragment(None, vec![0, 1, 2, 100], Some(vec![0, 1, 2, 100]), vec![3], Err("exceeds the 5 physical rows"))]
+#[case::every_row_deleted(None, vec![0, 1], Some(vec![0, 1]), vec![2, 3, 4], Ok(vec![0, 1, 2, 3, 4]))]
+async fn test_settling_an_action_delete_against_a_concurrent_delete(
+    #[case] overlaid_row: Option<u32>,
+    #[case] ours_file_rows: Vec<u32>,
+    #[case] ours_affected: Option<Vec<u64>>,
+    #[case] theirs_rows: Vec<u32>,
+    #[case] expected: std::result::Result<Vec<u32>, &str>,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::{
+        Action as TxnAction, AddOverlays, CompositeOperation, Ref as ActionRef, SetDeletionFile,
+        UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let mut ours_fragment = dataset.fragments()[0].clone();
+    let ours_deleted = apply_deletion(&ours_file_rows, &mut ours_fragment, &dataset).await;
+    let mut actions = vec![TxnAction::SetDeletionFile(
+        SetDeletionFile::try_new_unchecked(
+            ActionRef::Committed(0),
+            ours_deleted.deletion_file.unwrap(),
+            None,
+            true,
+        )
+        .unwrap(),
+    )];
+    if let Some(row) = overlaid_row {
+        let data_file = Fragment::new(0)
+            .with_file(
+                "overlay.lance",
+                vec![0],
+                vec![0],
+                LanceFileVersion::Stable.resolve(),
+                NonZero::new(1),
+            )
+            .files
+            .remove(0);
+        actions.push(TxnAction::AddOverlays(AddOverlays::new_unchecked(
+            ActionRef::Committed(0),
+            vec![DataOverlayFile {
+                data_file,
+                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([row])),
+                committed_version: 0,
+            }],
+        )));
+    }
+    let ours = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete", actions,
+        )])),
+    );
+
+    let mut theirs_fragment = dataset.fragments()[0].clone();
+    let theirs_deleted = apply_deletion(&theirs_rows, &mut theirs_fragment, &dataset).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![theirs_deleted],
+                deleted_fragment_ids: vec![],
+                predicate: "theirs".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let mut builder =
+        CommitBuilder::new(Arc::new(dataset.clone())).with_experimental_composite_operations(true);
+    if let Some(rows) = ours_affected {
+        builder = builder.with_affected_rows(RowAddrTreeMap::from_iter(rows));
+    }
+    let result = builder.execute(ours).await;
+    match expected {
+        Err(reason) => assert!(
+            matches!(&result, Err(Error::RetryableCommitConflict { source, .. })
+                if source.to_string().contains(reason)),
+            "expected a retryable conflict naming {reason:?}, got {result:?}"
+        ),
+        Ok(deleted) if deleted.len() == 5 => assert!(
+            result.unwrap().fragments().is_empty(),
+            "a fragment with every row deleted is removed"
+        ),
+        Ok(deleted) => {
+            let committed = result.unwrap();
+            let file = committed.fragments()[0].deletion_file.clone().unwrap();
+            let merged = crate::io::deletion::read_table_deletion_file(&committed, 0, &file)
+                .await
+                .unwrap();
+            assert_eq!(
+                RoaringBitmap::from(merged.as_ref()),
+                RoaringBitmap::from_iter(deleted)
+            );
+        }
+    }
+}
+
+/// A row deleted and then restored since this transaction read is gone from
+/// the latest deletions, but the deletion still conflicts with this
+/// transaction's own, even when another row was deleted along the way.
+#[tokio::test]
+#[rstest::rstest]
+async fn test_a_delete_conflicts_with_a_deletion_undone_since(
+    #[values(false, true)] ours_as_actions: bool,
+) {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let stage = async |dataset: &Table, row: u32, as_actions: bool| {
+        let mut fragment = test_fragment(dataset);
+        let updated = apply_deletion(&[row], &mut fragment, dataset).await;
+        let operation = if as_actions {
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "delete",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        ActionRef::Committed(0),
+                        updated.deletion_file.unwrap(),
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                )],
+            )]))
+        } else {
+            Operation::Delete {
+                updated_fragments: vec![updated],
+                deleted_fragment_ids: vec![],
+                predicate: format!("a = {row}"),
+            }
+        };
+        Transaction::new_from_version(dataset.manifest.version, operation)
+    };
+    fn test_fragment(dataset: &Table) -> Fragment {
+        let mut fragment = dataset.fragments()[0].clone();
+        fragment.deletion_file = None;
+        fragment
+    }
+
+    let read = test_dataset(5, 1).await;
+    let ours = stage(&read, 1, ours_as_actions).await;
+    let deleted = CommitBuilder::new(Arc::new(read.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(stage(&read, 1, true).await)
+        .await
+        .unwrap();
+    // Restates the fragment with row 2 deleted and row 1 back.
+    let restored = stage(&deleted, 2, false).await;
+    CommitBuilder::new(Arc::new(deleted))
+        .execute(restored)
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(Arc::new(read))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter([1u64]))
+        .execute(ours)
+        .await;
+    assert!(
+        matches!(&result, Err(Error::RetryableCommitConflict { source, .. })
+            if source.to_string().contains("removed deletions")),
+        "{result:?}"
+    );
+}
+
+/// A set may give a fragment's deletion file in more than one step, and the
+/// last one is what lands. The concurrent deletions merge into that one, so a
+/// later restatement cannot bring back a row the other commit deleted.
+#[tokio::test]
+async fn test_a_later_deletion_set_keeps_a_concurrent_delete() {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let mut ours_fragment = dataset.fragments()[0].clone();
+    let first = apply_deletion(&[0], &mut ours_fragment, &dataset)
+        .await
+        .deletion_file
+        .unwrap();
+    let mut restated = first.clone();
+    restated.num_deleted_rows = None;
+    let ours = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![
+            UserStep::new(
+                "delete row 0",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(ActionRef::Committed(0), first, None, true)
+                        .unwrap(),
+                )],
+            ),
+            UserStep::new(
+                "restate the same deletions",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        ActionRef::Committed(0),
+                        restated,
+                        None,
+                        false,
+                    )
+                    .unwrap(),
+                )],
+            ),
+        ])),
+    );
+
+    let mut theirs_fragment = dataset.fragments()[0].clone();
+    let theirs = apply_deletion(&[1], &mut theirs_fragment, &dataset).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![theirs],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let committed = CommitBuilder::new(Arc::new(dataset))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter([0u64]))
+        .execute(ours)
+        .await
+        .unwrap();
+    let deletion_file = committed.fragments()[0].deletion_file.clone().unwrap();
+    let merged = crate::io::deletion::read_table_deletion_file(&committed, 0, &deletion_file)
+        .await
+        .unwrap();
+    assert_eq!(
+        RoaringBitmap::from(merged.as_ref()),
+        RoaringBitmap::from_iter([0u32, 1])
+    );
+}
+
+/// Two sets that each restate a fragment as deleting nothing merge to no
+/// deletions, which keeps every row of the fragment.
+#[tokio::test]
+async fn test_an_empty_merged_deletion_keeps_the_fragment() {
+    use lance_table::format::{DeletionFile, DeletionFileType};
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let mut encoded = Vec::new();
+    RoaringBitmap::new().serialize_into(&mut encoded).unwrap();
+    let no_deletions = |id| DeletionFile {
+        read_version: dataset.manifest.version,
+        id,
+        file_type: DeletionFileType::Bitmap,
+        num_deleted_rows: Some(0),
+        base_id: None,
+        path: None,
+        inline: Some(encoded.clone().into()),
+    };
+    let restate = |id| {
+        Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "delete nothing",
+                vec![TxnAction::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        ActionRef::Committed(0),
+                        no_deletions(id),
+                        None,
+                        false,
+                    )
+                    .unwrap(),
+                )],
+            )])),
+        )
+    };
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .execute(restate(1))
+        .await
+        .unwrap();
+
+    let mut affected = RowAddrTreeMap::new();
+    affected.insert_bitmap(0, RoaringBitmap::new());
+    let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(affected)
+        .execute(restate(2))
+        .await
+        .unwrap();
+    assert_eq!(committed.fragments().len(), 1);
+    assert_eq!(committed.count_rows().await.unwrap(), 5);
 }

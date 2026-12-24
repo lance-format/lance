@@ -15,10 +15,11 @@ use crate::io::deletion::read_table_deletion_file;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result, utils::deletion::DeletionVector};
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::format::DeletionFile;
 use lance_table::format::IndexMetadata;
 use lance_table::format::Manifest;
-use lance_table::format::overlay::OverlayCoverage;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::pb::fragment_reuse_index_details::{InlineContent, Transition};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::system_index::frag_reuse::FragReuseVersion;
@@ -28,7 +29,7 @@ use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
-use lance_table::transaction::action::{Action, Ref as ActionRef};
+use lance_table::transaction::action::{Action, CompositeOperation, Ref as ActionRef};
 use lance_table::transaction::coverage_repair::CommittedHistory;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
@@ -121,6 +122,9 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// Deletion files committed since this transaction read that a later
+    /// commit replaced, on the fragments whose deletions it merges.
+    superseded_deletions: Vec<(u64, DeletionFile)>,
     /// A concurrent non-delete operation modified a fragment this delete also
     /// modifies. Overlapping rows then still conflict: that operation may have
     /// moved or changed the rows the delete predicate selected on, even when the
@@ -495,8 +499,12 @@ impl<'a> TransactionRebase<'a> {
 /// used to test whether a concurrent row-moving Update actually invalidates the
 /// overlay, and whether a concurrent Delete removes a row the overlay changed.
 fn overlay_group_coverage(group: &DataOverlayGroup) -> RoaringBitmap {
+    overlays_coverage(&group.overlays)
+}
+
+fn overlays_coverage(overlays: &[DataOverlayFile]) -> RoaringBitmap {
     let mut union = RoaringBitmap::new();
-    for overlay in &group.overlays {
+    for overlay in overlays {
         match &overlay.coverage {
             OverlayCoverage::Shared(bitmap) => union |= bitmap.as_ref(),
             OverlayCoverage::PerField(bitmaps) => {
@@ -637,6 +645,20 @@ fn keeps_every_field_identity(
                 && other.parent_id == field.parent_id
         })
     })
+}
+
+/// The physical offsets of `fragment` that the overlays `operation` adds to it
+/// cover, or `None` when it adds none there.
+fn overlaid_rows(operation: &CompositeOperation, fragment: u64) -> Option<RoaringBitmap> {
+    operation
+        .iter_actions()
+        .filter_map(|action| match action {
+            Action::AddOverlays(add) if add.fragment() == ActionRef::Committed(fragment) => {
+                Some(overlays_coverage(add.overlays()))
+            }
+            _ => None,
+        })
+        .reduce(|union, more| union | more)
 }
 
 fn wrong_operation_err(op: &Operation) -> Error {
