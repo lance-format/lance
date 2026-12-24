@@ -62,7 +62,9 @@ def test_update_features(tmp_path, table):
     assert dataset.has_stable_row_ids
     # Only new files get the version of the edition.
     assert dataset.data_storage_version == "2.2"
-    files = [file for fragment in dataset.get_fragments() for file in fragment.data_files()]
+    files = [
+        file for fragment in dataset.get_fragments() for file in fragment.data_files()
+    ]
     assert [file.file_minor_version for file in files] == [1]
     assert lance.dataset(tmp_path).features == "15 +stable_row_ids"
 
