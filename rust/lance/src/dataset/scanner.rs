@@ -622,6 +622,8 @@ pub struct Scanner {
 
     /// Optional full text search query
     full_text_query: Option<FullTextSearchQuery>,
+    /// Optional match count for the immediate SHOULD clauses of a root Boolean query.
+    minimum_should_match: Option<usize>,
 
     /// Logical FTS binding, cached independently of the segments searched by a plan.
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,

@@ -67,6 +67,11 @@ impl Scanner {
         mode: TrackTotalHits,
         context: Arc<TaskContext>,
     ) -> std::result::Result<BoxFuture<'static, Result<TotalHits>>, MetadataExecutionError> {
+        if self.minimum_should_match.is_some() {
+            return Err(unsupported(
+                "total_hits does not support minimum_should_match",
+            ));
+        }
         if (!self.prefilter && !self.filter.is_none())
             || self.external_row_mask.is_some()
             || self.physical_row_addr_prefilter.is_some()

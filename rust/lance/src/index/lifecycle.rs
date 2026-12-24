@@ -366,6 +366,9 @@ impl Dataset {
         local_built_indices: &[IndexMetadata],
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<(IndexMetadata, bool)> {
+        lance_index::resources::admission::check_unscoped_index_build(
+            "merge existing index segments",
+        )?;
         validate_segment_metadata("uncommitted", &source_segments)?;
         if let Some(segment) = source_segments
             .iter()
@@ -2544,6 +2547,7 @@ impl DatasetIndexExt for Dataset {
     #[instrument(skip_all)]
 
     async fn optimize_indices(&mut self, options: &OptimizeOptions) -> Result<()> {
+        optimize::check_build_resources(options)?;
         let num_threads = options
             .num_threads
             .map(|num_threads| {

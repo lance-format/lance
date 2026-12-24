@@ -38,8 +38,8 @@ use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
-    CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery,
-    fill_fts_query_column,
+    BooleanQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Operator,
+    PhraseQuery, fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
     CombinedFieldsBM25Scorer, DocumentGranularity, FtsGlobalStatisticsAccumulator,
@@ -71,7 +71,7 @@ use crate::io::exec::fts::{
     BoolSlot, BooleanQueryExec, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
     CrossColumnCompoundQueryExec, FlatCombinedFieldsExec, FlatMatchFilterExec, FlatMatchQueryExec,
     FlatStatsCoverage, FlatStatsScope, FtsDocumentExec, HybridCompoundQueryExec, MatchQueryExec,
-    PhraseQueryExec, SharedFtsScorer, SharedFtsScorerExec,
+    MinimumShouldMatchExec, PhraseQueryExec, SharedFtsScorer, SharedFtsScorerExec,
     build_boolean_query_children_with_schema,
 };
 use crate::io::exec::{
@@ -80,6 +80,7 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::minhash::UncoveredRowIdentity;
+use super::vector::VectorFilter;
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
 pub(super) enum FtsOverlayPlan {
@@ -875,7 +876,10 @@ impl Scanner {
                 Some(vector_query) => {
                     // Perform vector search first then rerank according to BM25 scores
                     let vector_plan = self
-                        .vector_search(&filter_plan.expr_filter_plan, vector_query)
+                        .vector_search(
+                            &VectorFilter::scalar(&filter_plan.expr_filter_plan),
+                            vector_query,
+                        )
                         .await?;
                     self.fts_rerank(vector_plan, query).await?
                 }
@@ -1439,6 +1443,35 @@ impl Scanner {
                 MaskDomain::RowAddress,
             )
             .await?;
+        if let Some(minimum) = self.minimum_should_match {
+            let FtsQuery::Boolean(boolean) = raw_query else {
+                return Err(Error::invalid_input(
+                    "minimum_should_match requires a root Boolean full-text query",
+                ));
+            };
+            let granularity = self.fts_document_granularity(raw_query)?;
+            if granularity.is_list_element() {
+                return Err(Error::not_supported(
+                    "minimum_should_match supports row-level FTS only",
+                ));
+            }
+            let default_minimum = usize::from(boolean.must.is_empty());
+            if minimum > default_minimum {
+                // Keep each immediate SHOULD clause intact. Flattening a nested OR
+                // would change the number of votes, and a bounded child search
+                // could omit documents that qualify after combining clauses.
+                return self
+                    .plan_boolean_query(
+                        boolean,
+                        &params,
+                        filter_plan,
+                        &prefilter_source,
+                        granularity,
+                        Some(minimum),
+                    )
+                    .await;
+            }
+        }
         // Choose corpus-aware scoring only for a resolved root Match or Phrase. Recursive
         // leaves retain their existing scoring and approximation contracts.
         if let Some(plan) = self
@@ -1886,105 +1919,122 @@ impl Scanner {
                     .await?
             }
             FtsQuery::Boolean(query) => {
-                // TODO: rewrite the query for better performance
+                self.plan_boolean_query(
+                    query,
+                    params,
+                    filter_plan,
+                    prefilter_source,
+                    document_granularity,
+                    None,
+                )
+                .await?
+            }
+        };
 
-                // we need to remove the limit from the params,
-                // so that we won't miss possible matches
-                let unlimited_params = params.clone().with_limit(None);
+        Ok(plan)
+    }
 
-                // Every leaf must read one shared prefilter materialization;
-                // see `PreFilterSource::shared_for_consumers`.
-                let mut prefilter_sources = prefilter_source
-                    .shared_for_consumers(
-                        query.should.len() + query.must.len() + query.must_not.len(),
-                    )
-                    .into_iter();
+    async fn plan_boolean_query(
+        &self,
+        query: &BooleanQuery,
+        params: &FtsSearchParams,
+        filter_plan: &ExprFilterPlan,
+        prefilter_source: &PreFilterSource,
+        document_granularity: DocumentGranularity,
+        minimum_should_match: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        // TODO: rewrite the query for better performance
 
-                let mut should = Vec::with_capacity(query.should.len());
-                for (subquery, prefilter_source) in
-                    query.should.iter().zip(prefilter_sources.by_ref())
-                {
-                    should.push(
-                        Box::pin(self.plan_fts(
-                            subquery,
-                            &unlimited_params,
-                            filter_plan,
-                            &prefilter_source,
-                        ))
-                        .await?,
-                    );
-                }
-                let mut must = Vec::with_capacity(query.must.len());
-                for (subquery, prefilter_source) in
-                    query.must.iter().zip(prefilter_sources.by_ref())
-                {
-                    must.push(
-                        Box::pin(self.plan_fts(
-                            subquery,
-                            &unlimited_params,
-                            filter_plan,
-                            &prefilter_source,
-                        ))
-                        .await?,
-                    );
-                }
-                let mut must_not = Vec::with_capacity(query.must_not.len());
-                for (subquery, prefilter_source) in query.must_not.iter().zip(prefilter_sources) {
-                    must_not.push(
-                        Box::pin(self.plan_fts(
-                            subquery,
-                            &unlimited_params,
-                            filter_plan,
-                            &prefilter_source,
-                        ))
-                        .await?,
-                    );
-                }
+        // we need to remove the limit from the params,
+        // so that we won't miss possible matches
+        let unlimited_params = params.clone().with_limit(None);
 
-                let boolean_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
-                let should = build_boolean_query_children_with_schema(
-                    BoolSlot::Should,
-                    should,
-                    boolean_schema.clone(),
-                )?
+        // Every leaf must read one shared prefilter materialization;
+        // see `PreFilterSource::shared_for_consumers`.
+        let mut prefilter_sources = prefilter_source
+            .shared_for_consumers(query.should.len() + query.must.len() + query.must_not.len())
+            .into_iter();
+
+        let mut should = Vec::with_capacity(query.should.len());
+        for (subquery, prefilter_source) in query.should.iter().zip(prefilter_sources.by_ref()) {
+            should.push(
+                Box::pin(self.plan_fts(
+                    subquery,
+                    &unlimited_params,
+                    filter_plan,
+                    &prefilter_source,
+                ))
+                .await?,
+            );
+        }
+        let mut must = Vec::with_capacity(query.must.len());
+        for (subquery, prefilter_source) in query.must.iter().zip(prefilter_sources.by_ref()) {
+            must.push(
+                Box::pin(self.plan_fts(
+                    subquery,
+                    &unlimited_params,
+                    filter_plan,
+                    &prefilter_source,
+                ))
+                .await?,
+            );
+        }
+        let mut must_not = Vec::with_capacity(query.must_not.len());
+        for (subquery, prefilter_source) in query.must_not.iter().zip(prefilter_sources) {
+            must_not.push(
+                Box::pin(self.plan_fts(
+                    subquery,
+                    &unlimited_params,
+                    filter_plan,
+                    &prefilter_source,
+                ))
+                .await?,
+            );
+        }
+
+        let boolean_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
+        let must =
+            build_boolean_query_children_with_schema(BoolSlot::Must, must, boolean_schema.clone())?;
+        let must_not = build_boolean_query_children_with_schema(
+            BoolSlot::MustNot,
+            must_not,
+            boolean_schema.clone(),
+        )?
+        .ok_or_else(|| {
+            Error::internal("boolean must-not planning returned no execution plan".to_string())
+        })?;
+
+        if query.should.is_empty() && must.is_none() {
+            return Err(Error::invalid_input(
+                "boolean query must have at least one should/must query".to_string(),
+            ));
+        }
+
+        if let Some(minimum) = minimum_should_match {
+            return Ok(Arc::new(MinimumShouldMatchExec::new(
+                should,
+                must,
+                must_not,
+                boolean_schema,
+                minimum,
+                params.limit,
+            )));
+        }
+
+        let should =
+            build_boolean_query_children_with_schema(BoolSlot::Should, should, boolean_schema)?
                 .ok_or_else(|| {
                     Error::internal(
                         "boolean should planning returned no execution plan".to_string(),
                     )
                 })?;
-                let must = build_boolean_query_children_with_schema(
-                    BoolSlot::Must,
-                    must,
-                    boolean_schema.clone(),
-                )?;
-                let must_not = build_boolean_query_children_with_schema(
-                    BoolSlot::MustNot,
-                    must_not,
-                    boolean_schema,
-                )?
-                .ok_or_else(|| {
-                    Error::internal(
-                        "boolean must-not planning returned no execution plan".to_string(),
-                    )
-                })?;
-
-                if query.should.is_empty() && must.is_none() {
-                    return Err(Error::invalid_input(
-                        "boolean query must have at least one should/must query".to_string(),
-                    ));
-                }
-
-                Arc::new(BooleanQueryExec::new(
-                    query.clone(),
-                    params.clone(),
-                    should,
-                    must,
-                    must_not,
-                ))
-            }
-        };
-
-        Ok(plan)
+        Ok(Arc::new(BooleanQueryExec::new(
+            query.clone(),
+            params.clone(),
+            should,
+            must,
+            must_not,
+        )))
     }
 
     async fn plan_phrase_query(
@@ -3961,6 +4011,162 @@ mod tests {
         let mut empty = empty_orig.clone();
         normalize_fts_query(&mut empty);
         assert_eq!(empty, empty_orig);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_minimum_should_match_root_boolean(
+        #[values(false, true)] partial_index: bool,
+        #[values(false, true)] required: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            (
+                "body",
+                Utf8,
+                vec![
+                    "headphones wireless bluetooth",
+                    "headphones wireless noise cancelling",
+                    "headphones bluetooth travel",
+                    "headphones noise cancelling travel",
+                    "headphones wireless noise cancelling used",
+                    "speaker wireless travel",
+                    "headphones bluetooth noise cancelling travel",
+                    "headphones headphones headphones",
+                ]
+            ),
+            ("category", Int32, [1, 1, 1, 1, 1, 1, 2, 1])
+        )
+        .unwrap();
+
+        let initial = if partial_index {
+            batch.slice(0, 5)
+        } else {
+            batch.clone()
+        };
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(initial)], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .with_position(true)
+                .stem(false)
+                .remove_stop_words(false),
+            false,
+        )
+        .await
+        .unwrap();
+        if partial_index {
+            ds.append(
+                RecordBatchIterator::new([Ok(batch.slice(5, 3))], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let leaf = |text: &str| {
+            FtsQuery::Match(MatchQuery::new(text.into()).with_column(Some("body".into())))
+        };
+        let either = BooleanQuery::new([
+            (Occur::Should, leaf("wireless")),
+            (Occur::Should, leaf("bluetooth")),
+        ]);
+        let mut root = BooleanQuery::new([
+            (Occur::Should, either.into()),
+            (
+                Occur::Should,
+                PhraseQuery::new("noise cancelling".into())
+                    .with_column(Some("body".into()))
+                    .into(),
+            ),
+            (
+                Occur::Should,
+                MatchQuery::new("travel".into())
+                    .with_column(Some("body".into()))
+                    .with_boost(0.0)
+                    .into(),
+            ),
+            (Occur::MustNot, leaf("used")),
+        ]);
+        if required {
+            root = root.with_must(leaf("headphones"));
+        }
+        let query = FullTextSearchQuery::new_query(root.into());
+        // Unbounded ordinary Boolean results provide the expected scores, while
+        // the fixture independently specifies which documents match two clauses.
+        // In particular, row 0 matches both terms in the nested OR but only one
+        // immediate root clause, rows 2/3 match a zero-score clause, and row 4
+        // is prohibited. Row 6 passes lexical membership but not the prefilter.
+        let eligible: &[i32] = if required { &[1, 2, 3] } else { &[1, 2, 3, 5] };
+        let mut normal = ds.scan();
+        normal
+            .full_text_search(query.clone())
+            .unwrap()
+            .project(&["id", SCORE_COL])
+            .unwrap()
+            .prefilter(true)
+            .filter("category = 1")
+            .unwrap();
+        let normal_results = normal.try_into_batch().await.unwrap();
+        let rows = |result: &arrow_array::RecordBatch| {
+            result["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    result[SCORE_COL]
+                        .as_primitive::<Float32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect::<Vec<_>>()
+        };
+        let expected = rows(&normal_results)
+            .into_iter()
+            .filter(|(id, _)| eligible.contains(id))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), eligible.len());
+        let mut constrained = normal.clone();
+        constrained.with_minimum_should_match(Some(2));
+        assert!(
+            constrained
+                .explain_plan(false)
+                .await
+                .unwrap()
+                .contains("MinimumShouldMatch")
+        );
+        let actual = rows(&constrained.try_into_batch().await.unwrap());
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_id, actual_score), (expected_id, expected_score)) in
+            actual.iter().zip(&expected)
+        {
+            assert_eq!(actual_id, expected_id);
+            assert!((actual_score - expected_score).abs() < 1e-5);
+        }
+        constrained.limit(Some(2), None).unwrap();
+        assert_eq!(
+            rows(&constrained.try_into_batch().await.unwrap()),
+            actual[..2]
+        );
+        // An explicit default-equivalent threshold leaves existing scores and
+        // plans unchanged, rather than introducing a new execution path.
+        normal.with_minimum_should_match(Some(usize::from(!required)));
+        assert_eq!(
+            rows(&normal.try_into_batch().await.unwrap()),
+            rows(&normal_results)
+        );
     }
 
     #[tokio::test]

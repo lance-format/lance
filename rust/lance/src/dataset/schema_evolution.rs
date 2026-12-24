@@ -53,8 +53,9 @@ use lance_encoding::constants::{
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{
-    Fragment, apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID,
+    Fragment, IndexMetadata, apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID,
     plan_metadata_alter_columns,
 };
 use lance_table::system_index::mem_wal::UnsupportedSchemaChange;
@@ -1685,6 +1686,33 @@ async fn add_columns_from_stream(
     Ok(new_fragments)
 }
 
+/// Whether casting `cast_field_id` rewrites data that `index` depends on.
+///
+/// A cast touches an index when it targets a dependency field directly, an
+/// ancestor of one, or a descendant of one. When `index.keyed_fields()` names
+/// both a container column and stricter nested key fields under it (the key
+/// shape a `listelement` index writes, `[list_col, key_child]`), narrowing is
+/// inferred from that shape so an unindexed sibling under the container can
+/// still be cast. Covering fields always protect their full subtrees.
+fn cast_affects_index(cast_field_id: i32, index: &IndexMetadata, schema: &Schema) -> bool {
+    let keyed = index.keyed_fields();
+    let is_narrowed = |id: i32| {
+        keyed.iter().any(|&other| {
+            other != id
+                && schema
+                    .field_ancestry_by_id(other)
+                    .is_some_and(|ancestry| ancestry.iter().any(|field| field.id == id))
+        })
+    };
+    let dependencies: Vec<i32> = keyed
+        .iter()
+        .copied()
+        .filter(|&id| !is_narrowed(id))
+        .chain(index.covering_fields.iter().copied())
+        .collect();
+    field_affects_index(cast_field_id, &dependencies, schema)
+}
+
 /// Modify columns in the dataset, changing their name, type, or nullability.
 ///
 /// If a column has an index, its index will be preserved.
@@ -1823,25 +1851,25 @@ pub(super) async fn alter_columns(
     // is the silent drop this guard exists to abolish.
     if !cast_fields.is_empty() {
         let indices = load_all_indices(dataset).await?;
-        let affected: Vec<&lance_table::format::IndexMetadata> = indices
+        let schema = dataset.schema();
+        let affected: Vec<&IndexMetadata> = indices
             .iter()
             .filter(|idx| {
-                let dependency_fields = idx.dependency_fields();
                 cast_fields
                     .iter()
-                    .any(|(old, _)| dependency_fields.contains(&old.id))
+                    .any(|(old, _)| cast_affects_index(old.id, idx, schema))
             })
             .collect();
         if !affected.is_empty() {
-            let affected_cols: Vec<String> = cast_fields
+            let affected_cols = cast_fields
                 .iter()
                 .filter(|(old, _)| {
                     affected
                         .iter()
-                        .any(|i| i.dependency_fields().contains(&old.id))
+                        .any(|i| cast_affects_index(old.id, i, schema))
                 })
-                .map(|(old, _)| old.name.clone())
-                .collect();
+                .map(|(old, _)| schema.field_path_minimal(old.id))
+                .collect::<Result<Vec<_>>>()?;
             let affected_idx_names: Vec<String> = affected.iter().map(|i| i.name.clone()).collect();
             return Err(Error::invalid_input(format!(
                 "Cannot cast column(s) [{}] to a new type: they have {} index(es) \

@@ -11,6 +11,7 @@ pub(crate) use selection::{
 
 use std::{
     any::Any,
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     ops::Range,
     sync::Arc,
@@ -27,6 +28,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
+use lance_arrow::json::try_decode_json;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{
@@ -236,6 +238,7 @@ impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentCo
 #[derive(Debug, Clone)]
 enum FtsTraversal {
     Text,
+    Json,
     Struct {
         child_index: usize,
         child: Box<Self>,
@@ -248,7 +251,7 @@ enum FtsTraversal {
 impl FtsTraversal {
     fn list_depth(&self) -> usize {
         match self {
-            Self::Text => 0,
+            Self::Text | Self::Json => 0,
             Self::Struct { child, .. } => child.list_depth(),
             Self::List { child } => 1 + child.list_depth(),
         }
@@ -303,6 +306,12 @@ impl ResolvedFtsField {
             DocumentGranularity::Row => {
                 documents.reserve(num_rows);
                 for row_index in 0..num_rows {
+                    // A NULL JSON value is no document, as the index skips it.
+                    // Empty text would still give some tokenizers an empty token.
+                    if missing_json_value(&self.traversal, column.as_ref(), row_index) == Some(true)
+                    {
+                        continue;
+                    }
                     let mut text = String::new();
                     append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
                     documents.push(FtsDocument {
@@ -363,6 +372,32 @@ fn string_value(array: &dyn Array, index: usize) -> Result<Option<&str>> {
     }
 }
 
+/// JSON text of a value stored as JSONB, or already converted to text.
+fn json_value(array: &dyn Array, index: usize) -> Result<Option<Cow<'_, str>>> {
+    match array.data_type() {
+        DataType::LargeBinary if array.is_null(index) => Ok(None),
+        DataType::LargeBinary => Ok(Some(Cow::Owned(try_decode_json(
+            array.as_binary::<i64>().value(index),
+        )?))),
+        _ => Ok(string_value(array, index)?.map(Cow::Borrowed)),
+    }
+}
+
+/// For a JSON path without lists (a top-level JSON column or JSON inside
+/// structs), whether the row has no JSON value: the value or a struct above it
+/// is NULL. `None` for other paths, whose rows always keep a document.
+fn missing_json_value(traversal: &FtsTraversal, array: &dyn Array, index: usize) -> Option<bool> {
+    match traversal {
+        FtsTraversal::Json => Some(array.is_null(index)),
+        FtsTraversal::Struct { child_index, child } => {
+            let structs = array.as_struct();
+            let missing = missing_json_value(child, structs.column(*child_index).as_ref(), index)?;
+            Some(missing || array.is_null(index))
+        }
+        FtsTraversal::Text | FtsTraversal::List { .. } => None,
+    }
+}
+
 fn append_text(output: &mut String, text: &str) {
     if !output.is_empty() {
         output.push(' ');
@@ -380,6 +415,11 @@ fn append_row_text(
         FtsTraversal::Text => {
             if let Some(text) = string_value(array, index)? {
                 append_text(output, text);
+            }
+        }
+        FtsTraversal::Json => {
+            if let Some(text) = json_value(array, index)? {
+                append_text(output, &text);
             }
         }
         FtsTraversal::Struct { child_index, child } => {
@@ -433,7 +473,7 @@ fn collect_element_documents(
     documents: &mut Vec<FtsDocument>,
 ) -> Result<()> {
     match traversal {
-        FtsTraversal::Text => Err(Error::internal(
+        FtsTraversal::Text | FtsTraversal::Json => Err(Error::internal(
             "ListElement FTS traversal did not encounter its list boundary".to_string(),
         )),
         FtsTraversal::Struct { child_index, child } => {
@@ -587,7 +627,7 @@ fn build_fts_traversal(
             Ok(FtsTraversal::Text)
         }
         _ if field.logical_type == LogicalType::from("json") && remaining_names.is_empty() => {
-            Ok(FtsTraversal::Text)
+            Ok(FtsTraversal::Json)
         }
         data_type if !remaining_names.is_empty() => Err(Error::invalid_input(format!(
             "FTS field '{}' has type {data_type} and cannot contain child '{}'",

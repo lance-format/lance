@@ -631,6 +631,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS builder")?;
         self.validate_build()?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -674,6 +675,7 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS builder")?;
         if old_data_filters.len() != old_segments.len() {
             return Err(Error::invalid_input(format!(
                 "inverted merge: expected one old-data filter per source segment \
@@ -707,6 +709,7 @@ impl InvertedIndexBuilder {
         >,
         total_partitions: Option<u64>,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS source update")?;
         self.validate_build()?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -1437,6 +1440,7 @@ impl InvertedIndexBuilder {
         covered: &[i32],
         existing_tokens: &HashMap<u64, Arc<TokenSet>>,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         self.validate_build()?;
         let can_copy = !src_store.is_same_storage_binding(dest_store);
         let policy = resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params));
@@ -3173,6 +3177,7 @@ impl InnerBuilder {
         &mut self,
         mapping: RowAddrTranslatorRef<'_>,
     ) -> Result<Vec<u32>> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         // One partition's documents are the unit of translation.
         let mapping = mapping.resolve(self.docs.row_ids().iter().copied()).await?;
         // for the docs, we need to remove the rows that are removed from the doc set,
@@ -3341,6 +3346,7 @@ impl InnerBuilder {
     }
 
     pub async fn write(&mut self, store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS partition write")?;
         self.write_with_options(store, PartitionWriteOptions::default())
             .await
     }

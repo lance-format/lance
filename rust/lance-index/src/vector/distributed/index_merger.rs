@@ -1273,6 +1273,7 @@ pub async fn merge_partial_vector_auxiliary_files(
     target_dir: &lance_io::storage::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    crate::resources::admission::check_unscoped_index_build("vector auxiliary merge")?;
     merge_partial_vector_auxiliary_files_inner(
         storage,
         aux_paths,
@@ -1292,6 +1293,7 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    crate::resources::admission::check_unscoped_index_build("filtered vector auxiliary merge")?;
     if aux_paths.len() != row_filters.len() {
         return Err(Error::invalid_input(format!(
             "Expected one row filter per auxiliary file, got {} files and {} filters",

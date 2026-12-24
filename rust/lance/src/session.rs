@@ -529,6 +529,17 @@ impl Session {
         self.table_session.spill_store()
     }
 
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance::session::Session) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.table_session.shared_spill_store()
+    }
+
     /// Create a session with custom backends for both caches.
     ///
     /// Each [`CacheSpec`] controls one tier. [`CacheSpec::Default`] uses that

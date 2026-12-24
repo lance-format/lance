@@ -1605,6 +1605,11 @@ impl Dataset {
                         .with_fts_index_name(index_name.extract::<String>()?)
                         .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 }
+                if let Some(minimum) = full_text_query.get_item("minimum_should_match")?
+                    && !minimum.is_none()
+                {
+                    scanner.with_minimum_should_match(Some(minimum.extract::<usize>()?));
+                }
                 let query_value = full_text_query
                     .get_item("query")?
                     .ok_or_else(|| PyKeyError::new_err("query must be specified"))?;

@@ -143,6 +143,7 @@ pub(crate) async fn remap_index_with_budget(
     owned_fragments: Option<&RoaringBitmap>,
     shared_budget: Option<Arc<SharedDecodedBudget>>,
 ) -> Result<RemapResult> {
+    lance_index::resources::admission::check_unscoped_index_build("index remap")?;
     // A remap is maintenance: a segment the tagged reader excludes from the
     // listing is still reachable here (its caller decided whether to touch
     // it), so the metadata comes from the maintenance lookup.

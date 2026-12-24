@@ -46,6 +46,7 @@ pub(in crate::index) async fn merge_segments(
     has_remapped_coverage: bool,
     staged: Option<&StagedRemappingPlans>,
 ) -> Result<(IndexMetadata, bool)> {
+    lance_index::resources::admission::check_unscoped_index_build("FM index segment merge")?;
     let merge = SegmentMerge::new(dataset, "FMIndex", &segments)?;
     let live_fragments = &dataset.table_state.fragment_bitmap;
     let mut fragment_bitmap = RoaringBitmap::new();

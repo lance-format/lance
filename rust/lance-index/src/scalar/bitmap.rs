@@ -382,6 +382,10 @@ fn in_list_offset(
 ///
 /// This index works best for low-cardinality columns, where the number of unique values is small.
 /// The bitmap stores a list of row ids where the value is present.
+///
+/// Equality and IN searches follow SQL three-valued logic. When NULL tracking is enabled,
+/// equality to NULL and IN lists containing NULL read all postings to identify
+/// rows where the result is unknown. Use [`SargableQuery::IsNull`] to find NULL values.
 #[derive(Clone, Debug)]
 pub struct BitmapIndex {
     /// Maps each unique value to its bitmap location in the index file
@@ -1166,10 +1170,16 @@ impl BitmapIndex {
         Ok(bitmap.into_owned())
     }
 
+    async fn load_all_rows(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
+        let offsets = self.index_map.values().copied().collect();
+        let mut rows = self.load_contiguous_range(offsets, metrics).await?;
+        rows |= self.null_map.as_ref();
+        Ok(rows)
+    }
+
     async fn load_in_list(
         &self,
         values: &dyn Array,
-        has_null: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<RowAddrTreeMap> {
         let mut offsets = (0..values.len())
@@ -1188,26 +1198,17 @@ impl BitmapIndex {
             {
                 let parallelism =
                     get_num_compute_intensive_cpus().min(self.store.io_parallelism().max(1));
-                let mut result = self
-                    .union_in_postings(&offsets, metrics, parallelism)
-                    .await?;
-                if has_null {
-                    result |= self.null_map.as_ref();
-                }
-                return Ok(result);
+                return self.union_in_postings(&offsets, metrics, parallelism).await;
             }
         }
 
-        let mut bitmaps: Vec<_> =
+        let bitmaps: Vec<_> =
             stream::iter(offsets.into_iter().map(|offset| async move {
                 self.load_bitmap_at(offset, Some(metrics), true).await
             }))
             .buffer_unordered(get_num_compute_intensive_cpus())
             .try_collect()
             .await?;
-        if has_null && !self.null_map.is_empty() {
-            bitmaps.push(Held::unheld(self.null_map.clone()));
-        }
         let bitmap_refs: Vec<_> = bitmaps.iter().map(|bitmap| bitmap.as_ref()).collect();
         Ok(RowAddrTreeMap::union_all(&bitmap_refs))
     }
@@ -1590,6 +1591,7 @@ impl BitmapIndex {
         dest_store: &dyn IndexStore,
         old_data_filters: &[Option<super::OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("bitmap merge segments")?;
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "cannot merge bitmap index without at least one source segment".to_string(),
@@ -1865,6 +1867,7 @@ impl BitmapIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("Bitmap remap")?;
         let mut writer = new_bounded_bitmap_batch_writer(
             dest_store,
             BITMAP_LOOKUP_NAME,
@@ -1921,8 +1924,12 @@ impl ScalarIndex for BitmapIndex {
             SargableQuery::Equals(val) => {
                 metrics.record_comparisons(1);
                 if val.is_null() {
-                    // Querying FOR nulls - they are the TRUE result, not NULL result
-                    ((*self.null_map).clone(), None)
+                    let null_rows = if options.track_nulls() {
+                        Some(self.load_all_rows(metrics).await?)
+                    } else {
+                        None
+                    };
+                    (RowAddrTreeMap::default(), null_rows)
                 } else {
                     let key = OrderableScalarValue(val.clone());
                     let bitmap = self.load_bitmap(&key, Some(metrics)).await?;
@@ -1944,14 +1951,15 @@ impl ScalarIndex for BitmapIndex {
             SargableQuery::IsIn(values) => {
                 metrics.record_comparisons(values.len());
 
-                let has_null = values.logical_null_count() > 0;
-                let result = self
-                    .load_in_list(values.as_ref(), has_null, metrics)
-                    .await?;
-
-                // If the query explicitly includes null, then nulls are TRUE (not NULL)
-                // Otherwise, nulls remain NULL (unknown)
-                let null_rows = if has_null { None } else { tracked_null_rows() };
+                let result = self.load_in_list(values.as_ref(), metrics).await?;
+                let null_rows = if values.is_empty() {
+                    None
+                } else if options.track_nulls() && values.logical_null_count() > 0 {
+                    // NULL in the list makes every non-matching row unknown.
+                    Some(self.load_all_rows(metrics).await? - &result)
+                } else {
+                    tracked_null_rows()
+                };
                 (result, null_rows)
             }
             SargableQuery::IsNull() => {
@@ -2080,6 +2088,7 @@ impl ScalarIndex for BitmapIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("bitmap update")?;
         // Updating is the single-segment case of a segment merge: union this
         // index's data with `new_data` into one segment. Delegating here (rather
         // than duplicating the write) is what makes the result preserve this
@@ -2756,6 +2765,7 @@ impl BitmapIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("bitmap build")?;
         Self::streaming_build_and_write(data, Vec::new(), index_store, BITMAP_LOOKUP_NAME).await
     }
 
@@ -3590,6 +3600,7 @@ pub async fn merge_bitmap_indices(
     dest_store: &dyn IndexStore,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("bitmap segment merge")?;
     let Some(first) = source_indices.first() else {
         return Err(Error::invalid_input(
             "Bitmap segment merge requires at least one source segment".to_string(),
@@ -3659,6 +3670,7 @@ impl BasicTrainer for BitmapIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("bitmap trainer")?;
         let data = stage_until_first_batch(progress.as_ref(), "sort_values", data).await?;
         progress
             .stage_start("write_bitmap_index", None, "files")
@@ -4585,8 +4597,11 @@ mod tests {
         assert!(!wins(&mostly_scattered, 4));
     }
 
+    #[rstest]
+    #[case::without_null(false)]
+    #[case::with_null(true)]
     #[tokio::test]
-    async fn test_bitmap_in_batches_only_selected_posting_runs() {
+    async fn test_bitmap_in_batches_only_selected_posting_runs(#[case] has_null: bool) {
         let (_dir, store) = test_util::index_store();
         let mut writer =
             new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
@@ -4610,13 +4625,20 @@ mod tests {
 
         let selected = (1..10).chain(20..29).collect::<Vec<_>>();
         let mut keys = selected.iter().copied().rev().map(Some).collect::<Vec<_>>();
-        keys.extend([Some(1), Some(99), None]);
+        keys.extend([Some(1), Some(99)]);
+        if has_null {
+            keys.push(None);
+        }
         let query = SargableQuery::IsIn(Arc::new(Int32Array::from(keys)));
         for batches in [2, 0] {
             let metrics = LocalMetricsCollector::default();
             let result = lance_core::utils::tokio::with_compute_concurrency(
                 std::num::NonZeroUsize::new(2).unwrap(),
-                index.search(&query, &metrics),
+                index.search_with_options(
+                    &query,
+                    SearchOptions::default().with_track_nulls(!has_null),
+                    &metrics,
+                ),
             )
             .await
             .unwrap();
@@ -4625,14 +4647,33 @@ mod tests {
             };
             assert_eq!(
                 test_util::row_addrs(&rows.true_rows()),
-                selected
-                    .iter()
-                    .map(|&key| key as u64)
+                selected.iter().map(|&key| key as u64).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                test_util::row_addrs(rows.null_rows()),
+                if has_null { vec![] } else { vec![100] }
+            );
+            assert_eq!(metrics.batch_reads(), batches);
+        }
+
+        if has_null {
+            let SearchResult::Exact(rows) =
+                index.search(&query, &NoOpMetricsCollector).await.unwrap()
+            else {
+                panic!("expected exact IN result");
+            };
+            assert_eq!(
+                test_util::row_addrs(&rows.true_rows()),
+                selected.iter().map(|&key| key as u64).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                test_util::row_addrs(rows.null_rows()),
+                (0..40)
+                    .filter(|key| !selected.contains(key))
+                    .map(|key| key as u64)
                     .chain([100])
                     .collect::<Vec<_>>()
             );
-            assert!(rows.null_rows().is_empty());
-            assert_eq!(metrics.batch_reads(), batches);
         }
 
         // Same endpoints, different interior. Reuse point postings if cached,
@@ -6493,6 +6534,92 @@ mod tests {
             .flat_map(|key| (0..num_rows).map(move |row| (key, row)))
             .collect::<Vec<_>>();
         assert_eq!(lookup_pairs(index.as_ref(), keys).await, expected);
+    }
+
+    #[rstest]
+    #[case::equals_null(SargableQuery::Equals(ScalarValue::Int32(None)), &[], &[0, 1, 2])]
+    #[case::equals_untyped_null(SargableQuery::Equals(ScalarValue::Null), &[], &[0, 1, 2])]
+    #[case::in_value(SargableQuery::IsIn(Arc::new(Int32Array::from(vec![0]))), &[1], &[0])]
+    #[case::in_value_and_null(
+        SargableQuery::IsIn(Arc::new(Int32Array::from(vec![Some(0), None]))),
+        &[1], &[0, 2]
+    )]
+    #[case::in_missing_and_null(
+        SargableQuery::IsIn(Arc::new(Int32Array::from(vec![Some(99), None]))),
+        &[], &[0, 1, 2]
+    )]
+    #[case::in_all_null(
+        SargableQuery::IsIn(new_null_array(&DataType::Int32, 2)), &[], &[0, 1, 2]
+    )]
+    #[case::in_untyped_null(
+        SargableQuery::IsIn(new_null_array(&DataType::Null, 1)), &[], &[0, 1, 2]
+    )]
+    #[case::in_empty(SargableQuery::IsIn(new_empty_array(&DataType::Int32)), &[], &[])]
+    #[case::in_empty_untyped(SargableQuery::IsIn(new_empty_array(&DataType::Null)), &[], &[])]
+    #[case::is_null(SargableQuery::IsNull(), &[0], &[])]
+    #[tokio::test]
+    async fn test_bitmap_null_literals(
+        #[case] query: SargableQuery,
+        #[case] true_indices: &[usize],
+        #[case] null_indices: &[usize],
+        #[values(0, 1, 3)] num_rows: usize,
+        #[values(false, true)] track_nulls: bool,
+    ) {
+        let (_dir, store) = test_util::index_store();
+        // Slices exercise an empty index, an all-NULL column, and mixed values.
+        let batch = record_batch!(
+            ("value", Int32, [None, Some(0), Some(5)]),
+            (ROW_ADDR, UInt64, [addr(0, 0), addr(1, 0), addr(1, 1)])
+        )
+        .unwrap()
+        .slice(0, num_rows);
+        let row_addrs = batch[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .clone();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::once(async move { Ok(batch) }),
+        ));
+        BitmapIndexPlugin::train_bitmap_index(data, store.as_ref())
+            .await
+            .unwrap();
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        let expected_rows = |indices: &[usize]| {
+            indices
+                .iter()
+                .filter(|&&idx| idx < num_rows)
+                .map(|&idx| row_addrs[idx])
+                .collect::<Vec<_>>()
+        };
+
+        // Check both cold and warm caches, and the default search entry point.
+        for _ in 0..2 {
+            let result = if track_nulls {
+                index.search(&query, &NoOpMetricsCollector).await
+            } else {
+                index
+                    .search_with_options(
+                        &query,
+                        SearchOptions::default().with_track_nulls(false),
+                        &NoOpMetricsCollector,
+                    )
+                    .await
+            }
+            .unwrap();
+            let SearchResult::Exact(rows) = result else {
+                panic!("expected exact search result");
+            };
+            assert_eq!(
+                test_util::row_addrs(&rows.true_rows()),
+                expected_rows(true_indices)
+            );
+            assert_eq!(
+                test_util::row_addrs(rows.null_rows()),
+                expected_rows(if track_nulls { null_indices } else { &[] })
+            );
+        }
     }
 
     #[tokio::test]

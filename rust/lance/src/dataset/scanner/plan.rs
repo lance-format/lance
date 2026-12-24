@@ -814,6 +814,30 @@ impl Scanner {
     }
 
     pub(super) fn validate_options(&self) -> Result<()> {
+        if let Some(minimum) = self.minimum_should_match {
+            let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
+                self.full_text_query.as_ref().map(|q| &q.query)
+            else {
+                return Err(Error::invalid_input(
+                    "minimum_should_match requires a root Boolean full-text query",
+                ));
+            };
+            if minimum > query.should.len() {
+                return Err(Error::invalid_input(format!(
+                    "minimum_should_match {minimum} exceeds the {} SHOULD clauses",
+                    query.should.len()
+                )));
+            }
+            if self.pagination.is_some()
+                || self.nearest.is_some()
+                || self.minhash_query.is_some()
+                || self.filter.query_filter.is_some()
+            {
+                return Err(Error::not_supported(
+                    "minimum_should_match does not support cursor pagination or combined search queries",
+                ));
+            }
+        }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
         }

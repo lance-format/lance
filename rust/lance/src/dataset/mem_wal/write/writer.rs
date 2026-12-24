@@ -36,7 +36,7 @@ use super::config::ShardWriterConfig;
 use super::handlers::{IndexApplyHandler, MemTableFlushHandler, sweep_expired_frozen};
 use super::replay::{ReplayResult, replay_memtable_from_wal};
 use super::schema::{
-    Incoming, WriterSchema, same_index_set, validate_against_logical_schema,
+    Incoming, WriterSchema, prepare_logical_batches, same_index_set,
     validate_wal_only_batch_schemas,
 };
 use super::stats::{
@@ -1672,7 +1672,7 @@ impl ShardWriter {
     /// If another writer has taken over, the WAL flush will fail with
     /// `AlreadyExists`, indicating this writer has been fenced.
     #[instrument(name = "sw_put", level = "info", skip_all, fields(batch_count = batches.len(), shard_id = %self.config.shard_id))]
-    pub async fn put(&self, batches: Vec<RecordBatch>) -> Result<WriteResult> {
+    pub async fn put(&self, mut batches: Vec<RecordBatch>) -> Result<WriteResult> {
         Self::validate_non_empty(&batches)?;
 
         match &self.mode {
@@ -1691,7 +1691,7 @@ impl ShardWriter {
                 backpressure,
                 logical_schema,
             } => {
-                validate_against_logical_schema(logical_schema, &batches)?;
+                prepare_logical_batches(logical_schema, &mut batches)?;
                 validate_wal_only_batch_schemas(&batches)?;
                 self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure)
                     .await
@@ -1845,7 +1845,7 @@ impl ShardWriter {
     /// to wait on. `None` when `durable_write` is off. See [`Self::put_no_wait`].
     async fn put_memtable_no_wait(
         &self,
-        incoming: Incoming,
+        mut incoming: Incoming,
         state_lock: &Arc<RwLock<WriterState>>,
         writer_state: &Arc<SharedWriterState>,
         backpressure: &Arc<dyn BackpressureController>,

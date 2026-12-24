@@ -329,7 +329,11 @@ impl PQBuildParams {
     /// Each sub-vector codebook is trained with [`Self::kmeans_algorithm`].
     ///
     /// If the [`DistanceType`] is [`DistanceType::Cosine`], the input data will be normalized.
+    ///
+    /// Returns [`Error::NotSupported`] under a process-wide index build policy.
+    /// A supplied codebook seeds training and is subject to the same admission check.
     pub fn build(&self, data: &dyn Array, distance_type: DistanceType) -> Result<ProductQuantizer> {
+        crate::resources::admission::check_unscoped_index_build("PQ training")?;
         assert_eq!(data.null_count(), 0);
         let fsl = data.as_fixed_size_list_opt().ok_or(Error::index(format!(
             "PQ builder: input is not a FixedSizeList: {}",

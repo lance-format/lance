@@ -811,6 +811,7 @@ impl RTreeIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree segment merge")?;
         if source_indices.is_empty() {
             return Err(Error::invalid_input(
                 "RTree merge requires at least one source index",
@@ -965,6 +966,7 @@ impl RTreeIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree remap")?;
         // A legacy segment may store a page size of 1, which is only valid
         // while it holds at most one item. Such a tree is a single page at any
         // page size, so repack it with the smallest one the writer accepts
@@ -1153,6 +1155,7 @@ pub async fn merge_rtree_indices(
     dest_store: &dyn IndexStore,
     old_data_filters: &[Option<OldIndexDataFilter>],
 ) -> Result<CreatedIndex> {
+    lance_index::resources::admission::check_unscoped_index_build("R-tree segment merge")?;
     RTreeIndex::merge_segments(
         source_indices,
         None,
@@ -1307,6 +1310,7 @@ impl ScalarIndex for RTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree update")?;
         Self::merge_segments(
             &[Arc::new(self.clone())],
             Some(new_data),
@@ -1674,6 +1678,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("rtree trainer")?;
         Self::validate_schema(&data.schema())?;
 
         let request = request

@@ -8,23 +8,24 @@ use std::sync::atomic::Ordering;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int32Array, RecordBatch,
     RecordBatchIterator, StringArray, StructArray, UInt64Array, record_batch,
     types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
-use datafusion_expr::{col, lit};
+use datafusion_expr::{Expr, Operator as ComparisonOperator, col, expr::BinaryExpr, lit};
 use futures::FutureExt;
 use lance_core::datatypes::OnMissing;
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID};
+use lance_datafusion::planner::Planner;
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
 use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, try_collect_query_tokens};
 use lance_index::scalar::inverted::{DocumentGranularity, InvertedIndexParams};
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
@@ -51,14 +52,14 @@ use super::*;
 
 // Small existing retrieval fixtures keep these tests focused on assignment
 // semantics; the evaluator's search, visibility and mask algebra stay native.
-async fn assigned_scalar_fixture(stable_row_ids: bool) -> Arc<Dataset> {
+async fn assigned_scalar_fixture(stable_row_ids: bool, index_type: IndexType) -> Arc<Dataset> {
     let mut ds = write_vector_dataset(4, 2, 4, stable_row_ids).await;
     for column in ["grp", "tag"] {
         ds.create_index(
             &[column],
-            IndexType::BTree,
+            index_type,
             None,
-            &ScalarIndexParams::default(),
+            &ScalarIndexParams::new(index_type.to_string()),
             true,
         )
         .await
@@ -129,11 +130,12 @@ fn assert_assigned_unknown(
 #[tokio::test]
 async fn assigned_scalar_workers(
     #[values(false, true)] stable_row_ids: bool,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
     #[case] index_name: &str,
     #[case] expr: datafusion_expr::Expr,
     #[case] sql: &str,
 ) {
-    let ds = assigned_scalar_fixture(stable_row_ids).await;
+    let ds = assigned_scalar_fixture(stable_row_ids, index_type).await;
     let segments = ds.load_indices_by_name(index_name).await.unwrap();
     let assigned = segments
         .iter()
@@ -153,6 +155,11 @@ async fn assigned_scalar_workers(
     assert_eq!(coverage, scope);
     assert_eq!(complete.domain, MaskDomain::RowAddress);
     assigned_transport_round_trip(&complete, &coverage);
+    let incomplete =
+        evaluate_assigned_scalar_filter(&ds, index_name, &expr, &scope, &assigned[..1], &[])
+            .await
+            .unwrap();
+    assert_assigned_unknown(&ds, &scope, &incomplete);
 
     let mut oracle = ds.scan();
     oracle
@@ -233,11 +240,12 @@ async fn assigned_scalar_workers(
 #[case::unknown_fragment("unknown_fragment", "unknown fragment")]
 #[tokio::test]
 async fn assigned_scalar_invalid_assignment(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
     #[case] invalid: &str,
     #[case] message: &str,
     #[values(false, true)] empty_scope: bool,
 ) {
-    let ds = assigned_scalar_fixture(false).await;
+    let ds = assigned_scalar_fixture(false, index_type).await;
     let segments = ds.load_indices_by_name("grp_idx").await.unwrap();
     let mut assigned = vec![segments[0].uuid];
     let mut scope = if empty_scope {
@@ -274,11 +282,12 @@ async fn assigned_scalar_invalid_assignment(
 #[rstest]
 #[tokio::test]
 async fn assigned_scalar_empty_states(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
     #[values(false, true)] empty_scope: bool,
     #[values(false, true)] empty_assignment: bool,
     #[values(false, true)] ignored_selected: bool,
 ) {
-    let ds = assigned_scalar_fixture(false).await;
+    let ds = assigned_scalar_fixture(false, index_type).await;
     // Keep an out-of-scope fragment to distinguish scoped unknown from all_rows.
     let scope = if empty_scope {
         RoaringBitmap::new()
@@ -328,7 +337,10 @@ async fn assigned_scalar_empty_states(
 }
 
 #[rstest]
-#[case::bitmap(IndexType::Bitmap, lance_index::scalar::BuiltinIndexType::Bitmap)]
+#[case::bloom(
+    IndexType::BloomFilter,
+    lance_index::scalar::BuiltinIndexType::BloomFilter
+)]
 #[case::zonemap(IndexType::ZoneMap, lance_index::scalar::BuiltinIndexType::ZoneMap)]
 #[tokio::test]
 async fn assigned_scalar_rejects_other_families(
@@ -363,12 +375,17 @@ async fn assigned_scalar_rejects_other_families(
     .await
     .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(error.to_string().contains("only B-tree"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("only B-tree, Bitmap, and LabelList"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
 async fn assigned_scalar_isolates_selected_index() {
-    let pinned = assigned_scalar_fixture(false).await;
+    let pinned = assigned_scalar_fixture(false, IndexType::BTree).await;
     let segments = pinned.load_indices_by_name("grp_idx").await.unwrap();
     let assigned = segments
         .iter()
@@ -451,16 +468,19 @@ async fn assigned_scalar_isolates_selected_index() {
     assert_eq!(scope, pinned.fragment_bitmap().as_ref().clone());
 }
 
+#[rstest]
 #[tokio::test]
-async fn assigned_scalar_snapshot_membership() {
-    let pinned = assigned_scalar_fixture(false).await;
+async fn assigned_scalar_snapshot_membership(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
+    let pinned = assigned_scalar_fixture(false, index_type).await;
     let old = pinned.load_indices_by_name("grp_idx").await.unwrap();
     let mut ds = pinned.as_ref().clone();
     ds.create_index(
         &["grp"],
-        IndexType::BTree,
+        index_type,
         Some("grp_idx".into()),
-        &ScalarIndexParams::default(),
+        &ScalarIndexParams::new(index_type.to_string()),
         true,
     )
     .await
@@ -488,8 +508,11 @@ async fn assigned_scalar_snapshot_membership() {
 #[case::tail(false)]
 #[case::overlay(true)]
 #[tokio::test]
-async fn assigned_scalar_coverage_and_overlay(#[case] overlay: bool) {
-    let pinned = assigned_scalar_fixture(false).await;
+async fn assigned_scalar_coverage_and_overlay(
+    #[case] overlay: bool,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
+    let pinned = assigned_scalar_fixture(false, index_type).await;
     let assigned = pinned
         .load_indices_by_name("grp_idx")
         .await
@@ -529,8 +552,11 @@ async fn assigned_scalar_coverage_and_overlay(#[case] overlay: bool) {
 
 #[rstest]
 #[tokio::test]
-async fn assigned_scalar_live_rows(#[values(false, true)] stable_row_ids: bool) {
-    let pinned = assigned_scalar_fixture(stable_row_ids).await;
+async fn assigned_scalar_live_rows(
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
+    let pinned = assigned_scalar_fixture(stable_row_ids, index_type).await;
     let assigned = pinned
         .load_indices_by_name("grp_idx")
         .await
@@ -566,21 +592,22 @@ async fn assigned_scalar_live_rows(#[values(false, true)] stable_row_ids: bool) 
 async fn assigned_scalar_compaction_coverage(
     #[case] fully_covered: bool,
     #[values(false, true)] stable_row_ids: bool,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
 ) {
     let pinned = if fully_covered {
         let mut ds = write_vector_dataset(8, 2, 4, stable_row_ids).await;
         ds.create_index(
             &["grp"],
-            IndexType::BTree,
+            index_type,
             Some("grp_idx".into()),
-            &ScalarIndexParams::default(),
+            &ScalarIndexParams::new(index_type.to_string()),
             true,
         )
         .await
         .unwrap();
         Arc::new(ds)
     } else {
-        assigned_scalar_fixture(stable_row_ids).await
+        assigned_scalar_fixture(stable_row_ids, index_type).await
     };
     assert_eq!(pinned.fragments().len(), 2);
     let mut ds = pinned.as_ref().clone();
@@ -711,8 +738,11 @@ async fn assigned_scalar_compaction_coverage(
     assigned_transport_round_trip(&bounds, &coverage);
 }
 
+#[rstest]
 #[tokio::test]
-async fn assigned_scalar_does_not_load_unassigned_payload() {
+async fn assigned_scalar_does_not_load_unassigned_payload(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let uri = tmp.path().to_str().unwrap();
     let mut ds = Dataset::write(batch_reader(vector_batch(0, 4, 2)), uri, None)
@@ -720,9 +750,9 @@ async fn assigned_scalar_does_not_load_unassigned_payload() {
         .unwrap();
     ds.create_index(
         &["grp"],
-        IndexType::BTree,
+        index_type,
         Some("grp_idx".into()),
-        &ScalarIndexParams::default(),
+        &ScalarIndexParams::new(index_type.to_string()),
         true,
     )
     .await
@@ -848,6 +878,988 @@ async fn assigned_scalar_propagates_io_without_fallback() {
 fn assigned_scalar_bound_transport(#[case] result: IndexExprResult) {
     // Representation tests only; these do not admit conservative index execution.
     assigned_transport_round_trip(&result, &RoaringBitmap::from_iter([0]));
+}
+
+#[rstest]
+#[case::eq("value = 1", vec![0, 3])]
+#[case::absent("value = 99", vec![])]
+#[case::ne("value <> 1", vec![1, 4, 5])]
+#[case::lt("value < 2", vec![0, 3])]
+#[case::le("value <= 2", vec![0, 1, 3, 5])]
+#[case::gt("value > 2", vec![4])]
+#[case::ge("value >= 2", vec![1, 4, 5])]
+#[case::between("value BETWEEN 1 AND 2", vec![0, 1, 3, 5])]
+#[case::in_duplicates("value IN (1, 1, 3)", vec![0, 3, 4])]
+#[case::not_in("value NOT IN (1, 3)", vec![1, 5])]
+#[case::null("value IS NULL", vec![2])]
+#[case::not_null("value IS NOT NULL", vec![0, 1, 3, 4, 5])]
+#[case::not("NOT (value = 1)", vec![1, 4, 5])]
+#[case::and("value >= 1 AND value < 3", vec![0, 1, 3, 5])]
+#[case::or("value = 1 OR value = 3", vec![0, 3, 4])]
+#[case::nested("NOT (value = 1 OR value = 3)", vec![1, 5])]
+#[case::all("value >= 1 OR value IS NULL", vec![0, 1, 2, 3, 4, 5])]
+#[tokio::test]
+async fn assigned_bitmap_predicates(
+    #[case] sql: &str,
+    #[case] expected_ids: Vec<i32>,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        (
+            "value",
+            Int32,
+            [Some(1), Some(2), None, Some(1), Some(3), Some(2)]
+        )
+    )
+    .unwrap();
+    assert_assigned_bitmap_batch(batch, sql, expected_ids, stable_row_ids).await;
+}
+
+#[rstest]
+#[case::eq(ComparisonOperator::Eq, vec![1, 2])]
+#[case::ne(ComparisonOperator::NotEq, vec![0, 3])]
+#[case::lt(ComparisonOperator::Lt, vec![0])]
+#[case::le(ComparisonOperator::LtEq, vec![0, 1, 2])]
+#[case::gt(ComparisonOperator::Gt, vec![3])]
+#[case::ge(ComparisonOperator::GtEq, vec![1, 2, 3])]
+#[tokio::test]
+async fn assigned_scalar_prepared_float_comparisons(
+    #[case] operator: ComparisonOperator,
+    #[case] expected_ids: Vec<i32>,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+    #[values(false, true)] float32: bool,
+    #[values(false, true)] negative_zero: bool,
+) {
+    let values: ArrayRef = if float32 {
+        Arc::new(Float32Array::from(vec![
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+        ]))
+    } else {
+        Arc::new(Float64Array::from(vec![
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+        ]))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+        ),
+        ("value", values),
+    ])
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["value"],
+        index_type,
+        Some("value_idx".into()),
+        &ScalarIndexParams::new(index_type.to_string()),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let zero = if negative_zero { -0.0f64 } else { 0.0f64 };
+    let literal = if float32 { lit(zero as f32) } else { lit(zero) };
+    let direct = Expr::BinaryExpr(BinaryExpr::new(
+        Box::new(col("value")),
+        operator,
+        Box::new(literal),
+    ));
+    let planner = Planner::new(Arc::new(Schema::from(ds.schema())));
+    let normalized = planner.optimize_expr(direct.clone()).unwrap();
+    let mut scan = ds.scan();
+    scan.filter(&format!("value {operator} {zero:?}"))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut ids = oracle["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, expected_ids);
+    let mut expected = oracle[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    // The direct expression must reach the Rust boundary without optimization.
+    // The normalized form also checks callers that already use the planner.
+    for expr in [direct, normalized] {
+        let (bounds, coverage) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert!(bounds.is_exact(), "{expr}");
+        assert_eq!(coverage, scope);
+        assert_eq!(bounds.domain, MaskDomain::RowAddress);
+        assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected);
+        assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
+        assigned_transport_round_trip(&bounds, &coverage);
+    }
+}
+
+async fn assert_assigned_bitmap_batch(
+    batch: RecordBatch,
+    sql: &str,
+    expected_ids: Vec<i32>,
+    stable_row_ids: bool,
+) {
+    let fragment_count = batch.num_rows().div_ceil(2);
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(
+                &["value"],
+                IndexType::Bitmap,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+            )
+            .fragments(vec![fragment])
+            .execute_uncommitted()
+            .await
+            .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    assert_eq!(segments.len(), fragment_count);
+    for segment in &segments {
+        assert_eq!(segment.fragment_bitmap.as_ref().unwrap().len(), 1);
+        assert_eq!(segment.index_version, i32::from(stable_row_ids));
+        assert!(segment.index_details.is_some());
+    }
+    let planner = Planner::new(Arc::new(arrow_schema::Schema::from(ds.schema())));
+    let expr = planner
+        .optimize_expr(planner.parse_filter(sql).unwrap())
+        .unwrap();
+    let assigned = segments.iter().rev().map(|s| s.uuid).collect::<Vec<_>>();
+    let (bounds, coverage) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &fragments, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact(), "{sql}");
+    assert_eq!(coverage, fragments);
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    let mut oracle = ds.scan();
+    oracle
+        .filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address();
+    if sql == "value = 1" {
+        let plan = oracle.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("value_idx"),
+            "{plan}"
+        );
+    }
+    let indexed = oracle.try_into_batch().await.unwrap();
+    oracle.use_scalar_index(false);
+    let unindexed = oracle.try_into_batch().await.unwrap();
+    assert_eq!(&indexed["id"], &unindexed["id"]);
+    assert_eq!(
+        unindexed["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        expected_ids.as_slice()
+    );
+    let mut expected = unindexed[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
+    assigned_transport_round_trip(&bounds, &coverage);
+}
+
+#[rstest]
+#[case::bare("value", vec![2, 5])]
+#[case::not("NOT value", vec![1, 4])]
+#[case::is_true("value IS TRUE", vec![2, 5])]
+#[case::is_false("value IS FALSE", vec![1, 4])]
+#[case::is_not_true("value IS NOT TRUE", vec![0, 1, 3, 4])]
+#[case::is_not_false("value IS NOT FALSE", vec![0, 2, 3, 5])]
+#[case::not_is_true("NOT (value IS TRUE)", vec![0, 1, 3, 4])]
+#[tokio::test]
+async fn assigned_bitmap_boolean(
+    #[case] sql: &str,
+    #[case] expected_ids: Vec<i32>,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        (
+            "value",
+            Boolean,
+            [None, Some(false), Some(true), None, Some(false), Some(true)]
+        )
+    )
+    .unwrap();
+    assert_assigned_bitmap_batch(batch, sql, expected_ids, stable_row_ids).await;
+}
+
+#[rstest]
+#[case::signed("value >= 0", vec![2, 3], false)]
+#[case::unsigned("value >= 9223372036854775808", vec![2, 3], true)]
+#[tokio::test]
+async fn assigned_bitmap_integer_boundaries(
+    #[case] sql: &str,
+    #[case] expected_ids: Vec<i32>,
+    #[case] unsigned: bool,
+) {
+    let values: ArrayRef = if unsigned {
+        Arc::new(UInt64Array::from(vec![
+            None,
+            Some(0),
+            Some(1u64 << 63),
+            Some(u64::MAX),
+        ]))
+    } else {
+        Arc::new(arrow_array::Int64Array::from(vec![
+            None,
+            Some(i64::MIN),
+            Some(0),
+            Some(i64::MAX),
+        ]))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("value", values),
+    ])
+    .unwrap();
+    assert_assigned_bitmap_batch(batch, sql, expected_ids, false).await;
+}
+
+#[rstest]
+#[case::range("value >= 'a'", vec![2, 3])]
+#[case::empty("value < ''", vec![])]
+#[tokio::test]
+async fn assigned_bitmap_strings(#[case] sql: &str, #[case] expected_ids: Vec<i32>) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Utf8, [None, Some(""), Some("a"), Some("z")])
+    )
+    .unwrap();
+    assert_assigned_bitmap_batch(batch, sql, expected_ids, false).await;
+}
+
+#[rstest]
+#[case::constant_true("TRUE")]
+#[case::constant_false("FALSE")]
+#[case::null_in("tag IN (1, NULL)")]
+#[case::null_not_in("tag NOT IN (1, NULL)")]
+#[case::null_comparison("tag = NULL")]
+#[case::computed("tag + 1 > 1")]
+#[case::mixed_column("tag >= 0 AND id > 1")]
+#[tokio::test]
+async fn assigned_bitmap_unknown(#[case] sql: &str) {
+    let ds = assigned_scalar_fixture(false, IndexType::Bitmap).await;
+    let planner = Planner::new(Arc::new(arrow_schema::Schema::from(ds.schema())));
+    let expr = planner
+        .optimize_expr(planner.parse_filter(sql).unwrap())
+        .unwrap();
+    let assigned = ds
+        .load_indices_by_name("tag_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let result = evaluate_assigned_scalar_filter(&ds, "tag_idx", &expr, &scope, &assigned, &[])
+        .await
+        .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+}
+
+#[rstest]
+#[tokio::test]
+async fn exact_scalar_prepared_empty_range(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
+    let ds = assigned_scalar_fixture(false, index_type).await;
+    let assigned = ds
+        .load_indices_by_name("grp_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    // The Rust API accepts a prepared Expr; this exercises native empty-range
+    // handling without a SQL optimizer turning the whole predicate into FALSE.
+    let expr = col("grp").gt(lit(1i32)).and(col("grp").lt(lit(1i32)));
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let (bounds, coverage) =
+        evaluate_assigned_scalar_filter(&ds, "grp_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(coverage, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    assert!(assigned_mask_addresses(&ds, &bounds.upper).is_empty());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+
+    let selected = assigned.into_iter().collect();
+    let scope = RoaringBitmap::from_iter([1]);
+    assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+    for result in [
+        evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+        evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected)).await,
+    ] {
+        let result = result.unwrap();
+        let ExactScalarEval::Exact { mask, domain } = result else {
+            panic!("prepared empty range must remain exact: {result:?}");
+        };
+        assert_eq!(domain, MaskDomain::RowAddress);
+        assert!(assigned_mask_addresses(&ds, mask.as_ref()).is_empty());
+    }
+}
+
+fn string_list_batch(ids: &[i32], labels: Vec<Option<Vec<Option<&str>>>>) -> RecordBatch {
+    let mut builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+    for entry in labels {
+        match entry {
+            Some(items) => {
+                for item in items {
+                    builder.values().append_option(item);
+                }
+                builder.append(true);
+            }
+            None => builder.append(false),
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "labels",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap()
+}
+
+fn large_string_list_batch(ids: &[i32], labels: Vec<Option<Vec<Option<&str>>>>) -> RecordBatch {
+    let mut builder =
+        arrow_array::builder::LargeListBuilder::new(arrow_array::builder::StringBuilder::new());
+    for entry in labels {
+        match entry {
+            Some(items) => {
+                for item in items {
+                    builder.values().append_option(item);
+                }
+                builder.append(true);
+            }
+            None => builder.append(false),
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "labels",
+            DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap()
+}
+
+fn parse_assigned_expr(ds: &Dataset, sql: &str) -> datafusion_expr::Expr {
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(Schema::from(ds.schema())));
+    planner
+        .optimize_expr(planner.parse_filter(sql).unwrap())
+        .unwrap()
+}
+
+async fn write_segmented_label_list(
+    batch: RecordBatch,
+    stable_row_ids: bool,
+    max_rows_per_file: usize,
+) -> Arc<Dataset> {
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["labels"], IndexType::LabelList, &params)
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("labels_idx", "labels", staged)
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+    let segments = ds.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(segments.len(), fragments.len() as usize);
+    let expected_version = if stable_row_ids {
+        lance_index::scalar::label_list::LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32
+    } else {
+        lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32
+    };
+    assert!(segments.iter().all(|s| s.index_version == expected_version));
+    ds
+}
+
+async fn assert_assigned_label_list_exact(
+    ds: &Arc<Dataset>,
+    sql: &str,
+    expected_ids: &[i32],
+    verify_plan: bool,
+) {
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let segments = ds.load_indices_by_name("labels_idx").await.unwrap();
+    let assigned = segments.iter().rev().map(|s| s.uuid).collect::<Vec<_>>();
+    let expr = parse_assigned_expr(ds, sql);
+    let (bounds, coverage) =
+        evaluate_assigned_scalar_filter(ds, "labels_idx", &expr, &fragments, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact(), "{sql}");
+    assert_eq!(coverage, fragments, "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress, "{sql}");
+    let mut scan = ds.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address();
+    if verify_plan {
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("labels_idx"),
+            "{sql}: {plan}"
+        );
+    }
+    let indexed = scan.try_into_batch().await.unwrap();
+    scan.use_scalar_index(false);
+    let unindexed = scan.try_into_batch().await.unwrap();
+    assert_eq!(&indexed["id"], &unindexed["id"], "{sql}");
+    assert_eq!(
+        unindexed["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        expected_ids,
+        "{sql}"
+    );
+    let mut expected_addrs = unindexed[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected_addrs.sort_unstable();
+    assert_eq!(
+        assigned_mask_addresses(ds, &bounds.lower),
+        expected_addrs,
+        "{sql}"
+    );
+    assert_eq!(
+        assigned_mask_addresses(ds, &bounds.upper),
+        expected_addrs,
+        "{sql}"
+    );
+    assigned_transport_round_trip(&bounds, &coverage);
+}
+
+#[rstest]
+#[case::has("array_has(labels, 'a')", vec![0, 4, 6])]
+#[case::contains_alias("array_contains(labels, 'a')", vec![0, 4, 6])]
+#[case::has_absent("array_has(labels, 'missing')", vec![])]
+#[case::has_any("array_has_any(labels, ['a', 'c'])", vec![0, 4, 6])]
+#[case::has_any_dup("array_has_any(labels, ['a', 'a', 'b'])", vec![0, 1, 4, 6])]
+#[case::has_all("array_has_all(labels, ['a', 'b'])", vec![0])]
+#[case::has_all_dup("array_has_all(labels, ['a', 'a'])", vec![0, 4, 6])]
+#[case::not_has("NOT array_has(labels, 'a')", vec![1, 2, 5])]
+#[case::not_has_any("NOT array_has_any(labels, ['a', 'b'])", vec![2, 5])]
+#[case::not_has_all("NOT array_has_all(labels, ['a', 'b'])", vec![1, 2, 4, 5, 6])]
+#[case::and_expr("array_has(labels, 'a') AND array_has(labels, 'b')", vec![0])]
+#[case::or_expr("array_has(labels, 'a') OR array_has(labels, 'b')", vec![0, 1, 4, 6])]
+#[case::nested_not("NOT (array_has(labels, 'a') OR array_has(labels, 'b'))", vec![2, 5])]
+#[tokio::test]
+async fn assigned_label_list_predicates(
+    #[case] sql: &str,
+    #[case] expected_ids: Vec<i32>,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3, 4, 5, 6],
+        vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![Some("b")]),
+            Some(vec![]),
+            None,
+            Some(vec![Some("a"), None]),
+            Some(vec![None]),
+            Some(vec![Some("a"), Some("a")]),
+        ],
+    );
+    let ds = write_segmented_label_list(batch, stable_row_ids, 3).await;
+    assert_assigned_label_list_exact(&ds, sql, &expected_ids, sql == "array_has(labels, 'a')")
+        .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_label_list_all_null_column(#[values(false, true)] stable_row_ids: bool) {
+    let batch = string_list_batch(&[0, 1, 2, 3], vec![None, None, None, None]);
+    let ds = write_segmented_label_list(batch, stable_row_ids, 2).await;
+    for sql in [
+        "array_has(labels, 'a')",
+        "NOT array_has(labels, 'a')",
+        "array_has_any(labels, ['a', 'b'])",
+        "NOT array_has_any(labels, ['a', 'b'])",
+    ] {
+        assert_assigned_label_list_exact(&ds, sql, &[], false).await;
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_label_list_integer_and_large_list(#[values(false, true)] stable_row_ids: bool) {
+    let ints = arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(2), None]),
+        Some(vec![]),
+        None,
+    ]);
+    let int_batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("labels", Arc::new(ints) as ArrayRef),
+    ])
+    .unwrap();
+    let ds = write_segmented_label_list(int_batch, stable_row_ids, 2).await;
+    assert_assigned_label_list_exact(&ds, "array_has_any(labels, [1, 2])", &[0, 1], true).await;
+    assert_assigned_label_list_exact(&ds, "NOT array_has(labels, 1)", &[1, 2], false).await;
+
+    let large_batch = large_string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![Some("b"), None]),
+            Some(vec![]),
+            None,
+        ],
+    );
+    let large_ds = write_segmented_label_list(large_batch, stable_row_ids, 2).await;
+    assert_assigned_label_list_exact(&large_ds, "array_has_all(labels, ['a', 'b'])", &[0], true)
+        .await;
+    assert_assigned_label_list_exact(&large_ds, "NOT array_has(labels, 'a')", &[1, 2], false).await;
+}
+
+#[rstest]
+#[case::null_needle("array_has(labels, NULL)")]
+#[case::empty_any("array_has_any(labels, [])")]
+#[case::empty_all("array_has_all(labels, [])")]
+#[case::null_in_any("array_has_any(labels, ['a', NULL])")]
+#[case::null_in_all("array_has_all(labels, ['a', NULL])")]
+#[case::null_list_any("array_has_any(labels, NULL)")]
+#[case::null_list_all("array_has_all(labels, NULL)")]
+#[case::whole_list_eq("labels = ['a']")]
+#[case::is_null("labels IS NULL")]
+#[case::is_not_null("labels IS NOT NULL")]
+#[case::mixed_unindexed("array_has(labels, 'a') AND id > 1")]
+#[tokio::test]
+async fn assigned_label_list_unknown(#[case] sql: &str) {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            Some(vec![Some("b"), None]),
+            Some(vec![]),
+            None,
+        ],
+    );
+    let ds = write_segmented_label_list(batch, false, 2).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("labels_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let expr = parse_assigned_expr(&ds, sql);
+    let result = evaluate_assigned_scalar_filter(&ds, "labels_idx", &expr, &scope, &assigned, &[])
+        .await
+        .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+}
+
+#[rstest]
+#[case::legacy_v0(0, false)]
+#[case::legacy_v0_empty_scope(0, true)]
+#[case::future_v3(3, false)]
+#[tokio::test]
+async fn assigned_label_list_rejects_unsupported_versions(
+    #[case] version: i32,
+    #[case] empty_scope: bool,
+) {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            None,
+            Some(vec![]),
+            Some(vec![Some("b")]),
+        ],
+    );
+    let ds = write_segmented_label_list(batch, false, 2).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = version;
+    let mutated = ds.as_ref().clone();
+    let mut manifest = mutated.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &mutated.table_state.storage,
+        mutated.table_state.commit_handler.as_ref(),
+        &mutated.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        mutated.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(mutated.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let expr = parse_assigned_expr(&mutated, "NOT array_has(labels, 'a')");
+    let err = evaluate_assigned_scalar_filter(&mutated, "labels_idx", &expr, &scope, &[], &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(
+        err.to_string().contains("unsupported format version"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn assigned_label_list_rejects_mixed_domains() {
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            Some(vec![Some("b")]),
+            None,
+            Some(vec![]),
+        ],
+    );
+    let ds = write_segmented_label_list(batch, true, 2).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    // Flip one segment to row-ID domain (v1) while the other remains row-address (v2).
+    indices[0].index_version =
+        lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32;
+    let uuids = indices.iter().map(|i| i.uuid).collect::<Vec<_>>();
+    let mutated = ds.as_ref().clone();
+    let mut manifest = mutated.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &mutated.table_state.storage,
+        mutated.table_state.commit_handler.as_ref(),
+        &mutated.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        mutated.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(mutated.checkout_version(loc.version).await.unwrap());
+    let expr = parse_assigned_expr(&mutated, "array_has(labels, 'a')");
+    let err = evaluate_assigned_scalar_filter(
+        &mutated,
+        "labels_idx",
+        &expr,
+        mutated.fragment_bitmap().as_ref(),
+        &uuids,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("mixes row-ID"), "{err}");
+}
+
+#[tokio::test]
+async fn assigned_label_list_workers_and_payload_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let batch = string_list_batch(
+        &[0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a")]),
+            Some(vec![Some("b")]),
+            Some(vec![Some("a"), None]),
+            None,
+        ],
+    );
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+    let mut staged = Vec::new();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["labels"], IndexType::LabelList, &params)
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("labels_idx", "labels", staged)
+        .await
+        .unwrap();
+    let segments = ds.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let seg0 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let seg1 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(1))
+        .unwrap()
+        .uuid;
+    let expr = parse_assigned_expr(&ds, "array_has(labels, 'a')");
+    let full_scope = ds.fragment_bitmap().as_ref().clone();
+
+    // Partial assignment over full scope must stay conservative unknown.
+    let partial = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr,
+        &full_scope,
+        &[seg0],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &full_scope, &partial);
+
+    // Duplicate and unknown UUIDs must fail.
+    let dup = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr,
+        &full_scope,
+        &[seg0, seg0],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(dup, Error::InvalidInput { .. }), "{dup}");
+    let unknown = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr,
+        &full_scope,
+        &[Uuid::new_v4()],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(unknown, Error::InvalidInput { .. }), "{unknown}");
+
+    // Delete unassigned seg1 payload and reopen to bypass caches.
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(seg1.to_string()))
+        .await
+        .unwrap();
+    let reopened = Arc::new(Dataset::open(uri).await.unwrap());
+    let scope0 = RoaringBitmap::from_iter([0]);
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&reopened, "labels_idx", &expr, &scope0, &[seg0], &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, scope0);
+    assert_eq!(
+        assigned_mask_addresses(&reopened, &bounds.lower),
+        vec![u64::from(RowAddress::new_from_parts(0, 0))]
+    );
+}
+
+#[rstest]
+#[case::negative_zero(-0.0f64)]
+#[case::positive_zero(0.0f64)]
+#[tokio::test]
+async fn assigned_label_list_float_zero_array_has(
+    #[case] target: f64,
+    #[values(false, true)] large_list: bool,
+) {
+    let rows = [
+        Some(vec![Some(-0.0f64)]),
+        Some(vec![Some(1.0f64)]),
+        Some(vec![Some(0.0f64)]),
+        None,
+    ];
+    let values: ArrayRef = if large_list {
+        let mut builder = arrow_array::builder::LargeListBuilder::new(
+            arrow_array::builder::Float64Builder::new(),
+        );
+        for entry in rows {
+            match entry {
+                Some(items) => {
+                    for item in items {
+                        builder.values().append_option(item);
+                    }
+                    builder.append(true);
+                }
+                None => builder.append(false),
+            }
+        }
+        Arc::new(builder.finish())
+    } else {
+        let mut builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::Float64Builder::new());
+        for entry in rows {
+            match entry {
+                Some(items) => {
+                    for item in items {
+                        builder.values().append_option(item);
+                    }
+                    builder.append(true);
+                }
+                None => builder.append(false),
+            }
+        }
+        Arc::new(builder.finish())
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("labels", values),
+    ])
+    .unwrap();
+    let ds = write_segmented_label_list(batch, false, 2).await;
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("labels_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    // Raw (unnormalized) DataFusion expression must match both -0.0 and 0.0.
+    let raw = datafusion::functions_nested::expr_fn::array_has(col("labels"), lit(target));
+    let (bounds, coverage) =
+        evaluate_assigned_scalar_filter(&ds, "labels_idx", &raw, &fragments, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(coverage, fragments);
+    assert_eq!(
+        assigned_mask_addresses(&ds, &bounds.lower),
+        vec![
+            u64::from(RowAddress::new_from_parts(0, 0)),
+            u64::from(RowAddress::new_from_parts(1, 0)),
+        ]
+    );
 }
 
 fn vector_batch(start: i32, count: i32, dim: i32) -> RecordBatch {
@@ -1773,6 +2785,257 @@ async fn fts_segment_search_and_stale_overlay_replay() {
         .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(texts.value(0), "submarine silent water");
+}
+
+#[rstest]
+#[tokio::test]
+async fn exact_scalar_nan_comparisons(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+    #[values(false, true)] float32: bool,
+) {
+    let (batch, nan) = if float32 {
+        (
+            record_batch!(("value", Float32, [1.0, -f32::NAN, f32::NAN])).unwrap(),
+            lit(f32::NAN),
+        )
+    } else {
+        (
+            record_batch!(("value", Float64, [1.0, -f64::NAN, f64::NAN])).unwrap(),
+            lit(f64::NAN),
+        )
+    };
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["value"],
+        index_type,
+        Some("value_idx".into()),
+        &ScalarIndexParams::new(index_type.to_string()),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    let selected = segments.iter().map(|segment| segment.uuid).collect();
+    let scope = RoaringBitmap::from_iter([1]);
+    let planner = Planner::new(Arc::new(Schema::from(ds.schema())));
+    let equality = col("value").eq(nan.clone());
+    let negative_nan = u64::from(RowAddress::new_from_parts(1, 0));
+    let positive_nan = u64::from(RowAddress::new_from_parts(2, 0));
+    for expr in [equality.clone(), planner.optimize_expr(equality).unwrap()] {
+        assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+        for (result, expected) in [
+            (
+                evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+                vec![negative_nan, positive_nan],
+            ),
+            (
+                evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
+                    .await,
+                vec![negative_nan],
+            ),
+        ] {
+            let ExactScalarEval::Exact { mask, domain } = result.unwrap() else {
+                panic!("expected exact evaluation for {expr}");
+            };
+            assert_eq!(domain, MaskDomain::RowAddress);
+            assert_eq!(assigned_mask_addresses(&ds, &mask), expected);
+        }
+    }
+
+    // Ordering against NaN needs the planner's comparison UDF.
+    let range = col("value").lt(nan);
+    for expr in [range.clone(), planner.optimize_expr(range).unwrap()] {
+        assert!(!can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+        for result in [
+            evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+            evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
+                .await,
+        ] {
+            assert!(matches!(
+                result.unwrap(),
+                ExactScalarEval::RequiresResidual { .. }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_scalar_system_column_requires_residual() {
+    let mut ds = write_vector_dataset(4, 2, 4, false).await;
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        Some("grp_idx".into()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let selected = ds
+        .load_indices_by_name("grp_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|segment| segment.uuid)
+        .collect::<HashSet<_>>();
+    let expr = col("grp").eq(lit(1i32)).and(col(ROW_ID).gt(lit(0u64)));
+    assert!(!can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+    for result in [
+        evaluate_exact_scalar_filter(&ds, &expr, None, &[]).await,
+        evaluate_scoped_exact_scalar_filter(&ds, &expr, None, &[], Some(&selected)).await,
+    ] {
+        assert!(matches!(
+            result.unwrap(),
+            ExactScalarEval::RequiresResidual { .. }
+        ));
+    }
+}
+
+#[rstest]
+#[case::eq(ComparisonOperator::Eq, vec![1, 2, 5, 6])]
+#[case::ne(ComparisonOperator::NotEq, vec![0, 3, 7, 8, 9])]
+#[case::lt(ComparisonOperator::Lt, vec![0])]
+#[case::le(ComparisonOperator::LtEq, vec![0, 1, 2, 5, 6])]
+#[case::gt(ComparisonOperator::Gt, vec![3, 7, 8, 9])]
+#[case::ge(ComparisonOperator::GtEq, vec![1, 2, 3, 5, 6, 7, 8, 9])]
+#[tokio::test]
+async fn exact_scalar_prepared_float_comparisons(
+    #[case] operator: ComparisonOperator,
+    #[case] expected_ids: Vec<i32>,
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+    #[values(false, true)] float32: bool,
+    #[values(false, true)] negative_zero: bool,
+) {
+    let values: ArrayRef = if float32 {
+        Arc::new(Float32Array::from(vec![
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+            Some(-0.0),
+            Some(0.0),
+            Some(2.0),
+            Some(-f32::NAN),
+            Some(f32::NAN),
+        ]))
+    } else {
+        Arc::new(Float64Array::from(vec![
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+            Some(-0.0),
+            Some(0.0),
+            Some(2.0),
+            Some(-f64::NAN),
+            Some(f64::NAN),
+        ]))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from((0..10).collect::<Vec<_>>())) as ArrayRef,
+        ),
+        ("value", values),
+    ])
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["value"],
+        index_type,
+        Some("value_idx".into()),
+        &ScalarIndexParams::new(index_type.to_string()),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    assert_eq!(ds.fragments().len(), 5);
+    let selected = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<HashSet<_>>();
+    let scope = ds
+        .fragment_bitmap()
+        .iter()
+        .filter(|&fragment| fragment != 3)
+        .collect::<RoaringBitmap>();
+    let zero = if negative_zero { -0.0f64 } else { 0.0f64 };
+    let literal = if float32 { lit(zero as f32) } else { lit(zero) };
+    let direct = Expr::BinaryExpr(BinaryExpr::new(
+        Box::new(col("value")),
+        operator,
+        Box::new(literal),
+    ));
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(Schema::from(ds.schema())));
+    let normalized = planner.optimize_expr(direct.clone()).unwrap();
+    let mut scan = ds.scan();
+    scan.filter(&format!("value {operator} {zero:?}"))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut ids = oracle["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, expected_ids);
+    let mut expected = oracle[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    let scoped_expected = expected
+        .iter()
+        .copied()
+        .filter(|address| scope.contains(RowAddress::from(*address).fragment_id()))
+        .collect::<Vec<_>>();
+    // Exercise the raw expression first, then callers that already normalize.
+    for expr in [direct, normalized] {
+        assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+        let full = evaluate_exact_scalar_filter(&ds, &expr, None, &[])
+            .await
+            .unwrap();
+        let ExactScalarEval::Exact { mask, domain } = full else {
+            panic!("expected exact full evaluation: {full:?}");
+        };
+        assert_eq!(domain, MaskDomain::RowAddress);
+        assert_eq!(assigned_mask_addresses(&ds, mask.as_ref()), expected);
+        let scoped =
+            evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&scope), &[], Some(&selected))
+                .await
+                .unwrap();
+        let ExactScalarEval::Exact { mask, domain } = scoped else {
+            panic!("expected exact scoped evaluation: {scoped:?}");
+        };
+        assert_eq!(domain, MaskDomain::RowAddress);
+        assert_eq!(assigned_mask_addresses(&ds, mask.as_ref()), scoped_expected);
+    }
 }
 
 #[tokio::test]

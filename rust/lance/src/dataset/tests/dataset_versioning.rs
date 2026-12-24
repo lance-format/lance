@@ -2767,6 +2767,26 @@ async fn test_create_branch_and_shallow_clone_from_other_branch() {
     );
 }
 
+/// A branch reads the files it inherits through its parent's registered base.
+/// On `memory://` that base must resolve to the store the table was written
+/// to, which holds the only copy of the files.
+#[rstest]
+#[case::root("memory://")]
+#[case::path("memory://table")]
+#[tokio::test]
+async fn test_memory_branch_reads_inherited_data(#[case] uri: &str) {
+    let mut root = Dataset::write(id_rows(0, 2), uri, None).await.unwrap();
+    root.append(id_rows(2, 2), None).await.unwrap();
+    let mut branch = root.create_branch("exp", 2, None).await.unwrap();
+
+    let ids = branch.scan().try_into_batch().await.unwrap();
+    let ids = ids["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, vec![0, 1, 2, 3]);
+
+    branch.delete("id = 0").await.unwrap();
+    assert_eq!(branch.count_rows(None).await.unwrap(), 3);
+}
+
 #[tokio::test]
 async fn test_main_branch_management() {
     let tempdir = TempDir::default();
@@ -5595,6 +5615,189 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     );
 }
 
+/// On a store without directories, deleting `a/b` must not remove a sibling
+/// `a/c` created while the delete runs. A sibling created before cleanup's
+/// final listing survives the cleanup. A sibling created during removal is
+/// refused by the delete's subtree intent and succeeds on retry.
+#[rstest]
+#[case::before_final_listing(false)]
+#[case::during_removal(true)]
+#[tokio::test]
+async fn test_delete_preserves_sibling_created_during_cleanup(#[case] during_removal: bool) {
+    let mut dataset = Dataset::write(id_rows(0, 2), "memory://", None)
+        .await
+        .unwrap();
+    dataset.create_branch("a/b", 1, None).await.unwrap();
+
+    let mut creator = dataset.clone();
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    // The proxy hook is synchronous, so keep the other client on a separate
+    // runtime and OS thread rather than blocking the async or CPU pools.
+    let creator_thread = std::thread::spawn(move || {
+        start_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let result = creator.create_branch("a/c", 1, None).await.map(|_| ());
+                done_tx.send(()).unwrap();
+                result
+            })
+    });
+
+    let target = branch_contents_path(&dataset.table_state.base, "a/b");
+    let tree = dataset.table_state.base.clone().join("tree");
+    let unlinked = AtomicBool::new(false);
+    let done_rx = Mutex::new(done_rx);
+    let has_created_sibling = Arc::new(AtomicBool::new(false));
+    let paused = has_created_sibling.clone();
+    let mut policy = ProxyBackendPolicy::new();
+    // The pause points assume that `delete` unlinks the ref, then registers
+    // its subtree intent before the final listing, then removes storage
+    // under `tree/` with a `list` or `delete`. `list_with_delimiter` does not
+    // reach this hook. The assertion after the delete catches a cleanup that
+    // never pauses.
+    policy.set_before_policy(
+        "create_during_cleanup",
+        Arc::new(move |method, path| {
+            if method == "delete" && path == &target {
+                unlinked.store(true, AtomicOrdering::SeqCst);
+                return Ok(());
+            }
+            let is_pause_point = if during_removal {
+                matches!(method, "list" | "delete") && path.prefix_matches(&tree)
+            } else {
+                method == "put"
+                    && path
+                        .filename()
+                        .is_some_and(|name| name.starts_with("delete-"))
+            };
+            if unlinked.load(AtomicOrdering::SeqCst)
+                && is_pause_point
+                && !paused.swap(true, AtomicOrdering::SeqCst)
+            {
+                start_tx.send(()).unwrap();
+                done_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let mut store = dataset.table_state.storage.as_ref().clone();
+    store.apply_wrapper(&BranchTagReadPolicy(Arc::new(Mutex::new(policy))));
+    dataset.refs = Refs::new(
+        Arc::new(store),
+        dataset.commit_handler(),
+        dataset.branch_location(),
+    );
+
+    dataset.delete_branch("a/b").await.unwrap();
+    assert!(
+        has_created_sibling.load(AtomicOrdering::SeqCst),
+        "cleanup never paused after the ref was unlinked"
+    );
+    let created = creator_thread.join().unwrap();
+    if during_removal {
+        let error = created.unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+        dataset.create_branch("a/c", 1, None).await.unwrap();
+    } else {
+        created.unwrap();
+    }
+    let branches = dataset.list_branches().await.unwrap();
+    assert_eq!(branches.keys().collect::<Vec<_>>(), vec!["a/c"]);
+    let sibling = dataset.checkout_branch("a/c").await.unwrap();
+    assert_eq!(sibling.count_rows(None).await.unwrap(), 2);
+}
+
+/// Deleting a nested branch removes everything stored under its directory,
+/// including every dataset directory, while its sibling keeps its data.
+#[rstest]
+#[case::memory("memory")]
+#[case::local("local")]
+#[case::file_object_store("file-object-store")]
+#[tokio::test]
+async fn test_delete_branch_removes_all_of_its_storage(#[case] store: &str) {
+    use crate::index::DatasetIndexExt;
+    use lance_index::{IndexType, scalar::ScalarIndexParams};
+
+    let tempdir = TempDir::default();
+    let uri = match store {
+        "memory" => "memory://".to_string(),
+        "local" => tempdir.path_str(),
+        _ => {
+            let path_prefix = if cfg!(windows) { "/" } else { "" };
+            format!("file-object-store://{path_prefix}{}", tempdir.path_str())
+        }
+    };
+    let mut root = Dataset::write(id_rows(0, 4), &uri, None).await.unwrap();
+    root.create_branch("a/c", 1, None).await.unwrap();
+    let mut deleted = root.create_branch("a/b", 1, None).await.unwrap();
+    deleted.append(id_rows(4, 2), None).await.unwrap();
+    deleted.delete("id = 0").await.unwrap();
+    deleted
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    // Directories the steps above do not write.
+    let base = deleted.table_state.base.clone();
+    for directory in ["_blobs", "_fri", "_a1b2c3d4_mem_wal"] {
+        root.table_state
+            .storage
+            .put(&base.clone().join(directory).join("file"), b"x")
+            .await
+            .unwrap();
+    }
+    let object_store = root.table_state.storage.clone();
+    let list = |prefix: Path| {
+        let store = object_store.clone();
+        async move {
+            store
+                .list(Some(prefix))
+                .map_ok(|file| file.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        }
+    };
+    let written = list(base.clone()).await;
+    for directory in [
+        "data",
+        "_versions",
+        "_transactions",
+        "_deletions",
+        "_indices",
+    ] {
+        let prefix = format!("{base}/{directory}/");
+        assert!(
+            written.iter().any(|file| file.starts_with(&prefix)),
+            "branch a/b should have written {directory}: {written:?}"
+        );
+    }
+
+    root.delete_branch("a/b").await.unwrap();
+
+    let remaining = list(base.clone()).await;
+    assert!(remaining.is_empty(), "a/b left {remaining:?}");
+    if store != "memory" {
+        let directory = tempdir.std_path().join("tree/a/b");
+        assert!(!directory.exists(), "{} remains", directory.display());
+    }
+    let sibling = root.checkout_branch("a/c").await.unwrap();
+    assert_eq!(sibling.count_rows(None).await.unwrap(), 4);
+}
+
 #[rstest]
 #[case::local(false)]
 #[case::storage(true)]
@@ -5832,10 +6035,8 @@ async fn test_delete_branch_with_shared_directory(
         dataset.delete_branch("a").await.unwrap();
     }
     if let Some(listings) = marker_listings {
-        assert_eq!(
-            listings.load(AtomicOrdering::SeqCst),
-            usize::from(remaining_branch.starts_with("a/"))
-        );
+        // Cleanup always lists the deleted branch's own directory, once.
+        assert_eq!(listings.load(AtomicOrdering::SeqCst), 1);
     }
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1);

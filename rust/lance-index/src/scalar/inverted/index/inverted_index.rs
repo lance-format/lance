@@ -398,6 +398,7 @@ impl InvertedIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         if segments.len() != old_data_filters.len() {
             return Err(Error::invalid_input(
                 "expected one old-data filter per inverted segment",
@@ -441,6 +442,7 @@ impl InvertedIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
             Error::invalid_input("cannot merge inverted index without at least one source segment")
         })?;
@@ -1742,6 +1744,7 @@ impl InvertedIndex {
         dest_store: &dyn IndexStore,
         fields: &[i32],
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         let mut builder = self.to_builder();
         let existing_tokens: HashMap<u64, Arc<TokenSet>> = self
             .partitions
@@ -1820,6 +1823,7 @@ impl ScalarIndex for InvertedIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted update")?;
         let mut builder = self.to_builder();
         let files = builder
             .update(new_data, dest_store, old_data_filter)

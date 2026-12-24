@@ -1133,6 +1133,13 @@ class LanceDataset(pa.dataset.Dataset):
                 Unindexed rows retain that index's analyzer during fallback.
                 Without a name, the first compatible index in snapshot metadata
                 order is selected, including indices with empty coverage.
+            - minimum_should_match: int, optional
+                Require this many immediate SHOULD clauses of a root BooleanQuery
+                before ranking. Supports ordinary row-level lexical scans,
+                including scalar prefilters and unindexed rows. Nested queries
+                count as one clause; MUST and MUST_NOT are unchanged.
+                Does not support combined search queries, cursor pagination or
+                total-hit metadata.
         fast_search:  bool, default False
             If True, then vector search, full text search, and scalar-indexed
             filters will only search indexed fragments, which yields faster
@@ -1485,7 +1492,11 @@ class LanceDataset(pa.dataset.Dataset):
             immutable row-level expressions are accepted. Resolve query-local
             values such as ``now()`` to literals before distributing the query.
         index_name : str
-            Explicit logical index. Initially only B-tree is supported.
+            Explicit logical B-tree, Bitmap, or LabelList index. The complete
+            predicate must have an exact native index plan; LabelList requires
+            format version 1 or newer and supports exact membership predicates
+            (such as ``array_has``, ``array_has_any``, and ``array_has_all``),
+            not whole-list equality. Other families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric
             version alone is insufficient; historical handles without an identity
@@ -1837,6 +1848,10 @@ class LanceDataset(pa.dataset.Dataset):
                 Unindexed rows retain that index's analyzer during fallback.
                 Without a name, the first compatible index in snapshot metadata
                 order is selected, including indices with empty coverage.
+            - minimum_should_match: int, optional
+                Require this many immediate SHOULD clauses of a root BooleanQuery
+                before ranking. Supports ordinary row-level lexical scans,
+                including scalar prefilters and unindexed rows. See :meth:`scanner`.
         include_deleted_rows: bool, optional, default False
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
@@ -3286,10 +3301,11 @@ class LanceDataset(pa.dataset.Dataset):
     ):
         """Alter column name, data type, and nullability.
 
-        Columns that are renamed can keep any indices that are on them. If a
-        column has an IVF_PQ index, it can be kept if the column is casted to
-        another type. However, other index types don't support casting at this
-        time.
+        Columns that are renamed can keep any indices that are on them. A column
+        cannot be cast to another type while an index depends on it, on a field
+        nested inside it, or on a column that contains it: the call fails and
+        names the indices. Drop them with :meth:`drop_index`, cast the column,
+        then create them again.
 
         Column types can be upcasted (such as int32 to int64) or downcasted
         (such as int64 to int32). However, downcasting will fail if there are
@@ -3307,9 +3323,6 @@ class LanceDataset(pa.dataset.Dataset):
         floats to floats, and strings to strings. However, strings, binary, and
         list columns can be casted between their size variants. For example,
         string to large string, binary to large binary, and list to large list.
-
-        Columns that are renamed can keep any indices that are on them. However, if
-        the column is casted to a different type, its indices will be dropped.
 
         Parameters
         ----------

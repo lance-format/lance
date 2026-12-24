@@ -1691,6 +1691,100 @@ def test_fragment_sampler_shards_only_saved_fragments(tmp_path, rank):
     ] == fragments[rank].to_table()["id"].to_pylist()
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"limit": 15},
+        {"offset": 25},
+        {"filter": "id % 3 != 0", "offset": 4, "limit": 12},
+        {"nearest": {"column": "vec", "q": [0.0, 1.0], "k": 5}},
+        {"full_text_query": "cat", "limit": 4},
+    ],
+)
+@pytest.mark.parametrize("filter", [None, "id >= 2"])
+@pytest.mark.parametrize("world_size", [2, 3])
+@pytest.mark.parametrize("randomize", [False, True])
+def test_fragment_sampler_shards_saved_window_and_search(
+    tmp_path, options, filter, world_size, randomize
+):
+    uri = tmp_path / "data.lance"
+    data = pa.table(
+        {
+            "id": range(40),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(80, dtype="float32"), 2),
+            "text": ["cat" if i % 3 == 0 else "dog" for i in range(40)],
+        }
+    )
+    ds = lance.write_dataset(data, uri, max_rows_per_file=10)
+    ds.create_scalar_index("text", "INVERTED")
+    ds.delete("id = 1 OR id = 27")
+    view = lance.dataset(uri, default_scan_options=options)
+    # A whole-scan read, as with a single rank.
+    expected = view.to_table(columns=["id"], filter=filter)
+
+    batches = []
+    for rank in range(world_size):
+        sampler = ShardedFragmentSampler(rank, world_size, randomize=randomize)
+        batches += list(sampler(view, columns=["id"], filter=filter, batch_size=4))
+    assert all(batch.schema == expected.schema for batch in batches)
+    ids = [i for batch in batches for i in batch["id"].to_pylist()]
+    # Every row of the saved scan exactly once, and no other rows.
+    assert Counter(ids) == Counter(expected["id"].to_pylist())
+
+
+def _sharded_ids(view, world_size, randomize=False, **kwargs):
+    return [
+        i
+        for rank in range(world_size)
+        for batch in ShardedFragmentSampler(rank, world_size, randomize=randomize)(
+            view, **kwargs
+        )
+        for i in batch["id"].to_pylist()
+    ]
+
+
+def test_fragment_sampler_saved_window_keeps_deleted_rows(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    ds.delete("id IN (1, 5)")
+    view = lance.dataset(
+        tmp_path, default_scan_options={"offset": 0, "include_deleted_rows": True}
+    )
+    expected = view.to_table(columns=["id"], with_row_id=True)["id"].to_pylist()
+    actual = _sharded_ids(view, 2, columns=["id"], with_row_id=True)
+    assert Counter(actual) == Counter(expected)
+
+
+def test_fragment_sampler_saved_window_ignores_projected_address(tmp_path):
+    lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    view = lance.dataset(tmp_path, default_scan_options={"offset": 0})
+    columns = {"_rowaddr": "_rowaddr + _rowaddr", "id": "id"}
+    expected = view.to_table(columns=columns)["id"].to_pylist()
+    actual = _sharded_ids(view, 2, columns=columns)
+    assert Counter(actual) == Counter(expected)
+
+
+def test_fragment_sampler_single_shuffled_rank_keeps_saved_window(tmp_path):
+    lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    view = lance.dataset(tmp_path, default_scan_options={"limit": 3})
+    expected = view.to_table(columns=["id"])["id"].to_pylist()
+    # Seed 0 moves fragment 0 away from the front of the order.
+    actual = _sharded_ids(view, 1, randomize=True, columns=["id"])
+    assert sorted(actual) == sorted(expected)
+
+
+@pytest.mark.parametrize("limit", [1, 3, None])
+def test_fragment_sampler_saved_window_with_repeated_fragment(tmp_path, limit):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    a, b, c, _ = ds.get_fragments()
+    options = {"fragments": [a, a, b, c], "offset": 0}
+    if limit is not None:
+        options["limit"] = limit
+    view = lance.dataset(tmp_path, default_scan_options=options)
+    expected = view.to_table(columns=["id"])["id"].to_pylist()
+    actual = _sharded_ids(view, 2, columns=["id"])
+    assert Counter(actual) == Counter(expected)
+
+
 @pytest.mark.parametrize("search", ["nearest", "full_text_query", "full_text_search"])
 def test_maybe_sample_saved_search(tmp_path, search, preserve_numpy_state):
     data = pa.table(

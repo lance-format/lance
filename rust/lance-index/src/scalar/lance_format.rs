@@ -4162,6 +4162,20 @@ mod tests {
             .unwrap();
 
         assert!(result.is_exact());
+        let rows = result.row_addrs();
+        assert!(rows.true_rows().is_empty());
+        assert_eq!(rows.null_rows().len(), Some(6));
+        for row_addr in 1..=6 {
+            assert!(rows.null_rows().contains(row_addr));
+        }
+
+        let result = index
+            .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+            .await
+            .unwrap();
+
+        assert!(result.is_exact());
+        assert!(result.row_addrs().null_rows().is_empty());
         let row_addrs = result.row_addrs().true_rows();
         assert_eq!(Some(1), row_addrs.len());
         assert!(row_addrs.contains(2));

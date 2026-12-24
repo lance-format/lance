@@ -30,6 +30,8 @@ use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContex
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 
+use crate::timestamp_coercion::{is_utc, units_per_second};
+
 /// An [`ExprSimplifier`] that does not unwrap casts that change values.
 pub struct CastPreservingSimplifier {
     context: SimplifyContext,
@@ -187,7 +189,7 @@ fn value_changing_cast(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
         _ => return None,
     };
     let source = input.get_type(schema).ok()?;
-    if !input.any_column_refs() || !changes_values(&source, &target) {
+    if !input.any_column_refs() || !changes_values(&source, &target, is_try) {
         return None;
     }
     Some(match expr {
@@ -199,14 +201,48 @@ fn value_changing_cast(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
     })
 }
 
-/// Whether a cast between two of the exact numeric types whose casts DataFusion
-/// unwraps can drop fractional digits or meet a value that does not fit, which
-/// `TRY_CAST` turns into NULL and `CAST` reports as an error.
-fn changes_values(source: &DataType, target: &DataType) -> bool {
-    let (Some(source_scale), Some(target_scale)) = (scale(source), scale(target)) else {
-        return false;
-    };
-    source_scale > target_scale || !holds_every_value(source, target)
+/// Whether a cast between two of the numeric or temporal types whose casts
+/// DataFusion unwraps can change values (shift by a time zone offset, drop
+/// fractional digits or precision, or meet a value that does not fit, which
+/// `TRY_CAST` turns into NULL and `CAST` reports as an error).
+fn changes_values(source: &DataType, target: &DataType, is_try: bool) -> bool {
+    match (source, target) {
+        (
+            DataType::Timestamp(source_unit, source_tz),
+            DataType::Timestamp(target_unit, target_tz),
+        ) => {
+            if let (None, Some(tz)) = (source_tz, target_tz)
+                && !is_utc(tz)
+            {
+                return true;
+            }
+            let source_scale = units_per_second(source_unit);
+            let target_scale = units_per_second(target_unit);
+            source_scale > target_scale || (is_try && source_scale < target_scale)
+        }
+        (DataType::Date64, DataType::Date32) => true,
+        (DataType::Date32, DataType::Date64)
+        | (DataType::Date32, DataType::Date32)
+        | (DataType::Date64, DataType::Date64)
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, _))
+        | (DataType::Timestamp(_, _), DataType::Date32 | DataType::Date64) => false,
+        _ => {
+            let source = temporal_integer_equivalent(source);
+            let target = temporal_integer_equivalent(target);
+            let (Some(source_scale), Some(target_scale)) = (scale(source), scale(target)) else {
+                return false;
+            };
+            source_scale > target_scale || !holds_every_value(source, target)
+        }
+    }
+}
+
+fn temporal_integer_equivalent(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Date32 => &DataType::Int32,
+        DataType::Date64 | DataType::Timestamp(_, _) => &DataType::Int64,
+        other => other,
+    }
 }
 
 /// Stands for a cast while the simplifier runs.
@@ -299,24 +335,74 @@ fn holds_every_value(source: &DataType, target: &DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_schema::TimeUnit;
     use rstest::rstest;
 
     #[rstest]
-    #[case::fraction_to_integer(DataType::Decimal128(10, 2), DataType::Int32, true)]
-    #[case::smaller_scale(DataType::Decimal128(10, 2), DataType::Decimal128(10, 1), true)]
-    #[case::larger_scale(DataType::Decimal128(10, 2), DataType::Decimal128(12, 4), false)]
-    #[case::fewer_digits(DataType::Decimal128(10, 2), DataType::Decimal128(5, 2), true)]
-    #[case::narrower_integer(DataType::Int64, DataType::Int32, true)]
-    #[case::wider_integer(DataType::Int32, DataType::Int64, false)]
-    #[case::unsigned_to_signed(DataType::UInt32, DataType::Int32, true)]
-    #[case::unsigned_to_wider_signed(DataType::UInt32, DataType::Int64, false)]
-    #[case::signed_to_unsigned(DataType::Int32, DataType::UInt64, true)]
-    #[case::integer_to_string(DataType::Int32, DataType::Utf8, false)]
+    #[case::fraction_to_integer(DataType::Decimal128(10, 2), DataType::Int32, false, true)]
+    #[case::smaller_scale(DataType::Decimal128(10, 2), DataType::Decimal128(10, 1), false, true)]
+    #[case::larger_scale(DataType::Decimal128(10, 2), DataType::Decimal128(12, 4), false, false)]
+    #[case::fewer_digits(DataType::Decimal128(10, 2), DataType::Decimal128(5, 2), false, true)]
+    #[case::narrower_integer(DataType::Int64, DataType::Int32, false, true)]
+    #[case::wider_integer(DataType::Int32, DataType::Int64, false, false)]
+    #[case::unsigned_to_signed(DataType::UInt32, DataType::Int32, false, true)]
+    #[case::unsigned_to_wider_signed(DataType::UInt32, DataType::Int64, false, false)]
+    #[case::signed_to_unsigned(DataType::Int32, DataType::UInt64, false, true)]
+    #[case::integer_to_string(DataType::Int32, DataType::Utf8, false, false)]
+    #[case::zoneless_to_non_utc_tz(
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Second, Some("+05:00".into())),
+        false,
+        true
+    )]
+    #[case::zoneless_to_utc_tz(
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Second, Some("UTC".into())),
+        false,
+        false
+    )]
+    #[case::try_cast_timestamp_widen(
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        true,
+        true
+    )]
+    #[case::cast_timestamp_widen(
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        false,
+        false
+    )]
+    #[case::timestamp_narrow_unit(
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Timestamp(TimeUnit::Second, None),
+        false,
+        true
+    )]
+    #[case::date64_to_int32(DataType::Date64, DataType::Int32, false, true)]
+    #[case::date64_to_int64(DataType::Date64, DataType::Int64, false, false)]
+    #[case::timestamp_to_int32(
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Int32,
+        false,
+        true
+    )]
+    #[case::timestamp_to_int64(
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Int64,
+        false,
+        false
+    )]
+    #[case::int64_to_date32(DataType::Int64, DataType::Date32, false, true)]
+    #[case::int32_to_date32(DataType::Int32, DataType::Date32, false, false)]
+    #[case::date32_to_date64(DataType::Date32, DataType::Date64, false, false)]
+    #[case::date64_to_date32(DataType::Date64, DataType::Date32, false, true)]
     fn test_changes_values(
         #[case] source: DataType,
         #[case] target: DataType,
+        #[case] is_try: bool,
         #[case] expected: bool,
     ) {
-        assert_eq!(changes_values(&source, &target), expected);
+        assert_eq!(changes_values(&source, &target, is_try), expected);
     }
 }

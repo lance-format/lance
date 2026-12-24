@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::time::Instant;
-
 use lance_core::utils::backoff::Backoff;
 use lance_core::{Error, Result};
 use lance_io::storage::Storage;
@@ -16,6 +14,7 @@ use lance_table::transaction::{
 };
 use prost::Message;
 use rand::{Rng, rng};
+use tokio::time::Instant;
 
 use crate::Table;
 use crate::frag_reuse::history::ReadSnapshot;

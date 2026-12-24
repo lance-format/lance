@@ -563,6 +563,7 @@ impl MinHashLshIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
         let Some((first, _)) = sources.first() else {
             return Err(Error::invalid_input(
                 "merging MinHash LSH segments requires at least one segment".to_string(),
@@ -1903,6 +1904,7 @@ impl MinHashLshIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH remap")?;
         let files = MinHashLshIndexBuilder::try_new(self.params.clone())?
             .rebuild_from(
                 vec![self.signature_source(RowIdTransform::Remap(mapping))],
@@ -1952,6 +1954,7 @@ impl ScalarIndex for MinHashLshIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH update")?;
         let transform = match &old_data_filter {
             Some(filter) => RowIdTransform::Filter(filter),
             None => RowIdTransform::Keep,
@@ -1987,6 +1990,7 @@ pub async fn merge_minhash_indices(
     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
     MinHashLshIndex::merge_segments(sources, None, dest_store, noop_progress()).await
 }
 
