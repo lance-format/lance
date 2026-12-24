@@ -17,6 +17,30 @@ use arc_swap::ArcSwap;
 use lance_core::{Error, Result};
 use lance_namespace::error::NamespaceError;
 
+const MAX_REDIRECTS: usize = 10;
+
+/// Follow redirects only within the origin (scheme, host and port) of the original request.
+///
+/// Requests carry headers configured for that origin, and reqwest cannot drop arbitrary headers
+/// when it follows a redirect, so a redirect to another origin is an error instead.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        // `previous` starts with the original request, which is not a redirect.
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let original = attempt.previous().first().map(|url| url.origin());
+        if original.as_ref() == Some(&attempt.url().origin()) {
+            attempt.follow()
+        } else {
+            attempt.error(
+                "refusing to follow a redirect to a different origin; \
+                 configure the client with the final endpoint URL",
+            )
+        }
+    })
+}
+
 /// TLS options of the REST client, including the paths its material is loaded from.
 #[derive(Clone, Debug)]
 pub(super) struct TlsConfig {
@@ -74,7 +98,9 @@ impl TlsConfig {
         // `Identity::from_pem` produces a rustls identity, so the client must use rustls.
         // reqwest prefers native-tls whenever another crate in the build enables its
         // `default-tls` feature, and would then reject the identity.
-        let mut client_builder = reqwest::Client::builder().use_rustls_tls();
+        let mut client_builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .redirect(same_origin_redirect_policy());
 
         if let Some(identity) = material.identity {
             client_builder = client_builder.identity(identity);
@@ -133,7 +159,12 @@ impl TlsConfig {
                     "Failed to build the HTTP client of the REST namespace, continuing without \
                      any TLS configuration: {e}"
                 );
-                reqwest::Client::new()
+                // Like `Client::new`, this only fails when no TLS backend can be initialized.
+                // Falling back to `Client::new` instead would lose the redirect policy.
+                reqwest::Client::builder()
+                    .redirect(same_origin_redirect_policy())
+                    .build()
+                    .expect("the TLS backend must initialize to create an HTTP client")
             });
 
         (client, None)
