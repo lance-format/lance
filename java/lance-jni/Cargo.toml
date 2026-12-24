@@ -39,7 +39,6 @@ arrow = { version = "59.2.0", features = ["ffi"] }
 arrow-array = "59.2.0"
 arrow-schema = "59.2.0"
 datafusion = { version = "55.0.0", default-features = false }
-datafusion-common = "55.0.0"
 futures = "0.3"
 tokio = { version = "1.23", features = [
     "rt-multi-thread",
