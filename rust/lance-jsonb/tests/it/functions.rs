@@ -1284,6 +1284,13 @@ fn test_malformed_header_does_not_size_an_allocation() {
         Err(Error::InvalidEOF)
     ));
 
+    // A JSONPath range must not be expanded to the claimed length either.
+    let path = parse_json_path(b"$[0 to last]").unwrap();
+    assert!(matches!(
+        Selector::new(array.as_raw()).select_values(&path),
+        Err(Error::InvalidJsonb)
+    ));
+
     let largest = crate::largest_allocation();
     assert!(
         largest < 1 << 20,
