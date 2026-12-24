@@ -1785,6 +1785,25 @@ def test_fragment_sampler_saved_window_with_repeated_fragment(tmp_path, limit):
     assert Counter(actual) == Counter(expected)
 
 
+@pytest.mark.parametrize("window", [{"limit": 7}, {"offset": 390}])
+def test_fragment_sampler_saved_window_of_unordered_scan(tmp_path, window):
+    # An unordered legacy scan can pick a different window each time it runs,
+    # so the ranks must all read the scan in order to agree on its rows.
+    lance.write_dataset(
+        pa.table({"id": range(400)}),
+        tmp_path,
+        max_rows_per_file=40,
+        data_storage_version="legacy",
+    )
+    view = lance.dataset(
+        tmp_path, default_scan_options={**window, "scan_in_order": False}
+    )
+    expected = view.to_table(columns=["id"], scan_in_order=True)["id"].to_pylist()
+    for _ in range(20):
+        actual = _sharded_ids(view, 3, columns=["id"], batch_size=7)
+        assert Counter(actual) == Counter(expected)
+
+
 @pytest.mark.parametrize("search", ["nearest", "full_text_query", "full_text_search"])
 def test_maybe_sample_saved_search(tmp_path, search, preserve_numpy_state):
     data = pa.table(
