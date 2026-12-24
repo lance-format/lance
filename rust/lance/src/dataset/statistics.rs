@@ -38,11 +38,11 @@ use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 use super::index::IndexReadSchedulers;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
-use super::rowids::{get_row_id_index_with, load_row_id_sequence, resolve_row_ids};
+use super::rowids::{get_row_id_index_with, load_row_id_sequence, load_row_id_sequences};
 use super::transaction::Operation;
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
@@ -446,17 +446,20 @@ impl<'a> DatasetStatistics<'a> {
     /// positions. Values are row addresses when the table does not use stable
     /// row ids, and row ids when it does. The positions come from the index
     /// bitmap and do not scan data files. Later deletions do not remove stored
-    /// positions. Each segment leaves out the positions it stored for a
-    /// fragment that is still in the table but no longer in the segment's
-    /// `fragment_bitmap`, so values replaced by an in-place column rewrite are
-    /// not reported as null. The same holds for a fragment whose indexed values
-    /// were replaced by a data overlay committed after the segment was built.
-    /// Positions stored for a fragment that compaction has since replaced are
-    /// still returned, unless such an overlay came after a compaction that
-    /// deferred the index remap. After compaction and version cleanup, stable
-    /// row ids are recovered from remaining rewrite metadata when the training
-    /// snapshot is gone. If those exact positions cannot be reconstructed, the
-    /// call returns an error instead of a partial list.
+    /// positions. Each segment leaves out the positions it stored for a fragment
+    /// that is still in the table but no longer in the segment's `fragment_bitmap`,
+    /// so values replaced by an in-place column rewrite are not reported as null.
+    /// The same holds for a fragment that a segment covers when a data overlay
+    /// committed after the segment was built replaced its indexed values. That
+    /// leaves out the rows the overlay did not touch as well, and positions stored
+    /// before a compaction with a deferred index remap or, with stable row ids, an
+    /// update moved the row into that fragment. Positions stored for a fragment
+    /// that has since left the table, because compaction replaced it or all its
+    /// rows were deleted, can still be returned, also when the row is no longer
+    /// null. Rebuild the index to get the current positions. After compaction and
+    /// version cleanup, stable row ids are recovered from remaining rewrite
+    /// metadata when the training snapshot is gone. If those exact positions cannot
+    /// be reconstructed, the call returns an error instead of a partial list.
     ///
     /// # Example
     ///
@@ -498,6 +501,7 @@ impl<'a> DatasetStatistics<'a> {
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let overlaid = overlaid_fragments(&dataset.manifest.fragments);
         let mut values = Vec::new();
+        let mut stored_rows = Vec::new();
         let mut stale_fragments = RoaringBitmap::new();
         let mut lineage_snapshots = HashMap::new();
         let mut remaining_fragments = None;
@@ -533,7 +537,7 @@ impl<'a> DatasetStatistics<'a> {
                     stored_nulls.as_ref(),
                     &idx.local_fragment_aliases,
                 );
-                let segment_ids = stable_row_ids_for_segment(
+                let segment_rows = stable_row_ids_for_segment(
                     dataset,
                     zonemap,
                     idx.dataset_version,
@@ -543,7 +547,7 @@ impl<'a> DatasetStatistics<'a> {
                     &mut remaining_fragments,
                 )
                 .await?;
-                values.extend(segment_ids);
+                stored_rows.extend(segment_rows);
                 stale_fragments |= stale;
             } else {
                 let Some(segment_nulls) = zonemap.remapped_null_rows().await? else {
@@ -555,20 +559,17 @@ impl<'a> DatasetStatistics<'a> {
         }
 
         // An update or a deferred compaction can have moved a row into an overlaid
-        // fragment after a segment stored it under another one, so look up where the
-        // rows are now.
-        if !stale_fragments.is_empty()
-            && let Some(addresses) = resolve_row_ids(dataset, &values, true).await?
-        {
-            values = values
-                .into_iter()
-                .zip(addresses)
-                .filter(|(_, address)| {
-                    address.is_none_or(|address| !stale_fragments.contains(address.fragment_id()))
-                })
-                .map(|(row_id, _)| row_id)
-                .collect();
+        // fragment after a segment stored it under an older one.
+        if !stale_fragments.is_empty() {
+            let row_ids = stored_rows.iter().map(|(_, row_id)| *row_id).collect();
+            let moved = newest_fragments_listing(dataset, &row_ids, &stale_fragments).await?;
+            stored_rows.retain(|(stored_in, row_id)| {
+                moved
+                    .get(row_id)
+                    .is_none_or(|fragment| fragment <= stored_in)
+            });
         }
+        values.extend(stored_rows.into_iter().map(|(_, row_id)| row_id));
 
         values.sort_unstable();
         values.dedup();
@@ -591,7 +592,8 @@ impl<'a> DatasetStatistics<'a> {
     /// `fragment_bitmap`, so postings left behind after an in-place rewrite
     /// are not counted with a later replacement. A fragment whose indexed
     /// values were replaced by a data overlay committed after the segment was
-    /// built is left out in the same way.
+    /// built is left out in the same way, including its rows that the overlay
+    /// did not touch, until the index is rebuilt.
     ///
     /// # Example
     ///
@@ -807,6 +809,33 @@ fn overlay_stale_fragments(
     Ok(stale)
 }
 
+/// The newest of `fragments` that lists each of `row_ids`, for the rows any of them lists.
+///
+/// A row that moves keeps its id and goes to a newer fragment. The older one still lists
+/// it, and a deletion does not change what a fragment lists.
+async fn newest_fragments_listing(
+    dataset: &Dataset,
+    row_ids: &RoaringTreemap,
+    fragments: &RoaringBitmap,
+) -> Result<HashMap<u64, u32>> {
+    let fragments: Vec<Fragment> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .filter(|fragment| fragments.contains(fragment.id as u32))
+        .cloned()
+        .collect();
+    let mut sequences = std::pin::pin!(load_row_id_sequences(dataset, &fragments));
+    let mut newest: HashMap<u64, u32> = HashMap::new();
+    while let Some((fragment_id, sequence)) = sequences.try_next().await? {
+        for row_id in sequence.to_treemap() & row_ids {
+            let fragment = newest.entry(row_id).or_insert(fragment_id);
+            *fragment = fragment_id.max(*fragment);
+        }
+    }
+    Ok(newest)
+}
+
 /// Fragments a segment stored null positions for that are still in the table
 /// but no longer in the segment's coverage.
 ///
@@ -886,7 +915,7 @@ async fn stable_row_ids_for_segment(
     withdrawn: &RoaringBitmap,
     lineage_snapshots: &mut HashMap<u64, Dataset>,
     remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<(u32, u64)>> {
     let aliased_nulls = without_fragments(stored_nulls, withdrawn);
     let aliased_nulls: &RowAddrTreeMap = &aliased_nulls;
 
@@ -1041,7 +1070,7 @@ async fn stable_row_ids_from_remaining_fragments(
     dataset: &Dataset,
     aliased_nulls: &RowAddrTreeMap,
     remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
-) -> Result<Option<Vec<u64>>> {
+) -> Result<Option<Vec<(u32, u64)>>> {
     let fragments = remaining_fragments_for_row_ids(dataset, remaining_fragments).await?;
     if !fragment_map_covers_nulls(fragments, aliased_nulls) {
         return Ok(None);
@@ -1131,7 +1160,7 @@ async fn stable_row_ids_from_remaining_fragments(
                     let Some(row_id) = sequence.get(offset) else {
                         return Ok(None);
                     };
-                    row_ids.push(row_id);
+                    row_ids.push((*fragment_id, row_id));
                 }
             }
             RowAddrSelection::Partial(offsets) => {
@@ -1140,7 +1169,7 @@ async fn stable_row_ids_from_remaining_fragments(
                     let Some(row_id) = sequence.get(offset as usize) else {
                         return Ok(None);
                     };
-                    row_ids.push(row_id);
+                    row_ids.push((*fragment_id, row_id));
                 }
             }
         }
@@ -1177,7 +1206,10 @@ fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Resu
     Ok(values)
 }
 
-async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Result<Vec<u64>> {
+async fn row_addrs_to_stable_row_ids(
+    dataset: &Dataset,
+    row_addrs: &[u64],
+) -> Result<Vec<(u32, u64)>> {
     let mut sequences = HashMap::new();
     let mut row_ids = Vec::with_capacity(row_addrs.len());
     for &row_addr in row_addrs {
@@ -1203,7 +1235,7 @@ async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Re
                 address.row_offset()
             )));
         };
-        row_ids.push(row_id);
+        row_ids.push((fragment_id, row_id));
     }
     Ok(row_ids)
 }
@@ -2675,12 +2707,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_zone_null_rows_keep_row_moved_out_of_overlaid_fragment() {
-        // The update moves row 1 to fragment 2. Fragment 0 still lists its row id.
+        // The update moves rows 0 and 1 to fragment 2. Fragment 0 still lists their ids.
         let dataset = write_null_zonemap_dataset(true, true).await;
         let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
-            .update_where("id = 1")
+            .update_where("id <= 1")
             .unwrap()
-            .set("id", "101")
+            .set("id", "id + 100")
             .unwrap()
             .build()
             .unwrap()
@@ -2700,9 +2732,17 @@ mod tests {
             .unwrap();
         assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
 
-        let values = record_batch!(("_rowaddr", UInt64, [0]), ("x", Int32, [10])).unwrap();
-        let dataset = commit_overlay(dataset, 0, values).await;
+        let values = record_batch!(("_rowaddr", UInt64, [2]), ("x", Int32, [10])).unwrap();
+        let mut dataset = commit_overlay(dataset, 0, values).await;
         assert_eq!(zone_null_rows(&dataset).await, [1, 5]);
+
+        // Later deletions do not remove the stored position, also not when the last one
+        // takes fragment 2 out of the table.
+        for deleted in ["id = 101", "id = 100"] {
+            dataset.delete(deleted).await.unwrap();
+            assert_eq!(zone_null_rows(&dataset).await, [1, 5]);
+        }
+        assert!(dataset.get_fragment(2).is_none());
     }
 
     #[rstest::rstest]
@@ -2712,13 +2752,13 @@ mod tests {
     async fn test_zone_null_rows_leave_out_row_moved_into_overlaid_fragment(
         #[case] options: OptimizeOptions,
     ) {
-        // The update moves row 1 to fragment 2, and the index then covers it there.
-        // The position it had in fragment 0 is still stored.
+        // The update moves rows 0 and 1 to fragment 2, and the index then covers them
+        // there. The position row 1 had in fragment 0 is still stored.
         let dataset = write_null_zonemap_dataset(true, true).await;
         let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
-            .update_where("id = 1")
+            .update_where("id <= 1")
             .unwrap()
-            .set("id", "101")
+            .set("id", "id + 100")
             .unwrap()
             .build()
             .unwrap()
@@ -2729,8 +2769,15 @@ mod tests {
         dataset.optimize_indices(&options).await.unwrap();
         assert_eq!(zone_null_rows(&dataset).await, [1, 3, 5]);
 
-        let values = record_batch!(("_rowaddr", UInt64, [2_u64 << 32]), ("x", Int32, [10]));
-        let dataset = commit_overlay(dataset, 2, values.unwrap()).await;
+        let values = record_batch!(
+            ("_rowaddr", UInt64, [(2_u64 << 32) + 1]),
+            ("x", Int32, [10])
+        );
+        let mut dataset = commit_overlay(dataset, 2, values.unwrap()).await;
+        assert_eq!(zone_null_rows(&dataset).await, [3, 5]);
+
+        // A later deletion does not bring the replaced position back.
+        dataset.delete("id = 101").await.unwrap();
         assert_eq!(zone_null_rows(&dataset).await, [3, 5]);
     }
 
@@ -2763,8 +2810,23 @@ mod tests {
             ("x", Int32, [20])
         )
         .unwrap();
-        let dataset = commit_overlay(dataset, fragment_id as usize, values).await;
+        let mut dataset = commit_overlay(dataset, fragment_id as usize, values).await;
         assert!(zone_null_rows(&dataset).await.is_empty());
+
+        // A later deletion or update does not bring a replaced position back.
+        dataset.delete("id = 3").await.unwrap();
+        assert!(zone_null_rows(&dataset).await.is_empty());
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 1")
+            .unwrap()
+            .set("id", "101")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert!(zone_null_rows(&updated.new_dataset).await.is_empty());
     }
 
     #[rstest::rstest]
