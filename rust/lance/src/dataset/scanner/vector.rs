@@ -44,7 +44,7 @@ use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
 use lance_index::vector::{DIST_COL, Query};
 use lance_linalg::distance::MetricType;
-use lance_select::{MaskDomain, RowAddrMask};
+use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -66,6 +66,7 @@ use crate::io::exec::knn::{
     new_knn_exec_with_refinement_cache, scale_distance,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
+use crate::io::exec::utils::{ScopedFilteredRowsExec, shared_prefilter_source};
 use crate::io::exec::{
     FilterPlan as ExprFilterPlan, KNNVectorDistanceExec, LanceFilterExec, Planner, PreFilterSource,
     RowAddrMaskFilterExec, project,
@@ -85,6 +86,18 @@ pub(super) struct VectorRefinement {
     pub(super) column: String,
     pub(super) key: ArrayRef,
     pub(super) metric: MetricType,
+}
+
+pub(super) struct VectorFilter<'a> {
+    expr: &'a ExprFilterPlan,
+    // When present, these hits already satisfy `expr` in the FTS plan.
+    hits: Option<Arc<dyn ExecutionPlan>>,
+}
+
+impl<'a> VectorFilter<'a> {
+    pub(super) fn scalar(expr: &'a ExprFilterPlan) -> Self {
+        Self { expr, hits: None }
+    }
 }
 
 impl Scanner {
@@ -109,23 +122,25 @@ impl Scanner {
                     let mut fts_plan = self
                         .fts(&filter_plan.expr_filter_plan, fts_query, fts_query.params())
                         .await?;
-                    if fts_plan.schema().field_with_name(DOC_INDEX_COL).is_ok() {
-                        fts_plan = self.deduplicate_fts_filter_rows(fts_plan)?;
+                    if query.use_index && self.index_segments.is_some() {
+                        // A fragment can contain contributions from multiple segments.
+                        // Filter the actual index search, not a flat scan of their fragments.
+                        let filter = VectorFilter {
+                            expr: &filter_plan.expr_filter_plan,
+                            hits: Some(shared_prefilter_source(fts_plan)),
+                        };
+                        self.vector_search(&filter, query).await?
+                    } else {
+                        // Unlike a row allow-list, a stream of list-element hits
+                        // can feed the same vector to flat top-k more than once.
+                        if fts_plan.schema().field_with_name(DOC_INDEX_COL).is_ok() {
+                            fts_plan = self.deduplicate_fts_filter_rows(fts_plan)?;
+                        }
+                        self.flat_knn_from_hits(fts_plan, query).await?
                     }
-                    // An FTS plan identifies its hits by row address; the flat
-                    // KNN above ranks on `_rowid`, so the take that fetches the
-                    // vectors supplies one from the addresses it reads by.
-                    let projection = self
-                        .dataset
-                        .empty_projection()
-                        .with_row_id()
-                        .union_column(&query.column, OnMissing::Error)?;
-                    let plan = self.take(fts_plan, projection)?;
-
-                    self.flat_knn(plan, query).await?
                 }
                 None => {
-                    self.vector_search(&filter_plan.expr_filter_plan, query)
+                    self.vector_search(&VectorFilter::scalar(&filter_plan.expr_filter_plan), query)
                         .await?
                 }
             };
@@ -137,15 +152,29 @@ impl Scanner {
             // If we are postfiltering then we can't use scalar indices for the filter
             // and will need to run the postfilter in memory
             filter_plan.make_refine_only();
-            self.vector_search(&ExprFilterPlan::default(), query).await
+            self.vector_search(&VectorFilter::scalar(&ExprFilterPlan::default()), query)
+                .await
         }
+    }
+
+    async fn flat_knn_from_hits(
+        &self,
+        hits: Arc<dyn ExecutionPlan>,
+        q: &Query,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let projection = self
+            .dataset
+            .empty_projection()
+            .with_row_id()
+            .union_column(&q.column, OnMissing::Error)?;
+        self.flat_knn(self.take(hits, projection)?, q).await
     }
 
     // ANN/KNN search execution node with optional prefilter
     #[async_recursion]
     pub(super) async fn vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mut q = q.clone();
@@ -630,6 +659,19 @@ impl Scanner {
                 .unwrap_or_else(|| default_distance_type_for(&element_type));
             q.metric_type = Some(metric);
             validate_distance_type_for(metric, &element_type)?;
+            if let Some(hits) = &filter_plan.hits {
+                let mut scope = RowAddrTreeMap::new();
+                for fragment in self.get_fragments_as_bitmap() {
+                    scope.insert_fragment(fragment);
+                }
+                let rows = ScopedFilteredRowsExec::new(
+                    self.dataset.clone(),
+                    hits.clone(),
+                    Arc::new(scope),
+                );
+                return self.flat_knn_from_hits(Arc::new(rows), &q).await;
+            }
+            let filter_plan = filter_plan.expr;
             // No index found. use flat search.
             let mut columns = vec![q.column.clone()];
             if let Some(refine_expr) = filter_plan.refine_expr.as_ref() {
@@ -677,7 +719,7 @@ impl Scanner {
 
     async fn cross_column_vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
         refine: &VectorRefinement,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -915,7 +957,7 @@ impl Scanner {
 
     async fn batch_indexed_vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
         index_segments: &[IndexMetadata],
         fallback_fragments: Vec<Fragment>,
@@ -947,7 +989,7 @@ impl Scanner {
             && self.projects_vector(&q.column)?;
         let quantized = if let Some(factor) = self.quantized_refine_factor {
             let cache = if matches!(prefilter_source, PreFilterSource::None) {
-                self.quantized_refinement_cache_options(index_segments, filter_plan)
+                self.quantized_refinement_cache_options(index_segments, filter_plan.expr)
             } else {
                 None
             };
@@ -1050,7 +1092,7 @@ impl Scanner {
         &self,
         q: &Query,
         index_segments: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         overlay_block: Option<RowAddrMask>,
         score_scale: f32,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1085,7 +1127,7 @@ impl Scanner {
 
     async fn batch_per_query_vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let query_dim = q.key.len() / self.nearest_query_count;
@@ -1170,7 +1212,7 @@ impl Scanner {
         ann_distance_scale: f32,
         stale_rows: &IndexVisibility,
         mut knn_node: Arc<dyn ExecutionPlan>,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let has_fallback = !fallback_fragments.is_empty();
         let has_stale = !stale_rows.is_empty();
@@ -1231,10 +1273,22 @@ impl Scanner {
         // and downstream plan analyses remain stable.
         let mut flat_inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
 
-        // Flat KNN for unindexed (new-data) fragments.
-        if has_fallback {
+        if let Some(hits) = &filter_plan.hits {
+            // Both residual sources take current vectors, and can share one
+            // top-k over the text hits in the union of their address scopes.
+            let mut scope = stale_rows.physical_selection();
+            for fragment in &fallback_fragments {
+                scope.insert_fragment(fragment.id as u32);
+            }
+            let rows =
+                ScopedFilteredRowsExec::new(self.dataset.clone(), hits.clone(), Arc::new(scope));
+            let topk = flat_scan
+                .flat_knn_from_hits(Arc::new(rows), &flat_query)
+                .await?;
+            flat_inputs.push(Arc::new(project(topk, knn_node.schema().as_ref())?));
+        } else if has_fallback {
             let topk_fallback = flat_scan
-                .unindexed_knn(&flat_query, fallback_fragments, filter_plan)
+                .unindexed_knn(&flat_query, fallback_fragments, filter_plan.expr)
                 .await?;
             let topk_fallback: Arc<dyn ExecutionPlan> =
                 Arc::new(project(topk_fallback, knn_node.schema().as_ref())?);
@@ -1244,7 +1298,8 @@ impl Scanner {
         // Flat KNN for stale rows only (row-level precision).
         // Only specific row addresses need re-scoring, not the whole fragment, so sparse overlays
         // incur near-zero overhead.
-        if has_stale {
+        if has_stale && filter_plan.hits.is_none() {
+            let filter_plan = filter_plan.expr;
             // Fetch vector + filter columns for the stale rows. `flat_knn` sorts by row id, so the
             // take must carry it (the fallback scan above gets it via `scan_fragments`).
             let mut take_proj = self
@@ -1776,9 +1831,13 @@ impl Scanner {
     /// and an empty segment list fall back to [`Self::prefilter_source`].
     async fn ann_prefilter_source(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         indices: &[IndexMetadata],
     ) -> Result<PreFilterSource> {
+        if let Some(hits) = &filter_plan.hits {
+            return Ok(PreFilterSource::FilteredRowIds(hits.clone()));
+        }
+        let filter_plan = filter_plan.expr;
         if filter_plan.is_empty() && !indices.is_empty() {
             let excluded_fragments =
                 self.dataset.table_state.fragment_bitmap.as_ref() - &self.get_fragments_as_bitmap();
@@ -1830,7 +1889,7 @@ impl Scanner {
         &self,
         q: &Query,
         index: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         overlay_block: Option<RowAddrMask>,
         score_scale: f32,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1843,7 +1902,7 @@ impl Scanner {
             overlay_block,
             self.external_row_mask.clone(),
             self.quantized_refine_factor,
-            self.quantized_refinement_cache_options(index, filter_plan),
+            self.quantized_refinement_cache_options(index, filter_plan.expr),
         )?;
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, inner_fanout_search.schema().as_ref())?,
@@ -1878,7 +1937,7 @@ impl Scanner {
         &self,
         q: &Query,
         index: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         overlay_block: Option<RowAddrMask>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
@@ -1911,7 +1970,7 @@ impl Scanner {
         &self,
         q: &Query,
         index: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         overlay_block: Option<RowAddrMask>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // we split the query procedure into two steps:
@@ -2241,7 +2300,10 @@ mod tests {
         let mut scanner = test_ds.dataset.scan();
         scanner.with_fragments(vec![test_ds.dataset.manifest.fragments[0].clone()]);
         let source = scanner
-            .ann_prefilter_source(&ExprFilterPlan::default(), &indices)
+            .ann_prefilter_source(
+                &super::VectorFilter::scalar(&ExprFilterPlan::default()),
+                &indices,
+            )
             .await
             .unwrap();
         assert_eq!(matches!(source, PreFilterSource::None), no_prefilter);

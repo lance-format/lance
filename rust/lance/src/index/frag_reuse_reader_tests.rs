@@ -7,6 +7,7 @@ use super::tests::{
 };
 use super::*;
 use crate::dataset::WriteParams;
+use crate::dataset::scanner::QueryFilter;
 use crate::index::create::CreateIndexBuilder;
 use crate::index::frag_reuse::{FriQueryPlanKey, resolve_query_segment_coverages};
 use crate::index::frag_reuse_remapping::vector_supports_batch_remapping;
@@ -29,7 +30,7 @@ use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_table::format::pb;
 use lance_table::format::pb::fragment_reuse_index_details::{
     FragmentDigest, InlineContent, StablePartition, Transition, transition,
@@ -161,6 +162,10 @@ async fn vector_fragment_search_requires_every_contributor(
 ) {
     let mut dataset = lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
+        .col(
+            "text",
+            lance_datagen::array::cycle_utf8_literals(&["needle"]),
+        )
         .col(
             "vector",
             lance_datagen::array::rand_vec::<arrow_array::types::Float32Type>(4.into()),
@@ -390,6 +395,21 @@ async fn vector_fragment_search_requires_every_contributor(
         expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         "{plan}"
     );
+    if segment_only {
+        // Both destinations contain rows from both segments. All rows match
+        // the text filter, but only the selected segment's rows may compete.
+        let query = FullTextSearchQuery::new("needle".into())
+            .with_column("text".into())
+            .unwrap();
+        let filtered = scan
+            .prefilter(true)
+            .filter_query(QueryFilter::Fts(query))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(filtered["i"].as_primitive::<Int32Type>().values(), actual);
+    }
     let unique: RoaringBitmap = actual.iter().map(|id| *id as u32).collect();
     assert_eq!(unique.len() as usize, result.num_rows());
     assert_eq!(
