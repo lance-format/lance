@@ -747,6 +747,46 @@ impl CommitHandler for ExternalManifestCommitHandler {
         }
     }
 
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        let store = &self.external_manifest_store;
+        let mut location = match version {
+            Some(version) => match store.get_manifest_location(base.as_ref(), version).await {
+                Ok(location) => location,
+                // Unlike checkout, never register an older version on a read.
+                Err(Error::NotFound { .. }) => {
+                    return default_resolve_version(base, version, storage).await;
+                }
+                Err(error) => return Err(error),
+            },
+            None => match store.get_latest_manifest_location(base.as_ref()).await? {
+                Some(location) if is_detached_version(location.version) => {
+                    return Err(Error::invalid_input(format!(
+                        "Detached version {} cannot be the latest version of {base}",
+                        location.version
+                    )));
+                }
+                Some(location) => location,
+                None => return current_manifest_path(storage, base).await,
+            },
+        };
+        if location.identity.is_some() {
+            return recorded_as_final(location, storage).await;
+        }
+        if location.path.extension() == Some(MANIFEST_EXTENSION) {
+            return Self::verify_finalized_manifest_location(base, location, storage).await;
+        }
+        // Read staging in place. Its token cannot identify the canonical copy
+        // and a cache keyed only by version could contain that other object.
+        location.size = None;
+        location.e_tag = None;
+        Ok(location)
+    }
+
     fn cleanup_manifest<'a>(
         &'a self,
         base: &'a Path,

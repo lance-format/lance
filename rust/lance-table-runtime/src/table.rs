@@ -388,6 +388,12 @@ impl<'a> From<&'a Table> for TableView<'a> {
     }
 }
 
+enum Checkout {
+    Read,
+    Tag(BranchIdentifier),
+    Cleanup(fn()),
+}
+
 impl<'a> TableView<'a> {
     /// Borrow the state, manifest and refs of the same checked-out snapshot.
     pub fn new(state: &'a TableState, manifest: &'a Arc<Manifest>, refs: &'a Refs) -> Self {
@@ -448,8 +454,7 @@ impl<'a> TableView<'a> {
         &self,
         version_number: Option<u64>,
         branch: Option<&str>,
-        pinned_branch: Option<BranchIdentifier>,
-        on_manifest_open: fn(),
+        checkout: Checkout,
     ) -> Result<Option<Table>> {
         let standardized_branch = branch.and_then(refs::standardize_branch);
         // Reject malformed names at the boundary (mirroring the branch CRUD
@@ -460,6 +465,11 @@ impl<'a> TableView<'a> {
         {
             refs::check_valid_branch(branch_name)?;
         }
+        let (pinned_branch, cleanup_observer) = match checkout {
+            Checkout::Read => (None, None),
+            Checkout::Tag(identifier) => (Some(identifier), None),
+            Checkout::Cleanup(observer) => (None, Some(observer)),
+        };
         let tagged = pinned_branch.is_some();
         let tagged_branch = tagged && standardized_branch.is_some();
         let branch_identifier = match pinned_branch {
@@ -485,7 +495,12 @@ impl<'a> TableView<'a> {
             .branch_location()
             .find_branch(standardized_branch.as_deref())?;
 
-        let mut manifest_location = if let Some(version_number) = version_number {
+        let mut manifest_location = if cleanup_observer.is_some() {
+            self.state
+                .commit_handler
+                .resolve_cleanup_location(&new_location.path, version_number, &self.state.storage)
+                .await?
+        } else if let Some(version_number) = version_number {
             self.state
                 .commit_handler
                 .resolve_version_location(&new_location.path, version_number, &self.state.storage)
@@ -531,7 +546,7 @@ impl<'a> TableView<'a> {
                 &new_location.uri,
                 &self.state.session,
                 None,
-                on_manifest_open,
+                cleanup_observer.unwrap_or(|| {}),
             )
             .await?;
             (manifest, None)
@@ -600,7 +615,8 @@ impl<'a> TableView<'a> {
         .await
     }
 
-    /// Check out a branch tip, notifying the caller before an uncached manifest read.
+    /// Check out a branch tip for cleanup without repairing staged commits.
+    /// Notify the caller before an uncached manifest read.
     #[doc(hidden)]
     pub async fn checkout_branch_with_manifest_observer(
         &self,
@@ -608,7 +624,7 @@ impl<'a> TableView<'a> {
         on_manifest_open: fn(),
     ) -> Result<Table> {
         Ok(self
-            .checkout_by_ref(None, Some(branch), None, on_manifest_open)
+            .checkout_by_ref(None, Some(branch), Checkout::Cleanup(on_manifest_open))
             .await?
             .unwrap_or_else(|| self.to_table()))
     }
@@ -618,15 +634,14 @@ impl<'a> TableView<'a> {
         let reference: refs::Ref = version.into();
         match reference {
             refs::Ref::Version(branch, version_number) => {
-                self.checkout_by_ref(version_number, branch.as_deref(), None, || {})
+                self.checkout_by_ref(version_number, branch.as_deref(), Checkout::Read)
                     .await
             }
             refs::Ref::VersionNumber(version_number) => {
                 self.checkout_by_ref(
                     Some(version_number),
                     self.manifest.branch.as_deref(),
-                    None,
-                    || {},
+                    Checkout::Read,
                 )
                 .await
             }
@@ -654,8 +669,7 @@ impl<'a> TableView<'a> {
             .checkout_by_ref(
                 Some(target.version),
                 target.branch.as_deref(),
-                Some(identifier),
-                || {},
+                Checkout::Tag(identifier),
             )
             .await?;
         if target.branch.is_some() {

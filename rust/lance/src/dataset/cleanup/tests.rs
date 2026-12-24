@@ -841,6 +841,7 @@ struct IdentifiedStore {
     catalog_root: Option<Path>,
     rows: Mutex<HashMap<u64, (String, u64, String)>>,
     next_identity: std::sync::atomic::AtomicU64,
+    updates: AtomicUsize,
     /// Whether `list_versions` reports that the store cannot list its records,
     /// so the manifests are listed from the object store.
     is_unlisted: bool,
@@ -997,6 +998,7 @@ impl ExternalManifestStore for IdentifiedStore {
         let row = rows
             .get_mut(&version)
             .ok_or_else(|| Error::not_found(format!("@{version}")))?;
+        self.updates.fetch_add(1, Ordering::Relaxed);
         row.0 = path.to_string();
         row.1 = size;
         Ok(())

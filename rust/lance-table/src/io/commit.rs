@@ -1227,9 +1227,8 @@ pub trait CommitHandler: Debug + Send + Sync {
     /// Whether `path` is the handler's authoritative location for `version`.
     ///
     /// Cleanup uses this to revalidate staging-shaped manifest candidates that
-    /// may not appear in [`Self::list_manifest_locations`]. The default uses
-    /// the handler's version resolver; handlers whose resolver performs repair
-    /// should override this with a read-only authority lookup.
+    /// may not appear in [`Self::list_manifest_locations`]. The default checks
+    /// the path selected by [`Self::resolve_cleanup_location`].
     async fn is_manifest_path_authoritative(
         &self,
         base_path: &Path,
@@ -1238,7 +1237,7 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &Storage,
     ) -> Result<bool> {
         match self
-            .resolve_version_location(base_path, version, storage)
+            .resolve_cleanup_location(base_path, Some(version), storage)
             .await
         {
             Ok(location) => Ok(location.path == *path),
@@ -1256,6 +1255,22 @@ pub trait CommitHandler: Debug + Send + Sync {
         storage: &'a Storage,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
         list_detached_manifests(base_path, storage).boxed()
+    }
+
+    /// Locate an anchor, branch source or branch tip without publishing or
+    /// repairing a commit. Handlers with repairing checkout paths must override
+    /// this method. `None` selects the branch tip.
+    #[doc(hidden)]
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        match version {
+            Some(version) => self.resolve_version_location(base, version, storage).await,
+            None => self.resolve_latest_location(base, storage).await,
+        }
     }
 
     /// Return the record backing a listed cleanup snapshot, without repairing

@@ -1346,18 +1346,36 @@ async fn retention_must_not_finalize_a_staged_commit(
         without_identity: true,
         ..Default::default()
     });
-    let ds = Dataset::write(
-        some_batch(),
-        &f.dataset_path,
-        Some(WriteParams {
-            commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
-                external_manifest_store: catalog.clone(),
-            })),
-            store_params: Some(f.os_params()),
-            ..Default::default()
-        }),
-    )
-    .await?;
+    let params = || WriteParams {
+        commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: catalog.clone(),
+        })),
+        store_params: Some(f.os_params()),
+        ..Default::default()
+    };
+    let mut stale = Dataset::write(some_batch(), &f.dataset_path, Some(params())).await?;
+    stale
+        .table_state
+        .storage
+        .remove_dir_all(stale.table_state.base.clone())
+        .await?;
+    catalog.rows.lock().unwrap().clear();
+    let mut ds = Dataset::write(some_batch(), &f.dataset_path, Some(params())).await?;
+
+    // Model an unordered store with a durable hint, even with hint writes disabled.
+    Arc::make_mut(&mut stale.table_state.storage).list_is_lexically_ordered = false;
+    Arc::make_mut(&mut ds.table_state.storage).list_is_lexically_ordered = false;
+    ds.table_state
+        .storage
+        .put(
+            &ds.table_state
+                .base
+                .clone()
+                .join("_versions")
+                .join("latest_version_hint.json"),
+            br#"{"version":1}"#,
+        )
+        .await?;
     // COPY succeeded but the external index still points to staging.
     let objects = &ds.table_state.storage;
     let canonical = &ds.manifest_location().path;
@@ -1374,6 +1392,7 @@ async fn retention_must_not_finalize_a_staged_commit(
         }),
     );
     let deletes = base_paths::count_deletes(&f);
+    let writes = catalog.updates.load(Ordering::Relaxed);
     let policy = ExpireVersionsPolicyBuilder::default()
         .before_version(1)
         .build();
@@ -1383,7 +1402,19 @@ async fn retention_must_not_finalize_a_staged_commit(
             .versions
             .is_empty()
     );
-    let op = ds.cleanup(expire_below(1, false));
+    let stale_op = stale
+        .cleanup(expire_below(1, false))
+        .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+    assert!(matches!(
+        stale_op.explain().await,
+        Err(Error::Cleanup { .. })
+    ));
+    let op = ds
+        .cleanup(expire_below(1, false))
+        .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+    assert_eq!(op.explain().await?.stats, RemovalStats::default());
+    let tip = super::super::branches::checkout(&ds, "main").await?;
+    assert_eq!(tip.manifest_location().path, staged);
     if is_unlisted {
         assert_eq!(op.execute().await?, RemovalStats::default());
     }
@@ -1391,6 +1422,7 @@ async fn retention_must_not_finalize_a_staged_commit(
     let report = ready.execute(&ds, Arc::new(Fence)).await?;
     assert_eq!(report.stats, RemovalStats::default());
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(catalog.updates.load(Ordering::Relaxed), writes);
     assert_eq!(catalog.get("", 1).await?, staged.as_ref());
     assert!(objects.exists(&staged).await?);
     Ok(())

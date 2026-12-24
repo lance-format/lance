@@ -424,6 +424,30 @@ impl CleanupInspection {
 }
 
 impl<'a> CleanupTask<'a> {
+    pub(super) async fn read_retention_version(&self, version: u64) -> Result<Manifest> {
+        let state = &self.dataset.table_state;
+        let location = state
+            .commit_handler
+            .resolve_cleanup_location(&state.base, Some(version), &state.storage)
+            .await?;
+        telemetry::record_manifest_open();
+        let manifest = match read_manifest(&state.storage, &location.path, location.size).await {
+            // A finalizer can move a registered staging object while we read it.
+            // Its disappearance does not prove that the version expired.
+            Err(error) if error.is_not_found() && location.path.extension() != Some("manifest") => {
+                return Err(Error::Cleanup {
+                    message: format!(
+                        "Cannot verify staging manifest {} for version {version}",
+                        location.path
+                    ),
+                });
+            }
+            result => result?,
+        };
+        ensure_can_read_manifest(&manifest)?;
+        Ok(manifest)
+    }
+
     /// The commit `KeepOne` ages are measured from.
     pub(super) async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
         // Other readers can use a durable hint even when this process disables it.
@@ -437,29 +461,7 @@ impl<'a> CleanupTask<'a> {
             None
         };
         let hinted_manifest = if let Some(version) = hinted_version {
-            let result = async {
-                let location = self
-                    .dataset
-                    .table_state
-                    .commit_handler
-                    .resolve_version_location(
-                        &self.dataset.table_state.base,
-                        version,
-                        self.dataset.table_state.storage.as_ref(),
-                    )
-                    .await?;
-                telemetry::record_manifest_open();
-                let manifest = read_manifest(
-                    &self.dataset.table_state.storage,
-                    &location.path,
-                    location.size,
-                )
-                .await?;
-                ensure_can_read_manifest(&manifest)?;
-                Ok::<_, Error>(manifest)
-            }
-            .await;
-            match result {
+            match self.read_retention_version(version).await {
                 Ok(manifest) => Some(manifest),
                 // Explicit expiration can remove an old hint target. Discovery
                 // also falls back to listing when that target no longer exists.
