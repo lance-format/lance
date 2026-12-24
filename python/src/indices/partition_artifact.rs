@@ -49,7 +49,7 @@ impl PyPartitionArtifactBuilder {
 #[pymethods]
 impl PyPartitionArtifactBuilder {
     #[new]
-    #[pyo3(signature = (uri, num_partitions, pq_code_width, *, storage_options=None, flush_workers=None, grouped_partitions=false))]
+    #[pyo3(signature = (uri, num_partitions, pq_code_width, *, storage_options=None, flush_workers=None, grouped_partitions=false, bucket_buffer_rows=None))]
     fn new(
         py: Python<'_>,
         uri: String,
@@ -58,6 +58,7 @@ impl PyPartitionArtifactBuilder {
         storage_options: Option<HashMap<String, String>>,
         flush_workers: Option<&Bound<'_, PyAny>>,
         grouped_partitions: bool,
+        bucket_buffer_rows: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if uri.trim().is_empty() {
             return Err(PyValueError::new_err("uri must be non-empty"));
@@ -69,6 +70,15 @@ impl PyPartitionArtifactBuilder {
             Some(
                 NonZeroUsize::new(workers)
                     .ok_or_else(|| PyValueError::new_err("flush_workers must be positive"))?,
+            )
+        } else {
+            None
+        };
+        let bucket_buffer_rows = if let Some(value) = bucket_buffer_rows {
+            let rows = extract_non_bool_usize("bucket_buffer_rows", value)?;
+            Some(
+                NonZeroUsize::new(rows)
+                    .ok_or_else(|| PyValueError::new_err("bucket_buffer_rows must be positive"))?,
             )
         } else {
             None
@@ -90,6 +100,9 @@ impl PyPartitionArtifactBuilder {
         }
         if grouped_partitions {
             builder = builder.with_grouped_partitions().infer_error()?;
+        }
+        if let Some(rows) = bucket_buffer_rows {
+            builder = builder.with_bucket_buffer_rows(rows).infer_error()?;
         }
         Ok(Self {
             inner: Mutex::new(Some(builder)),
