@@ -297,6 +297,37 @@ mod tests {
         );
     }
 
+    /// Legacy files cannot be mixed with others, but an overwrite leaves none to mix.
+    #[rstest]
+    #[case(None, "1 +covered_index_metadata")]
+    #[case(Some("6"), "1")]
+    #[tokio::test]
+    async fn test_overwriting_with_legacy_files_drops_mixed_file_versions(
+        #[case] edition: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let params = WriteParams {
+            features: change(edition, &[], &[]),
+            ..Default::default()
+        };
+        let dataset = InsertBuilder::new("memory://")
+            .with_params(&params)
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+        let dataset = InsertBuilder::new(Arc::new(dataset))
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            })
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+        assert_eq!(dataset.features().to_string(), expected);
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
+    }
+
     #[tokio::test]
     async fn test_explicit_file_version_overrides_edition() {
         let dataset = InsertBuilder::new("memory://")

@@ -2560,6 +2560,16 @@ impl Transaction {
                 .with(&[Feature::StableRowIds, Feature::RowAddrIndices])?;
         }
 
+        // Only an overwrite moves a table to legacy files. It replaced every file, and
+        // legacy files cannot be mixed with others.
+        if current_manifest.is_some()
+            && manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+        {
+            manifest.feature_set = manifest
+                .feature_set
+                .without(&[Feature::MixedDataFileVersions])?;
+        }
+
         if let Some(change) = config.feature_change() {
             apply_feature_change(
                 &mut manifest,
