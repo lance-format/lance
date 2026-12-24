@@ -199,6 +199,57 @@ def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
     assert sorted(assigned) == row_ids
 
 
+@pytest.mark.parametrize("scope", ["filter", "limit", "fragments"])
+def test_accelerated_index_of_saved_scan_covers_every_row(tmp_path, scope):
+    dim = 4
+    values = np.random.default_rng(0).standard_normal(900 * dim).astype(np.float32)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), dim), nullable=False),
+        ]
+    )
+    table = pa.table(
+        {
+            "id": np.arange(900),
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(values), dim),
+        },
+        schema=schema,
+    )
+    uri = tmp_path / "source"
+    ds = lance.write_dataset(table, uri, max_rows_per_file=300)
+    options = {
+        "filter": {"filter": "id < 300"},
+        "limit": {"limit": 300},
+        "fragments": {"fragments": ds.get_fragments()[:1]},
+    }[scope]
+    view = lance.dataset(uri, default_scan_options=options)
+    assert view.to_table().num_rows == 300
+    row_ids = sorted(ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist())
+
+    # Like the CPU build, the index covers the dataset, not the saved scan.
+    view.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=torch.device("cpu"),
+    )
+    hits = lance.dataset(uri).to_table(
+        nearest={"column": "vector", "q": values[:dim], "k": 900, "nprobes": 2},
+        columns=["id"],
+    )
+    assert sorted(hits["id"].to_pylist()) == list(range(900))
+
+    # IndicesBuilder.assign_ivf_partitions reads the dataset it was given.
+    ivf = KMeans(2, centroids=torch.tensor([[0.0] * dim, [1.0] * dim]), device="cpu")
+    partitions = compute_partitions(
+        view, "vector", ivf, dst_dataset_uri=tmp_path / "partitions"
+    )
+    assigned = lance.dataset(partitions).to_table()["row_id"].to_pylist()
+    assert sorted(assigned) == row_ids
+
+
 def test_torch_kmeans_nans(tmp_path: Path):
     kmeans = KMeans(4, centroids=torch.rand(4, 8), device="cpu")
     values = np.arange(64).astype(np.float32)
