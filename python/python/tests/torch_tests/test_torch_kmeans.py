@@ -223,6 +223,18 @@ def test_cosine_kmeans_with_non_unit_centroids():
     assert model.centroids[1].tolist() == [0.0, 1.0]
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32], ids=str)
+def test_cosine_kmeans_ignores_row_length(dtype):
+    # Cosine only compares directions, so the center lies halfway between the rows.
+    data = torch.tensor([[100, 0], [0, 1]], dtype=dtype)
+    centroids = torch.ones((1, 2), dtype=dtype)
+    model = KMeans(1, metric="cosine", centroids=centroids, max_iters=1, device="cpu")
+
+    model.fit(data)
+    expected = torch.full((1, 2), 0.5**0.5, dtype=dtype)
+    torch.testing.assert_close(model.centroids, expected)
+
+
 def test_cosine_kmeans_with_float16_zero_centroid():
     data = torch.tensor([[0, 0], [1, 0], [0, 1], [0.8, 0.2]], dtype=torch.float16)
     model = KMeans(2, metric="cosine", centroids=data[:2], max_iters=1, device="cpu")
