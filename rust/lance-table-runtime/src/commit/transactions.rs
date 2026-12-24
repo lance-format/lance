@@ -104,6 +104,7 @@ struct CatchUpTransaction {
     // Keep the allocation identity alive without retaining the object store.
     store: lance_io::storage::BackendIdentity,
     transaction: Arc<Transaction>,
+    inline: bool,
     // The latest snapshot can be held by another catch-up reader or the
     // ordinary caches populated by a confirmed write.
     manifest: Option<Weak<Manifest>>,
@@ -123,6 +124,7 @@ pub(super) async fn cache_catch_up_transaction(
     dataset: &Table,
     location: &ManifestLocation,
     transaction: Arc<Transaction>,
+    inline: bool,
     manifest: Option<&Arc<Manifest>>,
     indices: Option<&Arc<Vec<IndexMetadata>>>,
 ) {
@@ -135,6 +137,7 @@ pub(super) async fn cache_catch_up_transaction(
                 Arc::new(CatchUpTransaction {
                     store: key.store.clone(),
                     transaction,
+                    inline,
                     manifest: manifest.map(Arc::downgrade),
                     indices: indices.map(Arc::downgrade),
                 }),
@@ -213,8 +216,13 @@ pub(super) async fn read_rebase_parent_manifest(
             ),
         ));
     }
-    if let TransactionInput::Verified { sections, .. } =
-        load_transaction_input(dataset, &location, TransactionReadSource::Storage, false).await?
+    if let TransactionInput::Verified { sections, .. } = load_transaction_input(
+        dataset,
+        &location,
+        TransactionReadSource::Storage,
+        TransactionRead::TransactionOnly,
+    )
+    .await?
     {
         return Ok((sections.manifest, location));
     }
@@ -229,13 +237,17 @@ async fn load_transaction_input(
     dataset: &Table,
     location: &ManifestLocation,
     source: TransactionReadSource,
-    is_latest: bool,
+    mode: TransactionRead,
 ) -> Result<TransactionInput> {
+    let is_latest = mode.binds_snapshot();
     let state = &dataset.state;
     if let TransactionReadSource::SessionCache = source
         && let Some(key) = CatchUpTransactionKey::new(dataset, location)
         && let Some(cached) = state.metadata_cache.get_with_key(&key).await
         && cached.store.ptr_eq(&key.store)
+        // A matching manifest generation proves retention of its inline
+        // bytes, but an external transaction can disappear independently.
+        && (cached.inline || !matches!(mode, TransactionRead::Retained))
     {
         let manifest = if is_latest {
             cached.manifest.as_ref().and_then(Weak::upgrade)
@@ -285,10 +297,53 @@ async fn load_transaction_input(
     Ok(TransactionInput::GenerationFallback)
 }
 
+/// A bounded history reader for a caller holding the branch publication
+/// intent. Resolve each version even on cache hits so gaps cannot be hidden
+/// by a long-lived session. Keep catch-up's store and generation binding.
+pub async fn retained_transaction(table: &Table, version: u64) -> Result<Option<Arc<Transaction>>> {
+    let state = &table.state;
+    let location = state
+        .commit_handler
+        .resolve_version_location(&state.base, version, &state.object_store)
+        .await?;
+    if location.version != version {
+        return Err(Error::corrupt_file(
+            location.path,
+            format!(
+                "expected transaction version {version}, found {}",
+                location.version
+            ),
+        ));
+    }
+    let source = TransactionReadSource::SessionCache;
+    let mode = TransactionRead::Retained;
+    let input = load_transaction_input(table, &location, source, mode).await?;
+    let (_, transaction, _) = finish_transaction(table, &location, input, source, mode).await?;
+    Ok(transaction)
+}
+
 fn missing_transaction(version: u64) -> Error {
     Error::internal(format!(
         "Dataset version {version} does not have a transaction file"
     ))
+}
+
+#[derive(Clone, Copy)]
+enum TransactionRead {
+    /// Only keep the read base's transaction if already decoded.
+    ReadBase,
+    /// Bind the newest successor together with its required transaction.
+    LatestSuccessor,
+    /// Read a required transaction without binding a new snapshot.
+    TransactionOnly,
+    /// Require the transaction to still exist for branch publication.
+    Retained,
+}
+
+impl TransactionRead {
+    fn binds_snapshot(self) -> bool {
+        matches!(self, Self::ReadBase | Self::LatestSuccessor)
+    }
 }
 
 async fn read_bound_transaction(
@@ -296,10 +351,9 @@ async fn read_bound_transaction(
     location: &ManifestLocation,
     sections: &mut ManifestSections,
     reader: &dyn Reader,
+    mode: TransactionRead,
 ) -> Result<Option<Arc<Transaction>>> {
-    // Only successors participate in conflict detection. Keep a transaction
-    // already decoded from the tail, but do not fetch one for the read base.
-    if location.version == dataset.manifest.version || sections.transaction.is_some() {
+    if matches!(mode, TransactionRead::ReadBase) || sections.transaction.is_some() {
         return Ok(sections.transaction.take());
     }
     let manifest = &sections.manifest;
@@ -340,8 +394,9 @@ async fn finish_transaction(
     location: &ManifestLocation,
     input: TransactionInput,
     source: TransactionReadSource,
-    is_latest: bool,
+    mode: TransactionRead,
 ) -> Result<(u64, Option<Arc<Transaction>>, Option<LatestSnapshot>)> {
+    let is_latest = mode.binds_snapshot();
     let state = &dataset.state;
     let verified = match input {
         TransactionInput::Cached {
@@ -365,7 +420,7 @@ async fn finish_transaction(
         } => {
             let read = async {
                 let transaction =
-                    read_bound_transaction(dataset, location, &mut sections, reader.as_ref())
+                    read_bound_transaction(dataset, location, &mut sections, reader.as_ref(), mode)
                         .await?;
                 let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
                 Ok::<_, Error>((sections, transaction, indices, reader))
@@ -391,7 +446,8 @@ async fn finish_transaction(
             let mut sections =
                 read_catch_up_manifest(dataset, &location, reader.as_ref(), is_latest).await?;
             let transaction =
-                read_bound_transaction(dataset, &location, &mut sections, reader.as_ref()).await?;
+                read_bound_transaction(dataset, &location, &mut sections, reader.as_ref(), mode)
+                    .await?;
             let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
             (
                 Box::new(sections),
@@ -408,6 +464,7 @@ async fn finish_transaction(
             .session
             .observe_index_metadata(&sections.manifest, indices);
     }
+    let inline = sections.manifest.transaction_section.is_some();
     let manifest = is_latest.then(|| Arc::new(sections.manifest));
     if is_verified
         && matches!(source, TransactionReadSource::SessionCache)
@@ -419,6 +476,7 @@ async fn finish_transaction(
             dataset,
             &location,
             transaction.clone(),
+            inline,
             manifest.as_ref(),
             indices.as_ref(),
         )
@@ -516,8 +574,9 @@ pub(super) async fn prepare_managed_history(
             )
         })?;
     let source = TransactionReadSource::SessionCache;
-    let input = load_transaction_input(dataset, base, source, true).await?;
-    let (_, _, snapshot) = finish_transaction(dataset, base, input, source, true).await?;
+    let input = load_transaction_input(dataset, base, source, TransactionRead::ReadBase).await?;
+    let (_, _, snapshot) =
+        finish_transaction(dataset, base, input, source, TransactionRead::ReadBase).await?;
     let snapshot = snapshot.ok_or_else(|| Error::internal("Missing managed base snapshot"))?;
     if !Arc::ptr_eq(&snapshot.manifest, &dataset.manifest)
         && !same_read_snapshot(&dataset.manifest, &snapshot.manifest)
@@ -572,16 +631,20 @@ fn load_new_transactions(
         .map_ok(move |location| {
             let latest_tx = latest_tx.take();
             async move {
-                let input =
-                    load_transaction_input(dataset, &location, source, latest_tx.is_some()).await?;
-                Ok((location, input, latest_tx))
+                let mode = if latest_tx.is_some() {
+                    TransactionRead::LatestSuccessor
+                } else {
+                    TransactionRead::TransactionOnly
+                };
+                let input = load_transaction_input(dataset, &location, source, mode).await?;
+                Ok((location, input, latest_tx, mode))
             }
         })
         .try_buffer_unordered(stage_parallelism);
     let transactions = manifests
-        .map_ok(move |(location, input, latest_tx)| async move {
+        .map_ok(move |(location, input, latest_tx, mode)| async move {
             let (version, transaction, latest) =
-                finish_transaction(dataset, &location, input, source, latest_tx.is_some()).await?;
+                finish_transaction(dataset, &location, input, source, mode).await?;
             if let (Some(latest_tx), Some(latest)) = (latest_tx, latest) {
                 let _ = latest_tx.send(latest);
             }

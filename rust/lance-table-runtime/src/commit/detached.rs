@@ -379,7 +379,7 @@ pub(super) async fn commit_detached_transaction(
     mut options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    super::transaction::ensure_prepared_on_published(transaction)?;
+    super::transaction::validate_commit_input(transaction)?;
     dataset.view().ensure_branch_exists().await?;
     let caller_publication = options.publication.take();
     let mut attempt = DetachedAttemptState::default();

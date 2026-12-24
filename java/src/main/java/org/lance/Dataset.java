@@ -3823,6 +3823,47 @@ public class Dataset implements Closeable {
   // ===== Branch native methods =====
   private native Dataset nativeCheckout(Ref ref);
 
+  /**
+   * Publish ordinary appends after {@code after} through the reviewed source checkout to main. Both
+   * histories must contain only appends since the direct fork. Use the same source checkout, range
+   * and request ID on retry. Retain the branch, both histories and the files until retries finish.
+   * Request IDs are shared by branches forked at the same main version. Coordinate cleanup
+   * separately.
+   *
+   * <p>Requires native write-once manifests and self-contained V2 files. Files already owned by
+   * main may be reused. Other supported files are copied.
+   *
+   * <pre>{@code
+   * try (Dataset reviewed = main.checkout(Ref.ofBranch("checked", 4));
+   *      Dataset published = main.mergeAppends(reviewed, 2, "release-17")) {
+   *   long version = published.version();
+   * }
+   * }</pre>
+   *
+   * @param source direct child branch checked out at the last reviewed version
+   * @param after exclusive lower bound of the source range
+   * @param requestId nonempty identifier for this publication
+   * @return a new main handle, including concurrent appends and any earlier successful replay
+   */
+  public Dataset mergeAppends(Dataset source, long after, String requestId) {
+    Preconditions.checkNotNull(source, "source");
+    Preconditions.checkNotNull(requestId, "requestId");
+    // Pin the reviewed manifest before taking main's lock. Checking out its version number
+    // could instead select a replacement branch with the same name and version.
+    Dataset snapshot;
+    try (LockManager.ReadLock readLock = source.acquireReadLock()) {
+      snapshot = source.nativeCloneHandle();
+    }
+    try (Dataset reviewed = snapshot;
+        LockManager.ReadLock readLock = acquireReadLock()) {
+      return initializeCheckoutDataset(nativeMergeAppends(reviewed, after, requestId));
+    }
+  }
+
+  private native Dataset nativeCloneHandle();
+
+  private native Dataset nativeMergeAppends(Dataset source, long after, String requestId);
+
   private native Dataset nativeCreateBranch(
       String branch, Ref ref, Optional<Map<String, String>> storageOptions);
 

@@ -32,8 +32,7 @@ use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::transaction::{
     ConcurrentVersion, check_versions_since_read, commit_attempt_budget,
-    ensure_branch_exists_after_publish, ensure_prepared_on_published,
-    map_branch_error_after_publish,
+    ensure_branch_exists_after_publish, map_branch_error_after_publish, validate_commit_input,
 };
 use super::{
     CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitStats,
@@ -171,6 +170,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    branch_appends: Option<String>,
     read_snapshot: Option<ReadSnapshot>,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
@@ -211,6 +211,7 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            branch_appends: None,
             read_snapshot: None,
             pending_data_uploads: None,
         }
@@ -662,6 +663,16 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_branch_appends(mut self, version: u64, record: String) -> Result<Self> {
+        if self.detached || self.manifest_config.disable_transaction_file() {
+            return Err(Error::invalid_input(
+                "merge_appends requires an attached commit with transaction history",
+            ));
+        }
+        self.branch_appends = Some(record);
+        Ok(self.with_expected_latest_version(version))
+    }
+
     /// Commit only to the table and branch that `snapshot` was read from.
     ///
     /// A transaction names the version it read by number. If the table or branch
@@ -1026,7 +1037,7 @@ impl<'a> CommitBuilder<'a> {
                  transaction cannot have read version 0",
             ));
         }
-        ensure_prepared_on_published(&transaction)?;
+        validate_commit_input(&transaction)?;
         if self.detached {
             self.refuse_read_snapshot("a detached commit")?;
         }
@@ -1344,6 +1355,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_append_idempotency_key(append_idempotency_key)
                 .with_read_snapshot(self.read_snapshot.as_ref());
                 options.publication = Some(publication);
+                options.branch_appends = self.branch_appends;
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }
@@ -1495,7 +1507,7 @@ impl<'a> CommitBuilder<'a> {
         }
 
         for tx in &transactions {
-            ensure_prepared_on_published(tx)?;
+            validate_commit_input(tx)?;
         }
 
         // A keyed batch extends the keyed-append mechanism to the merged

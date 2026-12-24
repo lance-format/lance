@@ -8543,6 +8543,354 @@ fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {
         .into_reader_rows(RowCount::from(rows), BatchCount::from(1))
 }
 
+#[rstest]
+#[case::positional(r#"["other",1,"child",1,2,"tx"]"#)]
+#[case::missing("{}")]
+#[case::duplicate(r#"{"request_id":"a","request_id":"b","fork":1,"generation":"child","after":1,"through":2,"source_transaction":"tx"}"#)]
+#[case::empty_range(r#"{"request_id":"other","fork":1,"generation":"child","after":2,"through":2,"source_transaction":"tx"}"#)]
+#[tokio::test]
+async fn merge_branch_appends_rejects_invalid_records_on_replay(#[case] value: &str) {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let mut main = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    child.append(id_rows(1, 1), None).await.unwrap();
+    let mut published = main.merge_appends(&child, 1, "batch").await.unwrap();
+    let properties = HashMap::from([("lance.branch_appends".to_owned(), value.to_owned())]);
+    // Ordinary writes reject the reserved key. Model an invalid record
+    // already present in storage and reopen it without the writer's cache.
+    published.append(id_rows(2, 1), None).await.unwrap();
+    let mut tx = published.read_transaction().await.unwrap().unwrap();
+    tx.transaction_properties = Some(Arc::new(properties));
+    let mut manifest = published.manifest().clone();
+    write_manifest_file_to_path(
+        &published.table_state.object_store,
+        &mut manifest,
+        None,
+        &published.manifest_location().path,
+        Some(
+            lance_table::format::pb::Transaction::try_from(&tx)
+                .unwrap()
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
+    let published = DatasetBuilder::from_uri(dir.path_str())
+        .with_session(Arc::new(crate::session::Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let err = published
+        .merge_appends(&child, 1, "batch")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lance.branch_appends"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn merge_branch_appends_reads_cold_tips() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let uri = dir.path_str();
+    let mut main = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    let props = HashMap::from([(
+        "payload".to_owned(),
+        "x".repeat(2 * crate::io::commit::MAX_INLINE_TRANSACTION_BYTES),
+    )]);
+    child
+        .append(
+            id_rows(1, 1),
+            Some(WriteParams {
+                transaction_properties: Some(Arc::new(props)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    main.append(id_rows(2, 1), None).await.unwrap();
+    assert!(child.manifest.transaction_section.is_none());
+    assert!(main.manifest.transaction_section.is_some());
+
+    // Neither the external branch transaction nor the inline main
+    // transaction fits in a single tail read. Retry with a fresh session.
+    for _ in 0..2 {
+        let cold = DatasetBuilder::from_uri(&uri)
+            .with_session(Arc::new(crate::session::Session::default()))
+            .with_block_size(64)
+            .load()
+            .await
+            .unwrap();
+        let source = cold.checkout_version(("checked", 2)).await.unwrap();
+        let result = cold.merge_appends(&source, 1, "review").await.unwrap();
+        assert_eq!(result.version_id(), 3);
+        assert_eq!(result.count_rows(None).await.unwrap(), 3);
+    }
+
+    // A warm retry must still prove that the external history exists.
+    let warm = main.merge_appends(&child, 1, "review").await.unwrap();
+    let path = child
+        .transactions_dir()
+        .join(child.manifest().transaction_file.as_deref().unwrap());
+    child.table_state.object_store.delete(&path).await.unwrap();
+    let err = warm.merge_appends(&child, 1, "review").await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("missing append history for checked version 2"),
+        "{err}"
+    );
+    assert_eq!(main.latest_version_id().await.unwrap(), 3);
+}
+
+#[rstest]
+#[tokio::test]
+async fn merge_branch_appends_rejects_replaced_main_during_copy(
+    #[values(false, true)] enable_table_uuid: bool,
+) {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let replacement = TempDir::default();
+    let params = || {
+        Some(WriteParams {
+            enable_table_uuid,
+            ..Default::default()
+        })
+    };
+    let mut main = Dataset::write(id_rows(0, 1), &dir.path_str(), params())
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    child.append(id_rows(1, 1), None).await.unwrap();
+    let other = Dataset::write(id_rows(42, 1), &replacement.path_str(), params())
+        .await
+        .unwrap();
+
+    // Publish the replacement's v1 after planning, when the copy is validated.
+    let data = main.data_dir();
+    let destination = std::path::PathBuf::from(to_local_path(&data));
+    for entry in std::fs::read_dir(to_local_path(&other.data_dir())).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), destination.join(entry.file_name())).unwrap();
+    }
+    let files = || {
+        std::fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<HashSet<_>>()
+    };
+    let before = files();
+    let original = to_local_path(&main.manifest_location().path);
+    let new = to_local_path(&other.manifest_location().path);
+    let mut policy = ProxyBackendPolicy::new();
+    policy.set_obj_meta_policy(
+        "replace_main",
+        Arc::new(move |method, mut meta| {
+            if method == "head" && meta.location.prefix_matches(&data) {
+                std::fs::copy(&new, &original).unwrap();
+            }
+            meta.e_tag = None;
+            Ok(meta)
+        }),
+    );
+    let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
+    let target = main.with_object_store_wrappers([
+        Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>
+    ]);
+    let result = target.merge_appends(&child, 1, "release").await;
+    let reopened = Dataset::open(&dir.path_str()).await.unwrap();
+    assert_eq!(reopened.version_id(), 1);
+    assert!(
+        matches!(result, Err(Error::DatasetNotFound { .. })),
+        "{result:?}"
+    );
+    let batch = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[42]
+    );
+    assert_eq!(files(), before);
+}
+
+#[tokio::test]
+async fn merge_branch_appends_reclaims_copies_after_failed_validation() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let mut main = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    child.append(id_rows(1, 1), None).await.unwrap();
+    child.append(id_rows(2, 1), None).await.unwrap();
+
+    // Fail only after the destination exists. A sibling copy can already
+    // have succeeded when validation of this one fails.
+    let data = main.data_dir();
+    let heads = AtomicUsize::new(0);
+    let mut policy = ProxyBackendPolicy::new();
+    policy.set_obj_meta_policy(
+        "fail_copy_validation",
+        Arc::new(move |method, meta| {
+            if method == "head"
+                && meta.location.prefix_matches(&data)
+                && heads.fetch_add(1, AtomicOrdering::Relaxed) == 1
+            {
+                return Err(Error::io("destination HEAD failed"));
+            }
+            Ok(meta)
+        }),
+    );
+    let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
+    let target = main.with_object_store_wrappers([
+        Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>
+    ]);
+    let files = || {
+        std::fs::read_dir(to_local_path(&main.data_dir()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<HashSet<_>>()
+    };
+    let before = files();
+    let err = target.merge_appends(&child, 1, "batch").await.unwrap_err();
+    assert!(err.to_string().contains("destination HEAD failed"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), 1);
+    assert_eq!(files(), before);
+
+    let result = target.merge_appends(&child, 1, "batch").await.unwrap();
+    assert_eq!(result.version_id(), 2);
+    let batch = result.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 2]
+    );
+    assert_eq!(files().len(), before.len() + 2);
+}
+
+#[tokio::test]
+async fn merge_branch_appends_pins_range_and_retries_once() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let uri = dir.path_str();
+    let mut main = Dataset::write(
+        id_rows(0, 1),
+        &uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.append(id_rows(1, 1), None).await.unwrap();
+    let mut child = main.create_branch("checked", 2, None).await.unwrap();
+    child
+        .append(
+            id_rows(10, 2),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    child.append(id_rows(12, 1), None).await.unwrap();
+    let reviewed = child.clone();
+    child.append(id_rows(13, 1), None).await.unwrap();
+    let stale = main.clone();
+    main.append(id_rows(5, 1), None).await.unwrap();
+
+    let (first, retry) = tokio::join!(
+        stale.merge_appends(&reviewed, 2, "release"),
+        main.merge_appends(&reviewed, 2, "release")
+    );
+    let published = first.unwrap();
+    assert_eq!(published.version_id(), 4);
+    assert_eq!(retry.unwrap().version_id(), 4);
+    let tx = published.read_transaction().await.unwrap().unwrap();
+    let properties = tx.transaction_properties.unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&properties["lance.branch_appends"]).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({
+            "request_id": "release",
+            "fork": 2,
+            "generation": reviewed.branch_identifier().await.unwrap().version_mapping[0].1,
+            "after": 2,
+            "through": 4,
+            "source_transaction": reviewed.read_transaction().await.unwrap().unwrap().uuid,
+        })
+    );
+    // Copying a real publication record cannot make an ordinary append
+    // stand in for the reviewed fragments.
+    let err = published
+        .clone()
+        .append(
+            id_rows(6, 1),
+            Some(WriteParams {
+                transaction_properties: Some(properties),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lance.branch_appends"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), 4);
+    let batch = published
+        .scan()
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 5, 10, 11, 12]
+    );
+    assert_eq!(
+        batch["_rowid"]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(main.count_rows(None).await.unwrap(), 3);
+    assert!(main.merge_appends(&child, 4, "release").await.is_err());
+    assert!(main.merge_appends(&child, 3, "overlap").await.is_err());
+    let mut next = main.merge_appends(&child, 4, "next").await.unwrap();
+    assert_eq!(next.version_id(), 5);
+    next.delete_branch("checked").await.unwrap();
+    let cold = Dataset::open(&uri).await.unwrap();
+    let batch = cold.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 5, 10, 11, 12, 13]
+    );
+    next.create_branch("checked", 2, None).await.unwrap();
+    assert!(next.merge_appends(&reviewed, 2, "release").await.is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn merge_branch_appends_rejects_mixed_history(#[values(false, true)] on_source: bool) {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let mut main = Dataset::write(id_rows(0, 2), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    let stale = main.clone();
+    let changed = if on_source { &mut child } else { &mut main };
+    changed.append(id_rows(10, 2), None).await.unwrap();
+    changed.delete("id = 10").await.unwrap();
+    child.append(id_rows(12, 1), None).await.unwrap();
+    let err = stale.merge_appends(&child, 1, "release").await.unwrap_err();
+    assert!(err.to_string().contains("not an append"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), main.version_id());
+}
+
 // Simulate a branch created before the new name validation.
 async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
     source

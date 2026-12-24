@@ -28,6 +28,8 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod appends;
+pub(crate) use appends::BRANCH_APPENDS;
 mod intent;
 mod tag_listing;
 mod target;

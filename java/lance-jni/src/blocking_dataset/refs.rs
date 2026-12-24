@@ -640,6 +640,45 @@ fn inner_list_branches<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeCloneHandle<'local>(
+    mut env: JNIEnv<'local>,
+    source: JObject,
+) -> JObject<'local> {
+    let snapshot = ok_or_throw!(env, clone_dataset(&mut env, &source));
+    ok_or_throw!(env, snapshot.into_java(&mut env))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMergeAppends<'local>(
+    mut env: JNIEnv<'local>,
+    main: JObject,
+    source: JObject,
+    after: jlong,
+    request_id: JString,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_merge_appends(&mut env, main, source, after, request_id)
+    )
+}
+
+fn inner_merge_appends<'local>(
+    env: &mut JNIEnv<'local>,
+    main: JObject,
+    source: JObject,
+    after: jlong,
+    request_id: JString,
+) -> Result<JObject<'local>> {
+    let after = u64::try_from(after)
+        .map_err(|_| Error::input_error(format!("after must be nonnegative, got {after}")))?;
+    let request_id: String = request_id.extract(env)?;
+    let main = clone_dataset(env, &main)?;
+    let source = clone_dataset(env, &source)?;
+    let inner = block_on(main.inner.merge_appends(&source.inner, after, &request_id))?;
+    BlockingDataset::new(inner).into_java(env)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeCreateBranch<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,

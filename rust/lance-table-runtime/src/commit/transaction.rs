@@ -33,6 +33,7 @@ use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::manifest::etags_match;
+use crate::refs::BRANCH_APPENDS;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
@@ -567,6 +568,7 @@ pub struct CommitTransactionOptions<'a> {
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'a>>,
     pub expected_latest_version: Option<u64>,
+    pub(super) branch_appends: Option<String>,
     /// Whether this commit is a tagged fragment-reuse-index trim derived by the
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
@@ -592,6 +594,7 @@ impl<'a> CommitTransactionOptions<'a> {
             inserted_row_count: None,
             append_idempotency_key: None,
             expected_latest_version: None,
+            branch_appends: None,
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
@@ -1131,7 +1134,17 @@ fn log_manifest_retry_exhausted(
     );
 }
 
-pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<()> {
+pub(super) fn validate_commit_input(transaction: &Transaction) -> Result<()> {
+    if matches!(transaction.operation, Operation::Append { .. })
+        && transaction
+            .transaction_properties
+            .as_ref()
+            .is_some_and(|p| p.contains_key(BRANCH_APPENDS))
+    {
+        return Err(Error::invalid_input(format!(
+            "{BRANCH_APPENDS} is reserved for merge_appends"
+        )));
+    }
     if transaction.read_version == lance_table::format::STAGED_VERSION {
         return Err(Error::invalid_input(format!(
             "Transaction {} was prepared on an uncommitted staged dataset. Prepare it on a committed dataset",
@@ -1159,6 +1172,7 @@ async fn commit_transaction_inner(
         inserted_row_count,
         append_idempotency_key,
         expected_latest_version,
+        branch_appends,
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
         pending_data_uploads,
@@ -1178,7 +1192,7 @@ async fn commit_transaction_inner(
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
-    ensure_prepared_on_published(transaction)?;
+    validate_commit_input(transaction)?;
     if is_detached_version(transaction.read_version) {
         return Err(Error::invalid_input(format!(
             "cannot commit on top of detached version {}: detached versions are not part of \
@@ -1264,6 +1278,12 @@ async fn commit_transaction_inner(
             Operation::Update { .. } | Operation::Delete { .. }
         );
     let mut transaction = transaction.clone();
+    // Only a verified branch publication may supply the replay record. Add
+    // it after checking caller properties and before encoding either copy.
+    if let Some(record) = branch_appends {
+        transaction.transaction_properties =
+            Some(Arc::new([(BRANCH_APPENDS.to_owned(), record)].into()));
+    }
     // What a rewrite on a tagged fragment reuse history assembled for the
     // attempt; handed to the manifest build, never written back into
     // `transaction`.
@@ -1650,6 +1670,7 @@ async fn commit_transaction_inner(
                         &dataset,
                         &manifest_location,
                         cached.transaction,
+                        inline_transaction,
                         Some(&cached.manifest),
                         cached.indices.as_ref(),
                     )

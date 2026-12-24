@@ -18160,6 +18160,115 @@ def test_deep_clone_resume_requires_local_target(tmp_path: Path):
         source.deep_clone("memory://deep-clone-resume", source.version, resume=True)
 
 
+def test_merge_branch_appends(tmp_path: Path):
+    main = lance.write_dataset(
+        pa.table({"id": [0, 1]}), tmp_path, enable_stable_row_ids=True
+    )
+    main.create_scalar_index("id", "BTREE")
+    fork = main.version
+    source = main.create_branch("checked")
+    for ids in ([10, 11], [12]):
+        source = lance.write_dataset(
+            pa.table({"id": ids}), source, mode="append", max_rows_per_file=1
+        )
+    head = lance.write_dataset(pa.table({"id": [5]}), main, mode="append")
+    merged = main.merge_appends(source, after=fork, request_id="release")
+    assert merged.version == head.version + 1
+    assert main.version == fork
+    assert source.count_rows() == 5
+    merged.branches.delete("checked")
+    cold = lance.dataset(tmp_path)
+    assert cold.to_table()["id"].to_pylist() == [0, 1, 5, 10, 11, 12]
+    assert cold.to_table(filter="id IN (1, 11, 12)")["id"].to_pylist() == [1, 11, 12]
+    assert cold.checkout_version(head.version).count_rows() == 3
+    for column in ["_row_created_at_version", "_row_last_updated_at_version"]:
+        assert cold.to_table(columns=[column])[column].to_pylist() == [
+            1,
+            1,
+            head.version,
+            merged.version,
+            merged.version,
+            merged.version,
+        ]
+
+
+@pytest.mark.parametrize("inherited_zero", [True, False])
+def test_merge_branch_appends_reuses_parent_files(tmp_path: Path, inherited_zero):
+    data = pa.table({"id": [0]})
+    main = lance.write_dataset(data, tmp_path / "main")
+    if not inherited_zero:
+        main = main.shallow_clone(tmp_path / "clone", main.version)
+    source = main.create_branch("checked")
+    parent = next(b for b in source.base_paths().values() if b.path == main.uri)
+    assert (parent.id == 0) == inherited_zero
+    fragments = lance.fragment.write_fragments(
+        pa.table({"id": [1]}), main, mode="append"
+    )
+    # A persisted base ID of zero still identifies the inherited root.
+    fragments[0].files[0].base_id = parent.id
+    source = lance.LanceDataset.commit(
+        source, lance.LanceOperation.Append(fragments), read_version=source.version
+    )
+    assert source.to_table()["id"].to_pylist() == [0, 1]
+    files = Path(main.uri) / "data"
+    before = set(files.glob("*.lance"))
+    assert before
+    published = main.merge_appends(source, after=1, request_id="first")
+    assert set(files.glob("*.lance")) == before
+    published.branches.delete("checked")
+    assert lance.dataset(main.uri).to_table()["id"].to_pylist() == [0, 1]
+
+
+def test_merge_branch_appends_scopes_request_ids_by_fork(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+
+    def reviewed(parent, name, row):
+        branch = parent.create_branch(name)
+        return lance.write_dataset(pa.table({"id": [row]}), branch, mode="append")
+
+    first = reviewed(main, "first", 1)
+    peer = reviewed(main, "peer", 2)
+    published = main.merge_appends(first, after=1, request_id="batch")
+    with pytest.raises(ValueError, match="conflicts with main version 2"):
+        published.merge_appends(peer, after=1, request_id="batch")
+
+    later = reviewed(published, "later", 3)
+    head = published.merge_appends(later, after=2, request_id="batch")
+    replay = head.merge_appends(first, after=1, request_id="batch")
+    assert replay.version == head.version == 3
+    assert replay.to_table()["id"].to_pylist() == [0, 1, 3]
+
+
+def test_merge_branch_appends_missing_history(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    source = main.create_branch("checked")
+    source = lance.write_dataset(pa.table({"id": [1]}), source, mode="append")
+    published = main.merge_appends(source, after=1, request_id="first")
+    head = lance.write_dataset(pa.table({"id": [2]}), published, mode="append")
+    head.cleanup_old_versions(retain_versions=1)
+    assert published.version not in {v["version"] for v in head.versions()}
+    with pytest.raises(ValueError, match="missing append history for main version 2"):
+        head.merge_appends(source, after=1, request_id="first")
+    assert lance.dataset(tmp_path).to_table()["id"].to_pylist() == [0, 1, 2]
+
+
+def test_merge_branch_appends_missing_file_rolls_back(tmp_path: Path):
+    main = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    source = main.create_branch("checked")
+    source = lance.write_dataset(
+        pa.table({"id": [1, 2]}), source, mode="append", max_rows_per_file=1
+    )
+    missing = source.get_fragments()[-1].metadata.files[0]._path
+    files = tmp_path / "data"
+    # The same basename under main cannot repair a missing branch object.
+    (Path(source.uri) / "data" / missing).rename(files / missing)
+    before = set(files.glob("*.lance"))
+    with pytest.raises(OSError):
+        main.merge_appends(source, after=1, request_id="release")
+    assert set(files.glob("*.lance")) == before
+    assert lance.dataset(tmp_path).version == 1
+
+
 def test_branches(tmp_path: Path):
     # Step 1: create branch1 from main → append to branch1 → create branch2 from tag
     base_dir = tmp_path / "test_branches"
