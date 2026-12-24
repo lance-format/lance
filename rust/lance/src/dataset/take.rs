@@ -23,7 +23,9 @@ use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
-use lance_table_runtime::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
+use lance_table_runtime::rowids::resolve::{
+    RowIdLookup, require_all_row_ids, resolve_take_row_ids,
+};
 use lance_table_runtime::{
     MissingRowPolicy, TableView, TakeOptions, TakeProjection, TakeSelection,
 };
@@ -524,20 +526,7 @@ async fn execute_rows_take(
             .await?
             {
                 if strict {
-                    let missing = ids
-                        .iter()
-                        .zip(&resolved)
-                        .filter(|(_, address)| address.is_none())
-                        .map(|(&id, _)| id)
-                        .collect::<Vec<_>>();
-                    if !missing.is_empty() {
-                        return Err(Error::invalid_input(format!(
-                            "{} of {} requested row IDs are deleted or unknown; first missing: {:?}",
-                            missing.len(),
-                            ids.len(),
-                            &missing[..missing.len().min(10)]
-                        )));
-                    }
+                    require_all_row_ids(ids, &resolved)?;
                 }
                 resolved_addrs = resolved.into_iter().flatten().map(u64::from).collect();
                 TakeSelection::RowAddresses(&resolved_addrs)

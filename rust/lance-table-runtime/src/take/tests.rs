@@ -245,9 +245,9 @@ async fn test_stable_point_take_reads_candidate_deletions() {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(
-            error
-                .to_string()
-                .contains(&format!("first missing row ID {missing}")),
+            error.to_string().contains(&format!(
+                "1 of 1 requested row IDs are deleted or unknown; first missing: [{missing}]"
+            )),
             "{error}"
         );
     }
