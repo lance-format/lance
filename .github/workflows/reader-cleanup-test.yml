@@ -1,0 +1,49 @@
+name: Reader cleanup regression (fork only)
+on:
+  push:
+    branches: [codex/java-file-reader-open-cleanup]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    if: github.repository == 'taowenjun/lance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CLEANUP_PROJECT: lance
+      CLEANUP_BASELINE: ba8fb51dc76003f7fd7a8d3fa39b3cbafd7521bb
+      MAVEN_OPTS: -Xmx2048m
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang lld libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: java/lance-jni -> ../target/rust-maven-plugin/lance-jni
+      - name: Build native JNI library
+        working-directory: java
+        run: ./mvnw -B -Dmaven.test.skip=true compile
+      - name: Check Java formatting
+        working-directory: java
+        run: ./mvnw -B spotless:check
+      - name: Verify baseline failure and candidate regression
+        run: python3 .github/scripts/reader_cleanup_ci.py
+      - name: Upload regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reader-cleanup-evidence
+          path: cleanup-evidence
+          retention-days: 14
