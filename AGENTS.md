@@ -118,6 +118,7 @@ Also see directory-specific guidelines: [rust/](rust/AGENTS.md) | [python/](pyth
 
 ## Pull Requests
 
+- For a `breaking-change` PR, add an Unreleased entry to [the migration guide](docs/src/guide/migration.md) explaining what changed, who is affected, and how to migrate. If users need no action, explain why in the PR and ask a maintainer for `no-migration-needed`. Keep `breaking-change` for versioning.
 - Before creating a PR, search for similar PRs and inspect any PRs linked to the issue being addressed. If a matching PR exists, verify its current status and scope before proceeding to avoid creating duplicate work.
 - PR titles must follow the Conventional Commits specification because the `PR Title Check` (enforced by Lance Format Bot) validates the PR title and body with commitlint rules. Use prefixes like `feat:`, `fix:`, `docs:`, `perf:`, `ci:`, `test:`, `build:`, `style:`, or `chore:`; add a scope when useful.
 - Before creating or updating a PR, run the lint checks for every touched language surface, even when they are expensive. For Rust changes, run `cargo fmt --all` and `cargo clippy --all --tests --benches -- -D warnings`. For Python changes, follow the environment workflow in `python/AGENTS.md` and run `uv run make lint` from `python/`. If a required lint check cannot be run, state the blocker explicitly in the PR summary.
