@@ -1,7 +1,7 @@
 name: Reader cleanup regression (fork only)
 on:
   push:
-    branches: [codex/java-file-reader-open-cleanup]
+    branches: [java-file-reader-open-cleanup]
   workflow_dispatch:
 permissions:
   contents: read
