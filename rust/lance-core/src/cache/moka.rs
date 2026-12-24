@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use lance_derive::async_trait;
 
@@ -58,6 +59,8 @@ pub struct MokaCacheBackend {
     cache: moka::future::Cache<InternalCacheKey, MokaCacheEntry>,
     capacity: usize,
     weight_unit: usize,
+    time_to_live: Option<Duration>,
+    time_to_idle: Option<Duration>,
     metrics: Arc<BackendCounters>,
     clear_epoch: AtomicU64,
 }
@@ -70,6 +73,8 @@ pub struct MokaCacheBackend {
 pub struct MokaCacheBackendBuilder {
     capacity: usize,
     has_size_removal_metrics: bool,
+    time_to_live: Option<Duration>,
+    time_to_idle: Option<Duration>,
 }
 
 impl MokaCacheBackendBuilder {
@@ -79,6 +84,21 @@ impl MokaCacheBackendBuilder {
     /// The corresponding diagnostics fields are `None` unless this is enabled.
     pub fn with_size_removal_metrics(mut self) -> Self {
         self.has_size_removal_metrics = true;
+        self
+    }
+
+    /// Expire each entry after `duration` has elapsed since its creation or update.
+    pub fn with_time_to_live(mut self, duration: Duration) -> Self {
+        self.time_to_live = Some(duration);
+        self
+    }
+
+    /// Expire each entry after `duration` has elapsed since its last read or write.
+    ///
+    /// Active entries stay resident while accessed, whereas stale entries from
+    /// superseded table or index versions age out automatically.
+    pub fn with_time_to_idle(mut self, duration: Duration) -> Self {
+        self.time_to_idle = Some(duration);
         self
     }
 
@@ -95,6 +115,16 @@ impl MokaCacheBackendBuilder {
             .weigher(move |key: &InternalCacheKey, entry: &MokaCacheEntry| {
                 entry_weight(key, entry.size_bytes, weight_unit)
             });
+        let cache_builder = if let Some(ttl) = self.time_to_live {
+            cache_builder.time_to_live(ttl)
+        } else {
+            cache_builder
+        };
+        let cache_builder = if let Some(tti) = self.time_to_idle {
+            cache_builder.time_to_idle(tti)
+        } else {
+            cache_builder
+        };
         let cache_builder = if self.has_size_removal_metrics {
             let removal_metrics = metrics.clone();
             cache_builder.eviction_listener(move |key, entry: MokaCacheEntry, cause| {
@@ -112,6 +142,8 @@ impl MokaCacheBackendBuilder {
             cache: cache_builder.build(),
             capacity: self.capacity,
             weight_unit,
+            time_to_live: self.time_to_live,
+            time_to_idle: self.time_to_idle,
             metrics,
             clear_epoch: AtomicU64::new(0),
         }
@@ -142,6 +174,8 @@ impl MokaCacheBackend {
         MokaCacheBackendBuilder {
             capacity,
             has_size_removal_metrics: false,
+            time_to_live: None,
+            time_to_idle: None,
         }
     }
 
@@ -156,6 +190,16 @@ impl MokaCacheBackend {
     /// Configured weighted capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Configured time-to-live duration, if any.
+    pub fn time_to_live(&self) -> Option<Duration> {
+        self.time_to_live
+    }
+
+    /// Configured time-to-idle duration, if any.
+    pub fn time_to_idle(&self) -> Option<Duration> {
+        self.time_to_idle
     }
 
     fn weighted_size_bytes(&self) -> usize {
@@ -664,10 +708,78 @@ mod tests {
             Some(1040 + (removals - 1) * 64)
         );
     }
+
+    #[tokio::test]
+    async fn test_moka_time_to_idle_expires_idle_and_keeps_active_entries() {
+        let backend = MokaCacheBackend::builder(4096)
+            .with_time_to_idle(Duration::from_millis(80))
+            .build();
+        assert_eq!(backend.time_to_idle(), Some(Duration::from_millis(80)));
+        assert_eq!(backend.time_to_live(), None);
+
+        let active_key = InternalCacheKey::from_bytes([1u8; 16]);
+        let stale_key = InternalCacheKey::from_bytes([2u8; 16]);
+        backend.insert(&active_key, Arc::new(1u64), 32, None).await;
+        backend.insert(&stale_key, Arc::new(2u64), 32, None).await;
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert!(backend.get(&active_key, None).await.is_some());
+
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        assert!(
+            backend.get(&stale_key, None).await.is_none(),
+            "idle entry should expire after time_to_idle"
+        );
+        assert!(
+            backend.get(&active_key, None).await.is_some(),
+            "recently accessed entry should remain resident"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_moka_time_to_live_expires_even_when_accessed() {
+        let backend = MokaCacheBackend::builder(4096)
+            .with_time_to_live(Duration::from_millis(80))
+            .build();
+        assert_eq!(backend.time_to_live(), Some(Duration::from_millis(80)));
+        assert_eq!(backend.time_to_idle(), None);
+
+        let key = InternalCacheKey::from_bytes([3u8; 16]);
+        backend.insert(&key, Arc::new(3u64), 32, None).await;
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(backend.get(&key, None).await.is_some());
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            backend.get(&key, None).await.is_none(),
+            "entry should expire after time_to_live regardless of reads"
+        );
+    }
 }
 
 /// Registry identifier for the built-in Moka backend.
 pub const MOKA_BACKEND_KIND: &str = "moka";
+
+fn parse_positive_secs(option: &str, value: &str) -> Result<Duration> {
+    if value.is_empty() {
+        return Err(crate::Error::invalid_input(format!(
+            "moka cache backend: {option} must not be empty"
+        )));
+    }
+    let secs = value.parse::<u64>().map_err(|err| {
+        crate::Error::invalid_input(format!(
+            "moka cache backend: cannot parse {option} {:?}: {}",
+            value, err
+        ))
+    })?;
+    if secs == 0 {
+        return Err(crate::Error::invalid_input(format!(
+            "moka cache backend: {option} must be positive"
+        )));
+    }
+    Ok(Duration::from_secs(secs))
+}
 
 /// [`BackendBuildFn`](super::registry::BackendBuildFn) for [`MokaCacheBackend`].
 ///
@@ -676,6 +788,10 @@ pub const MOKA_BACKEND_KIND: &str = "moka";
 ///     This must be present and non-empty.
 ///   * `size_removal_metrics` — `true` enables size-removal metrics through
 ///     Moka's eviction listener; defaults to `false`.
+///   * `time_to_live_secs` — optional positive `u64` seconds after write before
+///     an entry expires.
+///   * `time_to_idle_secs` — optional positive `u64` seconds of inactivity
+///     before an entry expires.
 ///
 /// Unknown options are rejected so typos surface immediately instead of
 /// silently falling through to the default capacity.
@@ -684,6 +800,8 @@ pub(super) fn build_moka_backend(
 ) -> Result<MokaCacheBackend> {
     let mut capacity: Option<usize> = None;
     let mut has_size_removal_metrics = false;
+    let mut time_to_live: Option<Duration> = None;
+    let mut time_to_idle: Option<Duration> = None;
     for (key, value) in &config.options {
         match key.as_str() {
             "capacity" => {
@@ -708,6 +826,12 @@ pub(super) fn build_moka_backend(
                     ))
                 })?;
             }
+            "time_to_live_secs" => {
+                time_to_live = Some(parse_positive_secs("time_to_live_secs", value)?);
+            }
+            "time_to_idle_secs" => {
+                time_to_idle = Some(parse_positive_secs("time_to_idle_secs", value)?);
+            }
             other => {
                 return Err(crate::Error::invalid_input(format!(
                     "moka cache backend: unknown option {:?}",
@@ -724,6 +848,12 @@ pub(super) fn build_moka_backend(
     let mut builder = MokaCacheBackend::builder(capacity);
     if has_size_removal_metrics {
         builder = builder.with_size_removal_metrics();
+    }
+    if let Some(ttl) = time_to_live {
+        builder = builder.with_time_to_live(ttl);
+    }
+    if let Some(tti) = time_to_idle {
+        builder = builder.with_time_to_idle(tti);
     }
     Ok(builder.build())
 }
@@ -821,5 +951,42 @@ mod moka_registry_tests {
             .with_option("capacity", "");
         let err = build_from_config(&cfg).unwrap_err();
         assert!(err.to_string().contains("capacity must not be empty"));
+    }
+
+    #[test]
+    fn test_moka_ttl_and_tti_uri_options() {
+        let _lock = registry_test_lock();
+        let cfg = parse_backend_uri(
+            "moka://?capacity=1048576&time_to_live_secs=3600&time_to_idle_secs=600",
+        )
+        .unwrap();
+        let backend = build_moka_backend(&cfg).unwrap();
+        assert_eq!(backend.time_to_live(), Some(Duration::from_secs(3600)));
+        assert_eq!(backend.time_to_idle(), Some(Duration::from_secs(600)));
+        let _backend =
+            build_from_uri("moka://?capacity=1048576&time_to_live_secs=3600&time_to_idle_secs=600")
+                .unwrap();
+    }
+
+    #[test]
+    fn test_moka_rejects_invalid_ttl_and_tti_options() {
+        let _lock = registry_test_lock();
+        for (opt, val, expected) in [
+            ("time_to_idle_secs", "0", "must be positive"),
+            ("time_to_live_secs", "0", "must be positive"),
+            ("time_to_idle_secs", "", "must not be empty"),
+            ("time_to_live_secs", "abc", "cannot parse time_to_live_secs"),
+        ] {
+            let cfg = BackendConfig::new("moka")
+                .unwrap()
+                .with_option("capacity", "256")
+                .with_option(opt, val);
+            let err = build_moka_backend(&cfg).unwrap_err();
+            assert!(matches!(err, crate::Error::InvalidInput { .. }));
+            assert!(
+                err.to_string().contains(expected),
+                "unexpected error for {opt}={val}: {err}"
+            );
+        }
     }
 }
