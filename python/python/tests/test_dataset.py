@@ -8905,6 +8905,35 @@ def test_merge_insert_input_kinds(tmp_path: Path, materialized: bool):
     }
 
 
+@pytest.mark.parametrize("source_kind", ["table", "reader", "dataset"])
+def test_merge_insert_source_with_long_dictionary(tmp_path: Path, source_kind: str):
+    # An int8 key counts 128 entries, and this dictionary holds two more.
+    tag_type = pa.dictionary(pa.int8(), pa.string())
+    stored = pa.array(["tag-0"] * 1000).cast(tag_type)
+    dataset = lance.write_dataset(
+        pa.table({"id": range(1000), "tag": stored}), tmp_path / "dataset"
+    )
+    # The indexed join copies the source rows of every kind of source.
+    dataset.create_scalar_index("id", "BTREE")
+    tags = pa.DictionaryArray.from_arrays(
+        pa.array(range(20), pa.int8()), pa.array([f"tag-{i}" for i in range(130)])
+    )
+    table = pa.table({"id": range(990, 1010), "tag": tags})
+    source = {
+        "table": table,
+        "reader": table.to_reader(max_chunksize=10),
+        "dataset": pa_ds.dataset(table),
+    }[source_kind]
+
+    dataset.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(source)
+
+    merged = dataset.to_table(filter="id >= 989").sort_by("id")
+    assert merged["id"].to_pylist() == list(range(989, 1010))
+    assert merged["tag"].to_pylist() == ["tag-0"] + [f"tag-{i}" for i in range(20)]
+
+
 def test_merge_insert_commit_message(tmp_path: Path):
     base = pa.table(
         {"id": [0, 1, 2, 3], "a": [10, 20, 30, 40], "b": ["x", "y", "z", "w"]}

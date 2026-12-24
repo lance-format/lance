@@ -25,6 +25,7 @@ use super::{
 };
 use super::{analysis, row_ids};
 use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE, bound_sort_input};
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{CommitArtifacts, CommitBuilder, write_fragments_internal_impl};
@@ -76,6 +77,7 @@ use futures::{
     StreamExt, TryStreamExt,
     stream::{self},
 };
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{
@@ -834,6 +836,12 @@ impl MergeInsertJob {
     /// reported statistics (e.g. from a [`MemTable`] or file source) also let
     /// DataFusion optimize non-indexed merge joins.
     ///
+    /// The provider's batches are used as they are. If a dictionary in them holds
+    /// more entries than its key type addresses (129 or more under `Int8`), the
+    /// merge can panic in arrow. [`Self::execute`] and [`Self::execute_batches`]
+    /// drop such entries, as does
+    /// [`trim_batch_dictionaries`].
+    ///
     /// [`MemTable`]: datafusion::datasource::MemTable
     pub async fn execute_provider(
         self,
@@ -963,7 +971,8 @@ impl MergeInsertJob {
 
     /// Like [`Self::execute_uncommitted_batches`] for a re-scannable provider.
     ///
-    /// See [`Self::execute_uncommitted_dataset`] for a compiling example.
+    /// See [`Self::execute_uncommitted_dataset`] for a compiling example, and
+    /// [`Self::execute_provider`] for what the provider's dictionaries may hold.
     pub async fn execute_uncommitted_provider(
         self,
         provider: Arc<dyn TableProvider>,
@@ -978,6 +987,10 @@ impl MergeInsertJob {
             .first()
             .map(|batch| batch.schema())
             .unwrap_or_else(|| Arc::new(Schema::from(self.dataset.schema())));
+        let batches = batches
+            .into_iter()
+            .map(trim_batch_dictionaries)
+            .collect::<Vec<_>>();
         // FirstSeen needs a defined encounter order. Keep materialized batches in
         // their caller-provided order; other modes retain parallel source scans.
         let partitions = if self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen {
@@ -1032,6 +1045,7 @@ impl MergeInsertJob {
             } else {
                 100 * 1024 * 1024
             };
+            let source = trim_source_dictionaries(source);
             let provider =
                 analysis::replay(source, memory_limit, &self.spill_session_context).await?;
             Ok((provider, SourceProviderMode::RetryReplay))
@@ -2247,7 +2261,8 @@ impl MergeInsertJob {
         self.analyze_report(AnalysisSource::Batches(batches)).await
     }
 
-    /// [`Self::analyze_plan_report`] for a re-scannable provider.
+    /// [`Self::analyze_plan_report`] for a re-scannable provider. See
+    /// [`Self::execute_provider`] for what its dictionaries may hold.
     ///
     /// Supports current-format plan execution and scalar-index joins with all join
     /// columns indexed and `when_not_matched_by_source=Keep`. Existing text analysis
@@ -2614,7 +2629,8 @@ impl MergeInsertJob {
     /// schema the caller supplied. For a provider built from an empty batch list
     /// that schema is the dataset's, so a source whose declared schema the dataset
     /// does not have is reported rather than rejected. `execute_batches` builds its
-    /// provider the same way, so the two agree.
+    /// provider the same way, so the two agree. See [`Self::execute_provider`] for
+    /// what its dictionaries may hold.
     ///
     /// # Errors
     ///
