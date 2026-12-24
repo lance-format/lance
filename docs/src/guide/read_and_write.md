@@ -1399,6 +1399,11 @@ The result follows SQL three-valued logic: NULL for a null list, TRUE if the
 predicate is TRUE on some element, otherwise NULL if it is NULL on some element,
 otherwise FALSE. An empty list is FALSE.
 
+When simple predicates refer directly to scalar fields of a top-level
+list of structs, `any_element` and `count_elements` can read only the required
+children if the scan does not otherwise need the full list. Predicates over
+packed structs and other expressions continue to read the list value normally.
+
 The same filter can be written as a lambda, which needs no quoting:
 
 ```sql
