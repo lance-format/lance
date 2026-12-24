@@ -576,6 +576,40 @@ impl BlobV2FieldRewritePlan {
         }
     }
 
+    /// Payload bytes that [`Self::transform`] reads for the descriptors in `array`.
+    fn payload_bytes(&self, array: &ArrayRef) -> Result<u64> {
+        match self {
+            Self::Passthrough { .. } => Ok(0),
+            Self::Blob { field_name, .. } => {
+                let array = array.as_struct();
+                if BlobV2Layout::classify(array.fields()) != Some(BlobV2Layout::Descriptor) {
+                    return Ok(0);
+                }
+                let blobs = BlobV2Descriptor::try_from_struct(array, field_name)?;
+                Ok((0..array.len())
+                    .filter(|&row| {
+                        array.is_valid(row) && blobs.kind_col.value(row) != BlobKind::External as u8
+                    })
+                    .fold(0, |bytes, row| {
+                        blobs.size_col.value(row).saturating_add(bytes)
+                    }))
+            }
+            Self::Struct { children, .. } => {
+                let array = array.as_struct();
+                children
+                    .iter()
+                    .zip(array.columns())
+                    .try_fold(0_u64, |bytes, (child, array)| {
+                        Ok(bytes.saturating_add(child.payload_bytes(array)?))
+                    })
+            }
+            Self::List { child, .. } => child.payload_bytes(&list_items(array.as_list::<i32>())),
+            Self::LargeList { child, .. } => {
+                child.payload_bytes(&list_items(array.as_list::<i64>()))
+            }
+        }
+    }
+
     fn output_field(&self) -> &Arc<ArrowField> {
         match self {
             Self::Passthrough { output_field }
@@ -819,6 +853,13 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     Ok(Arc::new(list_array))
 }
 
+/// The items of the lists in `array`, without those a slice left out.
+fn list_items<O: OffsetSizeTrait>(array: &GenericListArray<O>) -> ArrayRef {
+    let offsets = array.value_offsets();
+    let (start, end) = (offsets[0].as_usize(), offsets[array.len()].as_usize());
+    array.values().slice(start, end - start)
+}
+
 /// Reusable Blob v2 rewrite plan for compaction and cross-dataset managed blob adoption.
 pub struct BlobV2BatchRewritePlan {
     row_addr_idx: usize,
@@ -874,7 +915,9 @@ impl BlobV2BatchRewritePlan {
             if input_field.name() == lance_core::ROW_ADDR && !keep_row_addr {
                 continue;
             }
-            let field_plan = if let Some(field) = schema.field(input_field.name()) {
+            // Not `Schema::field`: a projection can name a column `meta.blob`.
+            let field = schema.fields.iter().find(|f| &f.name == input_field.name());
+            let field_plan = if let Some(field) = field {
                 BlobV2FieldRewritePlan::try_new(
                     field,
                     input_field,
@@ -956,6 +999,30 @@ impl BlobV2BatchRewritePlan {
         &self.output_schema
     }
 
+    /// Split a scanned batch, without copying it, so that [`Self::transform_batch`] reads
+    /// at most `max_bytes` of payloads for each part. A part has at least one row.
+    pub fn split_by_payload(&self, batch: RecordBatch, max_bytes: u64) -> Result<Vec<RecordBatch>> {
+        let mut parts = Vec::new();
+        let mut pending = vec![batch];
+        while let Some(batch) = pending.pop() {
+            let bytes = self
+                .columns
+                .iter()
+                .try_fold(0_u64, |bytes, (index, plan)| {
+                    Ok::<_, Error>(bytes.saturating_add(plan.payload_bytes(batch.column(*index))?))
+                })?;
+            let rows = batch.num_rows();
+            if bytes <= max_bytes || rows <= 1 {
+                parts.push(batch);
+                continue;
+            }
+            // Last in, first out: the first half comes next.
+            pending.push(batch.slice(rows / 2, rows - rows / 2));
+            pending.push(batch.slice(0, rows / 2));
+        }
+        Ok(parts)
+    }
+
     /// Rewrite a batch using Blob payloads from `dataset`.
     ///
     /// `batch` must match the planned schema and contain valid, non-null `UInt64`
@@ -1014,7 +1081,9 @@ pub async fn transform_blob_v2_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::{ListArray, StringArray, UInt8Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
+    use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
 
     #[test]
     fn test_blob_v2_rewrite_plan_skips_non_blob_list_subtree() {
@@ -1067,5 +1136,65 @@ mod tests {
             BlobV2Layout::classify(blob_children),
             Some(BlobV2Layout::Logical)
         );
+    }
+
+    #[test]
+    fn test_split_by_payload_counts_nested_blobs() {
+        // An External blob costs nothing: its payload is not read.
+        let sizes = [4_u64, 4, 100, 1000, 0, 8];
+        let external = 3;
+        let kinds = (0..sizes.len()).map(|row| match row {
+            _ if row == external => BlobKind::External as u8,
+            _ => BlobKind::Inline as u8,
+        });
+        let rows = sizes.len();
+        let descriptors: ArrayRef = Arc::new(StructArray::new(
+            BLOB_V2_DESC_FIELDS.clone(),
+            vec![
+                Arc::new(UInt8Array::from_iter_values(kinds)) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![0; rows])),
+                Arc::new(UInt64Array::from(sizes.to_vec())),
+                Arc::new(UInt32Array::from(vec![0; rows])),
+                Arc::new(StringArray::from(vec![""; rows])),
+            ],
+            None,
+        ));
+        let blob = crate::blob::blob_field("item", true);
+        let logical = Schema::new(vec![Field::new(
+            "blobs",
+            DataType::List(Arc::new(blob.clone())),
+            true,
+        )]);
+        let schema = lance_core::datatypes::Schema::try_from(&logical).unwrap();
+        let item = Arc::new(blob.with_data_type(descriptors.data_type().clone()));
+        // Rows of 2, 1, 1, 0 and 2 blobs: 8, 100, 0, 0 and 8 bytes.
+        let lists = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths([2, 1, 1, 0, 2]),
+            descriptors,
+            None,
+        );
+        let input = Arc::new(Schema::new(vec![
+            Field::new("blobs", lists.data_type().clone(), true),
+            Field::new(lance_core::ROW_ADDR, DataType::UInt64, true),
+        ]));
+        let addresses = Arc::new(UInt64Array::from_iter_values(0..5));
+        let batch = RecordBatch::try_new(input.clone(), vec![Arc::new(lists), addresses]).unwrap();
+        let plan = BlobV2BatchRewritePlan::try_new(&schema, &input, false, false).unwrap();
+
+        for (max_bytes, expected) in [
+            (116, vec![5]),
+            (100, vec![1, 1, 3]),
+            // One row can hold more than the limit.
+            (1, vec![1, 1, 1, 1, 1]),
+        ] {
+            let parts = plan.split_by_payload(batch.clone(), max_bytes).unwrap();
+            let rows = parts.iter().map(RecordBatch::num_rows).collect::<Vec<_>>();
+            assert_eq!(rows, expected, "{max_bytes}");
+            assert_eq!(
+                arrow_select::concat::concat_batches(&input, &parts).unwrap(),
+                batch
+            );
+        }
     }
 }

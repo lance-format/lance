@@ -8244,6 +8244,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - LanceDataset or LanceScanner. Blobs are copied, except that an external
+          Blob v2 value stays a link to the same object.
         - An object exposing the Arrow PyCapsule stream protocol (requires
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)

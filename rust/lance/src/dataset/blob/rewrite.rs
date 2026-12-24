@@ -67,6 +67,12 @@ impl BlobV2BatchRewritePlan {
         self.0.output_schema()
     }
 
+    /// Split a scanned batch, without copying it, so that [`Self::transform_batch`] reads
+    /// at most `max_bytes` of payloads for each part. A part has at least one row.
+    pub fn split_by_payload(&self, batch: RecordBatch, max_bytes: u64) -> Result<Vec<RecordBatch>> {
+        self.0.split_by_payload(batch, max_bytes)
+    }
+
     /// Rewrite a batch using Blob payloads from `dataset`.
     ///
     /// `batch` must match the planned schema and contain valid, non-null `UInt64`
