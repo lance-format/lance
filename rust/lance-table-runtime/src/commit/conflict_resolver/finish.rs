@@ -25,12 +25,15 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Finish the rebase with an index implementation for file inspection.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub async fn finish_with_index_hook(
         self,
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
     ) -> Result<(Transaction, Option<Arc<TaggedRewriteAssembly>>)> {
-        let (transaction, assembly, _) = self.finish_with_stats(dataset, index_hook).await?;
+        // Boxed so the span's wrapper stays under the `large_futures` limit.
+        let (transaction, assembly, _) =
+            Box::pin(self.finish_with_stats(dataset, index_hook)).await?;
         Ok((transaction, assembly))
     }
 
