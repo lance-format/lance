@@ -5393,6 +5393,23 @@ def test_fts_optimize_num_indices_to_merge(tmp_path):
     assert ds.to_table(full_text_query="iota")["id"].to_pylist() == [5]
 
 
+def test_fts_optimize_segment_size_ratio(tmp_path):
+    def rows(start, count):
+        text = [f"word{i} phrase" for i in range(start, start + count)]
+        return pa.table({"id": range(start, start + count), "text": text})
+
+    ds = lance.write_dataset(rows(0, 100), tmp_path)
+    ds.create_scalar_index("text", index_type="INVERTED")
+    segments = []
+    for i in range(4):
+        ds = lance.write_dataset(rows(100 + 10 * i, 10), tmp_path, mode="append")
+        ds.optimize.optimize_indices(segment_size_ratio=1.5)
+        segments.append(ds.stats.index_stats("text_idx")["num_indices"])
+    assert segments == [2, 2, 3, 2]
+    for i in [0, 105, 139]:
+        assert ds.to_table(full_text_query=f"word{i}")["id"].to_pylist() == [i]
+
+
 @pytest.mark.parametrize("base_tokenizer", ["simple", "icu"])
 def test_fts_score(tmp_path, base_tokenizer):
     # the number of tokens matters for scoring,
