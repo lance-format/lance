@@ -9,11 +9,13 @@ mod test {
     use std::{
         any::Any,
         cell::OnceCell,
+        process::Command,
         sync::{
-            Arc, Mutex,
+            Arc, Condvar, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         thread::{ThreadId, current},
+        time::Duration,
     };
 
     use approx::assert_relative_eq;
@@ -26,6 +28,7 @@ mod test {
     use datafusion::execution::SendableRecordBatchStream;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::deepsize::{Context, DeepSizeOf};
+    use lance_core::utils::tokio::spawn_cpu;
     use lance_core::{cache::LanceCache, utils::tempfile::TempStdFile};
     use lance_datagen::{RowCount, array, gen_batch};
     use lance_derive::async_trait;
@@ -41,6 +44,7 @@ mod test {
     use lance_linalg::{distance::MetricType, kernels::normalize_arrow};
     use roaring::RoaringBitmap;
     use rstest::rstest;
+    use tokio::sync::Notify;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::{
         Layer, layer::Context as LayerContext, prelude::*, registry::LookupSpan,
@@ -61,6 +65,14 @@ mod test {
     struct TrainingThreadCheck {
         async_thread: ThreadId,
         stages: Arc<AtomicUsize>,
+        preparation: Arc<PreparationPause>,
+    }
+
+    #[derive(Default)]
+    struct PreparationPause {
+        started: Notify,
+        released: Mutex<bool>,
+        release: Condvar,
     }
 
     impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TrainingThreadCheck {
@@ -70,6 +82,7 @@ mod test {
                 "train IVF kmeans" => 1,
                 "compute residual for PQ training" => 2,
                 "train quantizer" => 4,
+                "prepare PQ training" => 8,
                 _ => return,
             };
             assert_ne!(
@@ -79,18 +92,50 @@ mod test {
                 span.name(),
             );
             self.stages.fetch_or(stage, Ordering::Relaxed);
+            if stage == 8 {
+                assert_ne!(current().name(), Some("lance-cpu"));
+                self.preparation.started.notify_one();
+                // Simulate admission or filesystem latency during preparation.
+                let _released = self
+                    .preparation
+                    .release
+                    .wait_while(self.preparation.released.lock().unwrap(), |released| {
+                        !*released
+                    })
+                    .unwrap();
+            }
         }
     }
 
     #[rstest]
-    #[case::l2(MetricType::L2, 7)]
-    #[case::cosine(MetricType::Cosine, 7)]
-    #[case::dot(MetricType::Dot, 5)]
+    #[case::l2(MetricType::L2, 15)]
+    #[case::cosine(MetricType::Cosine, 15)]
+    #[case::dot(MetricType::Dot, 13)]
     #[tokio::test(flavor = "current_thread")]
     async fn test_ivf_pq_training_runs_off_async_thread(
         #[case] metric: MetricType,
         #[case] expected_stages: usize,
     ) {
+        // Isolate the global CPU pool from other tests and always exercise one worker.
+        const CHILD_ENV: &str = "LANCE_TEST_IVF_PQ_TRAINING_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", current().name().unwrap(), "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env("LANCE_CPU_THREADS", "1")
+                .env("LANCE_IO_CORE_RESERVATION", "0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
         let data = gen_batch()
             .col("id", array::step::<UInt64Type>())
             .col("vector", array::rand_vec::<Float32Type>(4.into()))
@@ -129,16 +174,34 @@ mod test {
         };
         let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
         let stages = Arc::new(AtomicUsize::new(0));
+        let preparation = Arc::new(PreparationPause::default());
         let subscriber = tracing_subscriber::registry().with(TrainingThreadCheck {
             async_thread: current().id(),
             stages: stages.clone(),
+            preparation: preparation.clone(),
         });
-        // Check the actual execution threads, without a large fixture or timing thresholds.
-        dataset
-            .create_index(&["vector"], IndexType::Vector, None, &params, false)
-            .with_subscriber(subscriber)
-            .await
-            .unwrap();
+        let check_cpu_pool = async {
+            let started =
+                tokio::time::timeout(Duration::from_secs(5), preparation.started.notified()).await;
+            let cpu_result = tokio::time::timeout(
+                Duration::from_secs(5),
+                spawn_cpu(|| Ok::<_, lance_core::Error>(())),
+            )
+            .await;
+            // Always release the blocking worker before asserting, including on failure.
+            *preparation.released.lock().unwrap() = true;
+            preparation.release.notify_one();
+            started.unwrap();
+            cpu_result.unwrap().unwrap();
+        };
+        // A paused setup must leave the CPU pool available even with one worker.
+        let (result, ()) = tokio::join!(
+            dataset
+                .create_index(&["vector"], IndexType::Vector, None, &params, false)
+                .with_subscriber(subscriber),
+            check_cpu_pool,
+        );
+        result.unwrap();
         assert_eq!(stages.load(Ordering::Relaxed), expected_stages);
 
         let found = dataset

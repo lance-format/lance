@@ -1232,6 +1232,16 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         .quantizer_params
         .clone()
         .ok_or(Error::invalid_input("quantizer build params not set"))?;
+    // Admission can wait on a mutex and memory discovery reads cgroup files.
+    // Complete that setup on a blocking worker, leaving only computation below.
+    let preparation_span = tracing::Span::current();
+    let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    let build_quantizer = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatcher, || {
+            preparation_span.in_scope(|| Q::prepare_build(quantizer_params))
+        })
+    })
+    .await??;
     let distance_type = options.distance_type;
     let centroids = ivf.centroids.clone();
     let residual_span = span!(Level::INFO, "compute residual for PQ training");
@@ -1251,7 +1261,7 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         training_span.in_scope(|| {
             info!("Start to train quantizer");
             let start = std::time::Instant::now();
-            let quantizer = Q::build(&training_data, DistanceType::L2, &quantizer_params)?;
+            let quantizer = build_quantizer(&training_data, DistanceType::L2)?;
             info!(
                 "Trained quantizer in {:02} seconds",
                 start.elapsed().as_secs_f32()
