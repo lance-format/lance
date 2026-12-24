@@ -24,6 +24,7 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_derive::async_trait;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::rowids::bitmap_builder::RowIdMapBuilder;
 use roaring::RoaringBitmap;
 use tokio::join;
 use tracing::Instrument;
@@ -552,7 +553,7 @@ impl DatasetPreFilter {
                     .unwrap_or(true)
             });
 
-            let mut builder = crate::dataset::rowids::bitmap_builder::RowIdMapBuilder::new();
+            let mut builder = RowIdMapBuilder::new();
             let mut scratch = Vec::new();
             loop {
                 let wave: Vec<_> = frags.by_ref().take(batch_limit).collect();
