@@ -814,8 +814,9 @@ def scan_partial_state(
 
     - The split does not carry a row ID mask.
     - Filters do not use scalar indices.
-    - Nothing is cached between tasks: the session's caches are neither read
-      nor filled.
+    - Tasks that share a ``session`` cache the metadata of data files, as
+      full opens of the table do. Deletion files, row ID sequences and the
+      partial manifest are not cached.
     - The state is valid only for the same Lance version and is not a stable
       format. The caller must send it to the table it came from.
     - ``_rowoffset`` counts rows in fragments outside the state, so it is
@@ -836,7 +837,8 @@ def scan_partial_state(
     base_store_params : dict of str to dict, optional
         Object store parameters for registered bases, as in :func:`lance.dataset`.
     session : lance.Session, optional
-        Supplies the object store registry. Its caches are not used.
+        Supplies the object store registry and the data file metadata cache
+        shared with other tasks and full opens. Without it, nothing is cached.
     batch_size, batch_readahead, fragment_readahead, io_buffer_size : int, optional
         As in :meth:`LanceDataset.scanner`.
     late_materialization : bool or list of str, optional

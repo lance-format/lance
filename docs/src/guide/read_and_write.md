@@ -924,8 +924,9 @@ columns and filter of the planning scan.
     ```
 
 The worker sends no request for the manifest file. Filters use no
-scalar indices, the session caches are neither read nor filled, and
-`_rowoffset` is rejected.
+scalar indices and `_rowoffset` is rejected. Workers that share a session
+cache the metadata of data files, as full opens of the table do. Deletion
+files, row ID sequences and the partial manifest are not cached.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.
