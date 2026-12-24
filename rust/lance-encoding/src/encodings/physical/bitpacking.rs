@@ -1905,7 +1905,7 @@ impl OutOfLineBitpacking {
             .map_err(|_| Error::invalid_input("FSL row item count exceeds usize"))?;
         let mut decoded =
             try_vec_with_capacity::<T>(capacity, "FSL out-of-line bitpacking output")?;
-        let mut aligned_words = Vec::new();
+        let mut aligned_words: Vec<std::mem::MaybeUninit<T>> = Vec::new();
         for row in rows {
             if row.len() as u64 != expected_row_bytes {
                 return Err(Error::corrupt_file_named(
@@ -1921,9 +1921,20 @@ impl OutOfLineBitpacking {
             } else {
                 // Per-row validity may leave the leaf at an unaligned byte offset.
                 // Reuse one aligned scratch buffer instead of allocating for each row.
-                aligned_words.resize(row.len() / std::mem::size_of::<T>(), T::zeroed());
-                bytemuck::cast_slice_mut(&mut aligned_words).copy_from_slice(row);
-                &aligned_words
+                // `MaybeUninit` skips zero-filling words that the copy overwrites anyway.
+                let needed = row.len() / std::mem::size_of::<T>();
+                aligned_words.resize(needed, std::mem::MaybeUninit::uninit());
+                // SAFETY: `row` holds `needed * size_of::<T>()` bytes and `aligned_words`
+                // has `needed` slots; copying those bytes in fully initializes every slot
+                // before `from_raw_parts` reads them.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        aligned_words.as_mut_ptr().cast::<u8>(),
+                        row.len(),
+                    );
+                    std::slice::from_raw_parts(aligned_words.as_ptr().cast::<T>(), needed)
+                }
             };
             unpack_out_of_line_into(
                 words,
