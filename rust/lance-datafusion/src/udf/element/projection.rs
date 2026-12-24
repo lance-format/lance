@@ -10,7 +10,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::prelude::Expr;
 use datafusion_common::ScalarValue;
-use lance_core::datatypes::{Schema, format_field_path_minimal};
+use lance_core::datatypes::{Projectable, Schema, format_field_path_minimal};
 
 use super::{ANY_ELEMENT, AnyElement, CountElements, element_schema, predicate_str};
 use crate::planner::Planner;
@@ -97,7 +97,7 @@ fn predicate_columns(call: &ScalarFunction, schema: &Schema) -> Option<BTreeSet<
     (supported && !columns.is_empty()).then_some(columns)
 }
 
-pub fn read_columns_in_expr(expr: &Expr, schema: &Schema) -> Vec<String> {
+pub fn read_columns_in_expr(expr: &Expr, base: &dyn Projectable) -> Vec<String> {
     // Avoid cloning an expression tree on the common path without these UDFs.
     let mut has_element_predicate = false;
     let _ = expr.apply(|node| {
@@ -107,9 +107,10 @@ pub fn read_columns_in_expr(expr: &Expr, schema: &Schema) -> Vec<String> {
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    if !has_element_predicate {
+    if !has_element_predicate || !base.supports_list_element_pruning() {
         return Planner::column_names_in_expr(expr);
     }
+    let schema = base.schema();
 
     // Remove only proven scalar list consumers from a copy used to discover
     // dependencies, not from the executable expression. Another use of the

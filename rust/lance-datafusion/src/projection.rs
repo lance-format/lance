@@ -112,7 +112,7 @@ impl ProjectionBuilder {
             self.planner.optimize_expr(expr)?
         };
 
-        for col in Planner::read_columns_in_expr(&expr, self.base.schema()) {
+        for col in Planner::read_columns_in_expr(&expr, self.base.as_ref()) {
             // A system column has to be requested whether it is the whole
             // expression or part of one, such as `_rowid + 1`.
             match col.as_str() {

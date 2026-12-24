@@ -4657,6 +4657,10 @@ impl Projectable for Dataset {
     fn schema(&self) -> &Schema {
         self.schema()
     }
+
+    fn supports_list_element_pruning(&self) -> bool {
+        self.manifest.supports_list_element_pruning()
+    }
 }
 
 /// Marker files that `DirectoryNamespace` writes for a table that is declared or

@@ -1706,9 +1706,9 @@ impl Planner {
     /// their required element fields when doing so preserves the expression.
     pub fn read_columns_in_expr(
         expr: &Expr,
-        schema: &lance_core::datatypes::Schema,
+        base: &dyn lance_core::datatypes::Projectable,
     ) -> Vec<String> {
-        crate::udf::read_columns_in_expr(expr, schema)
+        crate::udf::read_columns_in_expr(expr, base)
     }
 }
 
