@@ -199,8 +199,10 @@ impl VectorNormStats {
 
     /// Compare two [`VectorNormStats`] allowing tiny `f64` rounding differences
     /// (`<= 1e-12` absolute or relative) from JSON decimal round-trips or
-    /// parallel Chan/Welford shard merge order, while requiring exact `version`
-    /// and `count` equality.
+    /// parallel Chan/Welford shard merge order, while requiring exact `version`,
+    /// `count`, and unit-norm `Dot` certification predicate agreement (preventing
+    /// `1e-12` jitter across `0.0` or `1.0 ± UNIT_NORM_TOLERANCE` boundaries from
+    /// promoting an uncertified segment).
     pub fn approx_eq(&self, other: &Self) -> bool {
         fn close(a: f64, b: f64) -> bool {
             if a == b {
@@ -222,6 +224,9 @@ impl VectorNormStats {
         }
         self.version == other.version
             && self.count == other.count
+            && self.is_unit_norm() == other.is_unit_norm()
+            && self.has_valid_unit_norm_dot_centroid_sim()
+                == other.has_valid_unit_norm_dot_centroid_sim()
             && close(self.min_norm, other.min_norm)
             && close(self.max_norm, other.max_norm)
             && opt_close(self.mean_norm, other.mean_norm)
@@ -1166,6 +1171,65 @@ mod tests {
         assert!(
             (stats_default.mean_centroid_sim.expect("sim should be Some") - 0.8f32 as f64).abs()
                 < 1e-12
+        );
+    }
+
+    #[test]
+    fn test_approx_eq_rejects_certification_boundary_crossing() {
+        let base = VectorNormStats {
+            version: VECTOR_NORM_STATS_VERSION,
+            min_norm: 1.0,
+            max_norm: 1.0,
+            count: Some(128),
+            mean_norm: Some(1.0),
+            m2_norm: Some(0.0),
+            cv_norm: Some(0.0),
+            mean_centroid_sim: Some(0.0),
+        };
+        let promoted_sim = VectorNormStats {
+            mean_centroid_sim: Some(1e-13),
+            ..base.clone()
+        };
+        assert!(!base.has_valid_unit_norm_dot_centroid_sim());
+        assert!(promoted_sim.has_valid_unit_norm_dot_centroid_sim());
+        assert!(
+            !base.approx_eq(&promoted_sim),
+            "1e-13 jitter across mean_centroid_sim == 0.0 must not pass approx_eq"
+        );
+        assert!(!promoted_sim.approx_eq(&base));
+
+        let below_min = VectorNormStats {
+            min_norm: 1.0 - UNIT_NORM_TOLERANCE - 1e-13,
+            mean_centroid_sim: Some(0.9),
+            ..base.clone()
+        };
+        let at_min = VectorNormStats {
+            min_norm: 1.0 - UNIT_NORM_TOLERANCE,
+            mean_centroid_sim: Some(0.9),
+            ..base.clone()
+        };
+        assert!(!below_min.is_unit_norm());
+        assert!(at_min.is_unit_norm());
+        assert!(
+            !below_min.approx_eq(&at_min),
+            "1e-13 jitter across min_norm unit-norm boundary must not pass approx_eq"
+        );
+
+        let above_max = VectorNormStats {
+            max_norm: 1.0 + UNIT_NORM_TOLERANCE + 1e-13,
+            mean_centroid_sim: Some(0.9),
+            ..base.clone()
+        };
+        let at_max = VectorNormStats {
+            max_norm: 1.0 + UNIT_NORM_TOLERANCE,
+            mean_centroid_sim: Some(0.9),
+            ..base
+        };
+        assert!(!above_max.is_unit_norm());
+        assert!(at_max.is_unit_norm());
+        assert!(
+            !above_max.approx_eq(&at_max),
+            "1e-13 jitter across max_norm unit-norm boundary must not pass approx_eq"
         );
     }
 }
