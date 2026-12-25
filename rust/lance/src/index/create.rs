@@ -2165,60 +2165,53 @@ mod tests {
     #[tokio::test]
     async fn test_index_on_nested_field_not_an_identifier(
         #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
-        #[values("1st", "null", "TRUE")] name: &str,
+        #[values(
+            &["s", "1st"],
+            &["s", "null"],
+            &["s", "TRUE"],
+            &["1h", "val"],
+            &["null", "val"],
+            &["True", "val"],
+            &["interval", "val"],
+            &["payload", "user", "id"]
+        )]
+        names: &[&str],
     ) {
-        // `s.1st` and `s.null` do not parse as field paths in SQL: the
-        // training scan must quote the field name.
-        let values = Arc::new(Int32Array::from_iter_values(0..100));
-        let other = Arc::new(Int32Array::from_iter_values(100..200));
-        let struct_array = arrow_array::StructArray::from(vec![
-            (
-                Arc::new(ArrowField::new(name, DataType::Int32, false)),
-                values as arrow_array::ArrayRef,
-            ),
-            (
-                Arc::new(ArrowField::new("other", DataType::Int32, false)),
-                other as arrow_array::ArrayRef,
-            ),
-        ]);
-        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "s",
-            struct_array.data_type().clone(),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_array)]).unwrap();
+        // Paths such as `s.1st`, `null.val` and `payload.user.id` do not parse
+        // as field paths in SQL: the training scan must quote every name.
+        let values = Arc::new(Int32Array::from_iter_values(0..100)) as arrow_array::ArrayRef;
+        let column = names[1..].iter().rev().fold(values, |child, name| {
+            let field = ArrowField::new(*name, child.data_type().clone(), true);
+            Arc::new(arrow_array::StructArray::from(vec![(
+                Arc::new(field),
+                child,
+            )]))
+        });
+        let batch = RecordBatch::try_from_iter([(names[0], column)]).unwrap();
+        let schema = batch.schema();
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch)], schema),
-            &format!("memory://nested_{name}"),
+            "memory://",
             None,
         )
         .await
         .unwrap();
 
+        let path = format!("`{}`", names.join("`.`"));
         let params = ScalarIndexParams::default();
         dataset
-            .create_index(
-                &[format!("s.`{name}`").as_str()],
-                index_type,
-                None,
-                &params,
-                false,
-            )
+            .create_index(&[path.as_str()], index_type, None, &params, false)
             .await
             .unwrap();
 
-        let mut scan = dataset.scan();
-        scan.filter(&format!("s.`{name}` = 7")).unwrap();
-        assert!(
-            scan.explain_plan(true)
-                .await
-                .unwrap()
-                .contains("ScalarIndexQuery")
-        );
-        let batch = scan.try_into_batch().await.unwrap();
-        assert_eq!(batch.num_rows(), 1);
-        let s = batch["s"].as_struct();
-        assert_eq!(s[name].as_primitive::<Int32Type>().value(0), 7);
+        for (filter, expected) in [("= 7", 1), ("IS NULL", 0)] {
+            let mut scan = dataset.scan();
+            scan.filter(&format!("{path} {filter}")).unwrap();
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), expected, "{path} {filter}");
+        }
     }
 
     #[tokio::test]

@@ -50,7 +50,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use itertools::Itertools;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, escape_field_path_for_project};
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
@@ -437,7 +437,8 @@ pub(crate) async fn scan_training_data(
         scan.with_row_address();
     }
 
-    scan.project_with_transform(&[(VALUE_COLUMN_NAME, column)])?;
+    // The path is parsed as SQL here, where a bare `null` or `1h` is not a name.
+    scan.project_with_transform(&[(VALUE_COLUMN_NAME, escape_field_path_for_project(column))])?;
 
     match selection {
         Some(TrainingRows::Fragments(fragments)) => {
