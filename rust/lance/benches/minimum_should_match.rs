@@ -45,6 +45,9 @@ const SHARED_TERM: &str = "headphones";
 /// with this inclusion probability, so most documents match only a few of
 /// many clauses.
 const INCLUSION_PROBABILITY: f64 = 0.35;
+/// Rare-term inclusion probability for the skewed, low-threshold scenario:
+/// low enough that almost no document matches more than one rare clause.
+const SKEWED_RARE_PROBABILITY: f64 = 0.0001;
 
 fn env_usize(name: &str, default: usize, minimum: usize) -> usize {
     let value = match std::env::var(name) {
@@ -75,6 +78,22 @@ fn generate_body(rng: &mut StdRng, terms: &[String]) -> String {
     words.join(" ")
 }
 
+/// A common first term every document matches, followed by many rare terms
+/// almost no document matches -- the shape where an unconditional per-clause
+/// sweep regresses: with a low `minimum` every stored entry already clears
+/// it (its count is already at least 1 from the common term), so a sweep
+/// that doesn't check that first scans the whole map on every remaining
+/// clause without ever removing anything.
+fn generate_skewed_body(rng: &mut StdRng, common_term: &str, rare_terms: &[String]) -> String {
+    let mut words = vec![SHARED_TERM.to_string(), common_term.to_string()];
+    for term in rare_terms {
+        if rng.random_bool(SKEWED_RARE_PROBABILITY) {
+            words.push(term.clone());
+        }
+    }
+    words.join(" ")
+}
+
 async fn setup_dataset(num_docs: usize, terms: &[String], seed: u64) -> (TempDir, Dataset) {
     let dir = TempDir::new().unwrap();
     let uri = format!("file://{}", dir.path().display());
@@ -83,6 +102,47 @@ async fn setup_dataset(num_docs: usize, terms: &[String], seed: u64) -> (TempDir
     let bodies = Arc::new(StringArray::from_iter_values(
         (0..num_docs).map(|_| generate_body(&mut rng, terms)),
     ));
+    let batch =
+        RecordBatch::try_from_iter(vec![("id", ids as ArrayRef), ("body", bodies as ArrayRef)])
+            .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &uri,
+        Some(WriteParams::default()),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .with_position(false)
+                .stem(false)
+                .remove_stop_words(false),
+            false,
+        )
+        .await
+        .unwrap();
+    (dir, dataset)
+}
+
+async fn setup_skewed_dataset(
+    num_docs: usize,
+    common_term: &str,
+    rare_terms: &[String],
+    seed: u64,
+) -> (TempDir, Dataset) {
+    let dir = TempDir::new().unwrap();
+    let uri = format!("file://{}", dir.path().display());
+    let mut rng = StdRng::seed_from_u64(seed);
+    let ids = Arc::new(Int32Array::from_iter_values(0..num_docs as i32));
+    let bodies =
+        Arc::new(StringArray::from_iter_values((0..num_docs).map(|_| {
+            generate_skewed_body(&mut rng, common_term, rare_terms)
+        })));
     let batch =
         RecordBatch::try_from_iter(vec![("id", ids as ArrayRef), ("body", bodies as ArrayRef)])
             .unwrap();
@@ -158,5 +218,54 @@ fn bench_minimum_should_match(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_minimum_should_match);
+/// A common first clause every document matches, followed by many rare
+/// clauses, with `minimum = 2`: every stored entry already has at least one
+/// vote from the common clause, so every remaining clause can never remove
+/// anything. This is the shape an unconditional per-clause sweep regresses:
+/// `floor_count` (guaranteed at least 1, since there's no MUST clause here)
+/// plus any remaining clause count already clears `minimum = 2`, so the
+/// sweep must be skipped outright rather than scanning the whole map.
+fn bench_minimum_should_match_skewed(c: &mut Criterion) {
+    let runtime = Runtime::new().unwrap();
+    let num_docs = env_usize("MSM_BENCH_SKEWED_DOCS", 20_000, 1);
+    let sample_size = env_usize("MSM_BENCH_SAMPLE_SIZE", 10, 10);
+    let minimum = 2;
+
+    let mut group = c.benchmark_group("minimum_should_match_skewed");
+    group.sample_size(sample_size);
+    for &clause_count in &[100usize, 500] {
+        let common_term = "common".to_string();
+        let rare_terms = term_names(clause_count - 1);
+        let (_dir, dataset) = runtime.block_on(setup_skewed_dataset(
+            num_docs,
+            &common_term,
+            &rare_terms,
+            2026,
+        ));
+        let mut all_terms = vec![common_term];
+        all_terms.extend(rare_terms);
+        let query = minimum_should_match_query(&all_terms);
+        group.bench_function(
+            BenchmarkId::new("required", format!("2_of_{clause_count}")),
+            |b| {
+                b.iter(|| {
+                    runtime.block_on(async {
+                        let mut scan = dataset.scan();
+                        scan.full_text_search(query.clone())
+                            .unwrap()
+                            .with_minimum_should_match(Some(minimum));
+                        scan.try_into_batch().await.unwrap()
+                    })
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_minimum_should_match,
+    bench_minimum_should_match_skewed
+);
 criterion_main!(benches);

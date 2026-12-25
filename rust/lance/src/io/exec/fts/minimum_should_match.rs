@@ -168,6 +168,15 @@ impl ExecutionPlan for MinimumShouldMatchExec {
                 }
             }
 
+            // Every entry already in the map is guaranteed to have at least
+            // this many votes: zero for a MUST-derived entry that hasn't
+            // matched any SHOULD clause yet, one for anything inserted by the
+            // SHOULD loop below (which only ever inserts at count 1). This
+            // lets the sweep below be skipped outright when it provably
+            // cannot remove anything, instead of paying for a full pass over
+            // the map every clause regardless.
+            let floor_count = usize::from(must.is_none());
+
             // Preserve the ordinary Boolean score's required-first, then
             // optional-clause order. Membership is independent of score.
             for (clause, plan) in should.iter().enumerate() {
@@ -213,7 +222,20 @@ impl ExecutionPlan for MinimumShouldMatchExec {
                 // approximation, and keeps the map's peak size governed by what
                 // is still reachable instead of by every document that has ever
                 // matched any one of potentially many SHOULD clauses.
-                if remaining_after_this_clause > 0 {
+                //
+                // Skip the sweep entirely when even the lowest-count entry in
+                // the map (the `floor_count` every entry is guaranteed to
+                // meet) still clears `minimum`: nothing can possibly be
+                // removed, so scanning the whole map to confirm that is pure
+                // overhead. Without this guard, a low `minimum` relative to
+                // what's already guaranteed (e.g. `minimum = 2` with no MUST
+                // clause, where every stored entry already has `count >= 1`)
+                // turns every remaining clause into a full no-op pass over
+                // the map -- exactly the skewed, low-threshold shape this
+                // guard exists for.
+                if remaining_after_this_clause > 0
+                    && floor_count + remaining_after_this_clause < minimum
+                {
                     documents.retain(|_, doc| doc.count + remaining_after_this_clause >= minimum);
                 }
             }
