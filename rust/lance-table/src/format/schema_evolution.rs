@@ -69,6 +69,12 @@ fn extension_ancestor(schema: &Schema, field_id: i32) -> Option<(&Field, &'stati
     })
 }
 
+/// Whether a map has both a key and a value. Older versions could drop one of them.
+fn is_complete_map(field: &Field) -> bool {
+    field.logical_type.is_map()
+        && matches!(field.children.as_slice(), [e] if e.logical_type.is_struct() && e.children.len() == 2)
+}
+
 #[doc(hidden)]
 pub fn apply_column_metadata_alteration<'a>(
     new_schema: &'a mut Schema,
@@ -84,6 +90,23 @@ pub fn apply_column_metadata_alteration<'a>(
         return Err(Error::invalid_input(format!(
             "Cannot rename column \"{}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
              renaming a child field would break the extension type's storage layout",
+            alteration.path
+        )));
+    }
+    if alteration.nullable == Some(true)
+        && let Some(ancestry) = new_schema.field_ancestry_by_id(field_id)
+        && let Some((map_id, role)) = match ancestry.as_slice() {
+            [.., m, e] if m.logical_type.is_map() && !e.nullable => Some((m.id, "entries child")),
+            [.., m, e, k] if is_complete_map(m) && e.children[0].id == k.id && !k.nullable => {
+                Some((m.id, "key field"))
+            }
+            _ => None,
+        }
+    {
+        let map_path = new_schema.field_path(map_id)?;
+        return Err(Error::invalid_input(format!(
+            "Cannot make column \"{}\" nullable because map field \"{map_path}\" {role} \
+             must be non-nullable according to Arrow Map specification",
             alteration.path
         )));
     }
@@ -323,6 +346,19 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
                  dropping a child field would break the extension type's storage layout. \
                  Drop the extension column instead"
             )));
+        }
+        let ancestry = manifest.schema.field_ancestry_by_id(id).unwrap_or_default();
+        for ancestor in ancestry.into_iter().rev().skip(1) {
+            if is_complete_map(ancestor)
+                && let Some(remaining) = new_schema.field_by_id(ancestor.id)
+                && !is_complete_map(remaining)
+            {
+                let map_path = manifest.schema.field_path(ancestor.id)?;
+                return Err(Error::invalid_input(format!(
+                    "Cannot drop column \"{col}\" because map field \"{map_path}\" must keep \
+                     an entries struct with both key and value fields. Drop the map column instead"
+                )));
+            }
         }
     }
     validate_packed_struct_drop(manifest, &new_schema)?;
@@ -759,3 +795,6 @@ mod tests {
         assert!(unchanged.field("point.x").is_some());
     }
 }
+
+#[cfg(test)]
+mod map_tests;
