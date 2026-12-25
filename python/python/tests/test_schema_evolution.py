@@ -154,6 +154,65 @@ def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments)
     assert double_a.output_schema is None
 
 
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize(
+    "options",
+    [{"columns": ["a"]}, {"filter": "a > 100"}, {"offset": 100}],
+    ids=["columns", "filter", "offset"],
+)
+def test_add_columns_udf_infers_schema_without_scan_defaults(
+    tmp_path, options, decorated
+):
+    lance.write_dataset(pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}), tmp_path)
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def double_b(batch):
+        seen.append(batch.schema.names)
+        return pa.record_batch([pc.multiply(batch["b"], 2)], ["b2"])
+
+    dataset.add_columns(lance.batch_udf()(double_b) if decorated else double_b)
+
+    # The batch used for inference looks like the batches of the update.
+    assert seen == [["a", "b"]] * 2
+    assert lance.dataset(tmp_path).to_table().to_pydict() == {
+        "a": [1, 2, 3],
+        "b": [10, 20, 30],
+        "b2": [20, 40, 60],
+    }
+    # The dataset keeps its own defaults.
+    assert dataset._default_scan_options == options
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
+@pytest.mark.parametrize("version", ["2.1", "2.2"])
+def test_add_columns_udf_infers_schema_from_blobs(
+    tmp_path, version, options, decorated
+):
+    if version == "2.1":
+        blob = pa.field(
+            "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+        )
+        data = pa.table({"blob": [b"abc"]}, schema=pa.schema([blob]))
+    else:
+        data = pa.table({"blob": lance.blob_array([b"abc"])})
+    lance.write_dataset(data, tmp_path, data_storage_version=version)
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.schema.field("blob").type)
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(lance.batch_udf()(one) if decorated else one)
+
+    # Legacy blobs arrive as bytes and Blob v2 columns as descriptions.
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert (seen[0] == pa.large_binary()) == (version == "2.1")
+
+
 def test_add_columns_from_rbr(tmp_path):
     tab = pa.table({"a": range(100), "b": range(100)})
     dataset = lance.write_dataset(tab, tmp_path / "dataset", max_rows_per_file=25)

@@ -16,6 +16,7 @@ from .dependencies import (
     _check_for_pandas,
 )
 from .dependencies import pandas as pd
+from .lance import LanceSchema
 from .types import _coerce_reader, _rebase_nested_structs
 
 if TYPE_CHECKING:
@@ -289,12 +290,35 @@ class BatchUDFCheckpoint:
             conn.commit()
 
 
+def _blob_options(schema: pa.Schema) -> Dict[str, str]:
+    """Scan options that read blobs as a transform gets them.
+
+    A transform gets the bytes of legacy blobs, but the descriptions of Blob v2
+    columns, which is the default of a scan.
+    """
+    legacy = False
+    fields = LanceSchema.from_pyarrow(schema).fields()
+    while fields:
+        field = fields.pop()
+        if field.metadata.get("ARROW:extension:name") == "lance.blob.v2":
+            return {}
+        legacy = legacy or "lance-encoding:blob" in field.metadata
+        fields.extend(field.children())
+    return {"blob_handling": "all_binary"} if legacy else {}
+
+
 def normalize_transform(
     udf_like: Dict[str, str] | BatchUDF | ReaderLike,
     data_source: LanceDataset | LanceFragment,
     read_columns: Optional[List[str]] = None,
     reader_schema: Optional[pa.Schema] = None,
 ):
+    from .vector import _whole_dataset
+
+    # A transform runs on every row and column, so infer its schema from the
+    # same batches and not through the dataset's default scan options.
+    data_source = _whole_dataset(data_source)
+
     filtered_read_columns = None
     with_row_id = False
     with_row_address = False
@@ -308,21 +332,20 @@ def normalize_transform(
             else:
                 filtered_read_columns.append(col)
 
+    def first_batch() -> pa.RecordBatch:
+        batches = data_source.to_batches(
+            limit=1,
+            columns=filtered_read_columns,
+            with_row_id=with_row_id,
+            with_row_address=with_row_address,
+            **_blob_options(data_source.schema),
+        )
+        return next(iter(batches))
+
     if isinstance(udf_like, BatchUDF):
         if udf_like.output_schema is None:
             # Infer the schema based on the first batch
-            sample_batch = udf_like(
-                next(
-                    iter(
-                        data_source.to_batches(
-                            limit=1,
-                            columns=filtered_read_columns,
-                            with_row_id=with_row_id,
-                            with_row_address=with_row_address,
-                        )
-                    )
-                )
-            )
+            sample_batch = udf_like(first_batch())
             if _check_for_pandas(sample_batch) and isinstance(
                 sample_batch, pd.DataFrame
             ):
@@ -346,18 +369,7 @@ def normalize_transform(
     # Is this a callable/function that is not a BatchUDF?  If so, wrap in a BatchUDF
     elif callable(udf_like):
         try:
-            sample_batch = udf_like(
-                next(
-                    iter(
-                        data_source.to_batches(
-                            limit=1,
-                            columns=filtered_read_columns,
-                            with_row_id=with_row_id,
-                            with_row_address=with_row_address,
-                        )
-                    )
-                )
-            )
+            sample_batch = udf_like(first_batch())
             if _check_for_pandas(sample_batch) and isinstance(
                 sample_batch, pd.DataFrame
             ):
