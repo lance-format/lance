@@ -101,6 +101,7 @@
 //! fail the optimization.
 
 mod consolidate;
+mod size_tiers;
 mod zonemap;
 
 pub use zonemap::ZoneMapMaintenance;
@@ -293,12 +294,13 @@ pub(crate) fn optimizable_indices<'a>(
         }
         // Scalar indices have no rebalance concept, so skip them entirely
         // when every fragment is already covered and the caller hasn't
-        // asked for retrain, an upgrade or an explicit delta merge. Vector
+        // asked for retrain, an upgrade or a merge of segments. Vector
         // indices fall through and use a rebalance-aware no-op check inside
         // merge_indices_with_unindexed_frags.
         if !options.retrain
             && options.max_rows_to_upgrade.is_none()
             && options.num_indices_to_merge.is_none_or(|n| n == 0)
+            && options.segment_size_ratio.is_none()
             && index_group_is_scalar(dataset, &deltas)
             && !deltas
                 .iter()
@@ -415,6 +417,11 @@ pub struct OptimizeIndexTask {
     /// How many of `old_segments` to fold in, as
     /// [`OptimizeOptions::num_indices_to_merge`] counts them.
     pub num_indices_to_merge: Option<usize>,
+    /// The [`OptimizeOptions::segment_size_ratio`] that `num_indices_to_merge`
+    /// was derived from. No other segment is then folded in to drop its
+    /// deleted rows.
+    #[serde(default)]
+    pub segment_size_ratio: Option<f32>,
     /// Allow IVF partition splitting and joining within the task's merge window.
     /// Split builds keep this disabled so their results share the reference model.
     pub enable_partition_rebalancing: bool,
@@ -564,6 +571,17 @@ async fn fragment_row_count(dataset: &Dataset, fragment: &Fragment) -> Result<u6
             .count_rows_in_fragments(&[fragment.id as u32])
             .await? as u64),
     }
+}
+
+async fn rows_by_fragment(dataset: &Dataset) -> Result<HashMap<u32, u64>> {
+    let mut rows = HashMap::with_capacity(dataset.fragments().len());
+    for fragment in dataset.fragments().iter() {
+        rows.insert(
+            fragment.id as u32,
+            fragment_row_count(dataset, fragment).await?,
+        );
+    }
+    Ok(rows)
 }
 
 /// Next-fit bin packing: each item joins the last bin while it has room, or
@@ -799,6 +817,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
 ) -> Result<Option<OptimizeIndicesPlan>> {
     validate_partition_rebalancing_options(options)?;
     consolidate::validate_options(options)?;
+    size_tiers::validate_options(options)?;
     if has_unsupported_frag_reuse_history(dataset, indices).await? {
         log::warn!(
             "Skipping index optimization: the tagged fragment reuse history carries \
@@ -817,6 +836,10 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         read_version: dataset.manifest.version,
         tasks: Vec::new(),
         merges: Vec::new(),
+    };
+    let fragment_rows = match options.segment_size_ratio {
+        Some(_) => Some(rows_by_fragment(dataset).await?),
+        None => None,
     };
     for (name, segments) in optimizable_indices(dataset, indices, options)? {
         let last = *segments.last().expect("an index has at least one segment");
@@ -896,6 +919,14 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         } else {
             dataset.unindexed_fragments(&name).await?
         };
+        let options = match &fragment_rows {
+            Some(rows) => Cow::Owned(
+                size_tiers::resolve_merge_count(dataset, &segments, &unindexed, rows, options)
+                    .await?,
+            ),
+            None => Cow::Borrowed(options),
+        };
+        let options = options.as_ref();
         // BloomFilter splits only where its segments merge by their zones.
         // That reads their metadata, so it waits until the index is known to
         // be available.
@@ -985,6 +1016,7 @@ async fn plan_unsplit_index(
         reference: last.clone(),
         old_segments: segments.iter().map(|segment| (*segment).clone()).collect(),
         num_indices_to_merge: options.num_indices_to_merge,
+        segment_size_ratio: options.segment_size_ratio,
         enable_partition_rebalancing: options.enable_partition_rebalancing,
         retrain: options.retrain,
         rebuild: false,
@@ -1474,14 +1506,7 @@ async fn pack_split_index(
     let needs_lone_rewrite = |segment: &IndexMetadata| {
         !fragments.is_empty() && may_hold_stale_postings(dataset, segment)
     };
-    let mut rows_by_fragment = HashMap::new();
-    for fragment in dataset.fragments().iter() {
-        rows_by_fragment.insert(
-            fragment.id as u32,
-            fragment_row_count(dataset, fragment).await?,
-        );
-    }
-
+    let rows_by_fragment = rows_by_fragment(dataset).await?;
     let mut build_inputs: Vec<(u32, u64)> = fragments
         .iter()
         .map(|fragment| {
@@ -1558,6 +1583,7 @@ async fn pack_split_index(
                 fragments,
                 reference: reference.clone(),
                 num_indices_to_merge: Some(absorbed_by_task.len()),
+                segment_size_ratio: None,
                 enable_partition_rebalancing: false,
                 old_segments: absorbed_by_task.clone(),
                 retrain: false,
@@ -1600,6 +1626,7 @@ impl OptimizeIndexTask {
         lance_index::resources::admission::check_unscoped_index_build("optimize build task")?;
         let mut options = OptimizeOptions::default().progress(progress);
         options.num_indices_to_merge = self.num_indices_to_merge;
+        options.segment_size_ratio = self.segment_size_ratio;
         options.enable_partition_rebalancing = self.enable_partition_rebalancing;
         options.retrain = self.retrain;
         validate_partition_rebalancing_options(&options)?;

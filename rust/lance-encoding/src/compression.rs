@@ -1895,6 +1895,25 @@ pub fn try_fixed_size_list_block(
     }
 }
 
+/// Pre-selected variable-width spans produced during planning for codecs whose
+/// offset tables are compressed, avoiding both a second offset decompression and
+/// an intermediate payload copy on disjoint selections.
+///
+/// Represents **only the selected values in `ranges` order** (`0..num_values`,
+/// where `num_values == sum(r.end - r.start)`):
+/// - `offsets` holds validated 0-based end offsets of those selected values
+///   (`len == (num_values + 1) * (bits_per_offset / 8)`).
+/// - `spans` are source byte spans inside `data` whose concatenated length
+///   equals the exact selected payload byte count (`last_offset`).
+#[derive(Debug)]
+pub struct SelectedVariableRanges {
+    pub data: LanceBuffer,
+    pub offsets: LanceBuffer,
+    pub spans: Vec<Range<usize>>,
+    pub bits_per_offset: u8,
+    pub num_values: u64,
+}
+
 pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock>;
 
@@ -1961,6 +1980,66 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// `bits_per_value == bytes * 8` and default [`crate::data::BlockInfo`].
     fn single_fixed_value_bytes(&self) -> Option<usize> {
         None
+    }
+
+    /// Whether [`Self::plan_variable_ranges`] is implemented for this codec.
+    /// Checked before decoding chunk rep/def levels during bridge planning so
+    /// unsupported codecs avoid redundant level scans on fallback reads.
+    fn supports_variable_range_plan(&self) -> bool {
+        false
+    }
+
+    /// Returns `(bits_per_offset, exact_payload_bytes, selected)` when this codec can
+    /// append the values selected by `ranges` (`0 <= r.start <= r.end <= num_values`)
+    /// directly into shared variable-width buffers.
+    ///
+    /// When `selected` is `Some(selected)`, it holds **only the selected values in
+    /// `ranges` order** (`0..selected.num_values`, where
+    /// `selected.num_values == sum(r.end - r.start)`): its `spans` inside
+    /// `selected.data` sum to `exact_payload_bytes`, and `selected.offsets` are
+    /// validated 0-based end offsets of those selected values (`num_values + 1`
+    /// elements of width `bits_per_offset`). Callers copy each span directly from
+    /// `selected.data` and rebase `selected.offsets[1..]` into the shared output
+    /// buffers without decompressing offsets a second time or copying unselected
+    /// payload bytes during planning.
+    ///
+    /// When `selected` is `None`, callers must invoke [`Self::decompress_ranges_into`],
+    /// which appends exactly `exact_payload_bytes` bytes to `out_data` and
+    /// `sum(r.end - r.start)` end offsets to `out_offsets`.
+    fn plan_variable_ranges(
+        &self,
+        _chunk_buffers: &[LanceBuffer],
+        _num_values: u64,
+        _ranges: &[Range<u64>],
+    ) -> Option<(u8, u64, Option<SelectedVariableRanges>)> {
+        None
+    }
+
+    /// Appends the values selected by `ranges` (`0 <= r.start <= r.end <= num_values`)
+    /// directly into `out_data` and their end offsets, measured from the start of
+    /// `out_data`, into `out_offsets`.
+    ///
+    /// Callers must pass an `out_offsets` variant matching the `bits_per_offset`
+    /// reported by [`Self::plan_variable_ranges`] that already contains the current
+    /// starting offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotSupported` when direct range append is unsupported,
+    /// `Error::InvalidInput` if `out_offsets` does not match `bits_per_offset` or
+    /// its starting offset, or a corruption/decompression error if the chunk payload
+    /// or ranges are invalid.
+    fn decompress_ranges_into(
+        &self,
+        _chunk_buffers: Vec<LanceBuffer>,
+        _num_values: u64,
+        _ranges: &[Range<u64>],
+        _out_data: &mut Vec<u8>,
+        _out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<()> {
+        Err(Error::not_supported(
+            "Direct variable-width mini-block range decompression is not supported".to_string(),
+        ))
     }
 
     /// Whether repeated [`Self::decompress_single_fixed`] calls within one chunk avoid
