@@ -77,6 +77,7 @@ impl Transaction {
             LogicalChangesDraft {
                 fragments: FragmentChanges {
                     removed: Vec::new(),
+                    deletion_updates: Vec::new(),
                     added,
                 },
                 was_auto_ids,

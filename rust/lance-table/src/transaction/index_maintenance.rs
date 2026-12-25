@@ -797,6 +797,32 @@ impl Transaction {
         schema: &Schema,
         fragments: &[Fragment],
     ) {
+        let mut existing_fragments: Option<RoaringBitmap> = None;
+        Self::retain_relevant_indices_with(indices, schema, |index| {
+            let existing = existing_fragments
+                .get_or_insert_with(|| fragments.iter().map(|f| f.id as u32).collect());
+            index
+                .effective_fragment_bitmap(existing)
+                .as_ref()
+                .is_some_and(|bitmap| !bitmap.is_empty())
+        });
+    }
+
+    /// Retain indices whose dependency fields still exist in `schema` and prune
+    /// empty multi-segment siblings using the caller-supplied `has_live_coverage`
+    /// predicate.
+    ///
+    /// `has_live_coverage` is only invoked for untagged multi-segment indices
+    /// that carry a `fragment_bitmap`, so callers do not need to materialize
+    /// the full surviving fragment set when no such segments exist.
+    pub(crate) fn retain_relevant_indices_with(
+        indices: &mut Vec<IndexMetadata>,
+        schema: &Schema,
+        mut has_live_coverage: impl FnMut(&IndexMetadata) -> bool,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
         let field_ids = schema
             .fields_pre_order()
             .map(|f| f.id)
@@ -826,11 +852,6 @@ impl Transaction {
 
         let mut uuids_to_keep = std::collections::HashSet::new();
 
-        let existing_fragments = fragments
-            .iter()
-            .map(|f| f.id as u32)
-            .collect::<RoaringBitmap>();
-
         // Under a tagged fragment reuse history a segment's stored bitmap is
         // its provenance (the retired source fragments it was built from),
         // not the fragments it serves: its live coverage is derived at query
@@ -859,13 +880,9 @@ impl Transaction {
             }
 
             if same_name_indices.len() > 1 {
-                let (empty_indices, non_empty_indices): (Vec<_>, Vec<_>) =
-                    same_name_indices.iter().partition(|index| {
-                        index
-                            .effective_fragment_bitmap(&existing_fragments)
-                            .as_ref()
-                            .is_none_or(|bitmap| bitmap.is_empty())
-                    });
+                let (empty_indices, non_empty_indices): (Vec<_>, Vec<_>) = same_name_indices
+                    .iter()
+                    .partition(|index| !has_live_coverage(index));
 
                 if non_empty_indices.is_empty() {
                     // All indices are empty -- keep only the earliest-created definition.
