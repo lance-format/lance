@@ -24,6 +24,10 @@ import java.util.Optional;
  * Update the dataset configuration. This operation allows updating configuration values, schema
  * metadata, table metadata, and field metadata using the UpdateMap pattern.
  *
+ * <p>The commit throws a {@link RuntimeException} when a concurrent commit conflicts with the
+ * update, for example one that changed a key or a field this operation updates. Open the dataset
+ * again and commit the update on the latest version.
+ *
  * <h2>Migration Guide from Legacy API</h2>
  *
  * <p>This class has been updated to use the new {@link UpdateMap} pattern for all metadata updates.

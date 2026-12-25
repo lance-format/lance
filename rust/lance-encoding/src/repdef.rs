@@ -2681,6 +2681,10 @@ impl CompositeRepDefUnraveler {
             || self.comparisons.iter().any(Self::has_sparse)
     }
 
+    fn is_only_sparse(&self) -> bool {
+        self.unravelers.iter().all(RepDefUnraveler::is_sparse)
+    }
+
     pub(crate) fn ensure_exhausted(&self) -> Result<()> {
         for unraveler in &self.unravelers {
             unraveler.ensure_exhausted()?;
@@ -2734,6 +2738,23 @@ impl CompositeRepDefUnraveler {
     ///
     /// Returns None if there are no null items in this layer
     pub fn unravel_validity(&mut self, num_values: usize) -> Result<Option<NullBuffer>> {
+        self.unravel_validity_in_fsl(num_values, false)
+    }
+
+    /// Like [`Self::unravel_validity`], for a layer whose slots a null fixed-size list
+    /// may hide when `in_nullable_fsl` is true.
+    ///
+    /// Such a list keeps its items. A dense page can mark them null, because their
+    /// definition level is the one of the null list, while a sparse page stores the
+    /// validity the items were written with. Pages of both kinds then disagree about
+    /// slots that no reader sees, so only siblings without a dense page are compared.
+    /// If this unraveler has a dense page itself, no sibling is compared at the layer.
+    /// The layers above the list are compared as usual.
+    pub(crate) fn unravel_validity_in_fsl(
+        &mut self,
+        num_values: usize,
+        in_nullable_fsl: bool,
+    ) -> Result<Option<NullBuffer>> {
         let is_all_valid = self
             .unravelers
             .iter()
@@ -2751,9 +2772,11 @@ impl CompositeRepDefUnraveler {
             }
             Some(NullBuffer::new(validity.finish()))
         };
+        let only_sparse = self.is_only_sparse();
         for comparison in &mut self.comparisons {
-            let other = comparison.unravel_validity(num_values)?;
-            if !Self::null_buffers_equal(&validity, &other, num_values) {
+            let comparable = !in_nullable_fsl || (only_sparse && comparison.is_only_sparse());
+            let other = comparison.unravel_validity_in_fsl(num_values, in_nullable_fsl)?;
+            if comparable && !Self::null_buffers_equal(&validity, &other, num_values) {
                 return Err(Error::invalid_input_source(
                     format!(
                         "Structural sibling fields have incompatible validity metadata for {num_values} values"
@@ -2770,8 +2793,19 @@ impl CompositeRepDefUnraveler {
         num_values: usize,
         dimension: usize,
     ) -> Result<Option<NullBuffer>> {
+        self.unravel_nested_fsl_validity(num_values, dimension, false)
+    }
+
+    /// Like [`Self::unravel_fsl_validity`], for a list that may itself sit in the items
+    /// of a null fixed-size list. See [`Self::unravel_validity_in_fsl`].
+    pub(crate) fn unravel_nested_fsl_validity(
+        &mut self,
+        num_values: usize,
+        dimension: usize,
+        in_nullable_fsl: bool,
+    ) -> Result<Option<NullBuffer>> {
         self.decimate(dimension)?;
-        self.unravel_validity(num_values)
+        self.unravel_validity_in_fsl(num_values, in_nullable_fsl)
     }
 
     /// Unravels a layer of offsets (and the validity for that layer)
@@ -3693,6 +3727,14 @@ mod tests {
 
         let err = repdef.unravel_validity(2).unwrap_err();
         assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("incompatible validity metadata"));
+
+        // Sparse pages keep the written validity below a null fixed-size list as well.
+        let mut repdef = CompositeRepDefUnraveler::new(vec![sparse(SparsePositionPlan::Empty)]);
+        repdef.add_compatibility_check(CompositeRepDefUnraveler::new(vec![sparse(
+            SparsePositionPlan::Explicit(vec![0]),
+        )]));
+        let err = repdef.unravel_validity_in_fsl(2, true).unwrap_err();
         assert!(err.to_string().contains("incompatible validity metadata"));
     }
 

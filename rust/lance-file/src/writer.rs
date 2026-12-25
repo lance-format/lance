@@ -15,6 +15,9 @@ use prost_types::Any;
 use crate::{format::pbfile, versions};
 
 mod field_types;
+mod page_metadata;
+mod resources;
+pub use resources::{EncodingResources, ResourceFileWriter};
 pub(crate) mod structural;
 
 pub(crate) use field_types::ExpectedTypes;

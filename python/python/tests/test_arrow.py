@@ -58,6 +58,18 @@ def test_bf16_value():
     assert not any(comparison for comparison in should_be_false)
 
 
+def test_bf16_scalar_equality_without_ml_dtypes(monkeypatch):
+    values = bfloat16_array([1.5, None, 1.5])
+    assert values[0] == bfloat16(1.5)
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    assert values[0] == values[2]
+    assert values[0] == BFloat16(1.5)
+    assert values[1] == values[1]
+    assert not (values[0] == values[1])
+    assert not (values[0] == 1.5)
+
+
 def test_bf16_from_bytes_roundtrip():
     assert BFloat16.from_bytes(b"\xc0\x3f") == BFloat16(1.5)
 
@@ -418,6 +430,43 @@ def test_fixed_size_list_cast_without_nulls():
     assert casted.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
 
 
+def test_bf16_self_cast_and_string_target_edge_cases(monkeypatch):
+    bf16_arr = lance.arrow.cast(pa.array([1.0, None, 3.0], pa.float32()), "bf16")
+    bf16_fsl = pa.FixedSizeListArray.from_arrays(bf16_arr.slice(0, 2), 2)
+
+    # Casting bfloat16 (or FixedSizeList<bfloat16>) to itself should be a no-op
+    # and should not require ml_dtypes.
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    for target in [BFloat16Type(), "bfloat16", "bf16"]:
+        same = lance.arrow.cast(bf16_arr, target)
+        assert same == bf16_arr
+        assert same.is_null().to_pylist() == [False, True, False]
+
+    same_fsl = lance.arrow.cast(bf16_fsl, pa.list_(BFloat16Type(), 2))
+    assert same_fsl == bf16_fsl
+
+    # String target types on FixedSizeList should fall back to pyarrow instead of
+    # raising AttributeError inside pa.types.is_fixed_size_list(target_type).
+    fsl_f32 = pa.FixedSizeListArray.from_arrays(pa.array([1.0, 2.0], pa.float32()), 2)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        lance.arrow.cast(fsl_f32, "float32")
+
+    # Zero-width non-null FixedSizeList, target child field metadata, and cast kwargs.
+    fsl_zero = pa.array([[], [], []], type=pa.list_(pa.float32(), 0))
+    casted_zero = lance.arrow.cast(fsl_zero, pa.list_(pa.float64(), 0))
+    assert len(casted_zero) == 3
+    assert casted_zero.type == pa.list_(pa.float64(), 0)
+    assert casted_zero.to_pylist() == [[], [], []]
+
+    custom_type = pa.list_(pa.field("v", pa.float64(), nullable=True), 2)
+    assert lance.arrow.cast(fsl_f32, custom_type).type == custom_type
+
+    fsl_f64 = pa.FixedSizeListArray.from_arrays(pa.array([1.5, 2.5], pa.float64()), 2)
+    assert lance.arrow.cast(
+        fsl_f64, pa.list_(pa.int32(), 2), safe=False
+    ).to_pylist() == [[1, 2]]
+
+
 def test_bf16_roundtrip(tmp_path: Path):
     import numpy as np
     from ml_dtypes import bfloat16
@@ -753,6 +802,33 @@ def test_image_to_encoded_keeps_null_images(
             if data is not None:
                 decoded = np.asarray(Image.open(io.BytesIO(data)))
                 np.testing.assert_array_equal(decoded, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.int8, np.int16, np.int32, np.uint32, np.int64, np.float32]
+)
+def test_image_to_encoded_rejects_dtypes_png_cannot_hold(dtype):
+    pytest.importorskip("PIL.Image")
+    pixels = np.array([[[-1, 0, 70000], [2**31 - 1, 255, 1]]]).astype(dtype)
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    with pytest.raises(ValueError, match=rf"got {np.dtype(dtype).name}\."):
+        tensors.to_encoded()
+
+
+@pytest.mark.parametrize(
+    "pixels",
+    [
+        np.array([[[0, 1, 255], [7, 128, 254]]], dtype=np.uint8),
+        np.array([[[0, 1, 65535], [256, 32768, 65534]]], dtype=np.uint16),
+    ],
+    ids=["uint8", "uint16"],
+)
+def test_image_to_encoded_round_trips_png_dtypes(pixels):
+    pytest.importorskip("PIL.Image")
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    decoded = tensors.to_encoded().to_tensor()
+    assert decoded.type == tensors.type
+    np.testing.assert_array_equal(decoded.to_numpy(), pixels)
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

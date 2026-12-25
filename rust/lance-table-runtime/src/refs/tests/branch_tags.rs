@@ -131,7 +131,12 @@ async fn reject_target_from_previous_branch_generation() {
     let refs = &table.refs;
     let tags = refs.tags();
     let (contents, target) = tags
-        .build_tag_content_by_ref(("dev", 1), None, None, HashMap::new())
+        .build_tag_content_by_ref(
+            Selector::Explicit(("dev", 1).into()),
+            None,
+            None,
+            HashMap::new(),
+        )
         .await
         .unwrap();
     refs.branches().delete("dev", false).await.unwrap();
@@ -168,7 +173,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
         .await
         .unwrap();
     let directory = refs.base().clone().join(REFS_DIR).join("intents");
-    let mut files = refs.storage.list(Some(directory));
+    let mut files = refs.storage.list(Some(&directory));
     let marker = files.try_next().await.unwrap().unwrap().location;
     assert!(files.try_next().await.unwrap().is_none());
     assert!(futures::poll!(Box::pin(intent.write(std::future::pending()))).is_pending());

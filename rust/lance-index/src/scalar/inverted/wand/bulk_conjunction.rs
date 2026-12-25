@@ -16,10 +16,10 @@ use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
-#[cfg(test)]
-use super::WideOverride;
+use super::WideWindowMode;
 use super::bounds::{
-    exclusive_partial_score_limit, score_sum_upper_bound_factor, widened_score_sum,
+    CompetitiveFloorMode, exclusive_partial_score_limit, score_sum_cannot_compete,
+    score_sum_upper_bound_factor, widened_score_sum,
 };
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
@@ -111,35 +111,34 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
     }
 
-    /// Query-level wide-window admission, including test Off/Auto/Always.
+    /// Query-level wide-window admission, honoring `LANCE_FTS_WIDE_WINDOW`
+    /// (`Off`, `Auto`, `On`) without relaxing any safety boundary.
     ///
     /// Grouped clauses never call this helper: they take the grouped
     /// instance, which is compiled without wide windows.
     fn should_open_wide(&self, reuse: Option<&PostingReuse>) -> bool {
-        #[cfg(test)]
-        if matches!(self.wide_override, WideOverride::Off) {
+        if self.wide_window_mode == WideWindowMode::Off {
             return false;
         }
-        let wide_supported = self.shared_and_admitted()
+        let num_phys = reuse.map_or(self.lead.len(), PostingReuse::physical_count);
+        let wide_supported = num_phys >= 2
+            && self.shared_and_admitted()
             && !self.has_grouped_terms
             && self
                 .lead
                 .iter()
                 .all(|posting| posting.is_compressed() && !posting.has_grouped_terms());
-        #[cfg(test)]
-        if matches!(self.wide_override, WideOverride::Always) {
+        if self.wide_window_mode == WideWindowMode::On {
             return wide_supported;
         }
-        if !wide_supported || self.lead.len() < 2 {
+        if !wide_supported {
             return false;
         }
-        let (lead_cost, followers_cost, block_size, num_clauses) =
-            wide_gate_inputs(&self.lead, reuse);
+        let (lead_cost, max_follower_cost, block_size) = wide_gate_inputs(&self.lead, reuse);
         wide_auto_gate(
             lead_cost,
-            followers_cost,
+            max_follower_cost,
             block_size,
-            num_clauses,
             self.documents.len() as u64,
         )
     }
@@ -213,10 +212,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // the runtime decision here. The ordinary narrow instance sets
         // `ALLOW_WIDE` false and never builds wide scratch.
         let wide_enabled = ALLOW_WIDE && (!HAS_REUSE || self.should_open_wide(reuse));
-        #[cfg(test)]
-        let wide_always = wide_enabled && matches!(self.wide_override, WideOverride::Always);
-        #[cfg(not(test))]
-        let wide_always = false;
+        let wide_always = wide_enabled && self.wide_window_mode == WideWindowMode::On;
         let mut group = group_clause
             .filter(|_| HAS_GROUP)
             .map(|clause| BulkGroup::new(clause, self.lead[clause].may_split_members(), num_lists));
@@ -318,7 +314,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 $merge3:ident = $name3:ident,
                 $merge_n:ident = $name_n:ident,
                 $docs2:ident = $docs_name2:ident,
-                $docs3:ident = $docs_name3:ident $(,)?
+                $docs3:ident = $docs_name3:ident,
+                $docs_n:ident = $docs_name_n:ident $(,)?
             ) => {
                 lance_core::target_kernel! {
                     #[target_features($($feature),*)]
@@ -540,6 +537,51 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         }
                     }
                 }
+
+                lance_core::target_kernel! {
+                    #[target_features($($feature),*)]
+                    #[candidate($docs_n: MergeWindowDocsNFn)]
+                    fn $docs_name_n(
+                        wins: &[WindowList],
+                        _: &(),
+                        cursors: &mut Vec<usize>,
+                        docs_out: &mut Vec<u32>,
+                        offs_out: &mut Vec<u8>,
+                    ) {
+                        cursors.clear();
+                        cursors.extend(wins.iter().map(|win| win.pos));
+                        let (d0, mut p0, e0) = (wins[0].docs, wins[0].pos, wins[0].end);
+                        // SAFETY: each `WindowList` points to `win.end` readable
+                        // doc IDs in a live decoded block, `cursors.len() ==
+                        // wins.len()` from the `extend` above so `get_unchecked`
+                        // indices `1..wins.len()` are in bounds, and `$geq`
+                        // returns positions in `[pos, end]`.
+                        unsafe {
+                            'outer: while p0 < e0 {
+                                let doc = *d0.add(p0);
+                                for j in 1..wins.len() {
+                                    let win = wins.get_unchecked(j);
+                                    let pos = $geq(win.docs, *cursors.get_unchecked(j), win.end, doc);
+                                    *cursors.get_unchecked_mut(j) = pos;
+                                    if pos >= win.end {
+                                        return;
+                                    }
+                                    let clause_doc = *win.docs.add(pos);
+                                    if clause_doc > doc {
+                                        p0 = $geq(d0, p0 + 1, e0, clause_doc);
+                                        continue 'outer;
+                                    }
+                                }
+                                docs_out.push(doc);
+                                offs_out.push(p0 as u8);
+                                for j in 1..wins.len() {
+                                    offs_out.push(*cursors.get_unchecked(j) as u8);
+                                }
+                                p0 += 1;
+                            }
+                        }
+                    }
+                }
             };
         }
         merge_kernels!(
@@ -550,6 +592,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             MERGE_WINDOW_N_PORTABLE = merge_window_n,
             MERGE_WINDOW_DOCS_2_PORTABLE = merge_window_docs_2,
             MERGE_WINDOW_DOCS_3_PORTABLE = merge_window_docs_3,
+            MERGE_WINDOW_DOCS_N_PORTABLE = merge_window_docs_n,
         );
         #[cfg(target_arch = "x86_64")]
         merge_kernels!(
@@ -560,6 +603,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             MERGE_WINDOW_N_AVX2 = merge_window_n_avx2,
             MERGE_WINDOW_DOCS_2_AVX2 = merge_window_docs_2_avx2,
             MERGE_WINDOW_DOCS_3_AVX2 = merge_window_docs_3_avx2,
+            MERGE_WINDOW_DOCS_N_AVX2 = merge_window_docs_n_avx2,
         );
         #[cfg(target_arch = "aarch64")]
         merge_kernels!(
@@ -570,6 +614,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             MERGE_WINDOW_N_NEON = merge_window_n_neon,
             MERGE_WINDOW_DOCS_2_NEON = merge_window_docs_2_neon,
             MERGE_WINDOW_DOCS_3_NEON = merge_window_docs_3_neon,
+            MERGE_WINDOW_DOCS_N_NEON = merge_window_docs_n_neon,
         );
 
         type MergeWindowFn =
@@ -582,6 +627,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             &mut Vec<u8>,
         );
         type MergeWindowDocsFn = unsafe fn(&[WindowList], &mut Vec<u32>, &mut Vec<u8>);
+        // Dummy `&()` parameter reuses `lance_core::utils::cpu::Kernel::call`'s
+        // existing 5-arg `(&A, &B, &mut C, &mut D, &mut E)` dispatch impl.
+        type MergeWindowDocsNFn =
+            unsafe fn(&[WindowList], &(), &mut Vec<usize>, &mut Vec<u32>, &mut Vec<u8>);
 
         // One dispatch per kernel, so each picks its AVX2 or NEON variant
         // whenever the host supports it.
@@ -596,6 +645,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 x86_64[MERGE_WINDOW_DOCS_2_AVX2], aarch64[MERGE_WINDOW_DOCS_2_NEON], portable MERGE_WINDOW_DOCS_2_PORTABLE;
             static MERGE_WINDOW_DOCS_3: Dispatch<MergeWindowDocsFn> =
                 x86_64[MERGE_WINDOW_DOCS_3_AVX2], aarch64[MERGE_WINDOW_DOCS_3_NEON], portable MERGE_WINDOW_DOCS_3_PORTABLE;
+            static MERGE_WINDOW_DOCS_N: Dispatch<MergeWindowDocsNFn> =
+                x86_64[MERGE_WINDOW_DOCS_N_AVX2], aarch64[MERGE_WINDOW_DOCS_N_NEON], portable MERGE_WINDOW_DOCS_N_PORTABLE;
         }
         #[cfg(all(test, target_arch = "aarch64"))]
         {
@@ -610,6 +661,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 MERGE_WINDOW_DOCS_3.selected().name(),
                 "merge_window_docs_3_neon"
             );
+            assert_eq!(
+                MERGE_WINDOW_DOCS_N.selected().name(),
+                "merge_window_docs_n_neon"
+            );
         }
 
         #[inline]
@@ -619,47 +674,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // SAFETY: pos is inside this window's live decoded doc-ID block.
                 docs_out.push(unsafe { *win.docs.add(pos) });
                 offs_out.push(pos as u8);
-            }
-        }
-
-        #[inline]
-        fn merge_window_docs_n(
-            wins: &[WindowList],
-            cursors: &mut Vec<usize>,
-            docs_out: &mut Vec<u32>,
-            offs_out: &mut Vec<u8>,
-        ) {
-            cursors.clear();
-            cursors.extend(wins.iter().map(|win| win.pos));
-            'outer: while cursors[0] < wins[0].end {
-                // SAFETY: the lead cursor is below its block end and its
-                // WindowList pointer remains live for the whole window.
-                let doc = unsafe { *wins[0].docs.add(cursors[0]) };
-                for j in 1..wins.len() {
-                    let win = &wins[j];
-                    // SAFETY: win.docs addresses win.end readable values, and
-                    // cursors[j] never exceeds win.end after initialization or search.
-                    let pos = unsafe { find_next_geq(win.docs, cursors[j], win.end, doc) };
-                    cursors[j] = pos;
-                    if pos >= win.end {
-                        return;
-                    }
-                    // SAFETY: the end check above proves pos is in this decoded block.
-                    let clause_doc = unsafe { *win.docs.add(pos) };
-                    if clause_doc > doc {
-                        // SAFETY: the lead doc load proved cursors[0] < end, so
-                        // cursors[0] + 1 <= end and the lead pointer is valid for end values.
-                        cursors[0] = unsafe {
-                            find_next_geq(wins[0].docs, cursors[0] + 1, wins[0].end, clause_doc)
-                        };
-                        continue 'outer;
-                    }
-                }
-                docs_out.push(doc);
-                for &pos in cursors.iter() {
-                    offs_out.push(pos as u8);
-                }
-                cursors[0] += 1;
             }
         }
 
@@ -746,25 +760,42 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.candidate_memory,
         );
         let mut num_comparisons: usize = 0;
-        let mut wins: Vec<WindowList> = Vec::with_capacity(num_lists);
-        // Physical scratch is only needed when a proven shared source exists.
+        // Narrow-window scratch buffers. Pure-wide queries (`wide_enabled ==
+        // true`, which requires `self.memory.is_none()`) defer these heap
+        // allocations until the first narrow window so short wide queries avoid
+        // paying dual narrow + wide scratch setup.
+        let mut wins: Vec<WindowList> = Vec::new();
         let mut phys_wins: Vec<WindowList> = Vec::new();
         let mut phys_offs: Vec<u8> = Vec::new();
-        if reuse.is_some() {
-            phys_wins.reserve(merge_lists);
-            phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
-        }
         // Per-window candidate batch. The merge kernel only records matches;
         // scoring then runs in two passes so the doc-length gather issues
         // independent loads (their cache misses overlap) instead of
         // serializing behind per-candidate branching. A window spans at most
         // one block per clause, so a batch holds at most one block's worth.
-        let mut batch_docs: Vec<u32> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut batch_offs: Vec<u8> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE * num_lists);
-        let mut batch_lens: Vec<u32> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut batch_norms: Vec<u8> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut cursor_scratch: Vec<usize> = Vec::with_capacity(num_lists);
+        let mut batch_docs: Vec<u32> = Vec::new();
+        let mut batch_offs: Vec<u8> = Vec::new();
+        let mut batch_lens: Vec<u32> = Vec::new();
+        let mut batch_norms: Vec<u8> = Vec::new();
+        let mut cursor_scratch: Vec<usize> = Vec::new();
         let mut intersection_scratch: Vec<u32> = Vec::new();
+        // Shared phrase queries copy PackedDelta seeks for one candidate.
+        // Ordinary phrases keep the original no-seek confirmation path.
+        let mut phrase_seeks: Vec<Option<PackedDeltaSeek>> = Vec::new();
+        if !wide_enabled {
+            wins.reserve(num_lists);
+            if reuse.is_some() {
+                phys_wins.reserve(merge_lists);
+                phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
+            }
+            batch_docs.reserve(MAX_POSTING_BLOCK_SIZE);
+            batch_offs.reserve(MAX_POSTING_BLOCK_SIZE * num_lists);
+            batch_lens.reserve(MAX_POSTING_BLOCK_SIZE);
+            batch_norms.reserve(MAX_POSTING_BLOCK_SIZE);
+            cursor_scratch.reserve(num_lists);
+            if phrase_slop.is_some() && reuse.is_some() {
+                phrase_seeks.resize(num_lists, None);
+            }
+        }
         // The frequency-bucket prune decisions only depend on the floor and
         // the followers' block maxes, which rarely change between windows.
         let mut freq_cannot_beat = [false; FREQ_LUT_BUCKETS];
@@ -777,12 +808,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // starts where the previous one ended instead of at a binary search.
         let mut slice_prev: SmallVec<[(usize, usize); 8]> =
             std::iter::repeat_n((usize::MAX, 0), num_lists).collect();
-        // Shared phrase queries copy PackedDelta seeks for one candidate.
-        // Ordinary phrases keep the original no-seek confirmation path.
-        let mut phrase_seeks: Vec<Option<PackedDeltaSeek>> = Vec::new();
-        if phrase_slop.is_some() && reuse.is_some() {
-            phrase_seeks.resize(num_lists, None);
-        }
         let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
             workspace_memory.as_ref(),
@@ -816,7 +841,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // stays a valid upper bound. Skips only avoid work; every emitted
         // candidate still goes through the exact per-candidate prune below.
         const FREQ_LUT_BUCKETS: usize = 64;
-        let mut freq_bound_lut: Option<[f32; FREQ_LUT_BUCKETS]> = None;
+        // Cached lead frequency bounds and the smallest positive-frequency
+        // bucket bound (ignoring NaN, which never satisfies `<= limit`).
+        let mut freq_bound_lut: Option<([f32; FREQ_LUT_BUCKETS], f32)> = None;
         let mut wide_state: Option<WideState> = None;
         // Exclusive limit on the first clause's partial score for the current
         // window: scores at or below it cannot beat the floor. Recomputed only
@@ -842,15 +869,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let window_started_with_floor = self.threshold > 0.0;
             let mut prepared = None;
             if window_started_with_floor {
-                if num_lists >= 2 && has_lead_frequencies && freq_bound_lut.is_none() {
-                    let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
-                    for (freq, slot) in lut.iter_mut().enumerate().take(FREQ_LUT_BUCKETS - 1) {
-                        *slot = self.lead[0].score(&self.scorer, freq as u32, 0);
-                    }
-                    lut[FREQ_LUT_BUCKETS - 1] =
-                        self.lead[0].frequency_clamp_upper_bound(&self.scorer);
-                    freq_bound_lut = Some(lut);
-                }
                 if !HAS_GROUP && self.up_to.is_none_or(|up_to| target > up_to) {
                     debug_assert!(target <= u32::MAX as u64);
                     prepared = self.prepare_bulk_narrow_window(target as u32);
@@ -901,15 +919,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         u64::from(u32::MAX)
                     }
                 };
-                let wide_end = lead_block_end.min(target.saturating_add(WIDE_MAX_SPAN - 1));
+                // Never shrink a wide window below the single-block narrow
+                // window end `win_end`: when sparse clauses already share one
+                // block beyond `WIDE_MAX_SPAN`, splitting it only multiplies
+                // window setup without reducing block decodes.
+                let wide_end =
+                    lead_block_end.min(win_end.max(target.saturating_add(WIDE_MAX_SPAN - 1)));
                 if wide_always || win_end < wide_end {
                     #[cfg(test)]
                     {
                         self.and_window_stats.wide_windows += 1;
                     }
                     self.up_to = None;
-                    let state = wide_state
-                        .get_or_insert_with(|| WideState::new(num_lists, phrase_slop.is_some()));
+                    let state = wide_state.get_or_insert_with(|| {
+                        WideState::new(self.lead.len(), merge_lists, phrase_slop.is_some(), reuse)
+                    });
                     let (next_target, done) = self.run_wide_window(
                         state,
                         target,
@@ -933,6 +957,43 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 {
                     self.and_window_stats.wide_fit_windows += 1;
                 }
+            }
+
+            if wide_enabled && wins.capacity() == 0 {
+                wins.reserve(num_lists);
+                if reuse.is_some() {
+                    phys_wins.reserve(merge_lists);
+                    phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
+                }
+                batch_docs.reserve(MAX_POSTING_BLOCK_SIZE);
+                batch_offs.reserve(MAX_POSTING_BLOCK_SIZE * num_lists);
+                batch_lens.reserve(MAX_POSTING_BLOCK_SIZE);
+                batch_norms.reserve(MAX_POSTING_BLOCK_SIZE);
+                cursor_scratch.reserve(num_lists);
+                if phrase_slop.is_some() && reuse.is_some() {
+                    phrase_seeks.resize(num_lists, None);
+                }
+            }
+            if window_started_with_floor
+                && num_lists >= 2
+                && has_lead_frequencies
+                && freq_bound_lut.is_none()
+            {
+                let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
+                for (freq, slot) in lut.iter_mut().enumerate().take(FREQ_LUT_BUCKETS - 1) {
+                    *slot = self.lead[0].score(&self.scorer, freq as u32, 0);
+                }
+                lut[FREQ_LUT_BUCKETS - 1] = self.lead[0].frequency_clamp_upper_bound(&self.scorer);
+                // Compute the exact minimum across positive buckets (1..64,
+                // including the clamp bucket) without assuming scorer or
+                // f32 monotonicity; NaN entries never prune so skip them.
+                let mut min_pos_bound = f32::INFINITY;
+                for &bound in &lut[1..] {
+                    if bound < min_pos_bound {
+                        min_pos_bound = bound;
+                    }
+                }
+                freq_bound_lut = Some((lut, min_pos_bound));
             }
 
             // Decompress each clause's block and slice it to [target, win_end].
@@ -1038,7 +1099,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 } else {
                     None
                 };
-                let use_frequency_prune = window_started_with_floor
+                let floor_prune_eligible = window_started_with_floor
                     && num_lists >= 2
                     && has_lead_frequencies
                     && group
@@ -1050,68 +1111,71 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 batch_offs.clear();
                 // Precompute the conservative decision once per frequency
                 // bucket so the scalar and SIMD merge kernels stay
-                // floating-point-free.
-                if use_frequency_prune {
-                    let posting = &self.lead[0];
-                    let PostingList::Compressed(ref list) = posting.list else {
-                        unreachable!("bulk AND requires compressed postings");
-                    };
-                    // SAFETY: this posting owns the live state cell. Its doc-ID
-                    // block is already prepared and nonempty, so adding frequencies
-                    // does not replace the doc-ID buffer referenced by wins[0].
-                    let state = unsafe {
-                        &mut *posting.ensure_compressed_block_ptr(list, posting.block_idx)
-                    };
-                    wins[0].freqs = state.freqs.as_ptr();
+                // floating-point-free. Skip both table construction and early
+                // lead frequency decode whenever no positive frequency bucket
+                // can be pruned (inclusive floor, non-finite bounds, or even
+                // the smallest positive bucket still competes).
+                let mut use_frequency_prune = false;
+                if floor_prune_eligible {
                     let others_block_max =
                         others_block_max.expect("positive floor should initialize bounds");
-                    let key = (
-                        self.threshold.to_bits(),
-                        others_block_max.to_bits(),
-                        self.floor_mode.is_inclusive(),
-                    );
-                    if first_score_limit_key != Some(key) {
-                        // `exclusive_partial_score_limit` inverts the *exclusive* predicate
-                        // (`score <= limit` rejects), so it cannot express an inclusive
-                        // floor. While a sibling partition holds the floor up, a tie at it
-                        // may still win on partition ordinal in the merge, so disable this
-                        // fast path rather than prune the candidate away. The candidate
-                        // then reaches `TopKCollector::insert`, whose own cutoff is this
-                        // partition's k-th and is rightly exclusive -- a tie there arrived
-                        // later in doc id order and loses to its incumbent.
-                        first_score_limit = if self.floor_mode.is_inclusive() {
-                            None
-                        } else {
-                            exclusive_partial_score_limit(
+                    let (freq_bound_lut, min_pos_bound) = freq_bound_lut
+                        .as_ref()
+                        .expect("positive threshold should initialize the frequency bound LUT");
+                    // `exclusive_partial_score_limit` inverts the *exclusive* predicate
+                    // (`score <= limit` rejects), so it cannot express an inclusive
+                    // floor. While a sibling partition holds the floor up, a tie at it
+                    // may still win on partition ordinal in the merge, so disable this
+                    // fast path rather than prune the candidate away.
+                    let can_prune_pos = !self.floor_mode.is_inclusive()
+                        && self.threshold.is_finite()
+                        && others_block_max.is_finite()
+                        && *min_pos_bound < f32::INFINITY
+                        && score_sum_cannot_compete(
+                            *min_pos_bound,
+                            others_block_max,
+                            self.threshold,
+                            score_sum_upper_bound_factor(num_lists),
+                            CompetitiveFloorMode::Exclusive,
+                        );
+                    if can_prune_pos {
+                        let key = (self.threshold.to_bits(), others_block_max.to_bits(), false);
+                        if first_score_limit_key != Some(key) {
+                            first_score_limit = exclusive_partial_score_limit(
                                 others_block_max,
                                 self.threshold,
                                 score_sum_upper_bound_factor(num_lists),
-                            )
-                        };
-                        first_score_limit_key = Some(key);
-                    }
-                    if freq_cannot_beat_key != Some(key) {
-                        let freq_bound_lut = freq_bound_lut
-                            .as_ref()
-                            .expect("positive threshold should initialize the frequency bound LUT");
-                        freq_cannot_beat = match first_score_limit {
-                            Some(limit) => {
-                                std::array::from_fn(|frequency| freq_bound_lut[frequency] <= limit)
+                            );
+                            first_score_limit_key = Some(key);
+                        }
+                        if let Some(limit) = first_score_limit {
+                            if freq_cannot_beat_key != Some(key) {
+                                freq_cannot_beat = std::array::from_fn(|frequency| {
+                                    freq_bound_lut[frequency] <= limit
+                                });
+                                freq_cannot_beat_key = Some(key);
                             }
-                            None => [false; FREQ_LUT_BUCKETS],
-                        };
-                        freq_cannot_beat_key = Some(key);
+                            let posting = &self.lead[0];
+                            let PostingList::Compressed(ref list) = posting.list else {
+                                unreachable!("bulk AND requires compressed postings");
+                            };
+                            // SAFETY: this posting owns the live state cell. Its doc-ID
+                            // block is already prepared and nonempty, so adding frequencies
+                            // does not replace the doc-ID buffer referenced by wins[0].
+                            let state = unsafe {
+                                &*posting.ensure_compressed_block_ptr(list, posting.block_idx)
+                            };
+                            wins[0].freqs = state.freqs.as_ptr();
+                            use_frequency_prune = true;
+                        }
                     }
-                } else if freq_cannot_beat_key.is_some() {
-                    freq_cannot_beat = [false; FREQ_LUT_BUCKETS];
-                    freq_cannot_beat_key = None;
                 }
                 #[cfg(test)]
-                if freq_cannot_beat.iter().any(|&pruned| pruned) {
+                if use_frequency_prune && freq_cannot_beat.iter().any(|&pruned| pruned) {
                     self.and_window_stats.windows_frequency_pruned += 1;
                 }
                 #[cfg(test)]
-                if window_started_with_floor && !use_frequency_prune {
+                if window_started_with_floor && !floor_prune_eligible {
                     self.and_window_stats.windows_floor_unpruned += 1;
                 }
                 if let Some(reuse) = reuse {
@@ -1145,7 +1209,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &mut batch_docs,
                         merge_offs,
                     ),
-                    (_, false) if use_pairwise_intersection => {
+                    // Pairwise doc-ID intersection targets unpruned startup
+                    // windows (`threshold == 0`); once a floor exists but
+                    // cannot prune lead frequencies, use the SIMD `DOCS_N`
+                    // leapfrog kernel directly.
+                    (_, false) if !window_started_with_floor && use_pairwise_intersection => {
                         #[cfg(test)]
                         {
                             self.and_window_stats.pairwise_intersections += 1;
@@ -1164,8 +1232,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             merge_offs,
                         )
                     }
-                    (_, false) => merge_window_docs_n(
+                    (_, false) => self.merge_kernel(&MERGE_WINDOW_DOCS_N).call(
                         merge_wins,
+                        &(),
                         &mut cursor_scratch,
                         &mut batch_docs,
                         merge_offs,

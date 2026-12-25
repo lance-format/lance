@@ -89,6 +89,29 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Reserve workspace from this file's hard pool without changing the I/O scope.
+    #[doc(hidden)]
+    fn reserve_payload_workspace(
+        &self,
+        bytes: u64,
+    ) -> lance_core::Result<Option<Arc<dyn Send + Sync>>> {
+        Ok(self
+            .with_decode_budget(bytes)?
+            .and_then(|io| io.decode_reservation()))
+    }
+
+    /// Keep the read-wide lease and acquire scratch and retained leases for
+    /// reads with per-batch accounting, before draining or assembling a batch.
+    #[doc(hidden)]
+    fn reserve_decode_batch(
+        &self,
+        _inputs: usize,
+    ) -> lance_core::Result<decoder::BatchDecodeReservation> {
+        Ok(decoder::BatchDecodeReservation::read_only(
+            self.decode_reservation(),
+        ))
+    }
+
     /// The optional recorder attached by [`Self::with_io_stats`]. A decoder can
     /// charge intermediate buffers without retaining the I/O scheduler.
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {

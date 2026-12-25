@@ -596,15 +596,16 @@ fn try_remap_row_ids_array(
             array.data_type()
         ))
     })?;
-    let mut remapped = (0..primitive_array.len())
-        .map(|i| {
-            if primitive_array.is_null(i) {
-                None
-            } else {
-                Some(primitive_array.value(i))
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut remapped = if primitive_array.null_count() == 0 {
+        primitive_array
+            .values()
+            .iter()
+            .copied()
+            .map(Some)
+            .collect::<Vec<_>>()
+    } else {
+        primitive_array.iter().collect::<Vec<_>>()
+    };
     remap(&mut remapped);
     Ok(PrimitiveArray::from(remapped))
 }
@@ -1347,5 +1348,48 @@ mod tests {
             fri.try_remap_row_ids_array(valid.clone()).unwrap(),
             fri.remap_row_ids_array(valid)
         );
+    }
+
+    fn reference_remap_row_ids_array(
+        array: &UInt64Array,
+        remap: impl FnOnce(&mut [Option<u64>]),
+    ) -> PrimitiveArray<UInt64Type> {
+        let mut remapped = (0..array.len())
+            .map(|i| {
+                if array.is_null(i) {
+                    None
+                } else {
+                    Some(array.value(i))
+                }
+            })
+            .collect::<Vec<_>>();
+        remap(&mut remapped);
+        PrimitiveArray::from(remapped)
+    }
+
+    #[rstest]
+    #[case::empty(UInt64Array::from(Vec::<Option<u64>>::new()))]
+    #[case::all_nulls(UInt64Array::from(vec![None, None, None]))]
+    #[case::no_nulls_kept(UInt64Array::from(vec![addr(0, 0), addr(9, 0), addr(9, 1)]))]
+    #[case::no_nulls_deleted(UInt64Array::from(vec![addr(0, 1), addr(0, 2)]))]
+    #[case::no_nulls_mixed(UInt64Array::from(vec![addr(0, 0), addr(0, 1), addr(9, 0)]))]
+    #[case::mixed_nulls(UInt64Array::from(vec![Some(addr(0, 0)), None, Some(addr(0, 1)), Some(addr(9, 0)), None]))]
+    #[case::sliced_non_null(UInt64Array::from(vec![addr(9, 0), addr(0, 0), addr(0, 1), addr(9, 1)]).slice(1, 2))]
+    #[case::sliced_with_nulls(UInt64Array::from(vec![None, Some(addr(0, 0)), None, Some(addr(0, 1)), Some(addr(9, 0))]).slice(1, 3))]
+    fn test_try_remap_row_ids_array_matches_reference(#[case] input: UInt64Array) {
+        let mapping = HashMap::from([(addr(0, 0), Some(addr(10, 0))), (addr(0, 1), None)]);
+        let fri = FragReuseIndex::new(Uuid::new_v4(), vec![mapping.clone()], details(vec![]));
+        let array: ArrayRef = Arc::new(input.clone());
+
+        let expected = reference_remap_row_ids_array(&input, |ids| fri.remap_row_ids_in_place(ids));
+        let actual = fri.try_remap_row_ids_array(array.clone()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(fri.remap_row_ids_array(array.clone()), expected);
+
+        let compact =
+            CompactFragReuseIndex::from_row_id_maps(Uuid::new_v4(), vec![mapping], details(vec![]));
+        let compact_actual = compact.try_remap_row_ids_array(array.clone()).unwrap();
+        assert_eq!(compact_actual, expected);
+        assert_eq!(compact.remap_row_ids_array(array), expected);
     }
 }

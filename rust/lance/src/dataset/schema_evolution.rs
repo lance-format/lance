@@ -65,9 +65,11 @@ use lance_table_runtime::fragment::{
 
 pub use lance_table::format::ColumnAlteration;
 
+mod blob_copy;
 mod cast;
 pub mod optimize;
 
+use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
 
 /// Field metadata that declares the unenforced primary and clustering keys.
@@ -455,7 +457,7 @@ fn check_field_conflict(
     super::versions::check_field_conflict(*version, left, right)
 }
 
-// All SQL planning passes must see the same descriptor fields as the updater.
+// All SQL planning passes must see the same descriptor fields as the mapper.
 // Unloading also replaces the logical Blob v2 extension metadata, so copying
 // a descriptor with SQL produces an ordinary struct.
 fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
@@ -463,7 +465,7 @@ fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
     for field in &mut schema.fields {
         field.unload_blobs_recursive();
     }
-    Arc::new(ArrowSchema::from(&schema))
+    plain_descriptor_schema(Arc::new(ArrowSchema::from(&schema)))
 }
 
 pub(super) async fn add_columns_to_fragments(
@@ -499,25 +501,26 @@ pub(super) async fn add_columns_to_fragments(
 
     let (output_schema, new_fragments, fragments_to_cleanup) = match transforms {
         NewColumnTransform::BatchUDF(udf) => {
-            check_names(udf.output_schema.as_ref())?;
+            // A caller can take the output schema from a scan, whose descriptors
+            // have the storage metadata. The file and the manifest must agree.
+            let output_schema = plain_descriptor_schema(udf.output_schema);
+            check_names(output_schema.as_ref())?;
             let mapper = udf.mapper;
-            let mapper = move |batch: &RecordBatch| mapper(&convert_lance_json_to_arrow(batch)?);
+            let mapper = move |batch: &RecordBatch| {
+                plain_descriptor_batch(mapper(&convert_lance_json_to_arrow(batch)?)?)
+            };
             let result = add_columns_impl(
                 fragments,
                 read_columns,
                 Box::new(mapper),
                 batch_size,
                 udf.result_checkpoint
-                    .map(|cache| (cache, udf.output_schema.clone())),
+                    .map(|cache| (cache, output_schema.clone())),
                 None,
-                Some(udf.output_schema.as_ref()),
+                Some(output_schema.as_ref()),
             )
             .await?;
-            Result::Ok((
-                udf.output_schema,
-                result.fragments,
-                result.fragments_to_cleanup,
-            ))
+            Result::Ok((output_schema, result.fragments, result.fragments_to_cleanup))
         }
         NewColumnTransform::SqlExpressions(expressions) => {
             // We just transform the SQL expression into a UDF backed by DataFusion
@@ -584,10 +587,11 @@ pub(super) async fn add_columns_to_fragments(
 
             let schema_ref = output_schema.clone();
             let mapper = move |batch: &RecordBatch| {
+                let batch = plain_descriptor_batch(batch.clone())?;
                 let num_rows = batch.num_rows();
                 let columns = exprs
                     .iter()
-                    .map(|(_, expr)| Ok(expr.evaluate(batch)?.into_array(num_rows)?))
+                    .map(|(_, expr)| Ok(expr.evaluate(&batch)?.into_array(num_rows)?))
                     .collect::<Result<Vec<_>>>()?;
 
                 let batch = RecordBatch::try_new(schema_ref.clone(), columns)?;
@@ -1675,15 +1679,24 @@ async fn add_columns_from_stream(
         }
     }
 
-    // Ensure the stream is fully consumed
-    if last_seen_batch.is_some() || stream.next().await.is_some() {
-        cleanup_new_column_data_files(fragments, &new_fragments).await;
-        return Err(Error::invalid_input_source(
+    // A stream may end with empty batches that do not contribute any rows.
+    let remaining = if let Some(batch) = last_seen_batch {
+        Ok(Some(batch))
+    } else {
+        stream
+            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+            .try_next()
+            .await
+    };
+    let error = match remaining {
+        Ok(None) => return Ok(new_fragments),
+        Ok(Some(_)) => Error::invalid_input_source(
             "Stream produced more values than expected for dataset".into(),
-        ));
-    }
-
-    Ok(new_fragments)
+        ),
+        Err(error) => error.into(),
+    };
+    cleanup_new_column_data_files(fragments, &new_fragments).await;
+    Err(error)
 }
 
 /// Whether casting `cast_field_id` rewrites data that `index` depends on.
@@ -1833,6 +1846,15 @@ pub(super) async fn alter_columns(
 
                 cast_fields.push((field_src.clone(), field_dest.clone()));
             }
+        }
+
+        if !cast_fields.is_empty() {
+            cast_fields = cast::expand_container_cast_fields(
+                dataset.schema(),
+                &mut new_schema,
+                cast_fields,
+                &mut next_field_id,
+            )?;
         }
 
         new_schema.validate()?;
@@ -4461,6 +4483,108 @@ mod test {
             data.column_by_name("fixed").unwrap().as_ref(),
             &expected_fixed
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::reader(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn test_add_columns_accepts_trailing_empty_batches(
+        #[case] use_stream: bool,
+    ) -> Result<()> {
+        let source = record_batch!(("id", Int32, [1, 2, 3, 4]))?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(source.clone())], source.schema()),
+            &test_dir,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let values = record_batch!(("value", Int32, [10, 20, 30, 40]))?;
+        let empty = RecordBatch::new_empty(values.schema());
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            [
+                Ok(empty.clone()),
+                Ok(values.clone()),
+                Ok(empty.clone()),
+                Ok(empty),
+            ],
+            values.schema(),
+        ));
+        let transform = if use_stream {
+            NewColumnTransform::Stream(reader.into_stream())
+        } else {
+            NewColumnTransform::Reader(reader)
+        };
+        dataset.add_columns(transform, None, None).await?;
+        let actual = dataset.scan().try_into_batch().await?;
+        assert_eq!(actual.column_by_name("id").unwrap(), source.column(0));
+        assert_eq!(actual.column_by_name("value").unwrap(), values.column(0));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::reader(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn test_add_columns_rejects_rows_or_errors_after_empty_batches(
+        #[case] use_stream: bool,
+    ) -> Result<()> {
+        let source = record_batch!(("id", Int32, [1, 2, 3, 4]))?;
+        let values = record_batch!(("value", Int32, [10, 20, 30, 40]))?;
+        for (tail, expected_error) in [
+            (
+                Ok(values.slice(0, 1)),
+                "Stream produced more values than expected for dataset",
+            ),
+            (
+                Err(arrow_schema::ArrowError::ComputeError(
+                    "backfill read failed".into(),
+                )),
+                "backfill read failed",
+            ),
+        ] {
+            let test_dir = TempStrDir::default();
+            let mut dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(source.clone())], source.schema()),
+                &test_dir,
+                Some(WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+            let version = dataset.version().version;
+            let baseline_files = data_file_paths_in(test_dir.as_str());
+            let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                [
+                    Ok(values.clone()),
+                    Ok(RecordBatch::new_empty(values.schema())),
+                    tail,
+                ],
+                values.schema(),
+            ));
+            let transform = if use_stream {
+                NewColumnTransform::Stream(reader.into_stream())
+            } else {
+                NewColumnTransform::Reader(reader)
+            };
+            let err = dataset
+                .add_columns(transform, None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_error),
+                "unexpected error: {err}"
+            );
+            assert_eq!(dataset.version().version, version);
+            assert_eq!(data_file_paths_in(test_dir.as_str()), baseline_files);
+            assert_eq!(dataset.scan().try_into_batch().await?, source);
+        }
         Ok(())
     }
 

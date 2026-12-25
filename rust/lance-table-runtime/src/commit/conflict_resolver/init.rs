@@ -40,6 +40,7 @@ impl<'a> TransactionRebase<'a> {
         };
         Self::for_commit_attempt(
             &read,
+            &read,
             transaction,
             affected_rows,
             Some(&read),
@@ -48,13 +49,24 @@ impl<'a> TransactionRebase<'a> {
         .await
     }
 
+    /// `previous` is the version the last attempt of this commit loaded, or
+    /// `dataset` if there was none.
     pub(in crate::commit) async fn for_commit_attempt(
         dataset: &Table,
+        previous: &Table,
         transaction: Transaction,
         affected_rows: Option<&'a RowAddrTreeMap>,
         row_read: Option<&Table>,
         inserted_row_count: Option<u64>,
     ) -> Result<Self> {
+        // A lost attempt has moved the transaction onto the version it loaded.
+        // Reading that version again would give other writers two more requests
+        // of time to win the next race as well.
+        let rebased_on = if previous.manifest.version == transaction.read_version {
+            previous
+        } else {
+            dataset
+        };
         match &transaction.operation {
             // These operations add new fragments or don't modify any.
             Operation::Append { .. }
@@ -158,7 +170,7 @@ impl<'a> TransactionRebase<'a> {
                 }
 
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 let mut rebase = Self {
                     transaction,
@@ -202,7 +214,7 @@ impl<'a> TransactionRebase<'a> {
                 };
 
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 let reuse = rewrite_reuse_state(dataset, &transaction).await?;
                 Ok(Self {
@@ -228,7 +240,7 @@ impl<'a> TransactionRebase<'a> {
                 let modified_fragment_ids =
                     replacements.iter().map(|r| r.0).collect::<HashSet<_>>();
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 Ok(Self {
                     transaction,
@@ -253,7 +265,7 @@ impl<'a> TransactionRebase<'a> {
                 let modified_fragment_ids =
                     groups.iter().map(|g| g.fragment_id).collect::<HashSet<_>>();
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 Ok(Self {
                     transaction,
@@ -277,7 +289,7 @@ impl<'a> TransactionRebase<'a> {
             Operation::Merge { fragments, .. } => {
                 let modified_fragment_ids = fragments.iter().map(|f| f.id).collect::<HashSet<_>>();
                 let initial_fragments =
-                    initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
+                    initial_fragments_for_rebase(rebased_on, &transaction, &modified_fragment_ids)
                         .await?;
                 Ok(Self {
                     transaction,

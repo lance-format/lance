@@ -383,6 +383,8 @@ public class CommitBuilder {
    * @param transaction the transaction to commit
    * @return a new Dataset at the committed version
    * @throws AppendAlreadyCommittedException if the keyed append already committed
+   * @throws RuntimeException if a concurrent commit conflicts with the transaction; build it again
+   *     on the latest version
    */
   public Dataset execute(Transaction transaction) {
     return execute(transaction, false);

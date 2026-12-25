@@ -137,6 +137,14 @@ impl Projectable for Manifest {
     fn schema(&self) -> &Schema {
         &self.schema
     }
+
+    fn supports_list_element_pruning(&self) -> bool {
+        // Overlays splice list values atomically. An automatically narrowed
+        // base list would not match the overlay's full element type.
+        self.fragments
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
+    }
 }
 
 // We use the most significant bit to indicate that a transaction is detached

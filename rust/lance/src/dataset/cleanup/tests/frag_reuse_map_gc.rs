@@ -26,7 +26,7 @@ impl MockDatasetFixture {
                 .await
                 .unwrap();
         let mut ids = std::collections::HashSet::new();
-        let mut stream = os.read_dir_all(&path.clone().join("_fri"), None);
+        let mut stream = os.list(Some(&path.clone().join("_fri")));
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {

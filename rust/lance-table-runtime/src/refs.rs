@@ -149,6 +149,41 @@ impl Refs {
     }
 }
 
+pub(crate) enum Selector<'a> {
+    Explicit(Ref),
+    Checkout(crate::TableView<'a>),
+}
+
+impl<'a> Selector<'a> {
+    pub(crate) fn new(view: crate::TableView<'a>, reference: Option<Ref>) -> Self {
+        match reference {
+            Some(reference) => Self::Explicit(reference),
+            None => Self::Checkout(view),
+        }
+    }
+}
+
+impl crate::TableView<'_> {
+    /// Publish a tag at the checkout when the caller omits the selector.
+    pub async fn create_tag(
+        &self,
+        tag: &str,
+        reference: Option<Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
+        self.tags()
+            .create_at(tag, Selector::new(*self, reference), metadata)
+            .await
+    }
+
+    /// Move a tag to the checkout when the caller omits the selector.
+    pub async fn update_tag(&self, tag: &str, reference: Option<Ref>) -> Result<()> {
+        self.tags()
+            .update_at(tag, Selector::new(*self, reference))
+            .await
+    }
+}
+
 /// Tags operation
 #[derive(Debug, Clone)]
 pub struct Tags<'a> {
@@ -179,7 +214,12 @@ impl TagSnapshot {
     pub async fn update(self, reference: impl Into<Ref>) -> Result<()> {
         self.refs
             .tags()
-            .update_from(&self.name, reference, self.contents, self.update)
+            .update_from(
+                &self.name,
+                Selector::Explicit(reference.into()),
+                self.contents,
+                self.update,
+            )
             .await
     }
 }
@@ -363,6 +403,16 @@ impl Tags<'_> {
         reference: impl Into<Ref>,
         metadata: HashMap<String, String>,
     ) -> Result<()> {
+        self.create_at(tag, Selector::Explicit(reference.into()), metadata)
+            .await
+    }
+
+    async fn create_at(
+        &self,
+        tag: &str,
+        reference: Selector<'_>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
         let tag_file = self.tag_path(tag)?;
 
         let now = Utc::now();
@@ -462,6 +512,11 @@ impl Tags<'_> {
     }
 
     pub async fn update(&self, tag: &str, reference: impl Into<Ref>) -> Result<()> {
+        self.update_at(tag, Selector::Explicit(reference.into()))
+            .await
+    }
+
+    async fn update_at(&self, tag: &str, reference: Selector<'_>) -> Result<()> {
         let (current, update) = self.read_for_update(tag, TagRead::ForMutation).await?;
         self.update_from(tag, reference, current, update).await
     }
@@ -469,17 +524,16 @@ impl Tags<'_> {
     async fn update_from(
         &self,
         tag: &str,
-        reference: impl Into<Ref>,
+        reference: Selector<'_>,
         current: TagContents,
         update: TagUpdate,
     ) -> Result<()> {
         // A version on the opened branch can lose that branch after we read
         // the tag. A missing source tag or an unrelated branch is still a lookup error.
-        let reference = reference.into();
         let on_current_branch = match &reference {
-            VersionNumber(_) => true,
-            Version(branch, _) => *branch == self.refs.base_location.branch,
-            Tag(_) => false,
+            Selector::Checkout(_) | Selector::Explicit(VersionNumber(_)) => true,
+            Selector::Explicit(Version(branch, _)) => *branch == self.refs.base_location.branch,
+            Selector::Explicit(Tag(_)) => false,
         };
         let (contents, target) = self
             .build_tag_content_by_ref(
@@ -554,12 +608,12 @@ impl Tags<'_> {
 
     async fn build_tag_content_by_ref(
         &self,
-        reference: impl Into<Ref>,
+        reference: Selector<'_>,
         created_at: Option<DateTime<Utc>>,
         updated_at: Option<DateTime<Utc>>,
         metadata: HashMap<String, String>,
     ) -> Result<(TagContents, BranchIdentifier)> {
-        let target = self.refs.target(reference.into()).await?;
+        let target = self.refs.target(reference).await?;
         let snapshot = self.refs.resolve_target(target).await?;
         let contents = TagContents {
             branch: snapshot.branch,
@@ -774,7 +828,7 @@ impl Branches<'_> {
         // locations for the metadata reads so the adapter can reopen them.
         let branch_files = self
             .storage()
-            .list(Some(base_path.clone()))
+            .list(Some(&base_path))
             .try_collect::<Vec<_>>()
             .await?;
 
@@ -838,7 +892,10 @@ impl Branches<'_> {
     ) -> Result<BranchContents> {
         self.create_with_metadata(
             branch_name,
-            Version(source_branch.map(str::to_owned), Some(version_number)),
+            Selector::Explicit(Version(
+                source_branch.map(str::to_owned),
+                Some(version_number),
+            )),
             BranchCreation::MetadataOnly,
         )
         .await
@@ -847,7 +904,7 @@ impl Branches<'_> {
     pub(crate) async fn create_with_metadata(
         &self,
         branch_name: &str,
-        reference: Ref,
+        reference: Selector<'_>,
         creation: BranchCreation,
     ) -> Result<BranchContents> {
         check_valid_branch(branch_name)?;
@@ -867,7 +924,7 @@ impl Branches<'_> {
     async fn publish_branch(
         &self,
         branch_name: &str,
-        target: target::Target,
+        target: target::Target<'_>,
         creation: BranchCreation,
         intent: &mut BranchIntent<'_>,
     ) -> Result<BranchContents> {
@@ -1237,7 +1294,7 @@ impl Branches<'_> {
 
         if has_local_paths {
             let path = root;
-            let canonical_path = canonical_root;
+            let canonical_path = canonical_root.clone();
             if canonical_path.is_none() {
                 log::warn!(
                     "Keeping branch directories after deleting {branch}: cannot resolve main dataset at {path}"
@@ -1271,16 +1328,9 @@ impl Branches<'_> {
             return Ok(());
         }
 
-        if has_pending_directory {
-            // Another creator may publish a nested branch after the ref listing.
-            // Only the target branch's own storage is safe to remove.
-            cleanup =
-                BranchCleanup::Selective(self.refs.base_location.find_branch(Some(branch))?.path);
-        }
-
         if has_local_paths {
             let path = match &cleanup {
-                BranchCleanup::Recursive(path) | BranchCleanup::Selective(path) => path,
+                BranchCleanup::Selective(path) => path,
                 BranchCleanup::Skip => return Ok(()),
             };
             cleanup = match self
@@ -1293,16 +1343,8 @@ impl Branches<'_> {
             };
         }
 
-        if is_file_object_store {
-            cleanup = match cleanup {
-                BranchCleanup::Recursive(path) => BranchCleanup::Selective(path),
-                cleanup => cleanup,
-            };
-        }
-
         match cleanup {
             BranchCleanup::Skip => Ok(()),
-            BranchCleanup::Recursive(path) => mode.remove_directory(self.storage(), path).await,
             BranchCleanup::Selective(delete_path) => {
                 let mut pending = vec![delete_path.clone()];
                 while let Some(path) = pending.pop() {
@@ -1312,11 +1354,17 @@ impl Branches<'_> {
                     if matches!(classification, SharedBranchPath::Remaining) {
                         continue;
                     }
-                    let is_pending_root = has_pending_directory && path == delete_path;
+                    let is_owned_root = path == delete_path;
+                    let is_pending_root = has_pending_directory && is_owned_root;
                     if matches!(classification, SharedBranchPath::Unrelated) {
-                        let inspect_children = if has_pending_directory {
+                        let inspect_children = if is_owned_root {
+                            // Only the branch's own files and dataset directories
+                            // are removed here, since other branches can be
+                            // created below it after the ref listing.
+                            true
+                        } else if has_pending_directory {
                             // A dangling alias can acquire a target while a clone is writing.
-                            is_pending_root || is_file_object_store
+                            is_file_object_store
                         } else {
                             is_file_object_store
                                 && self
@@ -1330,7 +1378,7 @@ impl Branches<'_> {
                             mode.remove_directory(self.storage(), path).await?;
                             continue;
                         }
-                        if !has_pending_directory {
+                        if !has_pending_directory && !is_owned_root {
                             log::warn!(
                                 "Inspecting branch subtree {path}: recursive deletion would reach retained dataset data"
                             );
@@ -1363,7 +1411,7 @@ impl Branches<'_> {
                         .into_iter()
                         .filter(|child| child != &path && child.prefix_matches(&path))
                     {
-                        if is_pending_root && !child.filename().is_some_and(is_dataset_dir) {
+                        if is_owned_root && !child.filename().is_some_and(is_dataset_dir) {
                             continue;
                         }
                         if has_local_paths {
@@ -1398,6 +1446,11 @@ impl Branches<'_> {
                         }
                         pending.push(child);
                     }
+                }
+                if matches!(mode, CleanupMode::Remove(_))
+                    && let Some(root) = &canonical_root
+                {
+                    Self::remove_empty_branch_directories(root, branch).await;
                 }
                 Ok(())
             }
@@ -1470,6 +1523,26 @@ impl Branches<'_> {
             has_pending_directory,
             unresolved_path,
         })
+    }
+
+    /// Remove the deleted branch's directory, then each parent up to `tree/`,
+    /// while they are empty. Only local file systems keep empty directories.
+    /// `remove_dir` refuses a non-empty directory, so a branch created there
+    /// in the meantime keeps its directory.
+    async fn remove_empty_branch_directories(root: &std::path::Path, branch: &str) {
+        let tree = root.join(BRANCH_DIR);
+        let mut directory = tree.clone();
+        directory.extend(branch.split('/'));
+        while directory != tree {
+            match tokio::fs::remove_dir(&directory).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => return,
+            }
+            if !directory.pop() {
+                return;
+            }
+        }
     }
 
     // A reservation can precede its directory. Retain the future path as well
@@ -1610,7 +1683,7 @@ impl Branches<'_> {
         path: &Path,
         remaining_paths: &[RemainingBranchPath],
     ) -> Result<bool> {
-        let mut entries = self.storage().read_dir_all(path, None);
+        let mut entries = self.storage().list(Some(path));
         while let Some(entry) = entries.next().await {
             let entry = entry?;
             let Some(canonical_file) = self
@@ -1651,52 +1724,25 @@ impl Branches<'_> {
             return Ok(BranchCleanup::Skip);
         }
 
-        let mut related_branches = Vec::new();
-        let mut relative_dir = branch.to_string();
-        for remaining_branch in remaining_branches {
-            let branch = BranchRelativePath::new(remaining_branch);
-            if branch.is_parent(&deleted_branch) || branch.is_child(&deleted_branch) {
-                related_branches.push(branch);
-            } else if let Some(common_prefix) = deleted_branch.find_common_prefix(&branch) {
-                related_branches.push(common_prefix);
-            }
+        if remaining_branches
+            .iter()
+            .any(|remaining| BranchRelativePath::new(remaining) == deleted_branch)
+        {
+            return Ok(BranchCleanup::Skip);
         }
 
-        related_branches.sort_by(|a, b| a.segments.len().cmp(&b.segments.len()).reverse());
-        if let Some(related_branch) = related_branches.first() {
-            if related_branch == &deleted_branch {
-                return Ok(BranchCleanup::Skip);
-            } else if related_branch.is_child(&deleted_branch) {
-                // No single recursive deletion can preserve child branches.
-                let absolute_dir = base_location.find_branch(Some(branch))?;
-                return Ok(BranchCleanup::Selective(absolute_dir.path));
-            } else {
-                // We pick the longest common directory between the deleted branch and the remaining branches
-                // Then delete the first child of this common directory
-                // Example: deleted_branch = "a/b/c", remaining_branches = ["a"], we need to delete "a/b"
-                relative_dir = format!(
-                    "{}/{}",
-                    related_branch.segments.join("/"),
-                    deleted_branch.segments[related_branch.segments.len()]
-                );
-            }
-        } else if !deleted_branch.segments.is_empty() {
-            // There are no common directories between the deleted branch and the remaining branches
-            // We need to delete the entire directory
-            // Example: deleted_branch = "a/b/c", remaining_branches = [], we need to delete "a"
-            relative_dir = deleted_branch.segments[0].to_string();
-        }
-
-        // A literal prefix such as "main" in "main/experiment" must never
-        // be interpreted as the alias for the dataset root.
+        // Never remove a directory the deleted branch shares with other names:
+        // another branch can be created under it after the ref listing.
+        // Build the path under `tree/` so that a branch literally named
+        // "main" is never interpreted as the alias for the dataset root.
         let tree = base_location.find_main()?.path.join(BRANCH_DIR);
-        let absolute_dir = Path::parse(format!("{tree}/{relative_dir}"))?;
+        let absolute_dir = Path::parse(format!("{tree}/{branch}"))?;
         if absolute_dir == tree || !absolute_dir.prefix_matches(&tree) {
             return Err(Error::InvalidRef {
                 message: format!("Invalid cleanup path for branch {branch}: {absolute_dir}"),
             });
         }
-        Ok(BranchCleanup::Recursive(absolute_dir))
+        Ok(BranchCleanup::Selective(absolute_dir))
     }
 
     async fn classify_shared_branch_path(
@@ -1813,7 +1859,6 @@ enum SharedBranchPath {
 #[derive(Debug)]
 enum BranchCleanup {
     Skip,
-    Recursive(Path),
     Selective(Path),
 }
 
@@ -1828,42 +1873,12 @@ impl<'a> BranchRelativePath<'a> {
         Self { segments }
     }
 
-    fn find_common_prefix(&self, other: &Self) -> Option<Self> {
-        let mut common_segments = Vec::new();
-        for (i, segment) in self.segments.iter().enumerate() {
-            if i >= other.segments.len() || other.segments[i] != *segment {
-                break;
-            }
-            common_segments.push(*segment);
-        }
-        if !common_segments.is_empty() {
-            Some(BranchRelativePath {
-                segments: common_segments,
-            })
-        } else {
-            None
-        }
-    }
-
     fn is_parent(&self, other: &Self) -> bool {
         if other.segments.len() <= self.segments.len() {
             false
         } else {
             for (i, segment) in self.segments.iter().enumerate() {
                 if other.segments[i] != *segment {
-                    return false;
-                }
-            }
-            true
-        }
-    }
-
-    fn is_child(&self, other: &Self) -> bool {
-        if other.segments.len() >= self.segments.len() {
-            false
-        } else {
-            for (i, segment) in other.segments.iter().enumerate() {
-                if self.segments[i] != *segment {
                     return false;
                 }
             }
@@ -1913,6 +1928,7 @@ pub struct BranchContents {
 #[derive(Debug)]
 #[must_use = "a reserved branch keeps its name until it is completed or deleted"]
 pub struct BranchReservation {
+    pub(crate) checkout: Option<Box<crate::Table>>,
     pub(crate) branch: String,
     pub(crate) source_branch: Option<String>,
     pub(crate) source_version: u64,
@@ -3057,20 +3073,21 @@ mod tests {
     #[case("feature/auth", &["feature/auth/sub"], ExpectedCleanup::Selective("feature/auth"))]
     #[case("feature", &["feature/sub1", "feature/sub2"], ExpectedCleanup::Selective("feature"))]
     #[case("a/b", &["a/b/c", "b/c/d"], ExpectedCleanup::Selective("a/b"))]
-    #[case("main/experiment", &[], ExpectedCleanup::Recursive("main"))]
+    #[case::literal_main_prefix("main/experiment", &[], ExpectedCleanup::Selective("main/experiment"))]
+    #[case::literal_main("main", &[], ExpectedCleanup::Selective(MAIN_BRANCH))]
     #[case("a", &["a"], ExpectedCleanup::Skip)]
-    #[case("feature/auth", &["feature/login", "feature/signup"], ExpectedCleanup::Recursive("feature/auth"))]
-    #[case("feature/sub", &["feature", "other"], ExpectedCleanup::Recursive("feature/sub"))]
-    #[case("very/long/common/prefix/branch1", &["very/long/common/prefix/branch2"], ExpectedCleanup::Recursive("very/long/common/prefix/branch1"))]
-    #[case("feature/auth/module", &["feature/other"], ExpectedCleanup::Recursive("feature/auth"))]
-    #[case("feature/dev", &["bugfix", "hotfix"], ExpectedCleanup::Recursive("feature"))]
-    #[case("branch1", &["dev/branch2", "feature/nathan/branch3", "branch4"], ExpectedCleanup::Recursive("branch1"))]
+    #[case("feature/auth", &["feature/login", "feature/signup"], ExpectedCleanup::Selective("feature/auth"))]
+    #[case("feature/sub", &["feature", "other"], ExpectedCleanup::Selective("feature/sub"))]
+    #[case("very/long/common/prefix/branch1", &["very/long/common/prefix/branch2"], ExpectedCleanup::Selective("very/long/common/prefix/branch1"))]
+    #[case("feature/auth/module", &["feature/other"], ExpectedCleanup::Selective("feature/auth/module"))]
+    #[case("feature/dev", &["bugfix", "hotfix"], ExpectedCleanup::Selective("feature/dev"))]
+    #[case("branch1", &["dev/branch2", "feature/nathan/branch3", "branch4"], ExpectedCleanup::Selective("branch1"))]
     #[case::data_directory_of_a_remaining_parent("outer/data", &["outer"], ExpectedCleanup::Skip)]
     #[case::dir_id_mem_wal_directory_of_a_remaining_parent("outer/_a1b2c3d4_mem_wal", &["outer"], ExpectedCleanup::Skip)]
     #[case::versions_directory_of_a_nested_parent("a/b/_versions", &["a", "a/b", "c"], ExpectedCleanup::Skip)]
     #[case::inside_the_data_directory_of_a_remaining_ancestor("a/data/x", &["a", "a/data/y"], ExpectedCleanup::Skip)]
-    #[case::directory_name_without_a_remaining_parent("outer/data", &["other"], ExpectedCleanup::Recursive("outer"))]
-    #[case::ordinary_name_below_a_directory_name("outer/data/x", &["outer/data"], ExpectedCleanup::Recursive("outer/data/x"))]
+    #[case::directory_name_without_a_remaining_parent("outer/data", &["other"], ExpectedCleanup::Selective("outer/data"))]
+    #[case::ordinary_name_below_a_directory_name("outer/data/x", &["outer/data"], ExpectedCleanup::Selective("outer/data/x"))]
     fn test_get_cleanup_path(
         #[case] branch_to_delete: &str,
         #[case] remaining_branches: &[&str],
@@ -3089,8 +3106,7 @@ mod tests {
 
         match (expected, result) {
             (ExpectedCleanup::Skip, BranchCleanup::Skip) => {}
-            (ExpectedCleanup::Recursive(relative), BranchCleanup::Recursive(actual))
-            | (ExpectedCleanup::Selective(relative), BranchCleanup::Selective(actual)) => {
+            (ExpectedCleanup::Selective(relative), BranchCleanup::Selective(actual)) => {
                 let expected = if relative == MAIN_BRANCH {
                     base_location
                         .find_main()
@@ -3115,7 +3131,6 @@ mod tests {
     #[derive(Debug)]
     enum ExpectedCleanup {
         Skip,
-        Recursive(&'static str),
         Selective(&'static str),
     }
 

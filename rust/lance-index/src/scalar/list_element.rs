@@ -1000,6 +1000,40 @@ impl ListElementIndex {
         dest_store: &dyn IndexStore,
         filters: &[Option<OldIndexDataFilter>],
     ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_new_data(
+            segments,
+            None,
+            dest_store,
+            filters,
+            &crate::progress::NoopIndexBuildProgress,
+        )
+        .await
+    }
+
+    /// Like [`Self::merge_segments`], but also index unencoded lists and their
+    /// row addresses from `new_data`. Pass `None` to merge only retained entries.
+    /// The underlying B-tree merge does not report progress yet.
+    ///
+    /// ```
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use lance_index::scalar::{IndexStore, list_element::ListElementIndex};
+    /// # use lance_index::progress::NoopIndexBuildProgress;
+    /// # async fn example(source: &ListElementIndex, rows: SendableRecordBatchStream,
+    /// #                  dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// ListElementIndex::merge_segments_with_new_data(
+    ///     &[source], Some(rows), dest, &[None], &NoopIndexBuildProgress,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn merge_segments_with_new_data(
+        segments: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+        _progress: &dyn crate::progress::IndexBuildProgress,
+    ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element segment merge")?;
         let first = segments.first().ok_or_else(|| {
             Error::invalid_input("cannot merge a list-element index without source segments")
         })?;
@@ -1035,10 +1069,13 @@ impl ListElementIndex {
                 Ok(Arc::new(target.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let new_data = Box::pin(RecordBatchStreamAdapter::new(
-            training_schema(),
-            futures::stream::empty(),
-        ));
+        let new_data = match new_data {
+            Some(data) => sort_by_key(data, first.codec.clone()).await?,
+            None => Box::pin(RecordBatchStreamAdapter::new(
+                training_schema(),
+                futures::stream::empty(),
+            )),
+        };
         let merged = BTreeIndex::merge_segments(&targets, new_data, dest_store, filters).await?;
         first.wrap_target(merged)
     }
@@ -1188,6 +1225,7 @@ impl ScalarIndex for ListElementIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap(mapping, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1197,6 +1235,7 @@ impl ScalarIndex for ListElementIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ListElement remap")?;
         let target = self.target.remap_streaming(translator, dest_store).await?;
         self.wrap_target(target)
     }
@@ -1211,6 +1250,7 @@ impl ScalarIndex for ListElementIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element index update")?;
         let new_data = sort_by_key(new_data, self.codec.clone()).await?;
         let target = self
             .target
@@ -1325,6 +1365,7 @@ impl BasicTrainer for ListElementIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("list element trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ListElementTrainingRequest>()
             .map_err(|_| Error::internal("list-element training got a foreign request"))?;
@@ -1534,6 +1575,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
 
     fn row_address_version(&self) -> Option<u32> {
         Some(0)
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
     }
 
     fn supports_eager_remap(&self) -> bool {

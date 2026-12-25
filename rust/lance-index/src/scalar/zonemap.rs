@@ -30,6 +30,7 @@ use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_encoding::encodings::logical::primitive::new_valid_placeholder;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_addrs_tree_map_async, stored_addresses_unchanged,
@@ -1432,6 +1433,7 @@ impl ScalarIndex for ZoneMapIndex {
         dest_store: &dyn IndexStore,
         _old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("zone map update")?;
         // Train new zones for the incoming data stream
         let schema = new_data.schema();
         let value_type = schema.field(0).data_type().clone();
@@ -1670,6 +1672,7 @@ pub async fn merge_zonemap_indices(
     dest_store: &dyn IndexStore,
     fragment_filter: &RoaringBitmap,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     let sources: Vec<_> = source_indices
         .iter()
         .map(|&source| (source, fragment_filter))
@@ -1695,6 +1698,20 @@ pub async fn merge_zonemap_indices_with_filters(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    collect_zonemap_sources_with_remapping(sources, dest_store)
+        .await?
+        .write_segment(dest_store)
+        .await
+}
+
+/// Collect retained zones, loading lazy null rows when address validation or
+/// translation needs them, before optionally adding freshly trained zones.
+#[doc(hidden)]
+pub async fn collect_zonemap_sources_with_remapping(
+    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+    dest_store: &dyn IndexStore,
+) -> Result<ZoneMapIndexBuilder> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     let mut preloaded_nulls: Vec<Option<Arc<RowAddrTreeMap>>> = vec![None; sources.len()];
     let qualifying: Vec<(usize, &ZoneMapIndex)> = sources
         .iter()
@@ -1731,9 +1748,7 @@ pub async fn merge_zonemap_indices_with_filters(
             preloaded_nulls[idx] = null_rows;
         }
     }
-    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))?
-        .write_segment(dest_store)
-        .await
+    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))
 }
 
 /// Collect the zones retained by each source's fragment filter.
@@ -1741,6 +1756,7 @@ pub async fn merge_zonemap_indices_with_filters(
 pub fn collect_zonemap_sources(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
 ) -> Result<ZoneMapIndexBuilder> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     collect_zonemap_sources_inner(sources, None)
 }
 
@@ -2089,6 +2105,7 @@ impl ZoneMapIndexBuilder {
         scanned: ScannedZones,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("zone map segment write")?;
         if self.version != ZoneMapIndexVersion::CURRENT {
             return Err(Error::not_supported_source(
                 "cannot add data to legacy ZoneMap segments; rebuild them from their data (optimize_indices) instead".into(),
@@ -2142,6 +2159,7 @@ impl ZoneMapIndexBuilder {
     /// the value column followed by `_rowaddr`, matching the dataset scan order enforced
     /// by the scalar index registry.
     pub async fn train(&mut self, batches_source: SendableRecordBatchStream) -> Result<()> {
+        crate::resources::admission::check_unscoped_index_build("zonemap build")?;
         let items_type = self.items_type.clone();
         let trainer = ParallelZoneTrainer::new(
             move || ZoneMapProcessor::new(items_type.clone()),
@@ -2214,12 +2232,10 @@ impl ZoneMapIndexBuilder {
             let bounds = new_empty_array(&self.items_type);
             (bounds.clone(), bounds)
         } else if matches!(self.items_type, DataType::Struct(_)) {
-            // Scalar index files use v2.0, which cannot encode struct validity. Nested
+            // Scalar index files can use v2.0, which cannot encode struct validity. Nested
             // bounds are never consulted, so persist a valid placeholder and restore the
             // typed-null sentinel when loading the index.
-            let placeholder = ScalarValue::new_default(&self.items_type)?;
-            let bounds =
-                ScalarValue::iter_to_array(std::iter::repeat_n(placeholder, self.maps.len()))?;
+            let bounds = new_valid_placeholder(&self.items_type, self.maps.len())?;
             (bounds.clone(), bounds)
         } else if self.version == ZoneMapIndexVersion::V0 {
             // Version 0 readers take a NaN max as the marker that the zone
@@ -2327,6 +2343,7 @@ impl ZoneMapIndexBuilder {
     }
 
     pub async fn write_index(mut self, index_store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("zone map index write")?;
         let resolved_null_rows = self.resolve_null_rows().await?.map(std::mem::take);
         let record_batch = self.zonemap_stats_as_batch()?;
 
@@ -2638,6 +2655,7 @@ impl BasicTrainer for ZoneMapIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("zonemap trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ZoneMapIndexTrainingRequest>()
             .map_err(|_| {
@@ -2884,6 +2902,7 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         index_details: &prost_types::Any,
         dest_store: &dyn IndexStore,
     ) -> Result<Option<CreatedIndex>> {
+        crate::resources::admission::check_unscoped_index_build("zone map update from seeds")?;
         // Only an index that records its zone size can take seeds.
         if index_details
             .to_msg::<pbold::ZoneMapIndexDetails>()
@@ -4025,6 +4044,7 @@ pub async fn build_zonemap_segment(
     refreshed_fragments: &[u64],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment build")?;
     let scanned = match scan {
         Some(scan) => {
             let data_type = match &base {
@@ -4073,6 +4093,7 @@ pub async fn write_zonemap_segment(
     refreshed_fragments: &[u64],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment write")?;
     base.into_builder(data_type, refreshed_fragments)?
         .write_with_new_zones(reused, scanned, dest_store)
         .await

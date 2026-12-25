@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
@@ -26,6 +26,7 @@ use lance_table::transaction::{
     seal_manifest_after_migration, validate_operation,
 };
 use prost::Message;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::Table;
@@ -573,6 +574,7 @@ pub struct CommitTransactionOptions<'a> {
     allow_overwrite_rebase: bool,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     read_snapshot: Option<&'a super::ReadSnapshot>,
+    pub(super) restore_source: Option<&'a Table>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -596,6 +598,7 @@ impl<'a> CommitTransactionOptions<'a> {
             allow_overwrite_rebase: false,
             pending_data_uploads: None,
             read_snapshot: None,
+            restore_source: None,
             publication: None,
         }
     }
@@ -833,8 +836,9 @@ async fn check_commit_window<'a>(
     let since_version = checked_since
         .version
         .saturating_sub(u64::from(include_base));
+    let previous = dataset;
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source, registered, since_version)
+        load_and_sort_new_transactions_with_location(previous, source, registered, since_version)
             .await?;
 
     match &latest_location {
@@ -861,6 +865,7 @@ async fn check_commit_window<'a>(
 
     let mut rebase = TransactionRebase::for_commit_attempt(
         original_dataset,
+        previous,
         transaction,
         affected_rows,
         (!other_transactions.is_empty()).then_some(read_version_dataset),
@@ -971,6 +976,13 @@ async fn check_commit_window<'a>(
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
     rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
+    // After the pairwise checks, so that a conflict with a transaction that
+    // can still be read keeps its own error.
+    rebase.check_missing_config_changes(
+        &missing,
+        &read_version_dataset.manifest,
+        &dataset.manifest,
+    )?;
     Ok(CommitWindow {
         dataset,
         rebase,
@@ -1153,8 +1165,10 @@ async fn commit_transaction_inner(
         allow_overwrite_rebase,
         pending_data_uploads,
         read_snapshot,
+        restore_source,
         ..
     } = options;
+    let restore_source = restore_source.unwrap_or(dataset);
     commit_handler.check_can_commit()?;
     // Direct callers can supply a distinct publication handler. Only a
     // reader bound to the same catalog can select its commit history.
@@ -1470,14 +1484,14 @@ async fn commit_transaction_inner(
             Operation::Restore { version } => {
                 // A restore reinstates its snapshot's index list and entry
                 // whole; nothing is prepared or withdrawn a second time.
-                Transaction::restore_old_manifest(
+                super::transactions::restore_manifest(
+                    restore_source,
+                    &dataset,
                     storage,
                     commit_handler,
-                    &dataset.state.base,
                     version,
                     &attempt_build_config,
                     transaction_file,
-                    &dataset.manifest,
                 )
                 .await?
             }
@@ -1613,6 +1627,7 @@ async fn commit_transaction_inner(
             durability_barrier,
         )
         .await;
+        let attempt_elapsed = attempt_start.elapsed();
         // A retry can fail before submission, including at the durability barrier.
         #[cfg(feature = "metrics")]
         if submitted && !conditional_commit && !strict_overwrite {
@@ -1734,10 +1749,11 @@ async fn commit_transaction_inner(
                     // We add 10% buffer here, to allow concurrent writes to complete.
                     // We pass the first attempt's time to the backoff so it's used
                     // as the unit for backoff time slots. The catch-up before the
-                    // attempt is excluded: it is not the window in which concurrent
-                    // writers collide with this one.
+                    // attempt and the verification and cleanup after it are
+                    // excluded: they are not the window in which concurrent writers
+                    // collide with this one.
                     // See SlotBackoff implementation for more details on how this works.
-                    backoff = backoff.with_unit(slot_backoff_unit(attempt_start.elapsed()));
+                    backoff = backoff.with_unit(slot_backoff_unit(attempt_elapsed));
                 }
 
                 let versions_advanced = dataset
@@ -1748,7 +1764,10 @@ async fn commit_transaction_inner(
                     let backoff_result = if retry_start.elapsed() > retry_timeout {
                         Err(timeout_error(retry_timeout, attempts))
                     } else {
-                        let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                        let sleep_fut = tokio::time::sleep(backoff.next_backoff_within(
+                            retry_timeout.saturating_sub(retry_start.elapsed()),
+                            num_attempts - attempts,
+                        ));
                         maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut)
                             .await
                     };

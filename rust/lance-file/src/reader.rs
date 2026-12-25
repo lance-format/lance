@@ -544,6 +544,12 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         None
     }
 
+    /// How this version maps a field to physical columns: whether the field has
+    /// its own column, and whether its children have columns.
+    fn field_column_shape(&self) -> fn(&Field) -> (bool, bool) {
+        structural::field_column_shape
+    }
+
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64>;
 
     async fn prepare(
@@ -855,6 +861,26 @@ impl FileReader {
         Ok(Some(reader))
     }
 
+    /// Reserve caller-sized workspace from the file's payload pool.
+    #[doc(hidden)]
+    pub fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.core.scheduler.reserve_payload_workspace(bytes)
+    }
+
+    /// Reserve scratch and retained output overhead before assembling a fresh
+    /// Arrow batch for a flat admitted read. The caller keeps all source batches
+    /// live while the copy runs. The read-wide lease covers row-proportional
+    /// copies and indices.
+    #[doc(hidden)]
+    pub fn assemble_decode_batch(
+        &self,
+        inputs: usize,
+        assemble: impl FnOnce() -> Result<RecordBatch>,
+    ) -> Result<RecordBatch> {
+        let reservation = self.core.scheduler.reserve_decode_batch(inputs)?;
+        reservation.finish(assemble()?)
+    }
+
     /// Attach the read's pre-admitted decode reservation to an assembled batch.
     #[doc(hidden)]
     pub fn retain_decode_reservation(&self, batch: RecordBatch) -> Result<RecordBatch> {
@@ -879,6 +905,20 @@ impl FileReader {
             Some(scheduler) => self.with_scheduler(scheduler),
             None => self.clone(),
         }
+    }
+
+    /// Returns a clone of this reader with another
+    /// [`FileReaderOptions::batch_size_bytes`]. All cached metadata is shared
+    /// with `self`.
+    pub fn with_batch_size_bytes(&self, bytes: u64) -> Self {
+        let mut reader = self.clone();
+        reader.core.options.batch_size_bytes = Some(bytes);
+        reader
+    }
+
+    /// The decoded byte target of a batch, see [`FileReaderOptions::batch_size_bytes`].
+    pub fn batch_size_bytes(&self) -> Option<u64> {
+        self.core.options.batch_size_bytes
     }
 
     /// Returns a clone of this reader whose I/O merges requested byte ranges
@@ -2155,6 +2195,13 @@ impl FileMetadataProvider {
         }
     }
 
+    pub(crate) fn num_columns(&self) -> usize {
+        match self {
+            Self::Full(metadata) => metadata.column_infos.len(),
+            Self::Indexed(metadata_index) => metadata_index.num_columns as usize,
+        }
+    }
+
     pub(crate) fn file_buffers(&self) -> &Vec<BufferDescriptor> {
         match self {
             Self::Full(metadata) => &metadata.file_buffers,
@@ -2680,10 +2727,18 @@ impl DecodeEngine {
             ));
         }
         let mut selected_rows = 0u64;
+        let mut previous_end = 0;
         for range in ranges {
             if range.is_empty() {
                 continue;
             }
+            // Admission sizes the union of selected rows within each page.
+            if range.start < previous_end {
+                return Err(Error::backpressure(
+                    "admitted flat index reader requires sorted, non-overlapping ranges",
+                ));
+            }
+            previous_end = range.end;
             selected_rows = selected_rows
                 .checked_add(range.end - range.start)
                 .ok_or_else(|| {
@@ -2728,10 +2783,18 @@ impl DecodeEngine {
         }
         let original = projection.unwrap_or_else(|| self.base_projection.clone());
         let mut expanded = original.clone();
-        let output_schema = if expand_blobs {
-            expanded.expand_blob_descriptors(self.schema())?
-        } else {
-            None
+        // Without the stored file schema the reader cannot tell which children a
+        // packed column holds. Preparing such a projection reports that error.
+        let output_schema = match &self.metadata_provider {
+            FileMetadataProvider::Indexed(index) if !index.has_stored_schema && !expand_blobs => {
+                None
+            }
+            _ => expanded.expand_packed_fields(
+                self.schema(),
+                self.metadata_provider.num_columns(),
+                self.read_projection.field_column_shape(),
+                expand_blobs,
+            )?,
         };
         let (prepared, read_len) = self
             .read_projection
@@ -2761,7 +2824,12 @@ impl DecodeEngine {
         }
         let original = projection.unwrap_or_else(|| self.base_projection.clone());
         let mut expanded = original.clone();
-        let output_schema = expanded.expand_blob_descriptors(self.schema())?;
+        let output_schema = expanded.expand_packed_fields(
+            self.schema(),
+            metadata.column_infos.len(),
+            self.read_projection.field_column_shape(),
+            true,
+        )?;
         FileReader::validate_projection(&expanded, metadata)?;
         let prepared = PreparedProjection {
             column_infos: metadata.column_infos.clone(),

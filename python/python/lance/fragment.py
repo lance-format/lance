@@ -49,7 +49,12 @@ from .lance import (
 )
 from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
-from .types import _coerce_merge_reader, _coerce_reader
+from .types import (
+    _coerce_merge_reader,
+    _coerce_reader,
+    _nested_struct_indices,
+    _rebase_nested_structs,
+)
 from .udf import BatchUDF, normalize_transform
 from .util import _check_take_indices
 
@@ -1343,6 +1348,12 @@ class LanceFragment(pa.dataset.Fragment):
         fragment is created.  The new schema of the fragment is returned as well.
         These can be used in a later operation to commit the changes to the dataset.
 
+        A child added to a stored ``list<struct>`` column needs lists of the same
+        length as the stored lists in every row. A child added to a stored struct
+        must not leave a row without a value for a required field: see
+        :meth:`lance.LanceDataset.add_columns`. Otherwise this raises ``ValueError`` and
+        the new data file is removed.
+
         Set ``return_cleanup=True`` to also return a cleanup token that owns only
         the files staged by this operation. Retain the token until the outer merge
         commits. If the commit definitively fails, call ``cleanup.cleanup()``.
@@ -1622,9 +1633,14 @@ class OverlayWriter:
             is written one record batch at a time.
         """
         if isinstance(batch, pa.Table):
+            indices = _nested_struct_indices(batch.schema)
             for record_batch in batch.to_batches():
+                if indices:
+                    record_batch = _rebase_nested_structs(record_batch, indices)
                 self._writer.write_batch(record_batch)
         else:
+            if isinstance(batch, pa.RecordBatch):
+                batch = _rebase_nested_structs(batch)
             self._writer.write_batch(batch)
 
     def finish(self) -> Optional[LanceOperation.DataOverlayGroup]:

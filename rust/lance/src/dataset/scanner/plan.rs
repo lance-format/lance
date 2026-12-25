@@ -58,6 +58,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
+use lance_select::MaskDomain;
 use tracing::instrument;
 
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
@@ -814,6 +815,30 @@ impl Scanner {
     }
 
     pub(super) fn validate_options(&self) -> Result<()> {
+        if let Some(minimum) = self.minimum_should_match {
+            let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
+                self.full_text_query.as_ref().map(|q| &q.query)
+            else {
+                return Err(Error::invalid_input(
+                    "minimum_should_match requires a root Boolean full-text query",
+                ));
+            };
+            if minimum > query.should.len() {
+                return Err(Error::invalid_input(format!(
+                    "minimum_should_match {minimum} exceeds the {} SHOULD clauses",
+                    query.should.len()
+                )));
+            }
+            if self.pagination.is_some()
+                || self.nearest.is_some()
+                || self.minhash_query.is_some()
+                || self.filter.query_filter.is_some()
+            {
+                return Err(Error::not_supported(
+                    "minimum_should_match does not support cursor pagination or combined search queries",
+                ));
+            }
+        }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
         }
@@ -1350,14 +1375,26 @@ impl Scanner {
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         let mut prefix_fetch = None;
+        // Exported search plans expose their overlay block as row IDs to codecs.
+        // A local scan can keep the physical addresses from overlay coverage.
+        let overlay_domain = match target {
+            PlanTarget::Native => MaskDomain::RowAddress,
+            PlanTarget::External | PlanTarget::AggregateSplit => MaskDomain::RowId,
+        };
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
             &full_text_query,
             &self.minhash_query,
         ) {
-            (Some(_), None, None) => self.vector_search_source(&mut filter_plan).await?,
-            (None, Some(query), None) => self.fts_search_source(&mut filter_plan, query).await?,
+            (Some(_), None, None) => {
+                self.vector_search_source(&mut filter_plan, overlay_domain)
+                    .await?
+            }
+            (None, Some(query), None) => {
+                self.fts_search_source(&mut filter_plan, query, overlay_domain)
+                    .await?
+            }
             (None, None, Some(query)) => {
                 self.minhash_search_source(&mut filter_plan, query).await?
             }
@@ -1880,9 +1917,58 @@ mod tests {
     };
 
     use crate::index::DatasetIndexExt;
-    use crate::io::exec::PreFilterSource;
     use crate::io::exec::filtered_read::FilteredReadPlan;
+    use crate::io::exec::{ANNIvfSubIndexExec, PreFilterSource};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_vector_overlay_mask_domain(
+        #[values(MaskDomain::RowId, MaskDomain::RowAddress)] index_domain: MaskDomain,
+    ) -> Result<()> {
+        fn find_ann(plan: &dyn ExecutionPlan) -> Option<&ANNIvfSubIndexExec> {
+            plan.downcast_ref::<ANNIvfSubIndexExec>().or_else(|| {
+                plan.children()
+                    .into_iter()
+                    .find_map(|child| find_ann(child.as_ref()))
+            })
+        }
+
+        let dataset =
+            crate::dataset::tests::create_vector_overlay_dataset(true, index_domain).await;
+        let mut scan = dataset.scan();
+        scan.nearest("vec", &arrow_array::Float32Array::from(vec![1.0; 8]), 3)?
+            .fast_search();
+        let native = scan.create_native_plan().await?;
+        let exported = scan.create_plan().await?;
+        for (plan, is_native) in [(&native, true), (&exported, false)] {
+            let ann = find_ann(plan.as_ref()).expect("indexed vector search");
+            assert_eq!(
+                ann.indices()[0].results_are_row_addrs(),
+                index_domain == MaskDomain::RowAddress
+            );
+            assert!(ann.has_masks());
+            assert!(ann.external_mask().is_none());
+            if is_native && index_domain == MaskDomain::RowAddress {
+                // The reconstruction API only exposes row IDs.
+                assert!(ann.overlay_block().is_none());
+                #[cfg(feature = "substrait")]
+                {
+                    let err = crate::io::exec::ann_proto::ann_ivf_sub_index_exec_to_proto(ann)
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+                    assert!(err.to_string().contains("overlay_block"), "{err}");
+                }
+            } else {
+                let block = ann.overlay_block().unwrap();
+                assert!(!block.selected(35));
+                assert!(!block.selected(40));
+                assert!(block.selected(RowAddress::new_from_parts(1, 3).into()));
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_index_training_sort_uses_original_key_layout() -> Result<()> {
@@ -2351,7 +2437,9 @@ mod tests {
             .await?;
         scan.limit(Some(4), Some(2))?;
         let plan = scan.create_native_plan().await?;
-        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        // The uncovered fragment defers `payload` to a take above the paged index read.
+        let take = find_filtered_read(plan.as_ref()).expect("payload take");
+        let read = find_filtered_read(take.children()[0].as_ref()).expect("native scalar read");
         let selected = read
             .get_or_create_plan(Arc::new(TaskContext::default()))
             .await?;

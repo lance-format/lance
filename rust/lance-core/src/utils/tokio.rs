@@ -520,6 +520,22 @@ impl Drop for ErasedTask {
     }
 }
 
+tokio::task_local! {
+    static CPU_WORK_OWNER: Arc<dyn Send + Sync>;
+}
+
+/// Capture the current allocation owner before scheduling an async encode.
+#[doc(hidden)]
+pub fn cpu_work_owner() -> Option<Arc<dyn Send + Sync>> {
+    CPU_WORK_OWNER.try_with(Arc::clone).ok()
+}
+
+/// Retain an allocation owner in CPU jobs dispatched while polling this future.
+#[doc(hidden)]
+pub async fn with_cpu_work_owner<F: Future>(owner: Arc<dyn Send + Sync>, future: F) -> F::Output {
+    CPU_WORK_OWNER.scope(owner, future).await
+}
+
 /// Immediately dispatch a CPU-intensive task.
 ///
 /// A dedicated thread pool keeps Tokio's worker threads available for I/O
@@ -578,6 +594,7 @@ pub fn spawn_cpu<
     // per closure type in every calling crate.
     let task = Arc::new(CpuTask {
         func: UnsafeCell::new(Some(func)),
+        _owner: cpu_work_owner(),
         output: UnsafeCell::new(None),
     });
     spawn_erased(task.clone()).map(move |res| match res {
@@ -605,6 +622,7 @@ pub fn spawn_cpu<
 struct CpuTask<F, T> {
     func: UnsafeCell<Option<F>>,
     output: UnsafeCell<Option<T>>,
+    _owner: Option<Arc<dyn Send + Sync>>,
 }
 
 // SAFETY: the fields are never accessed concurrently (see `CpuTask`), so

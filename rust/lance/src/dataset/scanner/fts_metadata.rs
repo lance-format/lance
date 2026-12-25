@@ -29,11 +29,12 @@ use crate::dataset::Dataset;
 use crate::dataset::index::IndexReadSchedulers;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::loading::load_all_indices;
-use crate::index::scalar::inverted::{load_fts_tokenizer_params, load_segment_details};
+use crate::index::scalar::inverted::{
+    load_fts_tokenizer_params, load_segment_details, load_segment_params,
+};
 use crate::index::scalar::open_scalar_index_for_pruning;
 use crate::io::exec::fts::default_text_tokenizer;
 use crate::{Error, Result};
-use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 
 fn unsupported(reason: &str) -> MetadataExecutionError {
     MetadataExecutionError::UnsupportedMetadata(reason.into())
@@ -67,6 +68,11 @@ impl Scanner {
         mode: TrackTotalHits,
         context: Arc<TaskContext>,
     ) -> std::result::Result<BoxFuture<'static, Result<TotalHits>>, MetadataExecutionError> {
+        if self.minimum_should_match.is_some() {
+            return Err(unsupported(
+                "total_hits does not support minimum_should_match",
+            ));
+        }
         if (!self.prefilter && !self.filter.is_none())
             || self.external_row_mask.is_some()
             || self.physical_row_addr_prefilter.is_some()
@@ -115,8 +121,12 @@ impl Scanner {
                 None => default_text_tokenizer(),
             }
         } else {
-            let details = load_segment_details(&self.dataset, column, &segments).await?;
-            InvertedIndexParams::try_from(&details)?.build()?
+            // The details check that the segments agree, but they do not record
+            // custom stop words, so the analyzer comes from the segment itself.
+            load_segment_details(&self.dataset, column, &segments).await?;
+            load_segment_params(&self.dataset, &segments[0])
+                .await?
+                .build()?
         };
         if !matches!(tokenizer.doc_type(), DocType::Text) {
             return Err(unsupported(

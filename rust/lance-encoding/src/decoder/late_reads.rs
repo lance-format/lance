@@ -12,7 +12,10 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use lance_core::Result;
 
-use super::{BatchShared, BatchState, IO_REQUEST_BATCH_BYTES, PendingRead, RequestBatch};
+use super::{
+    BatchDecodeReservation, BatchShared, BatchState, IO_REQUEST_BATCH_BYTES, PendingRead,
+    RequestBatch,
+};
 use crate::EncodingsIo;
 
 /// Bounds the late reads that a 2.0 run, with its nested list batches, has sent
@@ -143,6 +146,14 @@ impl EncodingsIo for LateReadGuard {
 
     fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
         self.batch.with_decode_budget(bytes)
+    }
+
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.batch.reserve_payload_workspace(bytes)
+    }
+
+    fn reserve_decode_batch(&self, inputs: usize) -> Result<BatchDecodeReservation> {
+        self.batch.reserve_decode_batch(inputs)
     }
 
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
@@ -387,6 +398,14 @@ impl EncodingsIo for NestedSteps {
 
     fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
         self.0.with_decode_budget(bytes)
+    }
+
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.0.reserve_payload_workspace(bytes)
+    }
+
+    fn reserve_decode_batch(&self, inputs: usize) -> Result<BatchDecodeReservation> {
+        self.0.reserve_decode_batch(inputs)
     }
 
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {

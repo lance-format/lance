@@ -44,7 +44,7 @@ use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
 use lance_index::vector::{DIST_COL, Query};
 use lance_linalg::distance::MetricType;
-use lance_select::{MaskDomain, RowAddrMask};
+use lance_select::{MaskDomain, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -54,7 +54,7 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{
-    default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
+    default_distance_type_for, get_vector_dim, get_vector_type, has_zero_norm, infer_vector_dim,
     validate_distance_type_for,
 };
 use crate::index::vector::vector_segments_are_address_domain;
@@ -63,9 +63,10 @@ use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
     ANNIvfBatchExec, BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
     QuantizedBatchOptions, knn_empty_result_schema, new_knn_batch_exec, new_knn_exec,
-    new_knn_exec_with_refinement_cache, scale_distance,
+    scale_distance,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
+use crate::io::exec::utils::{PreFilterMasks, ScopedFilteredRowsExec, shared_prefilter_source};
 use crate::io::exec::{
     FilterPlan as ExprFilterPlan, KNNVectorDistanceExec, LanceFilterExec, Planner, PreFilterSource,
     RowAddrMaskFilterExec, project,
@@ -87,10 +88,28 @@ pub(super) struct VectorRefinement {
     pub(super) metric: MetricType,
 }
 
+pub(super) struct VectorFilter<'a> {
+    expr: &'a ExprFilterPlan,
+    overlay_domain: MaskDomain,
+    // When present, these hits already satisfy `expr` in the FTS plan.
+    hits: Option<Arc<dyn ExecutionPlan>>,
+}
+
+impl<'a> VectorFilter<'a> {
+    pub(super) fn scalar(expr: &'a ExprFilterPlan, overlay_domain: MaskDomain) -> Self {
+        Self {
+            expr,
+            overlay_domain,
+            hits: None,
+        }
+    }
+}
+
 impl Scanner {
     pub(super) async fn vector_search_source(
         &self,
         filter_plan: &mut FilterPlan,
+        overlay_domain: MaskDomain,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if self.include_deleted_rows {
             return Err(Error::invalid_input_source(
@@ -107,26 +126,37 @@ impl Scanner {
             let source: Arc<dyn ExecutionPlan> = match &filter_plan.fts_filter() {
                 Some(fts_query) => {
                     let mut fts_plan = self
-                        .fts(&filter_plan.expr_filter_plan, fts_query, fts_query.params())
+                        .fts(
+                            &filter_plan.expr_filter_plan,
+                            fts_query,
+                            fts_query.params(),
+                            overlay_domain,
+                        )
                         .await?;
-                    if fts_plan.schema().field_with_name(DOC_INDEX_COL).is_ok() {
-                        fts_plan = self.deduplicate_fts_filter_rows(fts_plan)?;
+                    if query.use_index && self.index_segments.is_some() {
+                        // A fragment can contain contributions from multiple segments.
+                        // Filter the actual index search, not a flat scan of their fragments.
+                        let filter = VectorFilter {
+                            expr: &filter_plan.expr_filter_plan,
+                            overlay_domain,
+                            hits: Some(shared_prefilter_source(fts_plan)),
+                        };
+                        self.vector_search(&filter, query).await?
+                    } else {
+                        // Unlike a row allow-list, a stream of list-element hits
+                        // can feed the same vector to flat top-k more than once.
+                        if fts_plan.schema().field_with_name(DOC_INDEX_COL).is_ok() {
+                            fts_plan = self.deduplicate_fts_filter_rows(fts_plan)?;
+                        }
+                        self.flat_knn_from_hits(fts_plan, query).await?
                     }
-                    // An FTS plan identifies its hits by row address; the flat
-                    // KNN above ranks on `_rowid`, so the take that fetches the
-                    // vectors supplies one from the addresses it reads by.
-                    let projection = self
-                        .dataset
-                        .empty_projection()
-                        .with_row_id()
-                        .union_column(&query.column, OnMissing::Error)?;
-                    let plan = self.take(fts_plan, projection)?;
-
-                    self.flat_knn(plan, query).await?
                 }
                 None => {
-                    self.vector_search(&filter_plan.expr_filter_plan, query)
-                        .await?
+                    self.vector_search(
+                        &VectorFilter::scalar(&filter_plan.expr_filter_plan, overlay_domain),
+                        query,
+                    )
+                    .await?
                 }
             };
 
@@ -137,15 +167,32 @@ impl Scanner {
             // If we are postfiltering then we can't use scalar indices for the filter
             // and will need to run the postfilter in memory
             filter_plan.make_refine_only();
-            self.vector_search(&ExprFilterPlan::default(), query).await
+            self.vector_search(
+                &VectorFilter::scalar(&ExprFilterPlan::default(), overlay_domain),
+                query,
+            )
+            .await
         }
+    }
+
+    async fn flat_knn_from_hits(
+        &self,
+        hits: Arc<dyn ExecutionPlan>,
+        q: &Query,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let projection = self
+            .dataset
+            .empty_projection()
+            .with_row_id()
+            .union_column(&q.column, OnMissing::Error)?;
+        self.flat_knn(self.take(hits, projection)?, q).await
     }
 
     // ANN/KNN search execution node with optional prefilter
     #[async_recursion]
     pub(super) async fn vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mut q = q.clone();
@@ -437,6 +484,18 @@ impl Scanner {
                     self.is_batch_nearest,
                 ))));
             }
+            // A flat search returns no rows for a zero vector, whose cosine distances are
+            // all NaN. An index would rank made-up distances, so its rows are dropped.
+            let zero_queries = if index_metric == MetricType::Cosine
+                && matches!(vector_type, DataType::FixedSizeList(_, _))
+            {
+                let dim = q.key.len() / self.nearest_query_count;
+                (0..self.nearest_query_count)
+                    .filter(|i| has_zero_norm(&q.key.slice(i * dim, dim)))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             // Coverage determines whether to scan appended vectors. That scan
             // can be shared even when the index must search each key separately.
             let fallback_fragments = if self.fast_search {
@@ -463,7 +522,7 @@ impl Scanner {
                     )
                     .await?
                 {
-                    return self
+                    let plan = self
                         .batch_indexed_vector_search(
                             filter_plan,
                             &q,
@@ -471,7 +530,8 @@ impl Scanner {
                             fallback_fragments,
                             &stale_rows,
                         )
-                        .await;
+                        .await?;
+                    return self.drop_zero_queries(plan, &zero_queries);
                 }
                 if !mixed {
                     return self.batch_per_query_vector_search(filter_plan, &q).await;
@@ -487,8 +547,33 @@ impl Scanner {
                 };
 
             log::trace!("index found for vector search");
-            // Build a prefilter block mask for stale rows (empty = no-op fast path).
-            let overlay_block = stale_rows.block_mask().await?;
+            // A native search on address-based segments can exclude stale
+            // rows directly. Exported plans and ID-based segments need IDs.
+            let overlay_domain = if !stale_rows.is_empty()
+                && filter_plan.overlay_domain == MaskDomain::RowAddress
+                && vector_segments_are_address_domain(&index_segments)?
+            {
+                MaskDomain::RowAddress
+            } else {
+                MaskDomain::RowId
+            };
+            let masks = PreFilterMasks::from_visibility(
+                &stale_rows,
+                overlay_domain,
+                self.external_row_mask.clone(),
+            )
+            .await?;
+            let stale_rows = if !self.fast_search
+                && !stale_rows.is_empty()
+                && self.index_segments.is_some()
+                && self.fragments.is_none()
+            {
+                stale_rows
+                    .into_selected_vector_replay(&index_name, &index_segments, &indices)
+                    .await?
+            } else {
+                stale_rows
+            };
             // Refine, or merging unindexed and stale rows into the result,
             // re-scores the index's candidates exactly and applies the range
             // to those distances. Retained quantized scores are not re-scored.
@@ -531,7 +616,7 @@ impl Scanner {
                         &ann_query,
                         &index_segments,
                         filter_plan,
-                        overlay_block.clone(),
+                        masks,
                         ann_score_scale,
                     )
                     .await?
@@ -545,21 +630,11 @@ impl Scanner {
                     };
                     // XTR remains for the indices WARP cannot search.
                     if warp_supports_segments(&self.dataset, &q.column, &index_segments).await? {
-                        self.multivec_warp_ann(
-                            &ann_query,
-                            &index_segments,
-                            filter_plan,
-                            overlay_block.clone(),
-                        )
-                        .await?
+                        self.multivec_warp_ann(&ann_query, &index_segments, filter_plan, masks)
+                            .await?
                     } else {
-                        self.multivec_ann(
-                            &ann_query,
-                            &index_segments,
-                            filter_plan,
-                            overlay_block.clone(),
-                        )
-                        .await?
+                        self.multivec_ann(&ann_query, &index_segments, filter_plan, masks)
+                            .await?
                     }
                 }
                 _ => unreachable!(),
@@ -591,7 +666,7 @@ impl Scanner {
                     .await?;
             }
 
-            Ok(knn_node)
+            self.drop_zero_queries(knn_node, &zero_queries)
         } else {
             if let Some(factor) = self.quantized_refine_factor {
                 // The chosen index answers by flat search when it is still awaiting
@@ -630,6 +705,19 @@ impl Scanner {
                 .unwrap_or_else(|| default_distance_type_for(&element_type));
             q.metric_type = Some(metric);
             validate_distance_type_for(metric, &element_type)?;
+            if let Some(hits) = &filter_plan.hits {
+                let mut scope = RowAddrTreeMap::new();
+                for fragment in self.get_fragments_as_bitmap() {
+                    scope.insert_fragment(fragment);
+                }
+                let rows = ScopedFilteredRowsExec::new(
+                    self.dataset.clone(),
+                    hits.clone(),
+                    Arc::new(scope),
+                );
+                return self.flat_knn_from_hits(Arc::new(rows), &q).await;
+            }
+            let filter_plan = filter_plan.expr;
             // No index found. use flat search.
             let mut columns = vec![q.column.clone()];
             if let Some(refine_expr) = filter_plan.refine_expr.as_ref() {
@@ -677,7 +765,7 @@ impl Scanner {
 
     async fn cross_column_vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
         refine: &VectorRefinement,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -915,7 +1003,7 @@ impl Scanner {
 
     async fn batch_indexed_vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
         index_segments: &[IndexMetadata],
         fallback_fragments: Vec<Fragment>,
@@ -947,7 +1035,7 @@ impl Scanner {
             && self.projects_vector(&q.column)?;
         let quantized = if let Some(factor) = self.quantized_refine_factor {
             let cache = if matches!(prefilter_source, PreFilterSource::None) {
-                self.quantized_refinement_cache_options(index_segments, filter_plan)
+                self.quantized_refinement_cache_options(index_segments, filter_plan.expr)
             } else {
                 None
             };
@@ -1050,13 +1138,13 @@ impl Scanner {
         &self,
         q: &Query,
         index_segments: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
-        overlay_block: Option<RowAddrMask>,
+        filter_plan: &VectorFilter<'_>,
+        masks: PreFilterMasks,
         score_scale: f32,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if !self.is_batch_nearest {
             return self
-                .single_ann(q, index_segments, filter_plan, overlay_block, score_scale)
+                .single_ann(q, index_segments, filter_plan, masks, score_scale)
                 .await;
         }
 
@@ -1072,7 +1160,7 @@ impl Scanner {
                     &query,
                     index_segments,
                     filter_plan,
-                    overlay_block.clone(),
+                    masks.clone(),
                     score_scale,
                 )
                 .await?;
@@ -1085,7 +1173,7 @@ impl Scanner {
 
     async fn batch_per_query_vector_search(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         q: &Query,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let query_dim = q.key.len() / self.nearest_query_count;
@@ -1170,7 +1258,7 @@ impl Scanner {
         ann_distance_scale: f32,
         stale_rows: &IndexVisibility,
         mut knn_node: Arc<dyn ExecutionPlan>,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let has_fallback = !fallback_fragments.is_empty();
         let has_stale = !stale_rows.is_empty();
@@ -1231,10 +1319,22 @@ impl Scanner {
         // and downstream plan analyses remain stable.
         let mut flat_inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
 
-        // Flat KNN for unindexed (new-data) fragments.
-        if has_fallback {
+        if let Some(hits) = &filter_plan.hits {
+            // Both residual sources take current vectors, and can share one
+            // top-k over the text hits in the union of their address scopes.
+            let mut scope = stale_rows.physical_selection();
+            for fragment in &fallback_fragments {
+                scope.insert_fragment(fragment.id as u32);
+            }
+            let rows =
+                ScopedFilteredRowsExec::new(self.dataset.clone(), hits.clone(), Arc::new(scope));
+            let topk = flat_scan
+                .flat_knn_from_hits(Arc::new(rows), &flat_query)
+                .await?;
+            flat_inputs.push(Arc::new(project(topk, knn_node.schema().as_ref())?));
+        } else if has_fallback {
             let topk_fallback = flat_scan
-                .unindexed_knn(&flat_query, fallback_fragments, filter_plan)
+                .unindexed_knn(&flat_query, fallback_fragments, filter_plan.expr)
                 .await?;
             let topk_fallback: Arc<dyn ExecutionPlan> =
                 Arc::new(project(topk_fallback, knn_node.schema().as_ref())?);
@@ -1244,7 +1344,8 @@ impl Scanner {
         // Flat KNN for stale rows only (row-level precision).
         // Only specific row addresses need re-scoring, not the whole fragment, so sparse overlays
         // incur near-zero overhead.
-        if has_stale {
+        if has_stale && filter_plan.hits.is_none() {
+            let filter_plan = filter_plan.expr;
             // Fetch vector + filter columns for the stale rows. `flat_knn` sorts by row id, so the
             // take must carry it (the fallback scan above gets it via `scan_fragments`).
             let mut take_proj = self
@@ -1776,9 +1877,13 @@ impl Scanner {
     /// and an empty segment list fall back to [`Self::prefilter_source`].
     async fn ann_prefilter_source(
         &self,
-        filter_plan: &ExprFilterPlan,
+        filter_plan: &VectorFilter<'_>,
         indices: &[IndexMetadata],
     ) -> Result<PreFilterSource> {
+        if let Some(hits) = &filter_plan.hits {
+            return Ok(PreFilterSource::FilteredRowIds(hits.clone()));
+        }
+        let filter_plan = filter_plan.expr;
         if filter_plan.is_empty() && !indices.is_empty() {
             let excluded_fragments =
                 self.dataset.table_state.fragment_bitmap.as_ref() - &self.get_fragments_as_bitmap();
@@ -1830,20 +1935,19 @@ impl Scanner {
         &self,
         q: &Query,
         index: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
-        overlay_block: Option<RowAddrMask>,
+        filter_plan: &VectorFilter<'_>,
+        masks: PreFilterMasks,
         score_scale: f32,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let prefilter_source = self.ann_prefilter_source(filter_plan, index).await?;
-        let inner_fanout_search = new_knn_exec_with_refinement_cache(
+        let inner_fanout_search = new_knn_exec(
             self.dataset.clone(),
             index,
             q,
             prefilter_source,
-            overlay_block,
-            self.external_row_mask.clone(),
+            masks,
             self.quantized_refine_factor,
-            self.quantized_refinement_cache_options(index, filter_plan),
+            self.quantized_refinement_cache_options(index, filter_plan.expr),
         )?;
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(DIST_COL, inner_fanout_search.schema().as_ref())?,
@@ -1878,8 +1982,8 @@ impl Scanner {
         &self,
         q: &Query,
         index: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
-        overlay_block: Option<RowAddrMask>,
+        filter_plan: &VectorFilter<'_>,
+        masks: PreFilterMasks,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
         let params = WarpParams {
@@ -1901,9 +2005,26 @@ impl Scanner {
             dim,
             params,
             prefilter_source,
-            overlay_block,
-            self.external_row_mask.clone(),
+            masks,
         )))
+    }
+
+    /// Drop the rows of `zero_queries` from a finished search plan. The schema stays that
+    /// of `plan`, so it can be combined with the plans of other queries.
+    fn drop_zero_queries(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        zero_queries: &[usize],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if zero_queries.is_empty() {
+            return Ok(plan);
+        }
+        if zero_queries.len() == self.nearest_query_count {
+            return Ok(Arc::new(EmptyExec::new(plan.schema())));
+        }
+        let zero_queries = zero_queries.iter().map(|i| lit(*i as i32)).collect();
+        let keep = col(QUERY_INDEX_COL).in_list(zero_queries, true);
+        Ok(Arc::new(LanceFilterExec::try_new(keep, plan)?))
     }
 
     // Create an Execution plan to do ANN over multivectors
@@ -1911,8 +2032,8 @@ impl Scanner {
         &self,
         q: &Query,
         index: &[IndexMetadata],
-        filter_plan: &ExprFilterPlan,
-        overlay_block: Option<RowAddrMask>,
+        filter_plan: &VectorFilter<'_>,
+        masks: PreFilterMasks,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // we split the query procedure into two steps:
         // 1. collect the candidates by vector searching on each query vector
@@ -1925,6 +2046,11 @@ impl Scanner {
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
 
         let num_queries = q.key.len() / dim;
+        if q.metric_type == Some(MetricType::Cosine)
+            && (0..num_queries).any(|i| has_zero_norm(&q.key.slice(i * dim, dim)))
+        {
+            return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
+        }
         let new_queries = (0..num_queries)
             .map(|i| q.key.slice(i * dim, dim))
             .map(|query_vec| {
@@ -1947,8 +2073,8 @@ impl Scanner {
                 index,
                 &query,
                 prefilter_source.clone(),
-                overlay_block.clone(),
-                self.external_row_mask.clone(),
+                masks.clone(),
+                None,
                 None,
             )?;
             // The scoring reads its inputs closest first. Rescale below the sort: a
@@ -2241,7 +2367,10 @@ mod tests {
         let mut scanner = test_ds.dataset.scan();
         scanner.with_fragments(vec![test_ds.dataset.manifest.fragments[0].clone()]);
         let source = scanner
-            .ann_prefilter_source(&ExprFilterPlan::default(), &indices)
+            .ann_prefilter_source(
+                &super::VectorFilter::scalar(&ExprFilterPlan::default(), MaskDomain::RowId),
+                &indices,
+            )
             .await
             .unwrap();
         assert_eq!(matches!(source, PreFilterSource::None), no_prefilter);

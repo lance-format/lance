@@ -844,6 +844,7 @@ impl MinHashLshIndexBuilder {
         data: SendableRecordBatchStream,
         store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH train")?;
         self.train_with_progress(data, store, &NoopIndexBuildProgress)
             .await
     }

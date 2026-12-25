@@ -133,6 +133,13 @@ async fn read_snapshot_refuses_manifest_of_previous_branch() {
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     assert!(error.to_string().contains("recreated"), "{error}");
 
+    let restore = Transaction::new_from_version(2, Operation::Restore { version: 2 });
+    let error = CommitBuilder::new(Arc::new(torn.clone()))
+        .execute(restore)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+
     let snapshot = recreated.read_snapshot().await.unwrap();
     let transaction = stage(&recreated).await;
     let error = CommitBuilder::new(Arc::new(torn))
@@ -211,6 +218,8 @@ enum During {
     Listing,
     /// Before its first write, which then loses to another writer.
     Write,
+    /// When the restore reads its source after validating the predecessor.
+    Restore,
 }
 
 /// Recreates the table once during a commit, with appends that carry the same
@@ -248,6 +257,20 @@ fn job_id() -> Option<Arc<HashMap<String, String>>> {
 impl CommitHandler for RecreateTable {
     fn is_version_not_found_definitive(&self) -> bool {
         true
+    }
+
+    async fn resolve_version_location(
+        &self,
+        base_path: &Path,
+        version: u64,
+        storage: &Storage,
+    ) -> lance_core::Result<ManifestLocation> {
+        if version == 1 {
+            self.reach(During::Restore).await;
+        }
+        ConditionalPutCommitHandler
+            .resolve_version_location(base_path, version, storage)
+            .await
     }
 
     fn list_manifest_locations_since<'a>(
@@ -349,6 +372,37 @@ async fn read_snapshot_refuses_main_recreated_during_commit(
     assert!(handler.done.load(Ordering::Relaxed));
     let latest = TableBuilder::from_uri(uri).load().await.unwrap();
     assert_eq!(latest.version_id(), 1 + appends as u64);
+}
+
+#[tokio::test]
+async fn restore_rechecks_the_held_source_after_head_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("table");
+    let uri = path.to_str().unwrap();
+    let head = create_main(uri, &main_params(false), 1).await;
+    let source = head.checkout_version(1).await.unwrap();
+    let handler = RecreateTable {
+        during: During::Restore,
+        uri: uri.into(),
+        enable_table_uuid: false,
+        appends: 1,
+        done: Arc::default(),
+    };
+    let result = CommitBuilder::new(Arc::new(source))
+        .with_commit_handler(Arc::new(handler.clone()))
+        .with_expected_latest_version(2)
+        .execute(Transaction::new_from_version(
+            2,
+            Operation::Restore { version: 1 },
+        ))
+        .await;
+    assert!(handler.done.load(Ordering::Relaxed));
+    assert!(
+        matches!(result, Err(Error::RefConflict { .. })),
+        "{result:?}"
+    );
+    let fresh = TableBuilder::from_uri(uri).load().await.unwrap();
+    assert_eq!(fresh.version_id(), 2);
 }
 
 /// The destination was opened before the table was recreated, and the snapshot

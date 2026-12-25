@@ -252,6 +252,9 @@ fn append_nested_field_names(
         )
     })?;
     match kind {
+        // The Python bindings bind a column that a filter may only check for nulls as
+        // an empty struct. It has no nested names, whatever the stored type is.
+        Kind::Struct(substrait_struct) if substrait_struct.types.is_empty() => {}
         Kind::Struct(substrait_struct) => {
             let DataType::Struct(arrow_fields) = arrow_type else {
                 return Err(Error::invalid_input_source(
@@ -1391,9 +1394,9 @@ fn stored_type<'a>(expr: &Expr, schema: &'a ArrowSchema) -> Option<&'a DataType>
 /// A float from an `is_in` value set as a value of the column's type, or `None`
 /// if that type does not hold it.
 ///
-/// An integer column holds a whole number in its range. A `float32` column takes
-/// the nearest `float32`, but not when that turns a finite value into an infinity
-/// or a nonzero value into zero.
+/// An integer column holds a whole number in its range, and reads `-0.0` as 0. A
+/// `float32` column takes the nearest `float32`, which is an infinity or zero for a
+/// value outside its range.
 fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<ScalarValue> {
     let float = match value {
         ScalarValue::Float32(Some(value)) => f64::from(*value),
@@ -1401,10 +1404,7 @@ fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<Sca
         _ => return None,
     };
     if *column_type == DataType::Float32 {
-        let nearest = float as f32;
-        let same_kind =
-            nearest.is_finite() == float.is_finite() && (nearest == 0.0) == (float == 0.0);
-        return same_kind.then_some(ScalarValue::Float32(Some(nearest)));
+        return Some(ScalarValue::Float32(Some(float as f32)));
     }
     if !column_type.is_integer() {
         return None;
@@ -1413,8 +1413,12 @@ fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<Sca
     let whole = ScalarValue::Float64(Some(float))
         .cast_to(column_type)
         .ok()?;
-    let round_trip = whole.cast_to(&DataType::Float64).ok()?;
-    (round_trip == ScalarValue::Float64(Some(float))).then_some(whole)
+    // Compare as numbers. `ScalarValue` compares floats by their bits, and would
+    // find that 0 is not -0.0.
+    match whole.cast_to(&DataType::Float64).ok()? {
+        ScalarValue::Float64(Some(round_trip)) if round_trip == float => Some(whole),
+        _ => None,
+    }
 }
 
 /// Compare each PyArrow `is_in` value set in the type of its column.
@@ -2649,10 +2653,25 @@ mod tests {
     #[case::float32_infinity(DataType::Float32, vec![f64::INFINITY], Some(vec![
         ScalarValue::Float32(Some(f32::INFINITY)),
     ]))]
-    #[case::float32_overflow(DataType::Float32, vec![0.1, 1e300], None)]
-    #[case::float32_underflow(DataType::Float32, vec![1e-50], None)]
+    #[case::float32_overflow(DataType::Float32, vec![0.1, 1e300, -1e300], Some(vec![
+        ScalarValue::Float32(Some(0.1_f64 as f32)),
+        ScalarValue::Float32(Some(f32::INFINITY)),
+        ScalarValue::Float32(Some(f32::NEG_INFINITY)),
+    ]))]
+    #[case::float32_underflow(DataType::Float32, vec![0.1, 1e-50, -1e-50], Some(vec![
+        ScalarValue::Float32(Some(0.1_f64 as f32)),
+        ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float32(Some(-0.0)),
+    ]))]
     #[case::int64(DataType::Int64, vec![9_007_199_254_740_992.0], Some(vec![
         ScalarValue::Int64(Some(1 << 53)),
+    ]))]
+    #[case::int64_negative_zero(DataType::Int64, vec![-0.0, 9_007_199_254_740_992.0], Some(vec![
+        ScalarValue::Int64(Some(0)),
+        ScalarValue::Int64(Some(1 << 53)),
+    ]))]
+    #[case::uint64_negative_zero(DataType::UInt64, vec![-0.0], Some(vec![
+        ScalarValue::UInt64(Some(0)),
     ]))]
     #[case::int64_fraction(DataType::Int64, vec![1.0, 1.5], None)]
     #[case::int64_out_of_range(DataType::Int64, vec![9_223_372_036_854_775_808.0], None)]
@@ -3311,6 +3330,46 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(decoded, expr);
+    }
+
+    /// The Python bindings bind a column that a filter may only check for nulls, such as a vector,
+    /// as an empty struct with the name of the column.
+    #[rstest]
+    #[case::null_check(col("vector").is_null())]
+    #[case::nested_null_check(col("meta").field("vector").is_not_null())]
+    #[case::column_after(col("checkpoint").eq(lit(0i64)))]
+    #[tokio::test]
+    async fn test_pyarrow_shallow_names_with_empty_struct_columns(#[case] expr: Expr) {
+        let schema = |vector_type: DataType| {
+            let meta = Fields::from(vec![
+                Field::new("vector", vector_type.clone(), true),
+                Field::new("n", DataType::Int64, true),
+            ]);
+            Arc::new(Schema::new(vec![
+                Field::new("vector", vector_type, true),
+                Field::new("meta", DataType::Struct(meta), true),
+                list_of_struct("items", vec![Field::new("value", DataType::Float32, true)]),
+                Field::new("checkpoint", DataType::Int64, true),
+            ]))
+        };
+        let bound_schema = schema(DataType::Struct(Fields::empty()));
+        let stored_schema = schema(DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            4,
+        ));
+
+        let bytes = encode_substrait(expr.clone(), bound_schema, &session_state()).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        // PyArrow omits "value", the name nested beneath the list.
+        envelope.base_schema.as_mut().unwrap().names =
+            ["vector", "meta", "vector", "n", "items", "checkpoint"]
+                .map(ToString::to_string)
+                .to_vec();
+
+        let decoded = parse_substrait(&envelope.encode_to_vec(), stored_schema, &session_state())
+            .await
+            .unwrap();
         assert_eq!(decoded, expr);
     }
 
