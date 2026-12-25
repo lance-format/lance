@@ -407,6 +407,40 @@ bitmap, BTree, and zone map segments. Other scalar index families can still
 commit multiple compatible segments directly when their build path supports
 fragment-scoped segments, but cannot be merged into a larger physical segment
 until they add a merge implementation.</p>
+<h3 id="distributed-segment-merge">Distributed Segment Merge<a class="headerlink" href="#distributed-segment-merge" title="Permanent link">&para;</a></h3>
+<p>A coordinator can also drive the merge itself and hand independent work to
+workers. The plan pins the dataset version and the exact source segments, so a
+result built against that snapshot stays safe to publish later:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">plan</span> <span class="o">=</span> <span class="n">dataset</span><span class="o">.</span><span class="n">plan_index_segment_merge</span><span class="p">(</span><span class="s2">"vec_idx"</span><span class="p">,</span> <span class="n">segments_per_task</span><span class="o">=</span><span class="mi">32</span><span class="p">)</span>  <span class="c1"># driver</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">results</span> <span class="o">=</span> <span class="p">[</span><span class="n">dataset</span><span class="o">.</span><span class="n">execute_index_merge_task</span><span class="p">(</span><span class="n">plan</span><span class="p">,</span> <span class="n">task_id</span><span class="p">)</span>                <span class="c1"># executors</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>           <span class="k">for</span> <span class="n">task_id</span> <span class="ow">in</span> <span class="n">plan</span><span class="o">.</span><span class="n">task_ids</span><span class="p">]</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="n">dataset</span><span class="o">.</span><span class="n">commit_index_merge_results</span><span class="p">(</span><span class="n">plan</span><span class="p">,</span> <span class="n">results</span><span class="p">)</span>                         <span class="c1"># driver</span>
+</span></code></pre></div>
+<p>The plan carries the read version, the exact source UUID frontier, each
+source's base-aware location and fragment coverage, and a fingerprint of the
+index model. Workers reopen at the pinned version and revalidate every source
+before writing. The commit compare-and-swaps the exact source set, so an
+indexed-field <code>Update</code> or in-place <code>Merge</code> between plan and commit fails with a
+re-plan request instead of republishing stale entries. The same check runs
+again during commit conflict resolution.</p>
+<p>Worker reports are untrusted. Before replacing readable sources, the commit
+checks that every reported file matches the store listing, opens the segment
+through the production vector index reader on a fresh session, fences its
+durable metric/compression/graph model to the sources, and proves the output
+holds exactly the <code>(row id, payload)</code> pairs of its claimed sources. Payload
+digests are computed per IVF partition after restoring packed RaBitQ and
+transposed PQ codes to row-major, so a look-alike segment built from other
+vectors is rejected even when its rows and model match.</p>
+<p>The winning bytes are then copied into a directory named by a UUID the
+coordinator mints at commit time. Each copy is re-hashed against the bytes
+admission validated, and the manifest references only that coordinator-owned
+copy, so a worker cannot replace the checked files before publication. Attempts
+carry ids, so retries reconcile deterministically to the lowest attempt id;
+partial rounds can land in a later call. Losing outputs are not deleted and are
+reclaimed by <code>cleanup_old_versions</code>.</p>
+<p>Only vector indexes can be planned. Merged outputs are themselves mergeable, so
+a second round reduces K outputs to one; that final round reads and writes the
+whole index and is not itself distributed.</p>
 <h3 id="vector-model-scope">Vector Model Scope<a class="headerlink" href="#vector-model-scope" title="Permanent link">&para;</a></h3>
 <p>Distributed vector builds support two model scopes.</p>
 <p><strong>Shared model artifacts</strong>: the caller trains or provides IVF centroids once and
@@ -508,6 +542,7 @@ letting Lance own the on-disk index format.</p>
       <a class="ld-toc__h3" href="#worker-build">Worker Build</a>
       <a class="ld-toc__h3" href="#worker-shuffle-memory">Worker Shuffle Memory</a>
       <a class="ld-toc__h3" href="#segment-merge">Segment Merge</a>
+      <a class="ld-toc__h3" href="#distributed-segment-merge">Distributed Segment Merge</a>
       <a class="ld-toc__h3" href="#vector-model-scope">Vector Model Scope</a>
       <a class="ld-toc__h2" href="#internal-finalize-model">Internal Finalize Model</a>
       <a class="ld-toc__h2" href="#segment-grouping">Segment Grouping</a>
