@@ -1427,11 +1427,13 @@ mod tests {
         .await;
         let mut options = OptimizeOptions::append();
         options.index_names = Some(vec!["i_idx".into()]);
-        let indices = dataset
-            .table_state
-            .read_index_metadata(&dataset.manifest)
-            .await
-            .unwrap();
+        let indices = Arc::new(
+            dataset
+                .table_state
+                .read_index_metadata(&dataset.manifest)
+                .await
+                .unwrap(),
+        );
         let plan =
             plan_optimize_indices_or_skip(&dataset, &indices, &options, OptimizeExecution::Local)
                 .await
