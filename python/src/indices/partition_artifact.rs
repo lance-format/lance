@@ -50,6 +50,7 @@ impl PyPartitionArtifactBuilder {
 impl PyPartitionArtifactBuilder {
     #[new]
     #[pyo3(signature = (uri, num_partitions, pq_code_width, *, storage_options=None, flush_workers=None, grouped_partitions=false, bucket_buffer_rows=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         uri: String,
