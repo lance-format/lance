@@ -12,10 +12,10 @@ use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
-    CreateNamespaceRequest, DescribeNamespaceRequest, DescribeNamespaceResponse,
-    DescribeTableRequest, DescribeTableResponse, DropTableRequest, ListNamespacesRequest,
-    ListNamespacesResponse, ListTablesRequest, ListTablesResponse, NamespaceExistsRequest,
-    RegisterTableRequest, TableExistsRequest,
+    CreateNamespaceRequest, DeclareTableRequest, DescribeNamespaceRequest,
+    DescribeNamespaceResponse, DescribeTableRequest, DescribeTableResponse, DropTableRequest,
+    ListNamespacesRequest, ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
+    NamespaceExistsRequest, RegisterTableRequest, TableExistsRequest,
 };
 use lance_namespace_datafusion::{NamespaceLevel, SessionBuilder};
 use lance_namespace_impls::{
@@ -678,6 +678,69 @@ async fn information_schema_lists_unqueried_tables() -> DFResult<()> {
     let schema = ctx.catalog("retail").unwrap().schema("sales").unwrap();
     assert!(schema.table_exist("orders"));
     assert!(!schema.table_exist("no_such_table"));
+    Ok(())
+}
+
+/// A declared table has no schema until its first write. It must not make
+/// `information_schema` fail for the other tables of the session.
+#[tokio::test]
+async fn information_schema_skips_declared_table_until_written() -> DFResult<()> {
+    use datafusion::prelude::SessionConfig;
+    use lance_namespace_datafusion::LanceSchemaProvider;
+
+    let dir = TempDir::new()?;
+    let namespace: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(dir.path().to_string_lossy().to_string())
+            .build()
+            .await?,
+    );
+    let data = || {
+        let batch = record_batch!(("a", Int32, vec![1, 2, 3])).unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+
+    let table_id = vec!["written".to_string()];
+    Dataset::write_into_namespace(data(), namespace.clone(), table_id, None).await?;
+    let mut request = DeclareTableRequest::new();
+    request.id = Some(vec!["declared".to_string()]);
+    let declared = namespace.declare_table(request).await?;
+
+    let level = NamespaceLevel::from_namespace(namespace, vec![]);
+    let provider = LanceSchemaProvider::try_new(level).await?;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_information_schema(true));
+    ctx.catalog("datafusion")
+        .unwrap()
+        .register_schema("lance", Arc::new(provider))?;
+    let listed = async |view: &str| -> DFResult<Vec<String>> {
+        let query = format!(
+            "SELECT table_name FROM information_schema.{view} \
+             WHERE table_schema = 'lance' ORDER BY table_name"
+        );
+        let batches = ctx.sql(&query).await?.collect().await?;
+        Ok(batches
+            .iter()
+            .flat_map(|batch| col::<StringArray>(batch, 0).iter().flatten())
+            .map(String::from)
+            .collect())
+    };
+
+    assert_eq!(listed("tables").await?, vec!["written"]);
+    assert_eq!(listed("columns").await?, vec!["written"]);
+    let error = ctx
+        .sql("SELECT * FROM lance.declared")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("declared") && error.contains("not found"),
+        "{error}"
+    );
+
+    // The first write makes it a table like any other.
+    Dataset::write(data(), declared.location.unwrap().as_str(), None).await?;
+    assert_eq!(listed("tables").await?, vec!["declared", "written"]);
+    assert_eq!(listed("columns").await?, vec!["declared", "written"]);
     Ok(())
 }
 
