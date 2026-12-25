@@ -1280,10 +1280,14 @@ async fn transaction_history_rejects_a_replaced_table(
 }
 
 #[rstest::rstest]
+#[case::predecessor(false, false)]
+#[case::tag(true, false)]
+#[case::same_header(true, true)]
 #[tokio::test]
 async fn transaction_history_after_storage_rebind(
     #[values(false, true)] wrap: bool,
-    #[values(false, true)] tagged: bool,
+    #[case] tagged: bool,
+    #[case] same_header: bool,
 ) -> Result<()> {
     use lance_io::storage::BackendWrapper;
     use lance_io::utils::testing::TestBackendWrapper;
@@ -1298,13 +1302,17 @@ async fn transaction_history_after_storage_rebind(
         let mut ds = Dataset::write(gen_rows(), &uri, Some(params)).await?;
         if tagged {
             let mut branch = ds.create_branch("dev", 1, None).await?;
-            branch.append(gen_rows(), None).await?;
+            branch
+                .append(
+                    gen_rows(),
+                    Some(WriteParams {
+                        disable_transaction_file: true,
+                        ..Default::default()
+                    }),
+                )
+                .await?;
             branch.tags().create("release", 2).await?;
-            return DatasetBuilder::from_uri(&uri)
-                .with_session(Arc::new(Session::new(0, 0, ds.session.store_registry())))
-                .with_tag("release")
-                .load()
-                .await;
+            return Ok(ds);
         }
         ds.append(gen_rows(), None).await?;
         Ok(ds)
@@ -1312,12 +1320,52 @@ async fn transaction_history_after_storage_rebind(
 
     let a = write(tagged).await?;
     let b = write(tagged).await?;
+    let (a, b) = if tagged {
+        if same_header {
+            // Republish the same header on both backends, changing only the
+            // inline transaction. Each store issues the same local ETag.
+            let branch = a.checkout_branch("dev").await?;
+            let mut tx = branch.read_transaction().await?.unwrap();
+            for target in [&a, &b] {
+                let copy = branch.with_storage(target.table_state.storage.clone(), None);
+                rewrite_inline_transaction(
+                    &copy,
+                    &lance_table::format::pb::Transaction::try_from(&tx)?,
+                    false,
+                )
+                .await;
+                tx.uuid = uuid::Uuid::new_v4().to_string();
+            }
+        }
+        let open = |ds: &Dataset| {
+            DatasetBuilder::from_uri(ds.uri())
+                .with_session(Arc::new(Session::new(0, 0, ds.session.store_registry())))
+                .with_tag("release")
+        };
+        (
+            open(&a).load().await?,
+            open(&b)
+                .with_base_store_params(a.uri(), StorageParams::default())
+                .load()
+                .await?,
+        )
+    } else {
+        (a, b)
+    };
     let (first, other) = if tagged {
         (a.clone(), b.clone())
     } else {
         (a.checkout_version(1).await?, b.checkout_version(1).await?)
     };
-    assert_ne!(first.manifest().table_uuid, other.manifest().table_uuid);
+    if same_header {
+        assert_eq!(first.manifest(), other.manifest());
+        assert_ne!(
+            first.read_transaction().await?,
+            other.read_transaction().await?
+        );
+    } else {
+        assert_ne!(first.manifest().table_uuid, other.manifest().table_uuid);
+    }
     assert_eq!(
         first.manifest_location().path,
         other.manifest_location().path
@@ -1343,6 +1391,7 @@ async fn transaction_history_after_storage_rebind(
             rebound.get_transactions(1).await,
             Err(Error::CorruptFile { .. } | Error::RefConflict { .. })
         ));
+        assert!(rebound.read_transaction().await.is_err());
         return Ok(());
     }
     assert!(matches!(
@@ -1357,9 +1406,15 @@ async fn transaction_history_after_storage_rebind(
 }
 
 #[rstest::rstest]
+#[case::tokenless(false, false, false)]
+#[case::conditional(true, false, false)]
+#[case::cache_hit(true, false, true)]
+#[case::outside_tail(true, true, false)]
 #[tokio::test]
 async fn rebound_branch_tag_rejects_replaced_transaction(
-    #[values(false, true)] etag: bool,
+    #[case] etag: bool,
+    #[case] outside_tail: bool,
+    #[case] warm: bool,
 ) -> Result<()> {
     use lance_io::storage::BackendWrapper;
     use lance_io::utils::testing::TestBackendWrapper;
@@ -1372,6 +1427,8 @@ async fn rebound_branch_tag_rejects_replaced_transaction(
             gen_rows(),
             Some(WriteParams {
                 disable_transaction_file: true,
+                transaction_properties: outside_tail
+                    .then(|| Arc::new(HashMap::from([("padding".into(), "a".repeat(8192))]))),
                 ..Default::default()
             }),
         )
@@ -1388,17 +1445,25 @@ async fn rebound_branch_tag_rejects_replaced_transaction(
         );
     }
     let policy = Arc::new(Mutex::new(policy));
-    let held = DatasetBuilder::from_uri(&dir)
+    let reader = DatasetBuilder::from_uri(&dir)
         .with_metadata_cache_size_bytes(0)
         .with_store_params(StorageParams {
+            block_size: Some(2048),
             backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |backend| {
                 Arc::new(ProxyBackend::new(backend, policy.clone()))
             }))],
             ..Default::default()
         })
-        .with_tag("release")
-        .load()
-        .await?;
+        .with_tag("release");
+    let held = if warm {
+        let reader = reader.with_session(Arc::new(Session::default()));
+        let first = reader.clone().load().await?;
+        let second = reader.load().await?;
+        assert!(Arc::ptr_eq(&first.manifest, &second.manifest));
+        second
+    } else {
+        reader.load().await?
+    };
     assert_eq!(held.manifest_location().e_tag.is_some(), etag);
     let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(|backend| {
         Arc::new(ProxyBackend::new(
@@ -1414,6 +1479,16 @@ async fn rebound_branch_tag_rejects_replaced_transaction(
             .same_backend(&rebound.table_state.storage)
     );
     let mut tx = branch.read_transaction().await?.unwrap();
+    if outside_tail {
+        // No transaction bytes were captured. Only the original backend can
+        // use its validator to read a transaction beyond the tail.
+        assert_eq!(held.read_transaction().await?, Some(tx));
+        assert!(matches!(
+            rebound.read_transaction().await,
+            Err(Error::RefConflict { .. })
+        ));
+        return Ok(());
+    }
     assert_eq!(rebound.read_transaction().await?, Some(tx.clone()));
     tx.uuid = uuid::Uuid::new_v4().to_string();
     rewrite_inline_transaction(
@@ -1431,6 +1506,10 @@ async fn rebound_branch_tag_rejects_replaced_transaction(
     );
     assert!(matches!(
         rebound.get_transactions(1).await,
+        Err(Error::RefConflict { .. })
+    ));
+    assert!(matches!(
+        rebound.read_transaction().await,
         Err(Error::RefConflict { .. })
     ));
     Ok(())

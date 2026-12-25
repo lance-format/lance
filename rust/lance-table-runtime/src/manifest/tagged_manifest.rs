@@ -27,6 +27,9 @@ use crate::{TableState, VersionTransaction, caches::TransactionKey};
 pub struct TaggedManifest {
     indices: Option<Frame>,
     transaction: Option<TransactionSource>,
+    // A conditional token is local to its backend. Retain an independent
+    // check when the transaction is already in the manifest tail.
+    pub(super) inline_digest: Option<blake3::Hash>,
 }
 
 #[derive(Clone)]
@@ -176,18 +179,21 @@ pub(super) async fn read_record_with_selection(
             let frame = tail.slice((offset - observed.start) as usize..pos);
             // The manifest records an inline offset, not the transaction bytes.
             // Retain the tag's frame check even when a new backend serves it.
-            if let Some(TransactionSource::Inline(expected)) =
-                selected.and_then(|s| s.transaction.as_ref())
+            if let Some(selected) = selected
+                && let Some(TransactionSource::Inline(expected)) = &selected.transaction
             {
-                let matches = match expected {
-                    Frame::Conditional { etag: original, .. } => etag
-                        .as_deref()
-                        .is_some_and(|actual| super::etags_match(store.scheme(), original, actual)),
-                    Frame::Observed { range, digest } => frame
-                        .get(..range.len())
-                        .is_some_and(|bytes| blake3::hash(bytes) == *digest),
+                let digest = match expected {
+                    Frame::Conditional { etag: original, .. } => {
+                        if !etag.as_deref().is_some_and(|actual| {
+                            super::etags_match(store.scheme(), original, actual)
+                        }) {
+                            return Err(changed(location));
+                        }
+                        selected.inline_digest.ok_or_else(|| changed(location))?
+                    }
+                    Frame::Observed { digest, .. } => *digest,
                 };
-                if !matches {
+                if inline_digest(&frame) != Some(digest) {
                     return Err(changed(location));
                 }
             }
@@ -349,10 +355,16 @@ impl FrameDigest {
     }
 }
 
+fn inline_digest(frame: &[u8]) -> Option<blake3::Hash> {
+    let length = u32::from_le_bytes(frame.get(..4)?.try_into().ok()?) as usize;
+    Some(blake3::hash(frame.get(..length.checked_add(4)?)?))
+}
+
 impl TaggedManifest {
     fn new(manifest: &Manifest, indices: Option<Frame>, inline: Option<Frame>) -> Self {
         Self {
             indices,
+            inline_digest: None,
             transaction: inline.map(TransactionSource::Inline).or_else(|| {
                 manifest
                     .transaction_file
@@ -385,7 +397,14 @@ impl TaggedManifest {
         snapshot: Option<&dyn Reader>,
     ) -> Result<Self> {
         if let Some(etag) = &location.e_tag {
-            return Ok(Self::with_etag(manifest, etag));
+            let mut tagged = Self::with_etag(manifest, etag);
+            let tail_start = size - tail.len();
+            tagged.inline_digest = manifest
+                .transaction_section
+                .and_then(|offset| offset.checked_sub(tail_start))
+                .and_then(|start| tail.get(start..))
+                .and_then(inline_digest);
+            return Ok(tagged);
         }
         let mut sections = [manifest.index_section, manifest.transaction_section]
             .map(|offset| offset.map(FrameDigest::new));

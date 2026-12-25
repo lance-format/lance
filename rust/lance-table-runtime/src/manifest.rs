@@ -6,6 +6,8 @@ use std::{borrow::Cow, sync::Arc};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::{Error as StorageError, GetOptions, ObjectMeta, Result as StorageResult};
@@ -39,6 +41,41 @@ mod tagged_reader;
 pub use admitted_index_section::AdmittedIndexSection;
 pub use admitted_index_section::read_admitted_manifest;
 pub use tagged_manifest::{TaggedManifest, read_record_at};
+
+// A manifest and its inline transaction proof must be admitted and evicted
+// together. Otherwise a warm tag loses evidence available to a cold open.
+struct TaggedManifestKey<'a>(ManifestKey<'a>);
+
+struct CachedTaggedManifest {
+    manifest: Arc<Manifest>,
+    inline_digest: Option<blake3::Hash>,
+}
+
+impl DeepSizeOf for CachedTaggedManifest {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.manifest.deep_size_of_children(context)
+    }
+}
+
+impl CacheKey for TaggedManifestKey<'_> {
+    type ValueType = CachedTaggedManifest;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.0.key()
+    }
+
+    fn type_name() -> &'static str {
+        "CachedTaggedManifest"
+    }
+
+    fn schema() -> CacheKeySchema {
+        ManifestKey::schema()
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.0.write_key(builder);
+    }
+}
 
 pub fn decode_index_metadata(
     section: pb::IndexSection,
@@ -400,14 +437,15 @@ impl Table {
                 .with_key_prefix(location.path.as_ref())
         });
         if let (Some(cache), Some(etag)) = (&cache, &location.e_tag) {
-            let key = ManifestKey {
+            let key = TaggedManifestKey(ManifestKey {
                 version: location.version,
                 e_tag: Some(etag.as_str()),
-            };
-            if let Some(manifest) = cache.get_with_key(&key).await {
-                ensure_can_read_manifest(&manifest)?;
-                let transaction = TaggedManifest::with_etag(&manifest, etag);
-                return Ok((manifest, Some(transaction)));
+            });
+            if let Some(cached) = cache.get_with_key(&key).await {
+                ensure_can_read_manifest(&cached.manifest)?;
+                let mut transaction = TaggedManifest::with_etag(&cached.manifest, etag);
+                transaction.inline_digest = cached.inline_digest;
+                return Ok((cached.manifest.clone(), Some(transaction)));
             }
         }
         let result = Self::load_manifest_sections(
@@ -437,11 +475,15 @@ impl Table {
         let sections = result?;
         let manifest = Arc::new(sections.manifest);
         if let Some(cache) = cache {
-            let key = ManifestKey {
+            let key = TaggedManifestKey(ManifestKey {
                 version: location.version,
                 e_tag: location.e_tag.as_deref(),
+            });
+            let cached = CachedTaggedManifest {
+                manifest: manifest.clone(),
+                inline_digest: sections.tagged.as_ref().and_then(|tag| tag.inline_digest),
             };
-            cache.insert_with_key(&key, manifest.clone()).await;
+            cache.insert_with_key(&key, Arc::new(cached)).await;
             session.record_cached_manifest_version(uri, location.version);
         }
         Ok((manifest, sections.tagged))
