@@ -3,16 +3,16 @@
 
 use std::time::Duration;
 
-use http::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER,
-};
+use http::header::{ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, RANGE, RETRY_AFTER};
 use http::{Method, Request, Response, StatusCode};
-use object_store::GetRange;
+use opendal::BytesRange;
 use opendal::layers::RetryLayer;
-use opendal::raw::{SystemTime, Timestamp, parse_content_range, with_error_response_context};
+use opendal::raw::{
+    Operation, SystemTime, Timestamp, parse_content_range, with_error_response_context,
+};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
 
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::backend::opendal::OpendalBackend;
 
 /// Largest server-provided `Retry-After` delay this transport waits for.
 ///
@@ -36,6 +36,10 @@ fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Retry-After: {0:?}")]
+pub(in crate::storage) struct RetryAfter(pub Duration);
+
 fn retry_after_exceeded(delay: Duration) -> Error {
     Error::new(
         ErrorKind::RateLimited,
@@ -45,6 +49,7 @@ fn retry_after_exceeded(delay: Duration) -> Error {
             MAX_RETRY_AFTER.as_secs()
         ),
     )
+    .set_source(RetryAfter(delay))
 }
 
 /// Sends `Accept-Encoding: identity` unless the request already sets an encoding.
@@ -78,39 +83,45 @@ impl HttpTransport for IdentityEncodingTransport {
             .entry(ACCEPT_ENCODING)
             .or_insert(HeaderValue::from_static("identity"));
 
-        if self.validate_snapshot && req.method() == Method::HEAD {
-            // A separate stat cannot establish the metadata for this body.
-            return Err(snapshot_error(
-                "snapshot metadata must come from the GET response",
-            ));
-        }
-        let validate_resp = self.validate_snapshot && req.method() == Method::GET;
-        let requested = if validate_resp {
+        let snapshot = self.validate_snapshot && req.method() == Method::GET;
+        let requested = if snapshot {
             req.headers()
                 .get(RANGE)
-                .map(parse_snapshot_range)
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map_err(|_| snapshot_error("invalid snapshot request range"))?
+                        .parse::<BytesRange>()
+                })
                 .transpose()?
         } else {
             None
         };
-        let if_match = validate_resp
-            .then(|| req.headers().get(IF_MATCH).cloned())
-            .flatten();
+        let deleting = req.method() == Method::DELETE
+            && req.extensions().get::<Operation>() == Some(&Operation::Delete);
         let response = self.inner.fetch(req).await?;
-        if validate_resp && response.status().is_success() {
-            if let Some(etag) = if_match.as_ref()
-                && response.headers().get(ETAG) != Some(etag)
-            {
-                return Err(snapshot_error(
-                    "snapshot response did not match its requested ETag",
-                ));
-            }
-            if requested.is_some()
+        // Some services collapse a real 404 into a successful idempotent
+        // delete. Preserve the distinction when the transport observes it.
+        if deleting && response.status() == StatusCode::NOT_FOUND {
+            return Err(with_error_response_context(
+                Error::new(ErrorKind::NotFound, "delete returned 404"),
+                response.into_parts().0,
+            ));
+        }
+        // HF may answer a ranged Xet probe with file metadata before
+        // OpenDAL fetches the actual bytes.
+        if snapshot
+            && response.status().is_success()
+            && (requested.is_some()
                 || response.status() == StatusCode::PARTIAL_CONTENT
-                || response.headers().contains_key(CONTENT_RANGE)
-            {
-                validate_snapshot_range(requested.as_ref(), &response)?;
-            }
+                || response.headers().contains_key(CONTENT_RANGE))
+            && !response.headers().contains_key("x-xet-hash")
+            && !response
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_some_and(|v| v == "application/vnd.xet-fileinfo+json")
+        {
+            validate_snapshot_range(requested.as_ref(), &response)?;
         }
         if !self.honor_retry_after || response.status() != StatusCode::TOO_MANY_REQUESTS {
             return Ok(response);
@@ -145,28 +156,8 @@ fn snapshot_error(message: &str) -> Error {
     Error::new(ErrorKind::ConditionNotMatch, message)
 }
 
-fn parse_snapshot_range(header: &HeaderValue) -> opendal::Result<GetRange> {
-    fn parse(header: &HeaderValue) -> Option<GetRange> {
-        let (start, end) = header
-            .to_str()
-            .ok()?
-            .strip_prefix("bytes=")?
-            .split_once('-')?;
-        if start.is_empty() {
-            return Some(GetRange::Suffix(end.parse().ok()?));
-        }
-        let start = start.parse().ok()?;
-        if end.is_empty() {
-            return Some(GetRange::Offset(start));
-        }
-        let end = end.parse::<u64>().ok()?.checked_add(1)?;
-        Some(GetRange::Bounded(start..end))
-    }
-    parse(header).ok_or_else(|| snapshot_error("invalid snapshot request range"))
-}
-
 fn validate_snapshot_range(
-    requested: Option<&GetRange>,
+    requested: Option<&BytesRange>,
     response: &Response<HttpBody>,
 ) -> opendal::Result<()> {
     let matches_request = || {
@@ -174,7 +165,16 @@ fn validate_snapshot_range(
         let size = actual.size()?;
         let range = actual.range_inclusive()?;
         let expected = match requested {
-            Some(requested) => requested.as_range(size).ok()?,
+            Some(BytesRange::Range {
+                offset,
+                size: length,
+            }) => {
+                *offset..match length {
+                    Some(length) => offset.checked_add(*length)?.min(size),
+                    None => size,
+                }
+            }
+            Some(BytesRange::Suffix { size: length }) => size.saturating_sub(*length)..size,
             None => 0..size,
         };
         Some(*range.start() == expected.start && range.end().checked_add(1)? == expected.end)
@@ -202,7 +202,7 @@ fn validate_snapshot_range(
 pub(in crate::storage) fn finish_opendal_store(
     operator: Operator,
     max_retries: usize,
-) -> OpendalStore {
+) -> OpendalBackend {
     finish_opendal_store_inner(operator, max_retries, false)
 }
 
@@ -215,22 +215,27 @@ pub(in crate::storage) fn finish_opendal_store(
 #[cfg(feature = "huggingface")]
 pub(in crate::storage) fn finish_huggingface_store(
     operator: Operator,
+    cached: Option<Operator>,
     max_retries: usize,
-) -> OpendalStore {
-    finish_opendal_store_inner(operator, max_retries, true).with_huggingface_metadata()
+) -> OpendalBackend {
+    let backend = finish_opendal_store_inner(operator, max_retries, true);
+    if let Some(cached) = cached {
+        let cached = configure_opendal_transport(cached, max_retries > 0);
+        backend.with_cached_reader(with_retry_layer(cached, max_retries))
+    } else {
+        backend
+    }
 }
 
 fn finish_opendal_store_inner(
     operator: Operator,
     max_retries: usize,
     honor_retry_after: bool,
-) -> OpendalStore {
-    let snapshot_reads = configure_transport(operator.clone(), honor_retry_after, true);
-    let operator = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
-    if max_retries == 0 {
-        return OpendalStore::new(operator).with_snapshot_reads(snapshot_reads);
-    }
-    OpendalStore::new(with_retry_layer(operator, max_retries)).with_snapshot_reads(snapshot_reads)
+) -> OpendalBackend {
+    let snapshot = configure_transport(operator.clone(), honor_retry_after, true);
+    let publisher = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
+    let reader = with_retry_layer(publisher.clone(), max_retries);
+    OpendalBackend::new(publisher).with_readers(reader, snapshot)
 }
 
 pub(super) fn configure_opendal_transport(operator: Operator, honor_retry_after: bool) -> Operator {
@@ -258,6 +263,9 @@ fn configure_transport(
 }
 
 fn with_retry_layer(operator: Operator, max_retries: usize) -> Operator {
+    if max_retries == 0 {
+        return operator;
+    }
     let retry_layer = RetryLayer::new()
         .with_max_times(max_retries)
         .with_min_delay(Duration::from_millis(100))
@@ -274,8 +282,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::storage::{Error as StorageError, Path, StorageBackend, WriteCondition};
     use bytes::Bytes;
-    use object_store::ObjectStoreExt as _;
     use opendal::raw::oio;
     use opendal::raw::{
         OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite, RpCreateDir,
@@ -287,6 +295,7 @@ mod tests {
         Buffer, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext, Result,
     };
     use rstest::rstest;
+
     #[cfg(feature = "aws")]
     use wiremock::matchers::{header, method, path};
     #[cfg(feature = "aws")]
@@ -341,6 +350,8 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct RetryTestService {
+        info: ServiceInfo,
+        capability: Capability,
         stat_attempts: Arc<AtomicUsize>,
         stat_failures: usize,
         is_stat_error_temporary: bool,
@@ -354,6 +365,13 @@ mod tests {
     impl RetryTestService {
         fn new(stat_failures: usize, is_stat_error_temporary: bool) -> Self {
             Self {
+                info: ServiceInfo::with_scheme("retry_test"),
+                capability: Capability {
+                    stat: true,
+                    write: true,
+                    write_can_multi: true,
+                    ..Default::default()
+                },
                 stat_attempts: Arc::new(AtomicUsize::new(0)),
                 stat_failures,
                 is_stat_error_temporary,
@@ -401,16 +419,11 @@ mod tests {
         type Composer = ();
 
         fn info(&self) -> ServiceInfo {
-            ServiceInfo::with_scheme("retry_test")
+            self.info.clone()
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                stat: true,
-                write: true,
-                write_can_multi: true,
-                ..Default::default()
-            }
+            self.capability
         }
 
         async fn create_dir(
@@ -499,29 +512,9 @@ mod tests {
         }
     }
 
-    fn build_test_operator(service: RetryTestService, max_retries: usize) -> Operator {
+    fn test_backend(service: RetryTestService, max_retries: usize) -> OpendalBackend {
         let operator = Operator::from_parts(OperationContext::default(), Arc::new(service));
-        let operator = configure_opendal_transport(operator, false);
-        if max_retries == 0 {
-            operator
-        } else {
-            with_retry_layer(operator, max_retries)
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_opendal_store_retries_temporary_stat() {
-        let service = RetryTestService::new(2, true);
-        let store = crate::storage::opendal_store::OpendalStore::new(build_test_operator(
-            service.clone(),
-            3,
-        ));
-
-        store
-            .head(&object_store::path::Path::from("file"))
-            .await
-            .expect("head should succeed after retries");
-        assert_eq!(service.stat_attempts(), 3);
+        finish_opendal_store(operator, max_retries)
     }
 
     #[derive(Debug)]
@@ -578,9 +571,9 @@ mod tests {
         #[case] expected_temporary: Option<bool>,
     ) {
         let service = RetryTestService::new(failures, is_temporary);
-        let operator = build_test_operator(service.clone(), max_retries);
+        let backend = test_backend(service.clone(), max_retries);
 
-        let result = operator.stat("file").await;
+        let result = backend.stat(&Path::from("file"), Default::default()).await;
         assert_eq!(service.stat_attempts(), expected_attempts);
         match expected_temporary {
             None => {
@@ -588,39 +581,80 @@ mod tests {
             }
             Some(expected) => {
                 let error = result.expect_err("stat should fail");
-                assert_eq!(error.is_temporary(), expected);
-                assert_eq!(error.is_persistent(), !expected);
+                assert!(
+                    matches!(error, StorageError::Io { retryable, .. } if retryable == expected),
+                    "{error}"
+                );
             }
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_write_retry() {
-        let service = RetryTestService::new(0, true).with_write_failures(1);
-        let operator = build_test_operator(service.clone(), 3);
-
-        operator
-            .write("file", "data")
-            .await
-            .expect("write should succeed");
-        assert_eq!(service.write_attempts(), 2);
-        assert_eq!(
-            service.write_payloads(),
-            vec![Bytes::from_static(b"data"), Bytes::from_static(b"data")]
+    #[tokio::test]
+    async fn snapshot_allows_ranged_hf_xet_resolve() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::header("range", "bytes=2-4"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("x-xet-hash", "abc")
+                    .set_body_raw(r#"{"hash":"abc","size":8}"#, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let operator = configure_transport(
+            Operator::new(opendal::services::Memory::default()).unwrap(),
+            true,
+            true,
         );
-        assert_eq!(service.close_attempts(), 1);
+        let request = Request::get(format!("{}/resolve/main/file", server.uri()))
+            .header("accept", "application/vnd.xet-fileinfo+json")
+            .header(RANGE, "bytes=2-4")
+            .body(Buffer::new())
+            .unwrap();
+        let response = operator
+            .base_context()
+            .http_transport()
+            .fetch(request)
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-xet-hash"], "abc");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_close_retry() {
-        let service = RetryTestService::new(0, true).with_close_failures(1);
-        let operator = build_test_operator(service.clone(), 3);
-
-        operator
-            .write("file", "data")
-            .await
-            .expect("write should succeed");
-        assert_eq!(service.close_attempts(), 2);
+    #[rstest]
+    #[case::staging(true)]
+    #[case::completion(false)]
+    #[tokio::test]
+    async fn publication_is_never_replayed(
+        #[case] fail_write: bool,
+        #[values(false, true)] streaming: bool,
+    ) {
+        let service = RetryTestService::new(0, true)
+            .with_write_failures(usize::from(fail_write))
+            .with_close_failures(usize::from(!fail_write));
+        let backend = test_backend(service.clone(), 3);
+        let path = Path::from("file");
+        let data = Bytes::from_static(b"data");
+        let result = if streaming {
+            let mut writer = backend
+                .writer(&path, WriteCondition::Overwrite)
+                .await
+                .unwrap();
+            writer.write(data.clone()).await.unwrap();
+            writer.finish().await
+        } else {
+            backend
+                .write(&path, data.clone().into(), WriteCondition::Overwrite)
+                .await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, StorageError::OutcomeUnknown { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert_eq!(service.write_attempts(), 1);
+        assert_eq!(service.write_payloads(), vec![data]);
+        assert_eq!(service.close_attempts(), usize::from(!fail_write));
     }
 
     #[cfg(feature = "aws")]

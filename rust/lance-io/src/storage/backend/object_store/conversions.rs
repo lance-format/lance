@@ -103,42 +103,6 @@ pub(super) fn with_response(
                     source,
                 };
             }
-            #[cfg(any(
-                feature = "aws",
-                feature = "azure",
-                feature = "gcp",
-                feature = "huggingface",
-                feature = "oss",
-                feature = "goosefs",
-                feature = "tos",
-                feature = "tencent"
-            ))]
-            if let Some(e) = source.downcast_ref::<opendal::Error>() {
-                return match e.kind() {
-                    opendal::ErrorKind::RateLimited => Error::RateLimited {
-                        retry_after: None,
-                        retryable: e.is_temporary(),
-                        source,
-                    },
-                    opendal::ErrorKind::RangeNotSatisfied => Error::InvalidRange {
-                        path: path.into(),
-                        source,
-                    },
-                    opendal::ErrorKind::Conflict => Error::RetryableContention {
-                        path: path.into(),
-                        source,
-                    },
-                    opendal::ErrorKind::PermissionDenied => Error::PermissionDenied {
-                        path: path.into(),
-                        source,
-                    },
-                    _ => Error::Io {
-                        status,
-                        retryable: e.is_temporary(),
-                        source,
-                    },
-                };
-            }
             if source
                 .source()
                 .and_then(|s| s.downcast_ref::<std::io::Error>())

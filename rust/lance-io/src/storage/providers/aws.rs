@@ -51,10 +51,10 @@ use lance_core::utils::{aimd::AimdConfig, parse::str_is_truthy};
 mod conditional_copy;
 mod multipart_update;
 
+use super::opendal::finish_opendal_store;
 use conditional_copy::ConditionalS3Store;
-pub(in crate::storage) use multipart_update::{MultipartUpdate, conditional_operator};
-
-use super::opendal::{configure_opendal_transport, finish_opendal_store};
+use multipart_update::MultipartUpdate;
+pub(in crate::storage) use multipart_update::{S3Contention, publication_operator};
 
 #[derive(Default, Debug)]
 pub struct AwsStoreProvider;
@@ -252,7 +252,7 @@ impl AwsStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<crate::storage::opendal_store::OpendalStore> {
+    ) -> Result<crate::storage::backend::opendal::OpendalBackend> {
         let bucket = base_path
             .host_str()
             .ok_or_else(|| Error::invalid_input("S3 URL must contain bucket name"))?
@@ -266,7 +266,7 @@ impl AwsStoreProvider {
 
         if let Some(provider_scheme) = storage_options.aws_provider_scheme()? {
             return Result::Err(Error::not_supported(format!(
-                "OpendalStore does not currently support an explicit provider_scheme (currently set to {:?})",
+                "OpendalBackend does not currently support an explicit provider_scheme (currently set to {:?})",
                 provider_scheme
             )));
         }
@@ -294,15 +294,7 @@ impl AwsStoreProvider {
         let operator = Operator::from_iter::<S3>(config_map)
             .map_err(|e| Error::invalid_input(format!("Failed to create S3 operator: {:?}", e)))?;
         let retries = storage_options.client_max_retries();
-        // OpenDAL's RetryLayer takes ownership of the writer during write/close.
-        // Cancellation would leave no writer to abort. Both handles share the
-        // same service and HTTP client; staged parts retry at the transport.
-        let conditional = conditional_operator(
-            &configure_opendal_transport(operator.clone(), false),
-            retries,
-        );
-        let store = finish_opendal_store(operator, retries).with_s3_conditionals(conditional);
-        Ok(store)
+        Ok(finish_opendal_store(operator, retries))
     }
 }
 
@@ -341,8 +333,8 @@ impl StorageProvider for AwsStoreProvider {
         )?;
 
         let is_s3_express = check_s3_express(&base_path, &storage_options);
-        let use_constant_size_upload_parts =
-            resolved_s3_options.requires_constant_size_upload_parts();
+        let use_constant_size_upload_parts = params.use_constant_size_upload_parts
+            || resolved_s3_options.requires_constant_size_upload_parts();
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let throttle_defaults = resolved_s3_options.throttle_defaults(is_s3_express, use_opendal);
         let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
@@ -354,17 +346,12 @@ impl StorageProvider for AwsStoreProvider {
             let store = self
                 .build_opendal_s3_store(&base_path, &storage_options)
                 .await?;
-            ObjectStoreBackend::bridge(Arc::new(store)).configured(
-                if update_conditions {
-                    Cas::ContentETag
-                } else {
-                    Cas::Unsupported
-                },
-                !is_s3_express,
-                Pagination::Stream,
-                1,
-                use_constant_size_upload_parts,
-            )
+            Arc::new(
+                store
+                    .with_s3(update_conditions, storage_options.client_max_retries())
+                    .with_constant_parts(use_constant_size_upload_parts)
+                    .with_ordered_list(!is_s3_express),
+            ) as Arc<dyn crate::storage::StorageBackend>
         } else {
             let (store, directory_store) = self
                 .build_amazon_s3_store(

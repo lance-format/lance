@@ -13,24 +13,9 @@ impl ObjectStoreBackend {
             match target {
                 DeleteTarget::DirectoryMarker(path) => {
                     let key = to_path(path)?;
-                    let result = match &self.client {
-                        #[cfg(any(
-                            feature = "aws",
-                            feature = "azure",
-                            feature = "gcp",
-                            feature = "huggingface",
-                            feature = "oss",
-                            feature = "goosefs",
-                            feature = "tos",
-                            feature = "tencent"
-                        ))]
-                        Client::Bridge(store) => store.delete_marker(&key).await,
-                        _ => match &self.marker_client {
-                            Some(client) => {
-                                sdk::ObjectStoreExt::delete(client.as_ref(), &key).await
-                            }
-                            None => return Err(unsupported("directory marker deletion")),
-                        },
+                    let result = match &self.marker_client {
+                        Some(client) => sdk::ObjectStoreExt::delete(client.as_ref(), &key).await,
+                        None => return Err(unsupported("directory marker deletion")),
                     };
                     outcomes.push(result.map_err(|e| publication(e, path)));
                 }

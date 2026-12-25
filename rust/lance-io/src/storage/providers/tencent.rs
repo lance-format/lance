@@ -7,8 +7,8 @@ use std::sync::Arc;
 use opendal::{Operator, services::Cos};
 use url::Url;
 
-use crate::storage::dynamic_opendal::DynamicOpenDalStore;
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::backend::opendal::OpendalBackend;
+use crate::storage::dynamic_opendal::DynamicOpendalBackend;
 use crate::storage::{
     CommitHandlerType, DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, StorageOptions,
     StorageParams, StorageProvider,
@@ -41,6 +41,7 @@ impl TencentStoreProvider {
             }
         }
         options.extend(storage_options.0.clone());
+        crate::storage::dynamic_opendal::remove_protected_keys(&mut options, &["bucket", "root"]);
         options.insert("bucket".to_string(), bucket.to_string());
         // The URI supplies the object path, not a second OpenDAL root.
         options.insert("root".to_string(), "/".to_string());
@@ -111,7 +112,7 @@ impl TencentStoreProvider {
         Ok(config)
     }
 
-    fn build_cos_store(config: HashMap<String, String>) -> Result<OpendalStore> {
+    fn build_cos_store(config: HashMap<String, String>) -> Result<OpendalBackend> {
         let storage_options = StorageOptions(config);
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Cos>(storage_options.0)
@@ -150,9 +151,10 @@ impl StorageProvider for TencentStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let base_options = Self::base_cos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
-        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
+        let ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        let inner: Arc<dyn crate::storage::StorageBackend> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                let dynamic = DynamicOpenDalStore::new(
+                let dynamic = DynamicOpendalBackend::new(
                     format!("cos:{base_path}"),
                     base_options,
                     accessor,
@@ -160,10 +162,18 @@ impl StorageProvider for TencentStoreProvider {
                     Self::build_cos_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                Arc::new(dynamic)
+                Arc::new(
+                    dynamic
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             } else {
                 let store = Self::build_cos_store(Self::normalize_cos_config(&base_options)?)?;
-                Arc::new(store)
+                Arc::new(
+                    store
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             };
 
         let mut url = base_path;
@@ -171,16 +181,7 @@ impl StorageProvider for TencentStoreProvider {
             url.set_path(&format!("{}/", url.path()));
         }
 
-        let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
-                crate::storage::Cas::Unsupported,
-                params.list_is_lexically_ordered.unwrap_or(true),
-                crate::storage::Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            ),
-            "cos",
-        );
+        let mut config = super::BackendConfig::new(inner, "cos");
 
         config.store_prefix = Some(self.calculate_storage_prefix(&url, params.storage_options())?);
         config.block_size = block_size;
@@ -372,7 +373,7 @@ mod tests {
             &StorageOptions(HashMap::new()),
         )
         .unwrap();
-        let store = DynamicOpenDalStore::new(
+        let store = DynamicOpendalBackend::new(
             "cos",
             base,
             accessor.clone(),

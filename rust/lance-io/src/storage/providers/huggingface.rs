@@ -8,8 +8,8 @@ use opendal::{Operator, services::Huggingface};
 use url::Url;
 
 use crate::storage::Path;
-use crate::storage::dynamic_opendal::DynamicOpenDalStore;
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::backend::opendal::OpendalBackend;
+use crate::storage::dynamic_opendal::DynamicOpendalBackend;
 use crate::storage::storage_options::find_option;
 use crate::storage::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, HF_DEFAULT_REVISION,
@@ -172,7 +172,7 @@ fn normalize_hf_config(options: &HashMap<String, String>) -> Result<HashMap<Stri
     Ok(config_map)
 }
 
-fn build_hf_store(config_map: HashMap<String, String>) -> Result<OpendalStore> {
+fn build_hf_store(config_map: HashMap<String, String>) -> Result<OpendalBackend> {
     build_hf_store_inner(config_map, None)
 }
 
@@ -180,14 +180,14 @@ fn build_hf_store(config_map: HashMap<String, String>) -> Result<OpendalStore> {
 fn build_hf_store_with_endpoint(
     config_map: HashMap<String, String>,
     endpoint: &str,
-) -> Result<OpendalStore> {
+) -> Result<OpendalBackend> {
     build_hf_store_inner(config_map, Some(endpoint))
 }
 
 fn build_hf_store_inner(
     config_map: HashMap<String, String>,
     endpoint: Option<&str>,
-) -> Result<OpendalStore> {
+) -> Result<OpendalBackend> {
     let storage_options = StorageOptions(config_map);
     let max_retries = storage_options.client_max_retries();
     let config_map = &storage_options.0;
@@ -198,37 +198,45 @@ fn build_hf_store_inner(
         .get("repo_id")
         .ok_or_else(|| Error::invalid_input("Huggingface repo_id is required"))?;
 
-    let mut builder = Huggingface::default().repo_type(repo_type).repo_id(repo_id);
-    if let Some(revision) = config_map.get("revision") {
-        builder = builder.revision(revision);
-    }
-    if let Some(root) = config_map.get("root") {
-        builder = builder.root(root);
-    }
-    if let Some(token) = config_map.get("token") {
-        builder = builder.token(token);
-    }
-    #[cfg(any(test, feature = "test-util"))]
-    let endpoint = endpoint.or_else(|| config_map.get(TEST_ENDPOINT_OPTION).map(String::as_str));
-    if let Some(endpoint) = endpoint {
-        builder = builder.endpoint(endpoint);
-    }
-    if let Some(download_mode) = config_map.get("download_mode") {
-        builder = builder.download_mode(download_mode);
-    }
-    if let Some(enabled) = config_map.get("enable_resolve_cache") {
-        let enabled = enabled.parse::<bool>().map_err(|_| {
-            Error::invalid_input(format!(
-                "Invalid Huggingface enable_resolve_cache: {enabled:?}. Expected true or false"
-            ))
-        })?;
-        builder = builder.enable_resolve_cache(enabled);
-    }
-
-    let operator = Operator::new(builder).map_err(|e| {
-        Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
-    })?;
-    Ok(finish_huggingface_store(operator, max_retries))
+    let enable_cache = config_map
+        .get("enable_resolve_cache")
+        .map(|enabled| {
+            enabled.parse::<bool>().map_err(|_| {
+                Error::invalid_input(format!(
+                    "Invalid Huggingface enable_resolve_cache: {enabled:?}. Expected true or false"
+                ))
+            })
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let build = |cache| {
+        let mut builder = Huggingface::default().repo_type(repo_type).repo_id(repo_id);
+        if let Some(revision) = config_map.get("revision") {
+            builder = builder.revision(revision);
+        }
+        if let Some(root) = config_map.get("root") {
+            builder = builder.root(root);
+        }
+        if let Some(token) = config_map.get("token") {
+            builder = builder.token(token);
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        let endpoint =
+            endpoint.or_else(|| config_map.get(TEST_ENDPOINT_OPTION).map(String::as_str));
+        if let Some(endpoint) = endpoint {
+            builder = builder.endpoint(endpoint);
+        }
+        if let Some(download_mode) = config_map.get("download_mode") {
+            builder = builder.download_mode(download_mode);
+        }
+        Operator::new(builder.enable_resolve_cache(cache)).map_err(|e| {
+            Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
+        })
+    };
+    // The resolve cache belongs to the service and is shared by operator
+    // clones. Only opt-in immutable reads may use the caching service.
+    let cached = enable_cache.then(|| build(true)).transpose()?;
+    Ok(finish_huggingface_store(build(false)?, cached, max_retries))
 }
 
 /// Repository label used by the legacy store prefix.
@@ -319,7 +327,8 @@ impl HuggingfaceStoreProvider {
         }
 
         let accessor = params.get_accessor();
-        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
+        let ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        let inner: Arc<dyn crate::storage::StorageBackend> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let mut protected_keys = vec!["repo_type", "repo_id"];
                 if bound_revision.is_some() {
@@ -330,7 +339,7 @@ impl HuggingfaceStoreProvider {
                     protected_keys.push(TEST_ENDPOINT_OPTION);
                 }
                 Arc::new(
-                    DynamicOpenDalStore::new(
+                    DynamicOpendalBackend::new(
                         format!("hf:{}", base_path),
                         base_options,
                         accessor,
@@ -338,6 +347,7 @@ impl HuggingfaceStoreProvider {
                         build_hf_store,
                     )
                     .with_protected_keys(protected_keys)
+                    .with_ordered_list(ordered)
                     // The provider's options are only known on each read, so the
                     // ambient token is applied after they are merged.
                     .with_fallback_option(HF_TOKEN_SPELLINGS, ambient_hf_token(read_env_var)),
@@ -352,19 +362,10 @@ impl HuggingfaceStoreProvider {
                 };
                 #[cfg(not(any(test, feature = "test-util")))]
                 let store = build_hf_store(config_map)?;
-                Arc::new(store)
+                Arc::new(store.with_ordered_list(ordered))
             };
 
-        let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
-                crate::storage::Cas::Unsupported,
-                params.list_is_lexically_ordered.unwrap_or(true),
-                crate::storage::Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            ),
-            "hf",
-        );
+        let mut config = super::BackendConfig::new(inner, "hf");
         config.store_prefix =
             Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
         config.block_size = block_size;
@@ -483,7 +484,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
     use crate::storage::StorageOptionsAccessor;
-    use crate::storage::dynamic_opendal::DynamicOpenDalStore;
+    use crate::storage::dynamic_opendal::DynamicOpendalBackend;
     use crate::storage::test_utils::StaticMockStorageOptionsProvider;
 
     thread_local! {
@@ -1184,6 +1185,55 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn simulated_suffix_is_rejected_before_stat() {
+        let server = MockServer::start().await;
+        let store = hf_store(&server, &[]).await;
+        let options = crate::storage::ReadOptions {
+            span: crate::storage::ReadSpan::Suffix(10),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.inner.read(&Path::from("file"), options).await,
+            Err(crate::storage::Error::NotSupported { .. })
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_reads_bypass_cached_hf_resolution() {
+        let server = MockServer::start().await;
+        // A plain HTTP response to an Xet probe caches the decision to skip
+        // Xet negotiation on subsequent reads of this path.
+        Mock::given(method("GET"))
+            .and(header("accept", "application/vnd.xet-fileinfo+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("fresh"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("cached"))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let store = hf_store(
+            &server,
+            &[
+                ("hf_download_mode", "xet"),
+                ("hf_enable_resolve_cache", "true"),
+            ],
+        )
+        .await;
+        let path = Path::from("file");
+        for _ in 0..2 {
+            let reader = store.open(&path).await.unwrap();
+            assert_eq!(reader.get_range_u64(0..6).await.unwrap(), "cached");
+        }
+        let external = store.open_external(&path).await.unwrap();
+        assert_eq!(external.get_range_u64(0..5).await.unwrap(), "fresh");
+    }
+
     #[rstest]
     #[case::same_oid("\"abcdef\"", true)]
     #[case::different_oid("\"fedcba\"", false)]
@@ -1488,6 +1538,12 @@ mod tests {
 
         let err = store.list(None).try_next().await.unwrap_err();
         assert!(
+            matches!(&err, crate::storage::Error::RateLimited {
+            retry_after: Some(delay), retryable: false, ..
+        } if *delay == std::time::Duration::from_secs(3600)),
+            "{err}"
+        );
+        assert!(
             err.to_string().contains("exceeds the 300s retry bound"),
             "unexpected error: {err}"
         );
@@ -1654,7 +1710,7 @@ mod tests {
             },
         )));
 
-        let store = DynamicOpenDalStore::new(
+        let store = DynamicOpendalBackend::new(
             "hf",
             build_hf_base_options(
                 &parsed.repo_type,

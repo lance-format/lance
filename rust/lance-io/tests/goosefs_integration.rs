@@ -179,7 +179,7 @@ async fn test_diag_lance_io_write_modes() {
         .await
         .expect("Failed to create Storage");
 
-    // Best-effort cleanup of leftover test files. object_store_opendal maps
+    // Best-effort cleanup of leftover test files. OpenDAL maps
     // relative paths to the GooseFS root, so prior runs leave files at /
     // even when the Storage URI uses a per-run subdirectory. The
     // concurrent exactly-one-winner race now lives in its own
@@ -276,7 +276,7 @@ async fn test_diag_lance_io_write_modes() {
 ///
 /// 1. **Per-run path.** The race filename embeds a nanosecond timestamp so
 ///    concurrent or back-to-back runs in the same process never share
-///    state. `object_store_opendal` maps the relative filename to the
+///    state. OpenDAL maps the relative filename to the
 ///    GooseFS root regardless of the Storage URI path, so a
 ///    per-run URI subdirectory would not isolate runs on its own.
 /// 2. **Explicit pre-cleanup.** A leftover from a prior crashed run is
@@ -295,7 +295,7 @@ async fn test_diag_concurrent_put_create_exactly_one_winner() {
     let addr = std::env::var("GOOSEFS_MASTER_ADDR").unwrap_or_else(|_| "127.0.0.1:9200".into());
     // Nanosecond timestamp gives effectively unique filenames even for
     // back-to-back runs in the same process. The race path is *not* put
-    // under the per-run URI subdirectory because `object_store_opendal`
+    // under the per-run URI subdirectory because OpenDAL
     // ignores the URL path when resolving relative keys.
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

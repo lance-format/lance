@@ -1167,9 +1167,9 @@ notes above for provider-specific caveats.
 
 Use [`lance_io::storage`](https://github.com/lance-format/lance/blob/main/rust/lance-io/src/storage.rs)
 to open a `Storage` handle or register a custom `StorageProvider`. To use an
-Apache Arrow `object_store::ObjectStore` implementation, including one supplied
-by [`object_store_opendal`](https://docs.rs/object_store_opendal/latest/object_store_opendal/),
-adapt it with `backend::object_store::from_object_store` in your provider.
+Apache Arrow `object_store::ObjectStore` implementation, adapt it with
+`backend::object_store::from_object_store` in your provider. Built-in OpenDAL
+providers implement Lance's `StorageBackend` directly.
 See the [Rust storage migration guide](migration.md#unreleased-rust-storage-api)
 for renamed APIs and credential refresh.
 

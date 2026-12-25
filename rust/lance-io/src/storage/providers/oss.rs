@@ -7,8 +7,8 @@ use std::sync::Arc;
 use opendal::{Operator, services::Oss};
 use url::Url;
 
-use crate::storage::dynamic_opendal::DynamicOpenDalStore;
-use crate::storage::opendal_store::OpendalStore;
+use crate::storage::backend::opendal::OpendalBackend;
+use crate::storage::dynamic_opendal::DynamicOpendalBackend;
 use crate::storage::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, StorageOptions, StorageParams,
     StorageProvider,
@@ -52,10 +52,12 @@ impl OssStoreProvider {
 
         config_map.extend(storage_options.0.clone());
 
+        crate::storage::dynamic_opendal::remove_protected_keys(
+            &mut config_map,
+            &["bucket", "root"],
+        );
         config_map.insert("bucket".to_string(), bucket);
-        if prefix.is_empty() {
-            config_map.remove("root");
-        } else {
+        if !prefix.is_empty() {
             config_map.insert("root".to_string(), "/".to_string());
         }
 
@@ -94,7 +96,7 @@ impl OssStoreProvider {
         Ok(config_map)
     }
 
-    fn build_oss_store(config_map: HashMap<String, String>) -> Result<OpendalStore> {
+    fn build_oss_store(config_map: HashMap<String, String>) -> Result<OpendalBackend> {
         let storage_options = StorageOptions(config_map);
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Oss>(storage_options.0)
@@ -122,9 +124,10 @@ impl StorageProvider for OssStoreProvider {
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
+        let ordered = params.list_is_lexically_ordered.unwrap_or(true);
+        let inner: Arc<dyn crate::storage::StorageBackend> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                let dynamic = DynamicOpenDalStore::new(
+                let dynamic = DynamicOpendalBackend::new(
                     format!("oss:{}", base_path),
                     base_options,
                     accessor,
@@ -132,10 +135,18 @@ impl StorageProvider for OssStoreProvider {
                     Self::build_oss_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                Arc::new(dynamic)
+                Arc::new(
+                    dynamic
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             } else {
                 let store = Self::build_oss_store(Self::normalize_oss_config(&base_options)?)?;
-                Arc::new(store)
+                Arc::new(
+                    store
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             };
 
         let mut url = base_path;
@@ -143,16 +154,7 @@ impl StorageProvider for OssStoreProvider {
             url.set_path(&format!("{}/", url.path()));
         }
 
-        let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
-                crate::storage::Cas::Unsupported,
-                params.list_is_lexically_ordered.unwrap_or(true),
-                crate::storage::Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            ),
-            "oss",
-        );
+        let mut config = super::BackendConfig::new(inner, "oss");
 
         config.store_prefix = Some(self.calculate_storage_prefix(&url, params.storage_options())?);
         config.block_size = block_size;
@@ -172,7 +174,7 @@ mod tests {
 
     use super::OssStoreProvider;
     use crate::storage::StorageOptionsAccessor;
-    use crate::storage::dynamic_opendal::DynamicOpenDalStore;
+    use crate::storage::dynamic_opendal::DynamicOpendalBackend;
     use crate::storage::test_utils::StaticMockStorageOptionsProvider;
     use url::Url;
 
@@ -219,6 +221,8 @@ mod tests {
                 "https://oss-cn-hangzhou.aliyuncs.com".to_string(),
             ),
             ("bucket".to_string(), "storage-options-bucket".to_string()),
+            ("BUCKET".to_string(), "other".to_string()),
+            ("ROOT".to_string(), "/other".to_string()),
             ("root".to_string(), "/storage-options-root".to_string()),
         ]));
         let base_options = OssStoreProvider::base_oss_options(
@@ -230,6 +234,7 @@ mod tests {
 
         assert_eq!(config.get("bucket").unwrap(), "url-bucket");
         assert_eq!(config.get("root").unwrap(), "/");
+        assert!(!config.contains_key("ROOT") && !config.contains_key("BUCKET"));
     }
 
     #[test]
@@ -274,7 +279,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = DynamicOpenDalStore::new(
+        let store = DynamicOpendalBackend::new(
             "oss",
             base_options,
             accessor,

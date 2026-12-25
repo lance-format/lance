@@ -155,7 +155,7 @@ impl AzureBlobStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<crate::storage::opendal_store::OpendalStore> {
+    ) -> Result<crate::storage::backend::opendal::OpendalBackend> {
         let operator = Self::build_opendal_operator(base_path, storage_options)?;
         Ok(finish_opendal_store(
             operator,
@@ -290,13 +290,8 @@ impl StorageProvider for AzureBlobStoreProvider {
             let store = self
                 .build_opendal_azure_store(&base_path, &storage_options)
                 .await?;
-            ObjectStoreBackend::bridge(Arc::new(store)).configured(
-                Cas::Unsupported,
-                true,
-                Pagination::Stream,
-                1,
-                params.use_constant_size_upload_parts,
-            )
+            Arc::new(store.with_constant_parts(params.use_constant_size_upload_parts))
+                as Arc<dyn crate::storage::StorageBackend>
         } else {
             let (store, conditional) = self
                 .build_microsoft_azure_store(
@@ -328,6 +323,7 @@ impl StorageProvider for AzureBlobStoreProvider {
         backend_config.block_size = block_size;
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Azure);
         Ok(backend_config)
@@ -828,6 +824,15 @@ mod tests {
         assert_eq!(path.as_ref(), "path/dataset.lance");
         assert!(!store.is_local());
         assert!(store.is_cloud());
+        let suffix = crate::storage::ReadOptions {
+            span: crate::storage::ReadSpan::Suffix(8),
+            snapshot: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.inner.read(&path, suffix).await,
+            Err(crate::storage::Error::NotSupported { .. })
+        ));
         if expected_backend == "azdls" {
             use crate::storage::{Error, WriteCondition};
             assert!(matches!(
