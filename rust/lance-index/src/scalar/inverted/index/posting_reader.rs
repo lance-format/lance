@@ -747,6 +747,24 @@ impl PostingListReader {
         }
     }
 
+    /// Zero-I/O lookup of cached `(max_score, length)` metadata for a token.
+    /// Returns `None` when not resident in memory or for legacy v1 layouts.
+    pub(crate) async fn cached_posting_metadata(&self, token_id: u32) -> Option<(f32, u32)> {
+        match &self.metadata {
+            PostingMetadata::LegacyV1 { .. } => None,
+            PostingMetadata::V2 { metadata } => {
+                if let Some(loaded) = metadata.get() {
+                    let idx = token_id as usize;
+                    return Some((*loaded.max_scores.get(idx)?, *loaded.lengths.get(idx)?));
+                }
+                self.index_cache
+                    .get_resident_with_key(&PostingMetadataKey { token_id })
+                    .await
+                    .map(|value| (value.max_score, value.length))
+            }
+        }
+    }
+
     /// Force the v2 bulk metadata (`max_scores`, `lengths`) into
     /// memory. Cheap to call repeatedly; no-op for legacy v1 indexes whose
     /// metadata is already populated from schema metadata at `try_new` time.

@@ -489,7 +489,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
 /// bit-max) so it stays correct for negative scores -- BM25 idf can go negative.
-fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+pub(in crate::scalar::inverted) fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+    if !val.is_finite() {
+        return;
+    }
     let mut cur = slot.load(Ordering::Relaxed);
     while val > f32::from_bits(cur) {
         match slot.compare_exchange_weak(cur, val.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {

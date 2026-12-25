@@ -9,6 +9,7 @@ use crate::scalar::inverted::search_memory::{
 use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
 use lance_core::utils::address::RowAddress;
+use smallvec::SmallVec;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 async fn acquire_opt_permit(permits: &Option<Arc<Semaphore>>) -> Option<OwnedSemaphorePermit> {
@@ -1033,8 +1034,212 @@ impl InvertedIndex {
             initial_score_floor,
             None,
             None,
+            None,
             memory,
             None,
+        )
+        .await
+    }
+
+    /// Zero-I/O conservative global BM25 upper bound for this segment using
+    /// per-partition cached corpus stats and posting metadata populated during
+    /// `prepare_bm25_query`.
+    ///
+    /// Returns `Some(score_upper_bound)` where `score_upper_bound` is a sound
+    /// upper bound on any matching document score in this segment (or
+    /// `f32::NEG_INFINITY` when no partition can match).
+    ///
+    /// Returns `None` if any required metadata is absent, admission fails,
+    /// a phrase query targets a positionless partition, a bounded-memory
+    /// query would spill `resolved_tokens` past its inline capacity, or the
+    /// segment uses a legacy / unsupported query path.
+    #[doc(hidden)]
+    pub async fn cached_bm25_upper_bound(
+        &self,
+        prepared: &crate::scalar::inverted::PreparedBm25Query,
+        params: &FtsSearchParams,
+        operator: Operator,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Option<f32> {
+        use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, K1, Scorer, idf};
+        use crate::scalar::inverted::wand::{
+            outward_f32_upper_bound, score_sum_upper_bound_factor,
+        };
+
+        if self.is_legacy()
+            || params.wand_factor != 1.0
+            || params.expands_vocabulary()
+            || self
+                .validate_prepared_admission(prepared, memory, None, false)
+                .is_err()
+        {
+            return None;
+        }
+        let is_phrase_query = params.phrase_slop.is_some();
+        if is_phrase_query
+            && self
+                .partitions
+                .iter()
+                .any(|part| !part.inverted_list.has_positions())
+        {
+            return None;
+        }
+        let tokens = prepared.tokens();
+        let scorer = prepared.scorer();
+        let avgdl_glob = f64::from(scorer.avg_doc_length());
+        if !avgdl_glob.is_finite() || avgdl_glob <= 0.0 {
+            return None;
+        }
+        let requires_all_positions = operator == Operator::And || is_phrase_query;
+        if requires_all_positions && !prepared.has_all_query_positions() {
+            return Some(f32::NEG_INFINITY);
+        }
+        let segment_term_ids = prepared
+            .term_ids()
+            .and_then(|term_ids| term_ids.for_segment(self, tokens.len()));
+        let eps = f64::from(f32::EPSILON);
+        let k1_plus_1 = f64::from(K1 + 1.0);
+        let doc_weight_cap = f64::from(BM25_DOC_WEIGHT_UPPER_BOUND);
+        let mut segment_ub = f32::NEG_INFINITY;
+        let mut resolved_tokens = SmallVec::<[(u32, usize, u32); 8]>::new();
+
+        'partition: for (partition_ordinal, part) in self.partitions.iter().enumerate() {
+            let part_term_ids = segment_term_ids.map(|ids| ids.partition(partition_ordinal));
+            let may_match = match part_term_ids {
+                Some(term_ids) => {
+                    token_ids_may_match(tokens.as_ref(), term_ids, operator, is_phrase_query)
+                }
+                None => part.may_match_tokens(tokens.as_ref(), operator, is_phrase_query),
+            };
+            if !may_match {
+                continue;
+            }
+            let stats = part.docs.cached_stats()?;
+            if stats.num_docs == 0 {
+                continue;
+            }
+            let avgdl_loc = stats.total_tokens as f64 / stats.num_docs as f64;
+            if !avgdl_loc.is_finite() || avgdl_loc <= 0.0 {
+                return None;
+            }
+            // 256-doc-block quantized scoring floors doc lengths to 4 mantissa
+            // bits (worst-case L / L_q < 9/8 for every u32), whereas stored
+            // posting `max_score` values are computed from exact lengths.
+            let quant_factor = if part.inverted_list.block_size() == MAX_POSTING_BLOCK_SIZE {
+                9.0 / 8.0
+            } else {
+                1.0
+            };
+            let ratio = (quant_factor * (avgdl_glob / avgdl_loc)).max(1.0);
+
+            resolved_tokens.clear();
+            for index in 0..tokens.len() {
+                let token_id = match part_term_ids {
+                    Some(term_ids) => term_ids.token_id(index),
+                    None => part.tokens.get(tokens.get_token(index)),
+                };
+                if let Some(token_id) = token_id {
+                    if memory.is_some() && resolved_tokens.len() == resolved_tokens.inline_size() {
+                        return None;
+                    }
+                    let position = tokens.position_for_query(index, is_phrase_query);
+                    resolved_tokens.push((token_id, index, position));
+                }
+            }
+            resolved_tokens.sort_unstable_by_key(|(token_id, _, position)| (*position, *token_id));
+            resolved_tokens.dedup_by(|lhs, rhs| lhs.0 == rhs.0 && lhs.2 == rhs.2);
+
+            let mut part_sum = 0.0_f64;
+            let mut matched_terms = 0usize;
+            let mut live_postings = 0usize;
+            let mut cur_position: Option<u32> = None;
+            let mut cur_position_live = false;
+
+            for &(token_id, token_index, position) in &resolved_tokens {
+                if cur_position != Some(position) {
+                    if cur_position.is_some() && requires_all_positions && !cur_position_live {
+                        continue 'partition;
+                    }
+                    cur_position = Some(position);
+                    cur_position_live = false;
+                }
+                let (max_score_stored, df_loc) =
+                    part.inverted_list.cached_posting_metadata(token_id).await?;
+                if df_loc == 0 {
+                    continue;
+                }
+                cur_position_live = true;
+                live_postings += 1;
+
+                let term = tokens.get_token(token_index);
+                let qw = f64::from(scorer.query_weight(term));
+                if !qw.is_finite() {
+                    return None;
+                }
+                if qw <= 0.0 {
+                    continue;
+                }
+                let idf_loc_scale = f64::from(idf(df_loc as usize, stats.num_docs)) * k1_plus_1;
+                let doc_weight_ub = if idf_loc_scale.is_finite()
+                    && idf_loc_scale > 0.0
+                    && max_score_stored.is_finite()
+                    && max_score_stored >= 0.0
+                {
+                    let s_loc = ((f64::from(max_score_stored) / idf_loc_scale)
+                        * (1.0 + 16.0 * eps))
+                        .clamp(0.0, 1.0);
+                    let s_glob = (ratio * s_loc) / (1.0 + (ratio - 1.0) * s_loc);
+                    (k1_plus_1 * s_glob * (1.0 + 8.0 * eps)).min(doc_weight_cap)
+                } else {
+                    doc_weight_cap
+                };
+                part_sum += qw * doc_weight_ub * (1.0 + 4.0 * eps);
+                matched_terms += 1;
+            }
+            if (cur_position.is_some() && requires_all_positions && !cur_position_live)
+                || live_postings == 0
+            {
+                continue;
+            }
+            let part_ub = if matched_terms > 0 {
+                outward_f32_upper_bound(part_sum * score_sum_upper_bound_factor(matched_terms))
+            } else {
+                0.0_f32
+            };
+            if !part_ub.is_finite() {
+                return None;
+            }
+            segment_ub = segment_ub.max(part_ub);
+        }
+
+        Some(segment_ub)
+    }
+
+    /// Run a native prepared document search sharing a live cross-segment
+    /// `AtomicU32` floor directly with WAND.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_search_prepared_documents_with_shared_floor(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        initial_score_floor: Option<f32>,
+        shared_threshold: Option<Arc<AtomicU32>>,
+        memory: Option<Arc<FtsSearchMemory>>,
+    ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.bm25_search_prepared_documents_impl(
+            prepared,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            initial_score_floor,
+            shared_threshold,
+            None,
+            memory,
         )
         .await
     }
@@ -1098,6 +1303,7 @@ impl InvertedIndex {
                 operator,
                 prefilter,
                 metrics,
+                None,
                 None,
                 Some(&mut locations),
                 memory,
@@ -1169,6 +1375,7 @@ impl InvertedIndex {
             metrics,
             initial_score_floor,
             None,
+            None,
             memory,
         )
         .await
@@ -1217,6 +1424,7 @@ impl InvertedIndex {
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
         initial_score_floor: Option<f32>,
+        shared_threshold: Option<Arc<AtomicU32>>,
         locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
@@ -1242,6 +1450,7 @@ impl InvertedIndex {
             scorer.as_ref(),
             reusable_scorer,
             initial_score_floor,
+            shared_threshold,
             term_ids,
             locations,
             memory,
@@ -2062,6 +2271,7 @@ impl InvertedIndex {
         scorer: &MemBM25Scorer,
         prepared_scorer: Option<&Arc<MemBM25Scorer>>,
         initial_score_floor: Option<f32>,
+        shared_threshold: Option<Arc<AtomicU32>>,
         term_ids: Option<SegmentTermIds<'_>>,
         locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
@@ -2109,6 +2319,7 @@ impl InvertedIndex {
                 impact_scorer,
                 limit,
                 initial_score_floor,
+                shared_threshold,
                 term_ids,
                 locations,
                 memory,
@@ -2405,6 +2616,7 @@ impl InvertedIndex {
             impact_scorer,
             limit,
             initial_score_floor,
+            shared_threshold,
             term_ids,
             locations,
             memory,
@@ -2417,9 +2629,17 @@ impl InvertedIndex {
             )));
         }
         let strict = index_payload_budget(self.store.as_ref()).is_some();
-        let impact_shared_threshold = Arc::new(AtomicU32::new(
-            initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
-        ));
+        let impact_shared_threshold = match shared_threshold {
+            Some(shared) => {
+                if let Some(floor) = initial_score_floor {
+                    crate::scalar::inverted::wand::atomic_store_max_f32(&shared, floor);
+                }
+                shared
+            }
+            None => Arc::new(AtomicU32::new(
+                initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
+            )),
+        };
         let shared_norm_addends = SharedNormAddends::default();
         let is_phrase_query = params.phrase_slop.is_some();
         // With dictionary lookups already resolved, drop partitions that
@@ -2916,5 +3136,478 @@ mod tests {
         assert!(!Arc::ptr_eq(&impact, &scorer));
         assert_eq!(Arc::strong_count(&scorer), 1);
         assert_eq!(Arc::strong_count(&impact), 1);
+    }
+
+    type TestDoc<'a> = (u64, u32, &'a [(&'a str, u32)]);
+
+    async fn build_single_partition_index(
+        block_size: usize,
+        docs: &[TestDoc<'_>],
+        cache: &Arc<LanceCache>,
+    ) -> (
+        lance_core::utils::tempfile::TempObjDir,
+        Arc<crate::scalar::lance_format::LanceIndexStore>,
+        Arc<InvertedIndex>,
+    ) {
+        use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
+        use crate::scalar::inverted::index::{InvertedIndexParams, TokenSetFormat};
+        use crate::scalar::lance_format::LanceIndexStore;
+        use lance_core::utils::tempfile::TempObjDir;
+        use lance_io::storage::Storage;
+
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::with_format_version(
+            Storage::local().into(),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            lance_file::version::ConcreteFileVersion::V2_2,
+        ));
+        let params = InvertedIndexParams::default()
+            .block_size(block_size)
+            .unwrap();
+        let format = params.resolved_format_version();
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            0,
+            false,
+            TokenSetFormat::Fst,
+            format,
+            block_size,
+        );
+        for &(row_id, doc_len, terms) in docs {
+            let doc_id = builder.docs.append(row_id, doc_len);
+            for &(term, freq) in terms {
+                let token_id = builder.tokens.get_or_add(term) as usize;
+                while builder.posting_lists.len() <= token_id {
+                    builder
+                        .posting_lists
+                        .push(PostingListBuilder::new_with_block_size(false, block_size));
+                }
+                builder.posting_lists[token_id].add(doc_id, PositionRecorder::Count(freq));
+            }
+        }
+        builder.write(store.as_ref()).await.unwrap();
+        let metadata = HashMap::from([
+            ("partitions".to_owned(), "[0]".to_owned()),
+            ("params".to_owned(), serde_json::to_string(&params).unwrap()),
+            (
+                TOKEN_SET_FORMAT_KEY.to_owned(),
+                TokenSetFormat::Fst.to_string(),
+            ),
+            (
+                POSTING_TAIL_CODEC_KEY.to_owned(),
+                format.posting_tail_codec().as_str().to_owned(),
+            ),
+            (
+                FTS_FORMAT_VERSION_KEY.to_owned(),
+                format.index_version().to_string(),
+            ),
+            (
+                POSTING_BLOCK_SIZE_KEY.to_owned(),
+                params.posting_block_size().to_string(),
+            ),
+        ]);
+        let mut writer = store
+            .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::empty()))
+            .await
+            .unwrap();
+        writer.finish_with_metadata(metadata).await.unwrap();
+        let index = InvertedIndex::load(store.clone(), None, cache.as_ref())
+            .await
+            .unwrap();
+        (tmpdir, store, index)
+    }
+
+    #[tokio::test]
+    async fn test_cached_bm25_upper_bound_quantized_256_block_is_sound() {
+        use crate::scalar::inverted::document_tokenizer::DocType;
+        use crate::scalar::inverted::index::doc_set::{dequantize_doc_length, quantize_doc_length};
+        use crate::scalar::inverted::prepare_bm25_query_with_operator;
+        use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, K1, Scorer, idf};
+        use crate::scalar::inverted::wand::{
+            outward_f32_upper_bound, score_sum_upper_bound_factor,
+        };
+        use lance_core::cache::QuickCacheBackend;
+
+        // Every reachable 4-mantissa-bit norm bucket (1..=239 for u32) satisfies
+        // L / dequantize(quantize(L)) < 9/8.
+        for code in 1..=239u8 {
+            let dq = dequantize_doc_length(code);
+            let shift = (code >> 3) as i64 - 1;
+            let hi = if shift < 0 {
+                dq as u64
+            } else {
+                (dq as u64) + ((1u64 << shift) - 1)
+            }
+            .min(u32::MAX as u64) as u32;
+            assert_eq!(quantize_doc_length(hi), code);
+            assert!(
+                (hi as f64) / (dq as f64) < 9.0 / 8.0,
+                "code={code} dq={dq} hi={hi}"
+            );
+        }
+
+        // L = 35 (0b100011) quantizes down to 32 while avgdl_loc == avgdl_glob == 35.0.
+        let docs: Vec<TestDoc<'_>> = (0..12u64)
+            .map(|row| (row, 35, if row == 0 { &[("alpha", 1)][..] } else { &[] }))
+            .collect();
+        assert_eq!(dequantize_doc_length(quantize_doc_length(35)), 32);
+
+        let cache = Arc::new(LanceCache::with_backend(Arc::new(
+            QuickCacheBackend::with_capacity(64 * 1024),
+        )));
+        let (_tmpdir, _store, index) = build_single_partition_index(256, &docs, &cache).await;
+        assert_eq!(
+            index.partitions[0].inverted_list.block_size(),
+            MAX_POSTING_BLOCK_SIZE
+        );
+
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(5)));
+        let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+        let prepared = Arc::new(
+            prepare_bm25_query_with_operator(
+                std::slice::from_ref(&index),
+                tokens,
+                &params,
+                Operator::Or,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let ub = index
+            .cached_bm25_upper_bound(&prepared, &params, Operator::Or, None)
+            .await
+            .expect("cached UB should be available after prepare_bm25_query");
+        let hits = index
+            .bm25_search_prepared_documents(
+                prepared.clone(),
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let actual = hits[0].score.0;
+        assert!(ub >= actual, "quantized UB {ub} must be >= actual {actual}");
+
+        // Confirm the naive ratio = 1.0 bound would have underestimated the quantized score.
+        let part = &index.partitions[0];
+        let token_id = part.tokens.get("alpha").unwrap();
+        let (max_score_stored, df_loc) = part
+            .inverted_list
+            .cached_posting_metadata(token_id)
+            .await
+            .unwrap();
+        let eps = f64::from(f32::EPSILON);
+        let k1_plus_1 = f64::from(K1 + 1.0);
+        let idf_loc_scale = f64::from(idf(df_loc as usize, docs.len())) * k1_plus_1;
+        let s_loc =
+            ((f64::from(max_score_stored) / idf_loc_scale) * (1.0 + 16.0 * eps)).clamp(0.0, 1.0);
+        let naive_doc_weight =
+            (k1_plus_1 * s_loc * (1.0 + 8.0 * eps)).min(f64::from(BM25_DOC_WEIGHT_UPPER_BOUND));
+        let naive_ub = outward_f32_upper_bound(
+            f64::from(prepared.scorer().query_weight("alpha"))
+                * naive_doc_weight
+                * (1.0 + 4.0 * eps)
+                * score_sum_upper_bound_factor(1),
+        );
+        assert!(
+            naive_ub < actual,
+            "naive {naive_ub} should be < actual {actual}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_bm25_upper_bound_edge_cases() {
+        use crate::scalar::inverted::document_tokenizer::DocType;
+        use crate::scalar::inverted::prepare_bm25_query_with_operator;
+        use crate::scalar::inverted::scorer::Scorer;
+        use crate::scalar::lance_format::LanceIndexStore;
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use lance_core::cache::QuickCacheBackend;
+        use lance_io::storage::Storage;
+
+        let docs: Vec<TestDoc<'_>> = (0..10u64)
+            .map(|row| {
+                let terms: &[(&str, u32)] = match row {
+                    0 => &[("alpha", 2), ("common", 1)],
+                    1 => &[("alpha", 1), ("common", 1)],
+                    _ => &[("common", 1)],
+                };
+                (row, 10, terms)
+            })
+            .collect();
+        let cache = Arc::new(LanceCache::with_backend(Arc::new(
+            QuickCacheBackend::with_capacity(64 * 1024),
+        )));
+        let (_tmpdir, base_store, index) = build_single_partition_index(128, &docs, &cache).await;
+        let default_params = Arc::new(FtsSearchParams::new().with_limit(Some(5)));
+        let prep = |idx: Arc<InvertedIndex>, terms: &[&str], op: Operator| {
+            let p = default_params.clone();
+            let toks = Tokens::new(
+                terms.iter().map(|s| (*s).to_owned()).collect(),
+                DocType::Text,
+            );
+            async move {
+                Arc::new(
+                    prepare_bm25_query_with_operator(&[idx], toks, &p, op, None, None)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+
+        let p_alpha = prep(index.clone(), &["alpha"], Operator::Or).await;
+        let single_ub = index
+            .cached_bm25_upper_bound(&p_alpha, &default_params, Operator::Or, None)
+            .await
+            .unwrap();
+        assert!(single_ub > 0.0);
+
+        // wand_factor != 1.0, expands_vocabulary(), and phrase queries on
+        // positionless partitions return None.
+        let wand_params = default_params.as_ref().clone().with_wand_factor(1.5);
+        let fuzzy_params = default_params.as_ref().clone().with_fuzziness(Some(1));
+        let mut phrase_params = default_params.as_ref().clone();
+        phrase_params.phrase_slop = Some(0);
+        assert!(
+            index
+                .cached_bm25_upper_bound(&p_alpha, &wand_params, Operator::Or, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            index
+                .cached_bm25_upper_bound(&p_alpha, &fuzzy_params, Operator::Or, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            !index.partitions[0].inverted_list.has_positions(),
+            "fixture must be positionless"
+        );
+        assert!(
+            index
+                .cached_bm25_upper_bound(&p_alpha, &phrase_params, Operator::And, None)
+                .await
+                .is_none()
+        );
+
+        // Repeated query tokens ("alpha alpha") contribute separately.
+        let p_rep = prep(index.clone(), &["alpha", "alpha"], Operator::Or).await;
+        let rep_ub = index
+            .cached_bm25_upper_bound(&p_rep, &default_params, Operator::Or, None)
+            .await
+            .unwrap();
+        let rep_hits = index
+            .bm25_search_prepared_documents(
+                p_rep,
+                default_params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert!(rep_ub > single_ub && rep_ub >= rep_hits[0].score.0);
+
+        // Negative-IDF term: UB clamps safely at 0.0 >= actual negative score.
+        // Non-finite (-inf) query weight returns None rather than skipping.
+        let _ = prep(index.clone(), &["common"], Operator::Or).await;
+        let common_tokens = Arc::new(Tokens::new(vec!["common".to_owned()], DocType::Text));
+        let neg_scorer = Arc::new(MemBM25Scorer::new(
+            100,
+            10,
+            HashMap::from([("common".to_owned(), 20)]),
+        ));
+        let p_neg = Arc::new(crate::scalar::inverted::PreparedBm25Query::from_parts(
+            common_tokens.clone(),
+            neg_scorer,
+            true,
+        ));
+        assert!(p_neg.scorer().query_weight("common") < 0.0);
+        let common_ub = index
+            .cached_bm25_upper_bound(&p_neg, &default_params, Operator::Or, None)
+            .await
+            .unwrap();
+        let common_hits = index
+            .bm25_search_prepared_documents(
+                p_neg,
+                default_params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert_eq!(common_ub, 0.0);
+        assert!(common_ub >= common_hits[0].score.0);
+
+        let inf_scorer = Arc::new(MemBM25Scorer::new(
+            100,
+            1,
+            HashMap::from([("common".to_owned(), usize::MAX)]),
+        ));
+        let p_inf = Arc::new(crate::scalar::inverted::PreparedBm25Query::from_parts(
+            common_tokens,
+            inf_scorer,
+            true,
+        ));
+        assert!(!p_inf.scorer().query_weight("common").is_finite());
+        assert!(
+            index
+                .cached_bm25_upper_bound(&p_inf, &default_params, Operator::Or, None)
+                .await
+                .is_none()
+        );
+
+        // Zero-match OR and missing-position AND return Some(NEG_INFINITY).
+        let p_miss = prep(index.clone(), &["missing"], Operator::Or).await;
+        let p_and_miss = prep(index.clone(), &["alpha", "missing"], Operator::And).await;
+        assert_eq!(
+            index
+                .cached_bm25_upper_bound(&p_miss, &default_params, Operator::Or, None)
+                .await,
+            Some(f32::NEG_INFINITY)
+        );
+        assert_eq!(
+            index
+                .cached_bm25_upper_bound(&p_and_miss, &default_params, Operator::And, None)
+                .await,
+            Some(f32::NEG_INFINITY)
+        );
+
+        // Admission mismatch returns None (never pre-I/O skips past admission validation).
+        let pool_a: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let mem_a = FtsSearchMemory::for_pool(&pool_a).unwrap();
+        let pool_b: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let mem_b = FtsSearchMemory::for_pool(&pool_b).unwrap();
+        let admitted = InvertedIndex::load(
+            Arc::new(
+                base_store
+                    .as_ref()
+                    .clone()
+                    .with_payload_read_budget(mem_a.clone()),
+            ),
+            None,
+            cache.as_ref(),
+        )
+        .await
+        .unwrap();
+        let p_adm = prep(admitted.clone(), &["alpha"], Operator::Or).await;
+        // Ensure metadata is resident so only admission validation distinguishes None vs Some.
+        admitted.partitions[0]
+            .inverted_list
+            .ensure_metadata_loaded()
+            .await
+            .unwrap();
+        assert!(
+            admitted
+                .cached_bm25_upper_bound(&p_adm, &default_params, Operator::Or, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            admitted
+                .cached_bm25_upper_bound(&p_adm, &default_params, Operator::Or, Some(&mem_b))
+                .await
+                .is_none()
+        );
+        assert!(
+            admitted
+                .cached_bm25_upper_bound(&p_adm, &default_params, Operator::Or, Some(&mem_a))
+                .await
+                .is_some()
+        );
+
+        // 9 matched terms in one partition exceed SmallVec inline capacity (8):
+        // bounded-memory calls return None (zero unreserved heap spill), while
+        // unbounded calls still return Some.
+        let p_nine = prep(
+            index.clone(),
+            &[
+                "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "common",
+            ],
+            Operator::Or,
+        )
+        .await;
+        assert!(
+            index
+                .cached_bm25_upper_bound(&p_nine, &default_params, Operator::Or, None)
+                .await
+                .is_some()
+        );
+        let nine_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let nine_mem = FtsSearchMemory::for_pool(&nine_pool).unwrap();
+        let nine_admitted = InvertedIndex::load(
+            Arc::new(
+                base_store
+                    .as_ref()
+                    .clone()
+                    .with_payload_read_budget(nine_mem.clone()),
+            ),
+            None,
+            cache.as_ref(),
+        )
+        .await
+        .unwrap();
+        let p_nine_adm = prep(
+            nine_admitted.clone(),
+            &[
+                "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "common",
+            ],
+            Operator::Or,
+        )
+        .await;
+        nine_admitted.partitions[0]
+            .inverted_list
+            .ensure_metadata_loaded()
+            .await
+            .unwrap();
+        assert!(
+            nine_admitted
+                .cached_bm25_upper_bound(
+                    &p_nine_adm,
+                    &default_params,
+                    Operator::Or,
+                    Some(&nine_mem)
+                )
+                .await
+                .is_none()
+        );
+
+        // Evicted PostingMetadataKey cache returns None without issuing I/O.
+        cache.clear().await;
+        assert!(
+            index
+                .cached_bm25_upper_bound(&p_alpha, &default_params, Operator::Or, None)
+                .await
+                .is_none()
+        );
+
+        // Legacy index always returns None.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
+        );
+        let legacy_store = Arc::new(LanceIndexStore::new(
+            Storage::local().into(),
+            lance_io::storage::Path::from_filesystem_path(&fixture).unwrap(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let legacy_cache = LanceCache::with_capacity(4096);
+        let legacy = InvertedIndex::load(legacy_store, None, &legacy_cache)
+            .await
+            .unwrap();
+        assert!(legacy.is_legacy());
+        let p_legacy = prep(legacy.clone(), &["frodo"], Operator::Or).await;
+        assert!(
+            legacy
+                .cached_bm25_upper_bound(&p_legacy, &default_params, Operator::Or, None)
+                .await
+                .is_none()
+        );
     }
 }
