@@ -8,7 +8,7 @@
 mod publication;
 mod shared;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -996,6 +996,50 @@ impl CacheBackend for QuickCacheBackend {
 
     fn clear_epoch(&self) -> Option<u64> {
         Some(self.generation.load(Ordering::Acquire))
+    }
+
+    async fn retire_index_segments(
+        &self,
+        collection: InternalCacheKey,
+        live: &HashSet<InternalCacheKey>,
+        version: u64,
+    ) -> usize {
+        let retired = |item: &QuickEntry| {
+            item.owner.is_some_and(|owner| {
+                owner.collection == collection
+                    && owner.version < version
+                    && !live.contains(&owner.segment)
+            }) && !item
+                .index_file
+                .as_ref()
+                .is_some_and(|file| file.is_shared())
+        };
+        let dropped = {
+            // Held across both scans so priority activation cannot move an
+            // entry between the stores while it is being retired.
+            let mut priority_entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dropped: Vec<_> = priority_entries
+                .snapshot()
+                .into_iter()
+                .filter(|(_, _, item)| retired(item))
+                .filter_map(|(key, _, _)| priority_entries.remove(&key))
+                .collect();
+            let victims: Vec<_> = self
+                .cache
+                .iter()
+                .filter(|(_, item)| retired(item))
+                .map(|(key, item)| (key, item.submission_id))
+                .collect();
+            dropped.extend(victims.into_iter().filter_map(|(key, submission_id)| {
+                self.cache
+                    .store(&key)
+                    .remove_if(&key, |current| current.submission_id == submission_id)
+                    .map(|(_, item)| item)
+            }));
+            dropped
+        };
+        self.record_explicit_removals(&dropped);
+        dropped.len()
     }
 
     async fn num_entries(&self) -> usize {

@@ -1158,10 +1158,16 @@ fn scalar_index_cache(
     let cache_id = super::frag_reuse::fri_cache_id(resolved);
     let index_cache =
         super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
-    match super::local_fragment_aliases::alias_cache_namespace(index) {
+    let index_cache = match super::local_fragment_aliases::alias_cache_namespace(index) {
         Some(namespace) => index_cache.with_key_prefix(&namespace),
         None => index_cache,
-    }
+    };
+    // Tag the segment's entries so a listing that drops the segment retires them.
+    index_cache.with_index_owner(lance_core::cache::CacheEntryOwner {
+        collection: dataset.index_cache.index_collection(&index.name),
+        segment: lance_core::cache::InternalCacheKey::from_bytes(*index.uuid.as_bytes()),
+        version: dataset.version_id(),
+    })
 }
 
 fn prepare_scalar_open_state(

@@ -84,9 +84,10 @@ pub use telemetry::{describe_metrics, histogram_bounds, refresh_metrics};
 
 use std::any::TypeId;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, RwLock, Weak,
+    Arc, Mutex, RwLock, Weak,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -319,6 +320,9 @@ struct CacheState {
     activity: diagnostics::ActivityCounters,
     type_activity: diagnostics::TypeActivityRegistry,
     entry_size_accessors: RwLock<HashMap<TypeId, CacheEntrySizeAccessor>>,
+    // Per logical index: the newest manifest version observed and the segments it lists.
+    listed_segments: Mutex<HashMap<InternalCacheKey, (u64, HashSet<InternalCacheKey>)>>,
+    retired_entries: AtomicU64,
 }
 
 impl CacheState {
@@ -341,6 +345,8 @@ impl CacheState {
             activity: Default::default(),
             type_activity: diagnostics::TypeActivityRegistry::new(cache_kind, backend_kind),
             entry_size_accessors: RwLock::new(HashMap::new()),
+            listed_segments: Mutex::default(),
+            retired_entries: AtomicU64::new(0),
         }
     }
 
@@ -939,6 +945,63 @@ impl LanceCache {
     /// Combined `(wrapper_clear_epoch, backend_clear_epoch)` snapshot.
     pub fn clear_epoch(&self) -> (u64, Option<u64>) {
         (self.wrapper_clear_epoch(), self.backend_clear_epoch())
+    }
+
+    /// Record the segments a manifest lists for a logical index, and remove
+    /// the cached entries of segments it no longer lists.
+    ///
+    /// `collection` is the index's [`index_collection`](Self::index_collection);
+    /// `live` holds [`InternalCacheKey::from_bytes`] of each listed segment
+    /// UUID at `version`. Only entries admitted through
+    /// [`with_index_owner`](Self::with_index_owner) are tracked. A version no
+    /// newer than one already observed for `collection` changes nothing, so a
+    /// reader of an older version never evicts newer segments, and the backend
+    /// is scanned only when a segment listed at the previous observation is
+    /// gone. Removal is cache-only: a later open of a retired segment, such as
+    /// a historical read, loads it again. Returns the number of entries removed.
+    pub async fn retire_unlisted_index_segments(
+        &self,
+        collection: InternalCacheKey,
+        live: HashSet<InternalCacheKey>,
+        version: u64,
+    ) -> usize {
+        let dropped_segment = {
+            let mut listed = self
+                .state
+                .listed_segments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match listed.entry(collection) {
+                Entry::Occupied(mut previous) if version > previous.get().0 => {
+                    let (_, previous) =
+                        std::mem::replace(previous.get_mut(), (version, live.clone()));
+                    previous.iter().any(|segment| !live.contains(segment))
+                }
+                Entry::Occupied(_) => false,
+                Entry::Vacant(slot) => {
+                    slot.insert((version, live.clone()));
+                    false
+                }
+            }
+        };
+        if !dropped_segment {
+            return 0;
+        }
+        let removed = self
+            .state
+            .backend
+            .retire_index_segments(collection, &live, version)
+            .await;
+        self.state
+            .retired_entries
+            .fetch_add(removed as u64, Ordering::Relaxed);
+        removed
+    }
+
+    /// Entries removed by [`retire_unlisted_index_segments`](Self::retire_unlisted_index_segments)
+    /// through this wrapper, its clones, and its child namespaces.
+    pub fn retired_index_entries(&self) -> u64 {
+        self.state.retired_entries.load(Ordering::Relaxed)
     }
 
     /// Cheap lifetime diagnostics, shared with clones and child namespaces.
@@ -2498,6 +2561,91 @@ mod tests {
         async fn size_bytes(&self) -> usize {
             0
         }
+    }
+
+    #[tokio::test]
+    async fn retire_unlisted_index_segments_removes_only_replaced_segments() {
+        let cache = LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(1 << 20)));
+        let segment_key = |id| InternalCacheKey::from_bytes([id; 16]);
+        let listed = |ids: &[u8]| {
+            ids.iter()
+                .map(|id| segment_key(*id))
+                .collect::<HashSet<_>>()
+        };
+        let id_index = cache.index_collection("id_idx");
+        let other_index = cache.index_collection("other_idx");
+        let open = |collection, segment: u8, version| {
+            cache
+                .with_key_prefix(&format!("{collection:?}/{segment}/{version}"))
+                .with_index_owner(CacheEntryOwner {
+                    collection,
+                    segment: segment_key(segment),
+                    version,
+                })
+        };
+        let replaced = open(id_index, 1, 1);
+        let kept = open(id_index, 2, 1);
+        let other = open(other_index, 1, 1);
+        let untagged = cache.with_key_prefix("untagged");
+        for handle in [&replaced, &kept, &other, &untagged] {
+            handle
+                .insert_with_key(&TestKey::new(1), Arc::new(vec![1]))
+                .await;
+        }
+        let resident =
+            async |handle: &LanceCache| handle.get_with_key(&TestKey::new(1)).await.is_some();
+
+        // The first listing only records the segments.
+        assert_eq!(
+            cache
+                .retire_unlisted_index_segments(id_index, listed(&[1, 2]), 1)
+                .await,
+            0
+        );
+        // Version 2 replaces segment 1 with segment 3.
+        assert_eq!(
+            cache
+                .retire_unlisted_index_segments(id_index, listed(&[2, 3]), 2)
+                .await,
+            1
+        );
+        assert!(!resident(&replaced).await);
+        assert!(resident(&kept).await);
+        assert!(resident(&other).await, "another index keeps its segment");
+        assert!(resident(&untagged).await);
+
+        // A segment opened at version 3, while an older listing is observed:
+        // nothing at or below the newest observed version retires anything.
+        let concurrent = open(id_index, 4, 3);
+        concurrent
+            .insert_with_key(&TestKey::new(1), Arc::new(vec![4]))
+            .await;
+        for (ids, version) in [(&[1, 2][..], 1), (&[2, 3][..], 2)] {
+            assert_eq!(
+                cache
+                    .retire_unlisted_index_segments(id_index, listed(ids), version)
+                    .await,
+                0
+            );
+        }
+        // Version 3 drops segment 2. The segment opened at version 3 is not
+        // older than the listing, so it stays.
+        assert_eq!(
+            cache
+                .retire_unlisted_index_segments(id_index, listed(&[3]), 3)
+                .await,
+            1
+        );
+        assert!(!resident(&kept).await);
+        assert!(resident(&concurrent).await);
+        assert!(resident(&other).await);
+        assert_eq!(cache.retired_index_entries(), 2);
+
+        // Retirement is cache-only: a historical reader reloads the segment.
+        replaced
+            .insert_with_key(&TestKey::new(1), Arc::new(vec![1]))
+            .await;
+        assert!(resident(&replaced).await);
     }
 
     #[rstest::rstest]

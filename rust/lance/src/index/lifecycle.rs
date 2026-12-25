@@ -1780,6 +1780,32 @@ pub(in crate::index) async fn decide_segment_commit(
     Ok((transaction, requires_unchanged_snapshot))
 }
 
+/// Drop the session's cached entries of index segments this manifest no longer
+/// lists, such as segments a merge replaced. Only the newest version observed
+/// for an index retires anything (see
+/// [`LanceCache::retire_unlisted_index_segments`](lance_core::cache::LanceCache::retire_unlisted_index_segments)).
+async fn retire_unlisted_index_segments(dataset: &Dataset, indices: &[IndexMetadata]) {
+    if dataset.staged_indices.is_some() {
+        return;
+    }
+    let mut listed = HashMap::<&str, HashSet<_>>::new();
+    for segment in indices {
+        listed.entry(segment.name.as_str()).or_default().insert(
+            lance_core::cache::InternalCacheKey::from_bytes(*segment.uuid.as_bytes()),
+        );
+    }
+    for (name, segments) in listed {
+        dataset
+            .index_cache
+            .retire_unlisted_index_segments(
+                dataset.index_cache.index_collection(name),
+                segments,
+                dataset.version_id(),
+            )
+            .await;
+    }
+}
+
 #[async_trait]
 impl DatasetIndexExt for Dataset {
     type IndexBuilder<'a> = CreateIndexBuilder<'a>;
@@ -2053,6 +2079,7 @@ impl DatasetIndexExt for Dataset {
             .await?;
         let derive = || async {
             let indices = load_all_indices(self).await?;
+            retire_unlisted_index_segments(self, &indices).await;
             // Best-effort inference and unreadable format markers must be
             // retried on later calls instead of freezing an incomplete listing.
             let retry_inference = indices

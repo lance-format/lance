@@ -48,7 +48,8 @@ use crate::dataset::scanner::test_dataset::{
 use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap, Scanner};
 use crate::dataset::tests::dataset_index::create_fragmented_fts_index_with_groups;
 use crate::dataset::tests::dataset_overlay_index_masking::commit_overlay;
-use crate::dataset::{Dataset, WriteParams};
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::{CommitBuilder, Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::fts_index_fragment_bitmap;
 use crate::index::vector::VectorIndexParams;
@@ -2436,4 +2437,67 @@ async fn test_vector_search_refuses_segments_with_different_contracts(
         .with_index_segments(vec![first])
         .unwrap();
     assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 5);
+}
+
+/// A commit that replaces scalar index segments retires their cached entries
+/// once the session loads the new listing. Reads at the new and the old
+/// version still return every matching row, and the old version's reload of
+/// the replaced segments leaves the merged segment cached.
+#[tokio::test]
+async fn test_replaced_scalar_segments_leave_the_index_cache() {
+    let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    test_ds.make_segmented_scalar_index().await.unwrap();
+    let ids = async |dataset: &Dataset| {
+        let mut scanner = dataset.scan();
+        scanner.project(&["i"]).unwrap();
+        scanner.filter("i >= 150").unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        batch["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+    };
+    let dataset = test_ds.dataset;
+    // Opens and caches every segment.
+    let expected = ids(&dataset).await;
+    assert!(!expected.is_empty());
+    let segments = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert!(segments.len() > 1);
+    let cache = dataset.index_cache.clone();
+    let retired_before = cache.retired_index_entries();
+    let old_version = dataset.version().version;
+
+    let merged = dataset
+        .merge_existing_index_segments(segments.clone())
+        .await
+        .unwrap();
+    let transaction = Transaction::new(
+        old_version,
+        Operation::CreateIndex {
+            new_indices: vec![merged],
+            removed_indices: segments,
+        },
+        None,
+    );
+    let merged = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(transaction)
+        .await
+        .unwrap();
+    assert_eq!(merged.load_indices_by_name("i_idx").await.unwrap().len(), 1);
+    assert_eq!(ids(&merged).await, expected);
+    let retired = cache.retired_index_entries() - retired_before;
+    assert!(retired > 0, "the replaced segments stayed cached");
+
+    let old = merged.checkout_version(old_version).await.unwrap();
+    assert_eq!(ids(&old).await, expected);
+    assert_eq!(ids(&merged).await, expected);
+    assert_eq!(
+        cache.retired_index_entries() - retired_before,
+        retired,
+        "an older listing must not retire the merged segment"
+    );
 }

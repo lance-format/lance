@@ -31,6 +31,7 @@
 //!   keys have no readable or enumerable equivalent.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -367,6 +368,22 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
 
     /// Remove all entries.
     async fn clear(&self);
+
+    /// Remove the entries of index segments that a manifest no longer lists.
+    ///
+    /// An entry is removed when its owner, from
+    /// [`LanceCache::with_index_owner`](super::LanceCache::with_index_owner),
+    /// is in `collection`, was opened at a version older than `version`, and
+    /// names a segment not in `live`. Returns the number of entries removed.
+    /// Backends that do not keep owners remove nothing.
+    async fn retire_index_segments(
+        &self,
+        _collection: InternalCacheKey,
+        _live: &HashSet<InternalCacheKey>,
+        _version: u64,
+    ) -> usize {
+        0
+    }
 
     /// Monotonic epoch incremented whenever [`clear`](Self::clear) removes entries.
     ///
