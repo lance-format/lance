@@ -391,7 +391,7 @@ fn test_build_index_params_rejects_invalid_hnsw_options(
 #[case::ivf_rq("IVF_RQ", None, Some(0), None, Some(0), Some(0))]
 #[case::ivf_hnsw_flat("IVF_HNSW_FLAT", None, Some(0), Some(0), None, None)]
 #[case::ivf_hnsw_sq("IVF_HNSW_SQ", None, Some(0), Some(4), None, None)]
-fn test_build_index_params_ignores_unapplicable_vector_options(
+fn test_build_index_params_ignores_inapplicable_vector_options(
     #[case] index_type: &str,
     #[case] num_partitions: Option<i32>,
     #[case] num_sub_vectors: Option<i32>,
@@ -407,7 +407,7 @@ fn test_build_index_params_ignores_unapplicable_vector_options(
     request.ef_construction = ef_construction;
 
     let built = DirectoryNamespace::build_index_params(&request)
-        .expect("unapplicable vector options should remain ignored");
+        .expect("inapplicable vector options should remain ignored");
     if let DirectoryIndexParams::Vector { params, .. } = built {
         for stage in &params.stages {
             if let StageParams::SQ(sq) = stage {
