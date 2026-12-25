@@ -6349,6 +6349,7 @@ mod tests {
     use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
+    mod int8_rebalance;
     mod optimize;
     mod streaming_bounds;
 
