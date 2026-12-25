@@ -1130,6 +1130,13 @@ impl Scanner {
     }
 
     /// Set the distance thresholds for the nearest neighbor search.
+    ///
+    /// Keeps the rows whose distance is at least `lower_bound` and below
+    /// `upper_bound`. Without [`Self::refine`], an RQ index compares and
+    /// returns estimated distances, which can be negative even for L2 and
+    /// cosine, with or without a range. For these metrics a `lower_bound` of
+    /// zero or less excludes no row of an RQ index, not even one whose estimate
+    /// is below it, because no exact distance is.
     pub fn distance_range(
         &mut self,
         lower_bound: Option<f32>,

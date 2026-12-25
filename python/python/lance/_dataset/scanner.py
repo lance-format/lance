@@ -1221,6 +1221,11 @@ def _build_vector_search_query(
         Both bounds are optional. The lower bound is inclusive and the upper
         bound is exclusive, so (0.0, 1.0) keeps distances d where
         0.0 <= d < 1.0, (None, 0.5) keeps d < 0.5, and (0.5, None) keeps d >= 0.5.
+        Without ``refine_factor``, an RQ index (such as IVF_RQ) compares and
+        returns estimated distances, which can be negative even for L2 and
+        cosine, with or without a range. For these metrics a lower bound of zero
+        or less excludes no row of an RQ index, not even one whose estimate is
+        below it, because no exact distance is.
     refine_column, refine_q, refine_metric: optional
         Supply all three to rerank ``k * refine_factor`` coarse candidates
         using another Float32 fixed-size vector column. ``refine_q`` must

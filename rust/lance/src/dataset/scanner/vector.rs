@@ -52,7 +52,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
-use crate::index::vector::details::vector_index_distance_scales;
+use crate::index::vector::details::{rq_ignores_lower_bound, vector_index_distance_scales};
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, has_zero_norm, infer_vector_dim,
     validate_distance_type_for,
@@ -603,14 +603,17 @@ impl Scanner {
                     // lists, except for the upper bound of a refined search,
                     // which the ANN node leaves to refinement. An exact
                     // re-score later uses the original bounds.
-                    let ann_query = if rescored_exactly || ann_score_scale != 1.0 {
-                        Query {
-                            lower_bound: q.lower_bound.map(|lower| lower * native_distance_scale),
-                            upper_bound: q.upper_bound.map(|upper| upper * native_distance_scale),
-                            ..ann_query
-                        }
+                    let bound_scale = if rescored_exactly || ann_score_scale != 1.0 {
+                        native_distance_scale
                     } else {
-                        ann_query
+                        1.0
+                    };
+                    let ann_query = Query {
+                        lower_bound: self
+                            .ann_lower_bound(&q, &index_segments, bound_scale)
+                            .await?,
+                        upper_bound: q.upper_bound.map(|upper| upper * bound_scale),
+                        ..ann_query
                     };
                     self.ann(
                         &ann_query,
@@ -625,6 +628,7 @@ impl Scanner {
                     // WARP and XTR scores are approximate too, so a refined
                     // search leaves the upper bound to refinement here as well.
                     let ann_query = Query {
+                        lower_bound: self.ann_lower_bound(&q, &index_segments, 1.0).await?,
                         upper_bound: q.upper_bound.filter(|_| q.refine_factor.is_none()),
                         ..ann_query
                     };
@@ -983,6 +987,37 @@ impl Scanner {
         Ok(vector_index_distance_scales(metric, types, segments))
     }
 
+    /// The lower bound of the ANN node, whose scores are exact distances times
+    /// `scale`.
+    ///
+    /// A bound that [`rq_ignores_lower_bound`] becomes `f32::MIN`, not `None`:
+    /// a search without a range can return rows it did not score, at an
+    /// infinite distance.
+    async fn ann_lower_bound(
+        &self,
+        query: &Query,
+        segments: &[IndexMetadata],
+        scale: f32,
+    ) -> Result<Option<f32>> {
+        let scaled = query.lower_bound.map(|lower| lower * scale);
+        let Some(metric) = query.metric_type else {
+            return Ok(scaled);
+        };
+        // Look up the index types only for a bound that RQ would ignore.
+        if !rq_ignores_lower_bound(metric, query.lower_bound, [IndexType::IvfRq]) {
+            return Ok(scaled);
+        }
+        let types = self
+            .dataset
+            .vector_index_types_for_segments(&query.column, segments)
+            .await?;
+        if rq_ignores_lower_bound(metric, query.lower_bound, types) {
+            Ok(Some(f32::MIN))
+        } else {
+            Ok(scaled)
+        }
+    }
+
     // The batch ANN node cuts each query at its own k. Expand only its
     // candidate budget, keeping the original k for the exact scoring stage.
     fn batch_ann_query(q: &Query) -> Result<Query> {
@@ -1012,12 +1047,18 @@ impl Scanner {
         let (native_distance_scale, ann_score_scale) =
             self.indexed_distance_scales(q, index_segments).await?;
         let mut batch_query = Self::batch_ann_query(q)?;
-        if !fallback_fragments.is_empty() || q.refine_factor.is_some() || ann_score_scale != 1.0 {
-            // The ANN scan uses native bounds. BatchRefineExec receives
-            // the original query for exact rescoring.
-            batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
-            batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
-        }
+        // The ANN scan uses native bounds. BatchRefineExec receives
+        // the original query for exact rescoring.
+        let bound_scale = if !fallback_fragments.is_empty()
+            || q.refine_factor.is_some()
+            || ann_score_scale != 1.0
+        {
+            native_distance_scale
+        } else {
+            1.0
+        };
+        batch_query.lower_bound = self.ann_lower_bound(q, index_segments, bound_scale).await?;
+        batch_query.upper_bound = q.upper_bound.map(|bound| bound * bound_scale);
         if q.refine_factor.is_some()
             && self.quantized_refine_factor.is_none()
             && q.maximum_nprobes == Some(q.minimum_nprobes)

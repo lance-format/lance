@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::as_primitive_array;
 use arrow::datatypes::Int32Type;
@@ -54,6 +56,8 @@ use lance_index::vector::{ApproxMode, DIST_COL, Query, VectorIndex};
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, IndexType};
 use lance_linalg::distance::{DistanceType, MetricType};
 use lance_table_runtime::caches::RowIdSequenceKey;
+use mock_instant::thread_local::MockClock;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
@@ -66,7 +70,7 @@ use crate::dataset::scanner::test_dataset::{
     TestVectorDataset, assert_query_index_field, batch_knn_two_queries, batch_row_ids,
     make_binary_vector_dataset,
 };
-use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap, Scanner};
+use crate::dataset::scanner::{MetadataRequest, PageRequest, RowAddrMask, RowAddrTreeMap, Scanner};
 use crate::dataset::tests::dataset_scanner_segments::FragmentVectorFixture;
 use crate::dataset::transaction::Operation;
 use crate::dataset::{Dataset, UpdateBuilder, WriteDestination, WriteParams};
@@ -83,7 +87,7 @@ use crate::session::index_caches::{
 };
 // Imported through the public `io::exec` re-export rather than the crate-private
 // `knn` module, so the tests below cover that surface too.
-use crate::io::exec::{ANNIvfBatchExec, QUERY_INDEX_COL};
+use crate::io::exec::{ANNIvfBatchExec, ANNIvfSubIndexExec, QUERY_INDEX_COL};
 use crate::utils::test::serializing_cache::SerializingCacheBackend;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
@@ -4301,6 +4305,422 @@ async fn test_refined_multivector_knn_keeps_in_range_rows_past_the_approximate_u
     let expected = search(false).await;
     assert_eq!(expected, (6..=14).collect());
     assert_eq!(search(true).await, expected);
+}
+
+const NEAR_DIM: usize = 64;
+const NEAR_QUERIES: usize = 16;
+
+/// 256 random rows under a 2-bit RQ index, and queries that are the first rows
+/// plus 2% noise.
+///
+/// The noise moves the exact distance of a query to its source row by its
+/// square, but the RQ estimate in proportion. The estimate is then as likely
+/// below zero as above, by far more than rounding. All other rows are far away:
+/// over 20 for L2 and 0.25 for cosine.
+///
+/// Row `i` is moved by `spread` along axis `i % num_partitions`, and the
+/// centroids lie there too. The rotation is fixed so the estimates repeat.
+async fn near_duplicate_rq_dataset(
+    index: IndexType,
+    metric: DistanceType,
+    is_multivector: bool,
+    num_partitions: usize,
+    spread: f32,
+) -> (Dataset, FixedSizeListArray) {
+    const ROWS: usize = 256;
+    let fsl = |values: Vec<f32>| {
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), NEAR_DIM as i32)
+            .unwrap()
+    };
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut values = (0..ROWS * NEAR_DIM)
+        .map(|_| rng.random_range(-1.75_f32..1.75))
+        .collect::<Vec<_>>();
+    for row in 0..ROWS {
+        values[row * NEAR_DIM + row % num_partitions] += spread;
+    }
+    let queries = fsl(values[..NEAR_QUERIES * NEAR_DIM]
+        .iter()
+        .map(|value| value + 0.02 * rng.random_range(-1.75_f32..1.75))
+        .collect());
+    let mut centroids = vec![0.0; num_partitions * NEAR_DIM];
+    for partition in 0..num_partitions {
+        centroids[partition * NEAR_DIM + partition] = spread;
+    }
+
+    let vectors = fsl(values);
+    let column: ArrayRef = if is_multivector {
+        Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", vectors.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(vec![1; ROWS]),
+            Arc::new(vectors),
+            None,
+        ))
+    } else {
+        Arc::new(vectors)
+    };
+    let ids = Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("id", ids), ("vec", column)]).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ivf = IvfBuildParams::try_with_centroids(num_partitions, Arc::new(fsl(centroids))).unwrap();
+    let mut rq = RQBuildParams::with_rotation_type(2, RQRotationType::Fast);
+    let mut rotation = RabitQuantizer::new::<Float32Type>(2, NEAR_DIM as i32)
+        .metadata_ref()
+        .clone();
+    for (i, signs) in rotation
+        .fast_rotation_signs
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        *signs = (i * 37 + 19) as u8;
+    }
+    rq.rotation = Some(rotation);
+    let params = match index {
+        IndexType::IvfRq => VectorIndexParams::with_ivf_rq_params(metric, ivf, rq),
+        IndexType::IvfHnswRq => {
+            let hnsw = HnswBuildParams::default().num_edges(8).ef_construction(32);
+            VectorIndexParams::with_ivf_hnsw_rq_params(metric, ivf, hnsw, rq)
+        }
+        _ => unreachable!(),
+    };
+    dataset
+        .create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    (dataset, queries)
+}
+
+/// The query of the first ANN node that searches partitions.
+fn find_ann_query(plan: &dyn ExecutionPlan) -> Option<&Query> {
+    if let Some(ann) = plan.downcast_ref::<ANNIvfBatchExec>() {
+        return Some(ann.query());
+    }
+    if let Some(ann) = plan.downcast_ref::<ANNIvfSubIndexExec>() {
+        return Some(ann.query());
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| find_ann_query(child.as_ref()))
+}
+
+/// An RQ estimate can be negative, which no exact L2 or cosine distance is. A
+/// lower bound of zero must not drop those rows, whichever way the index is
+/// searched.
+#[rstest]
+#[tokio::test]
+async fn test_rq_zero_lower_bound_keeps_near_matches(
+    #[values(IndexType::IvfRq, IndexType::IvfHnswRq)] index: IndexType,
+    #[values(DistanceType::L2, DistanceType::Cosine)] metric: DistanceType,
+    #[values(None, Some(4))] refine: Option<u32>,
+) {
+    let (mut dataset, queries) = near_duplicate_rq_dataset(index, metric, false, 2, 0.25).await;
+    let upper = if metric == DistanceType::L2 {
+        20.0
+    } else {
+        0.25
+    };
+    let in_range = (Some(0.0), Some(upper));
+
+    let scan = |dataset: &Dataset, query: &dyn Array, range: (Option<f32>, Option<f32>)| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", query, 10)
+            .unwrap()
+            .distance_metric(metric)
+            .nprobes(2)
+            .ef(256)
+            .distance_range(range.0, range.1)
+            .project(&["id"])
+            .unwrap();
+        if let Some(factor) = refine {
+            scan.refine(factor);
+        }
+        scan
+    };
+    let distances = |batch: &RecordBatch| {
+        batch[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .to_vec()
+    };
+    // `(query index, id)` of every row.
+    let matches = |batch: &RecordBatch| {
+        batch[QUERY_INDEX_COL]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(batch["id"].as_primitive::<Int32Type>().values().to_vec())
+            .collect::<BTreeSet<_>>()
+    };
+    let sources = (0..NEAR_QUERIES as i32)
+        .map(|query| (query, query))
+        .collect::<BTreeSet<_>>();
+
+    let mut exact = scan(&dataset, &queries, in_range);
+    let exact = exact.use_index(false).try_into_batch().await.unwrap();
+    assert_eq!(matches(&exact), sources);
+
+    // Without a lower bound the index finds every row, some at a negative
+    // distance. A lower bound of zero changes neither.
+    let unbounded = scan(&dataset, &queries, (None, Some(upper)))
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(matches(&unbounded), sources);
+    assert_eq!(
+        distances(&unbounded).iter().any(|distance| *distance < 0.0),
+        refine.is_none()
+    );
+    let bounded_scan = scan(&dataset, &queries, in_range);
+    let batch = bounded_scan.try_into_batch().await.unwrap();
+    assert_eq!(matches(&batch), sources, "batch");
+    assert_eq!(distances(&batch), distances(&unbounded));
+
+    // The bound is part of the serialized plan, so it has to be finite.
+    let plan = bounded_scan.create_plan().await.unwrap();
+    let ann_query = find_ann_query(plan.as_ref()).unwrap();
+    assert!(ann_query.lower_bound.unwrap().is_finite());
+
+    let batch = scan(&dataset, &queries, (Some(0.0), None))
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert!(matches(&batch).is_superset(&sources), "no upper bound");
+
+    for query in 0..NEAR_QUERIES {
+        let batch = scan(&dataset, &queries.value(query), in_range)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        assert_eq!(ids, &[query as i32], "single");
+    }
+
+    let mut filtered = scan(&dataset, &queries, in_range);
+    filtered.filter("id % 2 = 0").unwrap().prefilter(true);
+    let batch = filtered.try_into_batch().await.unwrap();
+    let mut even = sources.clone();
+    even.retain(|(_, id)| id % 2 == 0);
+    assert_eq!(matches(&batch), even, "prefilter");
+
+    if index == IndexType::IvfRq {
+        let mut quantized = scan(&dataset, &queries, in_range);
+        quantized.quantized_refine(4);
+        let batch = quantized.try_into_batch().await.unwrap();
+        assert_eq!(matches(&batch), sources, "quantized refine");
+    }
+
+    // The index's candidates are merged with rows outside the index.
+    let first_unindexed = 1000;
+    let unindexed = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![first_unindexed])) as ArrayRef,
+        ),
+        ("vec", Arc::new(queries.slice(1, 1)) as ArrayRef),
+    ])
+    .unwrap();
+    let schema = unindexed.schema();
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(unindexed)], schema), None)
+        .await
+        .unwrap();
+    let batch = scan(&dataset, &queries, in_range)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut indexed = matches(&batch);
+    indexed.retain(|(_, id)| *id < first_unindexed);
+    assert_eq!(indexed, sources, "unindexed rows");
+}
+
+/// WARP (IVF_RQ) and XTR (IVF_HNSW_RQ) bound a document by its approximate
+/// distance as well.
+#[rstest]
+#[tokio::test]
+async fn test_rq_zero_lower_bound_keeps_near_multivector_matches(
+    #[values(IndexType::IvfRq, IndexType::IvfHnswRq)] index: IndexType,
+    #[values(None, Some(4))] refine: Option<u32>,
+) {
+    let (dataset, queries) =
+        near_duplicate_rq_dataset(index, DistanceType::Cosine, true, 2, 0.25).await;
+    for query in 0..NEAR_QUERIES {
+        for use_index in [false, true] {
+            let mut scan = dataset.scan();
+            scan.nearest("vec", &queries.value(query), 10)
+                .unwrap()
+                .distance_metric(DistanceType::Cosine)
+                .use_index(use_index)
+                .nprobes(2)
+                .ef(256)
+                .distance_range(Some(0.0), Some(0.25))
+                .project(&["id"])
+                .unwrap();
+            if use_index && let Some(factor) = refine {
+                scan.refine(factor);
+            }
+            let batch = scan.try_into_batch().await.unwrap();
+            let ids = batch["id"].as_primitive::<Int32Type>().values();
+            assert_eq!(ids, &[query as i32], "use_index={use_index}");
+        }
+    }
+}
+
+/// Late search can return the rows of a selective prefilter without scoring
+/// them, at an infinite distance. A search with a lower bound of zero has a
+/// range, so it must score them.
+#[rstest]
+#[tokio::test]
+async fn test_rq_zero_lower_bound_scores_every_row(
+    #[values(IndexType::IvfRq, IndexType::IvfHnswRq)] index: IndexType,
+) {
+    // The allowed rows lie in 16 of the 32 partitions.
+    let (dataset, queries) =
+        near_duplicate_rq_dataset(index, DistanceType::L2, false, 32, 40.0).await;
+    let allowed = 0..NEAR_QUERIES as i32;
+    for query in 0..NEAR_QUERIES {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", &queries.value(query), allowed.len())
+            .unwrap()
+            .minimum_nprobes(2)
+            .distance_range(Some(0.0), None)
+            .filter(&format!("id < {}", allowed.end))
+            .unwrap()
+            .prefilter(true)
+            .project(&["id"])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, allowed.clone().collect::<Vec<_>>(), "query={query}");
+        let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+        assert!(distances.iter().all(|distance| distance.is_finite()));
+    }
+}
+
+/// The manifest can declare another type for an RQ index. The files decide.
+#[tokio::test]
+async fn test_rq_zero_lower_bound_uses_the_physical_index_type() {
+    let metric = DistanceType::L2;
+    let (mut dataset, queries) =
+        near_duplicate_rq_dataset(IndexType::IvfRq, metric, false, 2, 0.25).await;
+    let original = dataset.load_indices().await.unwrap()[0].clone();
+    let modified = lance_table::format::IndexMetadata {
+        index_details: Some(Arc::new(
+            crate::index::vector::details::vector_index_details(
+                &VectorIndexParams::ivf_flat(2, metric),
+                None,
+            ),
+        )),
+        ..original.clone()
+    };
+    dataset = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset.clone())),
+        Operation::CreateIndex {
+            new_indices: vec![modified],
+            removed_indices: vec![original],
+        },
+        Some(dataset.version().version),
+        None,
+        None,
+        Default::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    for query in 0..NEAR_QUERIES {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", &queries.value(query), 10)
+            .unwrap()
+            .distance_metric(metric)
+            .nprobes(2)
+            .distance_range(Some(0.0), Some(20.0))
+            .project(&["id"])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        assert_eq!(ids, &[query as i32]);
+    }
+}
+
+/// Cursor pagination returns RQ estimates as they are, and bounds them itself.
+/// With one row per page, the second page resumes after a negative distance.
+#[rstest]
+#[tokio::test]
+async fn test_rq_zero_lower_bound_keeps_near_paginated_matches(
+    #[values(DistanceType::L2, DistanceType::Cosine)] metric: DistanceType,
+) {
+    MockClock::set_system_time(Duration::from_secs(1_700_000_000));
+    let (dataset, queries) =
+        near_duplicate_rq_dataset(IndexType::IvfRq, metric, false, 2, 0.25).await;
+    let mut has_negative_distance = false;
+    for query in 0..NEAR_QUERIES {
+        let mut pages = Vec::new();
+        for lower in [Some(0.0), None] {
+            let mut rows = Vec::new();
+            let mut token: Option<String> = None;
+            for _ in 0..2 {
+                let mut page = PageRequest::new(NonZeroUsize::new(1).unwrap());
+                if let Some(token) = &token {
+                    page = page.with_page_token(token);
+                }
+                let mut scan = dataset.scan();
+                scan.nearest("vec", &queries.value(query), 10)
+                    .unwrap()
+                    .distance_metric(metric)
+                    .distance_range(lower, None)
+                    .paginate(page);
+                let stream = scan
+                    .try_into_stream_with_metadata(MetadataRequest::new())
+                    .await
+                    .unwrap();
+                let metadata = stream.metadata_handle();
+                let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+                for batch in &batches {
+                    let ids = batch["id"].as_primitive::<Int32Type>().values();
+                    let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+                    rows.extend(ids.iter().copied().zip(distances.iter().copied()));
+                }
+                token = metadata.metadata().unwrap().next_page_token.clone();
+            }
+            pages.push(rows);
+        }
+        assert_eq!(pages[0], pages[1], "query={query}");
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].0, query as i32);
+        has_negative_distance |= pages[0][0].1 < 0.0;
+    }
+    assert!(has_negative_distance);
+}
+
+/// A dot distance can be negative, so a lower bound of zero does exclude rows.
+#[tokio::test]
+async fn test_rq_zero_lower_bound_excludes_negative_dot_distances() {
+    let (dataset, queries) =
+        near_duplicate_rq_dataset(IndexType::IvfRq, DistanceType::Dot, false, 2, 0.25).await;
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &queries.value(0), 256)
+        .unwrap()
+        .distance_metric(DistanceType::Dot)
+        .nprobes(2)
+        .distance_range(Some(0.0), None)
+        .project(&["id"])
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+    assert!(!distances.is_empty());
+    assert!(distances.iter().all(|distance| *distance >= 0.0));
 }
 
 /// With unindexed rows, an unrefined search re-scores the index's candidates
