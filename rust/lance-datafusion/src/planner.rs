@@ -1558,6 +1558,57 @@ impl Planner {
         Ok(resolved)
     }
 
+    /// Create Logical [Expr] for a value assigned to a column of type `target`.
+    ///
+    /// The same as [`Self::parse_expr`], except that a number such as `19.99`
+    /// assigned to a decimal column keeps the digits as written. Parsed as a
+    /// float, it would keep only about 16 significant digits, and the cast to the
+    /// column type would store a different value.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use datafusion::prelude::Expr;
+    /// use datafusion::scalar::ScalarValue;
+    /// use lance_datafusion::planner::Planner;
+    ///
+    /// let target = DataType::Decimal128(38, 18);
+    /// let schema = Schema::new(vec![Field::new("amount", target.clone(), true)]);
+    /// let planner = Planner::new(Arc::new(schema));
+    /// let expr = planner
+    ///     .parse_assignment_expr("1.234567890123456789", &target)
+    ///     .unwrap();
+    /// assert_eq!(
+    ///     expr,
+    ///     Expr::Literal(ScalarValue::Decimal128(Some(1234567890123456789), 19, 18), None)
+    /// );
+    /// ```
+    pub fn parse_assignment_expr(&self, expr: &str, target: &ArrowDataType) -> Result<Expr> {
+        let parsed = self.parse_expr(expr)?;
+        if !target.is_decimal() || matches!(parsed, Expr::Column(_)) {
+            return Ok(parsed);
+        }
+        let decimal = match parse_sql_expr(expr)? {
+            SQLExpr::Value(ValueWithSpan {
+                value: Value::Number(number, _),
+                ..
+            }) => parse_decimal(&number, false),
+            SQLExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } => match *expr {
+                SQLExpr::Value(ValueWithSpan {
+                    value: Value::Number(number, _),
+                    ..
+                }) => parse_decimal(&number, true),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(decimal.map_or(parsed, |decimal| Expr::Literal(decimal, None)))
+    }
+
     /// Try to decode bytes from hex literal string.
     ///
     /// Copied from datafusion because this is not public.

@@ -651,7 +651,7 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
     let schema: Arc<ArrowSchema> = Arc::new(dataset_schema.into());
     let planner = Planner::new(schema.clone());
     let mut expr = planner
-        .parse_expr(value)
+        .parse_assignment_expr(value, &field.data_type())
         .map_err(box_error)
         .context(InvalidInputSnafu {})?;
 
@@ -2190,6 +2190,41 @@ mod tests {
             result.new_dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
             0
         );
+    }
+
+    #[rstest]
+    #[case::scale_18(DataType::Decimal128(38, 18), "1.234567890123456789")]
+    #[case::negative(DataType::Decimal128(38, 18), "-1.234567890123456789")]
+    #[case::integer_past_u64(DataType::Decimal128(38, 0), "12345678901234567890123456789")]
+    #[case::decimal256(
+        DataType::Decimal256(60, 20),
+        "1234567890123456789012345678901234567890.12345678901234567891"
+    )]
+    #[tokio::test]
+    async fn test_update_decimal_with_number_keeps_digits(
+        #[case] data_type: DataType,
+        #[case] value: &str,
+    ) {
+        // Arrow parses the text of a decimal exactly.
+        let parse =
+            |text: &str| arrow_cast::cast(&StringArray::from(vec![text]), &data_type).unwrap();
+        let batch = RecordBatch::try_from_iter([("amount", parse("0"))]).unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let result = UpdateBuilder::new(Arc::new(dataset))
+            .set("amount", value)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(batch["amount"].as_ref(), parse(value).as_ref());
     }
 
     #[tokio::test]
