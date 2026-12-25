@@ -344,6 +344,50 @@ def test_lsm_scanner_with_memtables(tmp_path):
     assert len(offset_table) == 2, "Offset-only LSM scan should not require a limit"
 
 
+@pytest.mark.parametrize(
+    ("filter", "expected"),
+    [
+        ("userId = 20", [2]),
+        ("X = 3", [1]),
+        ("score = 0.1", [1]),
+        ("score IN (0.1, 0.3)", [1, 3]),
+        ("json_get_int(doc, 'k') = 5", [3]),
+        ("contains_tokens(text, 'red')", [1, 3]),
+    ],
+)
+def test_lsm_scanner_filter_matches_dataset(tmp_path, filter, expected):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("userId", pa.int64()),
+            pa.field("x", pa.int64()),
+            pa.field("X", pa.int64()),
+            pa.field("score", pa.float32()),
+            pa.field("text", pa.utf8()),
+            pa.field("doc", pa.json_()),
+        ]
+    )
+    docs = pa.array(['{"k": 1}', '{"k": 3}', '{"k": 5}'])
+    table = pa.table(
+        [
+            pa.array([1, 2, 3], pa.int64()),
+            pa.array([10, 20, 30], pa.int64()),
+            pa.array([1, 2, 3], pa.int64()),
+            pa.array([3, 2, 1], pa.int64()),
+            pa.array([0.1, 0.2, 0.3], pa.float32()),
+            pa.array(["red fox", "blue cat", "red dog"]),
+            pa.ExtensionArray.from_storage(pa.json_(), docs),
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(table, tmp_path / "ds")
+    ds.initialize_mem_wal()
+
+    assert ds.to_table(filter=filter)["id"].to_pylist() == expected
+    result = LsmScanner.latest(ds).filter(filter).to_table()
+    assert sorted(result["id"].to_pylist()) == expected
+
+
 def test_lsm_scanner_order_by(tmp_path):
     def rows(ids, names):
         return pa.table({"id": ids, "name": names}, schema=_LOOKUP_SCHEMA)

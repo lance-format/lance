@@ -576,6 +576,16 @@ fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     }
 }
 
+/// Narrows the literals compared with a column in `expr` to the column's type,
+/// as [`resolve_expr`] does, so `float32_col = 0.1` compares as `Float32`.
+///
+/// Unlike [`resolve_expr`], a comparison whose literal does not convert to the
+/// column type, such as `int32_col = '3'`, is kept for DataFusion to coerce. Use
+/// it for expressions that DataFusion's own SQL planner built.
+pub fn resolve_comparisons(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
+    resolve_operand(expr, schema)
+}
+
 /// Whether `op` is arithmetic on its operands. A literal operand of
 /// arithmetic on a column is narrowed to the column's type when it converts,
 /// so `int32_col * 2` stays `Int32`. One that does not, such as the `1.5` in
@@ -766,6 +776,31 @@ mod tests {
     use arrow_array::{Array, RecordBatch};
     use arrow_schema::{Field, Schema as ArrowSchema};
     use datafusion::common::Column;
+
+    #[test]
+    fn test_resolve_comparisons_keeps_unconvertible_literals() {
+        let schema = ArrowSchema::new(vec![
+            Field::new("f", DataType::Float32, true),
+            Field::new("i", DataType::Int32, true),
+        ]);
+        let column = |name: &str| Expr::Column(Column::from_name(name));
+        let kept = column("i").eq(lit("3"));
+        assert!(resolve_expr(&kept, &schema).is_err());
+
+        let expr = column("f").eq(lit(0.1_f64)).and(kept.clone());
+        assert_eq!(
+            resolve_comparisons(&expr, &schema).unwrap(),
+            column("f").eq(lit(0.1_f32)).and(kept.clone())
+        );
+
+        let expr = !column("f")
+            .in_list(vec![lit(0.1_f64)], false)
+            .or(kept.clone());
+        assert_eq!(
+            resolve_comparisons(&expr, &schema).unwrap(),
+            !column("f").in_list(vec![lit(0.1_f32)], false).or(kept)
+        );
+    }
 
     #[test]
     fn test_arrow_column_types_match_lance() {

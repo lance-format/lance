@@ -47,7 +47,9 @@ use lance_arrow::FieldExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, LANCE_FIELD_ID_KEY};
 use lance_core::{Error, Result};
+use lance_datafusion::logical_expr::resolve_comparisons;
 use lance_datafusion::planner::resolve_column;
+use lance_datafusion::udf::register_functions;
 
 mod block_list;
 mod builder;
@@ -219,19 +221,25 @@ fn quote_column_names(expr: &mut SqlExpr, columns: &Fields, state: &SessionState
 /// scan does the same, except that it only matches SQL keywords such as `USER`
 /// exactly. Here, a name in double quotes or backticks matches exactly.
 /// Unquoted struct children are lowercased: `info.Score` reads `score`.
+///
+/// As in a filter on [`crate::Dataset::scan`], Lance's SQL functions are
+/// available, and a literal compared with a column takes the column's type.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
     let df_schema = unload_blob_v2_schema(schema)
         .to_dfschema()
         .map_err(|e| Error::invalid_input(format!("Failed to create DFSchema: {}", e)))?;
-    let state = SessionContext::new().state();
+    let ctx = SessionContext::new();
+    register_functions(&ctx);
+    let state = ctx.state();
     let dialect = state.config_options().sql_parser.dialect;
-    state
+    let expr = state
         .sql_to_expr_with_alias(filter_expr, &dialect)
         .and_then(|mut sql_expr| {
             quote_column_names(&mut sql_expr.expr, df_schema.as_arrow().fields(), &state);
             state.create_logical_expr_from_sql_expr(sql_expr, &df_schema)
         })
-        .map_err(|e| Error::invalid_input(format!("Failed to parse filter expression: {}", e)))
+        .map_err(|e| Error::invalid_input(format!("Failed to parse filter expression: {}", e)))?;
+    resolve_comparisons(&expr, df_schema.as_arrow())
 }
 
 pub(crate) fn validate_overfetch_factor(factor: f64) -> Result<f64> {
@@ -413,4 +421,152 @@ pub(super) fn coerce_f16_fsl_query(
         coerce_f16_query(query.value(0))?,
         None,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Float32Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    };
+    use arrow_schema::Fields;
+    use rstest::rstest;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::Dataset;
+    use crate::dataset::mem_wal::index::IndexStore;
+    use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+
+    const PRIMARY_KEY: &str = "lance-schema:unenforced-primary-key";
+
+    fn rows() -> RecordBatch {
+        let nested = Fields::from(vec![
+            Field::new("Name", DataType::Utf8, true),
+            Field::new("score", DataType::Float32, true),
+        ]);
+        let key = Field::new("id", DataType::Int32, false)
+            .with_metadata(HashMap::from([(PRIMARY_KEY.into(), "true".into())]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            key,
+            Field::new("userId", DataType::Int32, true),
+            Field::new("x", DataType::Int32, true),
+            Field::new("X", DataType::Int32, true),
+            Field::new("f", DataType::Float32, true),
+            Field::new("t", DataType::Utf8, true),
+            Field::new("s", DataType::Struct(nested.clone()), true),
+        ]));
+        let names = StringArray::from(vec!["n1", "n2", "n3", "n4"]);
+        let floats = Float32Array::from(vec![0.1, 0.2, 0.3, 0.5]);
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![4, 3, 2, 1])),
+                Arc::new(floats.clone()),
+                Arc::new(StringArray::from(vec![
+                    "red fox", "blue cat", "red dog", "Cat",
+                ])),
+                Arc::new(StructArray::new(
+                    nested,
+                    vec![Arc::new(names), Arc::new(floats)],
+                    None,
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn ids(batch: &RecordBatch) -> Vec<i32> {
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The filter returns `expected` from the base table and from a memtable,
+    /// and `Dataset::scan` returns the same rows when it accepts the filter.
+    #[rstest]
+    #[case::mixed_case_column("userId = 30", &[3], true)]
+    #[case::columns_differing_in_case("X = 3", &[2], true)]
+    #[case::lowercase_of_two("x = 3", &[3], true)]
+    #[case::float32_literal("f = 0.1", &[1], true)]
+    #[case::float32_in_list("f IN (0.1, 0.3)", &[1, 3], true)]
+    #[case::float32_between("f BETWEEN 0.1 AND 0.3", &[1, 2, 3], true)]
+    #[case::negated_float32("NOT (f = 0.1)", &[2, 3, 4], true)]
+    #[case::nested_float32("s.score = 0.2 OR x = 4", &[2, 4], true)]
+    #[case::lance_function("contains_tokens(t, 'red')", &[1, 3], true)]
+    #[case::uppercase_function("LOWER(t) = 'cat'", &[4], true)]
+    #[case::uppercase_name_of_lowercase_column("ID = 2", &[2], true)]
+    #[case::double_quoted_column("\"userId\" = 30", &[3], false)]
+    #[case::string_literal_for_integer("x = '3'", &[3], false)]
+    #[tokio::test]
+    async fn filter_selects_the_rows_a_dataset_scan_selects(
+        #[case] filter: &str,
+        #[case] expected: &[i32],
+        #[case] dataset_accepts: bool,
+    ) {
+        let batch = rows();
+        let schema = batch.schema();
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", dir.path().to_str().unwrap());
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], schema.clone());
+        let base = Arc::new(Dataset::write(reader, &uri, None).await.unwrap());
+
+        if dataset_accepts {
+            let mut scan = base.scan();
+            scan.filter(filter).unwrap();
+            assert_eq!(ids(&scan.try_into_batch().await.unwrap()), expected);
+        }
+
+        let from_base = LsmScanner::new(base, vec![], vec!["id".to_string()])
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(ids(&from_base), expected, "base table: {filter}");
+
+        let store = BatchStore::with_capacity(8);
+        let mut index = IndexStore::new();
+        index.enable_pk_index(&[("id".into(), 0)]);
+        let (position, offset, _) = store.append(batch.clone()).unwrap();
+        index
+            .insert_with_batch_position(&batch, offset, Some(position))
+            .unwrap();
+        let memtables = InMemoryMemTables {
+            active: InMemoryMemTableRef {
+                batch_store: Arc::new(store),
+                index_store: Arc::new(index),
+                schema: schema.clone(),
+                generation: 1,
+            },
+            frozen: vec![],
+        };
+        let from_memtable = LsmScanner::without_base_table(
+            schema,
+            "memory://filter",
+            vec![],
+            vec!["id".to_string()],
+        )
+        .with_in_memory_memtables(Uuid::new_v4(), memtables)
+        .filter(filter)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+        assert_eq!(ids(&from_memtable), expected, "memtable: {filter}");
+    }
+
+    #[test]
+    fn filter_accepts_json_functions() {
+        let schema = ArrowSchema::new(vec![Field::new("doc", DataType::LargeBinary, true)]);
+        for filter in ["json_get_int(doc, 'k') = 5", "json_exists(doc, '$.k')"] {
+            parse_filter_expr(&schema, filter).unwrap();
+        }
+    }
 }
