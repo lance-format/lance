@@ -160,7 +160,7 @@ async fn test_remap_partial_map_does_not_keep_index() {
     assert!(
         !remap_deletes_all_indexed_rows(
             &legacy_dataset,
-            index_meta.fragment_bitmap.as_ref().unwrap(),
+            output.fragment_bitmap.as_ref().unwrap(),
             &RowAddrTranslator::sync(complete_remap.clone()),
         )
         .await
