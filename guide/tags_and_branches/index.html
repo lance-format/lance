@@ -422,6 +422,17 @@ New versions are created by writes (append/overwrite/index operations).</p>
 <p>Each branch maintains its own linear version history, so version numbers may overlap across branches. Use <code>(branch_name, version_number)</code> tuples as global identifiers for operations like <code>checkout_version</code> and <code>tags.create</code>.</p>
 <p><code>"main"</code> is reserved for the default branch. Use <code>"main"</code> or <code>None</code> when referring to the default branch in reference tuples or checkout APIs, but choose a different name when creating, deleting, or updating branches.</p>
 </div>
+<h3 id="opening-a-managed-branch-from-rust">Opening a managed branch from Rust<a class="headerlink" href="#opening-a-managed-branch-from-rust" title="Permanent link">&para;</a></h3>
+<p>A namespace that manages table versions must keep branch references under
+<code>_refs/branches/</code> at the table root to support direct reads from the Rust SDK.
+<code>DatasetBuilder::from_namespace(...)</code> uses the catalog to locate the
+manifest. For a non-main branch, the SDK also reads the branch reference to
+distinguish a branch from one later created under the same name.</p>
+<p>For example, if <code>_refs/branches/dev.json</code> is missing, loading a dataset with
+<code>with_branch("dev", Some(2))</code> fails with <code>RefNotFound</code> even if the catalog
+returns a readable manifest for version 2. Opening the latest version with
+<code>with_branch("dev", None)</code> requires the same reference. Delegated
+<code>QueryTable</code> requests are outside the scope of this requirement.</p>
 <h3 id="create-and-checkout-branches">Create and checkout branches<a class="headerlink" href="#create-and-checkout-branches" title="Permanent link">&para;</a></h3>
 <div class="tabbed-set tabbed-alternate" data-tabs="2:3"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><input id="__tabbed_2_3" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">Python</label><label for="__tabbed_2_2">Rust</label><label for="__tabbed_2_3">Java</label></div>
 <div class="tabbed-content">
@@ -639,6 +650,7 @@ the source storage or forcibly deleting a source branch.</p>
       <a class="ld-toc__h2" href="#tags">Tags</a>
       <a class="ld-toc__h3" href="#publish-a-validated-snapshot">Publish a validated snapshot</a>
       <a class="ld-toc__h2" href="#branches">Branches</a>
+      <a class="ld-toc__h3" href="#opening-a-managed-branch-from-rust">Opening a managed branch from Rust</a>
       <a class="ld-toc__h3" href="#create-and-checkout-branches">Create and checkout branches</a>
       <a class="ld-toc__h3" href="#list-branches">List branches</a>
       <a class="ld-toc__h3" href="#replace-branch-metadata">Replace branch metadata</a>

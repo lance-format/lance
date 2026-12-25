@@ -464,6 +464,8 @@ to Blob v2 before encoding. Older files keep their original encoding.</p>
 </tr>
 </tbody>
 </table>
+<p>Version <code>2.1</code> cannot store blobs inside a list. Such a write fails, and so does
+compacting a list of blobs into <code>2.1</code>. Use <code>2.2</code> or later for lists of blobs.</p>
 <h3 id="mixing-legacy-blob-and-blob-v2-files">Mixing legacy Blob and Blob v2 files<a class="headerlink" href="#mixing-legacy-blob-and-blob-v2-files" title="Permanent link">&para;</a></h3>
 <p>Append with <code>data_storage_version="2.2"</code> to start writing Blob v2 into an
 existing <code>2.0</code> or <code>2.1</code> dataset. Both legacy blob-marked binary inputs and
