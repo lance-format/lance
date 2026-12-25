@@ -75,12 +75,12 @@ async fn test_sql_preserves_finer_unit_timestamps() {
     let ds = test_dataset("memory://sqlwire_ts").await;
     let t = "TIMESTAMP '2025-01-01T00:00:01.5Z'";
     let q_ms = "SELECT id FROM dataset WHERE ts_ms = TIMESTAMP '2025-01-01 00:00:01.0005'";
-    let q_hav = format!("SELECT id FROM dataset GROUP BY id, ts_s HAVING ts_s = {t}");
+    let q_having = format!("SELECT id FROM dataset GROUP BY id, ts_s HAVING ts_s = {t}");
     let q_case = format!("SELECT CASE WHEN ts_s = {t} THEN 1 ELSE 0 END FROM dataset ORDER BY id");
     let q_cnt = format!("SELECT COUNT(*) FROM dataset WHERE ts_s < {t}");
     let q_join = format!("SELECT d.id FROM dataset d JOIN rhs r ON d.id = r.id AND d.ts_s = {t}");
     assert!(ids(&ds, q_ms).await.is_empty());
-    assert!(ids(&ds, &q_hav).await.is_empty());
+    assert!(ids(&ds, &q_having).await.is_empty());
     assert_eq!(col_i64(&ds, &q_case, 0).await, [0; 5]);
     assert_eq!(col_i64(&ds, &q_cnt, 0).await, [3]);
     let joined = try_ids(&ds, &q_join, Some(&[0, 1, 2, 3, 4])).await.unwrap();
