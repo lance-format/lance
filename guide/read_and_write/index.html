@@ -2284,8 +2284,10 @@ native reconstruction checks, not total heap, candidate batches or tie replay.</
 <h2 id="assigned-scalar-index-evaluation">Assigned scalar index evaluation<a class="headerlink" href="#assigned-scalar-index-evaluation" title="Permanent link">&para;</a></h2>
 <p>External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree, Bitmap, and LabelList, for predicates with a complete exact native
-index plan. Segment assignment and output fragment scope are
+families are B-tree, Bitmap, LabelList, and ZoneMap. B-tree, Bitmap, and
+LabelList require a complete exact native index plan; ZoneMap returns
+conservative pruning bounds (and exact <code>IS NULL</code> / <code>IS NOT NULL</code> when a null
+bitmap is stored). Segment assignment and output fragment scope are
 separate: disjoint UUID lists do not establish disjoint row ownership, and every
 contributor to an evaluated fragment may be required.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-85-1"><a id="__codelineno-85-1" name="__codelineno-85-1" href="#__codelineno-85-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">tempfile</span>
@@ -2357,8 +2359,8 @@ and volatile functions are rejected before constant folding.</p>
 Scalar equality, ranges, non-NULL literal <code>IN</code>, NULL tests and fully indexable
 Boolean combinations reuse the native planner. Unsupported expressions, partial
 coverage and omitted contributors require external residual completion; a
-missing match in a fully evaluated scope is instead an exact-empty result.</p>
-<p>LabelList uses the same API and exact-result contract for supported membership
+missing match in a fully evaluated scope is instead an exact-empty result.
+LabelList uses the same API and exact-result contract for supported membership
 predicates over compatible segments (format version 1 or newer, which carry
 list-null metadata; legacy version 0 segments are rejected):</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-87-1"><a id="__codelineno-87-1" name="__codelineno-87-1" href="#__codelineno-87-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">tempfile</span>
@@ -2399,8 +2401,17 @@ list-null metadata; legacy version 0 segments are rejected):</p>
 Boolean combinations (<code>AND</code>, <code>OR</code>, <code>NOT</code>) over non-nested <code>List</code> or
 <code>LargeList</code> item types. Whole-list equality, NULL literals, empty query arrays,
 and unsupported expressions return conservative unknown bounds requiring
-residual evaluation. Partial contributor assignments likewise remain unknown.
-Conservative scalar families remain unsupported by this operation.</p>
+residual evaluation. Partial contributor assignments likewise remain unknown.</p>
+<p>ZoneMap uses the same API and returns pruned <code>AtMost</code> candidate bounds with
+<code>evaluated_fragments == scope_fragments</code> and <code>requires_residual == True</code> when
+contributor coverage and overlays are valid. When an index stores a null bitmap,
+standalone <code>IS NULL</code> and <code>IS NOT NULL</code> predicates return exact bounds; mixed
+conjuncts with unindexed filters clamp to <code>AtMost</code> so unverified rows are never
+returned as exact matches; external engines must recheck the full predicate
+against the candidate rows to filter out false positives.
+Unsupported disjunctions and <code>NOT</code> over non-exact ZoneMap predicates return
+conservative unknown bounds (<code>evaluated_fragments</code> empty). Other conservative
+scalar families remain unsupported by this operation.</p>
 <p><code>ScalarIndexEvaluation</code> retains native lower/upper membership bounds and index
 evaluation coverage. Its <code>Bitmap</code> scope/coverage properties are independent COW
 handles. Exact empty membership with complete coverage means no matches. Unknown
