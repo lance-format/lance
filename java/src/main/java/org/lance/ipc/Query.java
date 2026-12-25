@@ -303,6 +303,9 @@ public class Query {
      * <p>This can be set independently of {@link #setUpperBound(float)}. A query with lower bound
      * {@code lower} retains results whose distance satisfies {@code distance >= lower}.
      *
+     * <p>In a cosine multivector query, remove all-zero vectors first. Depending on the index, each
+     * one adds 1 to the distance or the search returns no rows.
+     *
      * <p>Without a refine factor, an RQ index compares and returns estimated distances, which can
      * be negative even for L2 and cosine, with or without a range. For these metrics a lower bound
      * of zero or less excludes no result of an RQ index, not even one whose estimate is below it,
@@ -321,6 +324,9 @@ public class Query {
      *
      * <p>This can be set independently of {@link #setLowerBound(float)}. A query with upper bound
      * {@code upper} retains results whose distance satisfies {@code distance < upper}.
+     *
+     * <p>In a cosine multivector query, remove all-zero vectors first. Depending on the index, each
+     * one adds 1 to the distance or the search returns no rows.
      *
      * @param upperBound The exclusive upper distance bound.
      * @return The Builder instance for method chaining.

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Shared parent header, logical fragment changes, and pure preparation rules
-//! for fragment-changing transaction operations (`Append`).
+//! for fragment-changing transaction operations (`Append`, `Rewrite`).
 //!
 //! Logical preparation consumes only [`ParentHeader`], [`PreparedIndices`],
 //! and scoped parent-existence lookups for touched fragment IDs. It never
@@ -18,13 +18,13 @@ use roaring::RoaringBitmap;
 
 use crate::format::clustering::{ChangedReferences, validate_clustering_references};
 use crate::format::{
-    ClusteringDefinition, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
+    ClusteringDefinition, DataStorageFormat, Fragment, IndexMetadata, ManifestBuildConfig,
 };
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::transaction::manifest_build::{
     apply_range_segments_to_fragments, check_blob_nesting_schemas,
 };
-use crate::transaction::prepare::PreparedIndices;
+use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::{Operation, Transaction};
 
 /// Header and watermark state of the parent snapshot required for pure logical
@@ -54,6 +54,10 @@ pub struct ParentHeader<'a> {
     pub field_high_water: i32,
     /// Whether the parent snapshot has stable row IDs enabled.
     pub uses_stable_row_ids: bool,
+    /// Whether the parent snapshot carries `FLAG_FRAGMENT_REUSE_INDEX` on its
+    /// reader feature flags (sticky authority refusing v0 FRI snapshots even
+    /// after a drained tagged entry was trimmed away).
+    pub uses_tagged_frag_reuse: bool,
     /// Parent clustering definitions.
     pub clustering: &'a [ClusteringDefinition],
     /// Parent clustering ID high-water mark.
@@ -65,7 +69,7 @@ pub struct ParentHeader<'a> {
 impl ParentHeader<'_> {
     /// Whether the parent snapshot currently contains at least one live
     /// fragment.
-    pub(crate) fn has_fragments(&self) -> bool {
+    pub fn has_fragments(&self) -> bool {
         self.fragment_count > 0
     }
 }
@@ -73,6 +77,8 @@ impl ParentHeader<'_> {
 /// Logical fragment-set changes resolved by a pure operation preparation.
 #[derive(Debug, Clone, Default)]
 pub struct FragmentChanges {
+    /// Distinct parent fragment IDs retired by this commit.
+    pub removed: Vec<u64>,
     /// Newly added fragments after ID assignment, validation, normalization
     /// (sorted by ID, tombstoned files removed, overlays verified
     /// newest-last), row-lineage carrier checks, and range-segment
@@ -81,16 +87,19 @@ pub struct FragmentChanges {
 }
 
 impl FragmentChanges {
-    /// Fragment IDs touched by this commit, derived directly from the resolved
-    /// changes so manifest assembly's `reuse_encoded_fragments` needs no
-    /// hand-maintained duplicate list.
+    /// Fragment IDs removed or added by this commit, derived directly from the
+    /// resolved changes so manifest assembly's `reuse_encoded_fragments` needs
+    /// no hand-maintained duplicate list.
     pub fn changed_fragment_ids(&self) -> Vec<u64> {
-        self.added.iter().map(|f| f.id).collect()
+        let mut ids = Vec::with_capacity(self.removed.len() + self.added.len());
+        ids.extend(self.removed.iter().copied());
+        ids.extend(self.added.iter().map(|f| f.id));
+        ids
     }
 }
 
 /// Pure logical commit result shared by fragment-changing operations
-/// ([`Transaction::prepare_append`]).
+/// ([`Transaction::prepare_append`] and [`Transaction::prepare_rewrite`]).
 ///
 /// Feature-flag derivation and index-policy checks that operate on
 /// `&mut Manifest` remain in manifest assembly (`feature_flags.rs`).
@@ -102,7 +111,7 @@ pub struct PreparedFragmentChanges {
     /// Blob v2 promotion; `None` when the schema is unchanged from the parent
     /// (avoiding a `Schema` clone on ordinary commits).
     pub promoted_schema: Option<Schema>,
-    /// Logical fragment additions.
+    /// Logical fragment additions and removals.
     pub fragments: FragmentChanges,
     /// Final index list for this commit (before manifest assembly's optional
     /// MemWAL read-version coverage derivation and untracked `minor_version`
@@ -196,7 +205,7 @@ fn validate_claimed_fragment_ids(
 pub(super) fn check_build_preconditions(
     operation: &Operation,
     parent_version: Option<u64>,
-    current_manifest: Option<&Manifest>,
+    uses_tagged_frag_reuse: bool,
     prepared: &PreparedIndices,
     config: &ManifestBuildConfig,
 ) -> Result<()> {
@@ -222,9 +231,9 @@ pub(super) fn check_build_preconditions(
     }
     // The tagged-table write gate, run again at this chokepoint (it is pure)
     // so a build cannot skip it whatever prepared the list.
-    crate::system_index::frag_reuse::gate::classify(
+    crate::system_index::frag_reuse::gate::classify_with_tagged_fri_flag(
         operation,
-        current_manifest,
+        uses_tagged_frag_reuse,
         prepared.original(),
         prepared.frag_reuse_update(),
         config.migration_next_row_id(),
@@ -291,6 +300,7 @@ pub(super) fn resolve_row_id_and_migration(
 pub(super) struct ResolvedPreconditions {
     pub(super) original_indices: Vec<IndexMetadata>,
     pub(super) final_indices: Vec<IndexMetadata>,
+    pub(super) frag_reuse: FragReuseUpdate,
     pub(super) next_row_id: Option<u64>,
 }
 
@@ -302,8 +312,14 @@ pub(super) fn resolve_logical_preconditions(
     prepared: PreparedIndices,
     config: &ManifestBuildConfig,
 ) -> Result<ResolvedPreconditions> {
-    check_build_preconditions(operation, Some(parent.version), None, &prepared, config)?;
-    let (original_indices, mut final_indices, _frag_reuse) = prepared.into_parts();
+    check_build_preconditions(
+        operation,
+        Some(parent.version),
+        parent.uses_tagged_frag_reuse,
+        &prepared,
+        config,
+    )?;
+    let (original_indices, mut final_indices, frag_reuse) = prepared.into_parts();
     let next_row_id = resolve_row_id_and_migration(
         Some((parent.uses_stable_row_ids, parent.next_row_id)),
         &original_indices,
@@ -314,6 +330,7 @@ pub(super) fn resolve_logical_preconditions(
     Ok(ResolvedPreconditions {
         original_indices,
         final_indices,
+        frag_reuse,
         next_row_id,
     })
 }
@@ -339,7 +356,7 @@ pub(super) fn finalize_fragment_changes(
     config: &ManifestBuildConfig,
 ) -> Result<PreparedFragmentChanges> {
     let LogicalChangesDraft {
-        fragments: FragmentChanges { mut added },
+        fragments: FragmentChanges { removed, mut added },
         was_auto_ids,
         original_indices,
         final_indices,
@@ -362,9 +379,14 @@ pub(super) fn finalize_fragment_changes(
 
     let any_row_ids = added.iter().any(|f| f.row_id_meta.is_some());
     let all_row_ids = added.iter().all(|f| f.row_id_meta.is_some());
+    let parent_retains_fragments = if removed.is_empty() {
+        parent.has_fragments()
+    } else {
+        parent.fragment_count > removed.len()
+    };
     if config.auto_set_feature_flags()
         && (next_row_id.is_some() || any_row_ids)
-        && ((!parent.uses_stable_row_ids && parent.has_fragments()) || !all_row_ids)
+        && ((!parent.uses_stable_row_ids && parent_retains_fragments) || !all_row_ids)
     {
         return Err(Error::invalid_input("All fragments must have row ids"));
     }
@@ -411,7 +433,7 @@ pub(super) fn finalize_fragment_changes(
     Ok(PreparedFragmentChanges {
         version: parent.version + 1,
         promoted_schema,
-        fragments: FragmentChanges { added },
+        fragments: FragmentChanges { removed, added },
         final_indices,
         max_fragment_id,
         next_row_id,
@@ -438,6 +460,7 @@ mod tests {
             next_row_id: 0,
             field_high_water: 0,
             uses_stable_row_ids: false,
+            uses_tagged_frag_reuse: false,
             clustering: &[],
             max_clustering_id: 0,
             range_segments_enabled: false,
@@ -450,8 +473,15 @@ mod tests {
         assert!(empty.changed_fragment_ids().is_empty());
 
         let append_only = FragmentChanges {
+            removed: Vec::new(),
             added: vec![Fragment::new(4), Fragment::new(7)],
         };
         assert_eq!(append_only.changed_fragment_ids(), vec![4, 7]);
+
+        let rewrite = FragmentChanges {
+            removed: vec![1, 2],
+            added: vec![Fragment::new(9)],
+        };
+        assert_eq!(rewrite.changed_fragment_ids(), vec![1, 2, 9]);
     }
 }

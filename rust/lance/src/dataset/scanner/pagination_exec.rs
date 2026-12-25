@@ -25,7 +25,6 @@ use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
 use arrow_select::filter::filter_record_batch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::{DataFusionError, ScalarValue};
-use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion::physical_expr::utils::collect_columns;
@@ -43,7 +42,6 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, TryStreamExt, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field as LanceField};
 use lance_core::utils::address::RowAddress;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD};
 use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::exec::{
@@ -59,7 +57,7 @@ use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use crate::dataset::mem_wal::DatasetMemWalExt;
-use crate::io::exec::{AddRowOffsetExec, get_physical_optimizer};
+use crate::io::exec::{AddRowOffsetExec, optimizer_config, physical_optimizer};
 use crate::{Error, Result};
 
 use super::fts::validate_fts_query_contract;
@@ -1771,8 +1769,13 @@ impl Scanner {
             None
         };
 
-        // Handle `max_results(0)` or already-exhausted `max_results` cleanly.
-        if page_limit == 0 {
+        // Handle `max_results(0)`, already-exhausted `max_results`, or a query that
+        // matches no row cleanly.
+        if page_limit == 0
+            || resolved_vector
+                .as_ref()
+                .is_some_and(|resolved| resolved.is_cosine_zero_query())
+        {
             let out_schema = self.paginated_output_schema(&base_scanner).await?;
             let token_slot = Arc::new(OnceLock::new());
             let stream = PaginatedStream {
@@ -2509,13 +2512,9 @@ impl Scanner {
         plan = Arc::new(SortExec::new(lex, plan).with_fetch(Some(probe_limit)));
 
         // Optimize physical plan (single-partition TopK merge).
-        let optimizer = get_physical_optimizer();
-        let mut cfg = ConfigOptions::default();
-        cfg.execution.target_partitions = self
-            .target_parallelism
-            .unwrap_or_else(get_num_compute_intensive_cpus);
-        for rule in optimizer.rules {
-            plan = rule.optimize(plan, &cfg).map_err(Error::from)?;
+        let cfg = optimizer_config(self.target_parallelism, true, false);
+        for rule in &physical_optimizer().rules {
+            plan = rule.optimize(plan, cfg.as_ref()).map_err(Error::from)?;
         }
 
         let stream = execute_plan_with_context(plan, options, context)?;

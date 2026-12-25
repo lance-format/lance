@@ -1283,8 +1283,7 @@ public class Dataset implements Closeable {
    * @return an ArrowReader
    */
   public ArrowReader take(List<Long> indices, List<String> columns) throws IOException {
-    Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
       byte[] arrowData = nativeTake(indices, columns);
       ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(arrowData);
       ReadableByteChannel readChannel = Channels.newChannel(byteArrayInputStream);
@@ -1310,10 +1309,9 @@ public class Dataset implements Closeable {
    * @throws IOException if a row ID does not exist or an I/O error occurs
    */
   public ArrowReader takeRows(List<Long> rowIds, List<String> columns) throws IOException {
-    Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
     Preconditions.checkArgument(
         rowIds != null && !rowIds.isEmpty(), "rowIds cannot be null or empty");
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
       byte[] arrowData = nativeTakeRows(rowIds, columns);
       ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(arrowData);
       ReadableByteChannel readChannel = Channels.newChannel(byteArrayInputStream);
@@ -1534,8 +1532,7 @@ public class Dataset implements Closeable {
     Preconditions.checkArgument(n > 0, "n must be greater than 0");
     Preconditions.checkNotNull(columns, "columns cannot be null");
     Preconditions.checkArgument(!columns.isEmpty(), "columns cannot be empty");
-    Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
       byte[] arrowData = nativeSample(n, columns, fragmentIds);
       ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(arrowData);
       ReadableByteChannel readChannel = Channels.newChannel(byteArrayInputStream);
@@ -3401,9 +3398,20 @@ public class Dataset implements Closeable {
     }
   }
 
+  /**
+   * Returns the fragment with the given ID.
+   *
+   * @param fragmentId the ID of the fragment
+   * @return the fragment
+   * @throws NullPointerException if this version of the dataset has no such fragment
+   * @throws IllegalArgumentException if the dataset is closed
+   */
   public Fragment getFragment(int fragmentId) {
-    FragmentMetadata metadata = getFragmentNative(fragmentId);
-    return new Fragment(this, metadata);
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      FragmentMetadata metadata = getFragmentNative(fragmentId);
+      Preconditions.checkNotNull(metadata, "Fragment %s does not exist", fragmentId);
+      return new Fragment(this, metadata);
+    }
   }
 
   private native FragmentMetadata getFragmentNative(int fragmentId);
@@ -3795,6 +3803,7 @@ public class Dataset implements Closeable {
    */
   public MergeInsertResult mergeInsert(MergeInsertParams mergeInsert, ArrowArrayStream source) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       MergeInsertResult result = nativeMergeInsert(mergeInsert, source.memoryAddress());
 
       result.dataset().initializeDerivedAllocator(this);
@@ -3854,7 +3863,7 @@ public class Dataset implements Closeable {
    */
   public MergeInsertAnalysis analyzeMergeInsert(
       MergeInsertParams mergeInsert, ArrowArrayStream source) {
-    try (LockManager.ReadLock ignored = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock ignored = acquireReadLock()) {
       return nativeAnalyzeMergeInsert(mergeInsert, source.memoryAddress());
     }
   }

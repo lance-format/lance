@@ -19100,6 +19100,31 @@ def test_tracked_files(tmp_path):
     assert "deletion file" in types
 
 
+def test_tracked_files_rejects_recreated_branch(tmp_path):
+    table = pa.table({"id": [1, 2]})
+    root = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    old = root.create_branch("exp")
+
+    def data_paths(ds):
+        files = ds.tracked_files().read_all().to_pylist()
+        return {f["path"] for f in files if f["type"] == "data file"}
+
+    initial = data_paths(old)
+    root.checkout_version(("exp", None)).insert(table)
+    original = data_paths(old)
+    assert initial < original
+    root.branches.delete("exp")
+    current = root.create_branch("exp")
+    current.insert(table)
+    replacement = data_paths(current)
+    assert replacement - original
+    updates = []
+    reader = old.tracked_files(progress=lambda *args: updates.append(args))
+    with pytest.raises(pa.ArrowInvalid, match="branch exp was deleted and recreated"):
+        reader.read_next_batch()
+    assert updates == []
+
+
 def test_all_files(tmp_path):
     table = pa.table({"x": [1, 2, 3]})
     root = tmp_path / "ds"

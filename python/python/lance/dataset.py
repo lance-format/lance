@@ -6019,10 +6019,17 @@ class LanceDataset(pa.dataset.Dataset):
                             f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
                             f"but num_partitions={num_partitions}"
                         )
-                    if ivf_centroids.dtype not in [np.float16, np.float32, np.float64]:
+                    is_hamming = metric.lower() == "hamming"
+                    allowed_dtypes = (
+                        (np.float16, np.float32, np.float64, np.uint8)
+                        if is_hamming
+                        else (np.float16, np.float32, np.float64)
+                    )
+                    if ivf_centroids.dtype not in allowed_dtypes:
+                        expected = "floating or uint8" if is_hamming else "floating"
                         raise TypeError(
-                            "IVF centroids must be floating number"
-                            + f"got {ivf_centroids.dtype}"
+                            f"IVF centroids must be {expected} number, "
+                            f"got {ivf_centroids.dtype}"
                         )
                     dim = ivf_centroids.shape[1]
                     values = pa.array(ivf_centroids.reshape(-1))
@@ -8377,7 +8384,10 @@ class LanceDataset(pa.dataset.Dataset):
               ``data file``, ``deletion file``, ``transaction file``,
               ``index file``, ``blob file``
 
-            Output order is non-deterministic.
+            Output order is non-deterministic. Read to completion before using
+            the inventory. A named branch can be deleted or recreated during
+            the scan, even after some batches arrive. Discard all rows on
+            error. Progress alone does not signal success.
         """
         return self._ds.tracked_files(min_version=min_version, progress=progress)
 

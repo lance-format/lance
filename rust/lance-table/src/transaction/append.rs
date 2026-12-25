@@ -46,6 +46,7 @@ impl Transaction {
         let ResolvedPreconditions {
             original_indices,
             final_indices,
+            frag_reuse: _,
             mut next_row_id,
         } = resolve_logical_preconditions(&self.operation, parent, prepared, config)?;
 
@@ -74,7 +75,10 @@ impl Transaction {
         finalize_fragment_changes(
             parent,
             LogicalChangesDraft {
-                fragments: FragmentChanges { added },
+                fragments: FragmentChanges {
+                    removed: Vec::new(),
+                    added,
+                },
                 was_auto_ids,
                 original_indices,
                 final_indices,
@@ -126,6 +130,7 @@ mod tests {
             next_row_id: 100,
             field_high_water: schema.max_field_id().unwrap_or(-1),
             uses_stable_row_ids,
+            uses_tagged_frag_reuse: false,
             clustering,
             max_clustering_id: clustering.iter().map(|c| c.id).max().unwrap_or(0),
             range_segments_enabled: false,
@@ -212,6 +217,7 @@ mod tests {
         assert_eq!(out.max_fragment_id, Some(11));
         assert_eq!(out.next_row_id, Some(105));
         assert_eq!(out.changed_fragment_ids(), vec![10, 11]);
+        assert!(out.fragments.removed.is_empty());
         assert!(out.promoted_schema.is_none());
         assert_eq!(inline_row_ids(&out.fragments.added[0]), vec![100, 101, 102]);
         assert_eq!(inline_row_ids(&out.fragments.added[1]), vec![103, 104]);
