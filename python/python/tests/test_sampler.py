@@ -1235,6 +1235,56 @@ def test_filtered_sample_preserves_implicit_row_ids(
     assert all(row["value"] is not None and row["_rowid"] is not None for row in rows)
 
 
+@pytest.mark.parametrize(
+    "n,saved,filt",
+    [
+        (4, {}, None),
+        (6, {}, None),
+        (3, {"filter": "id >= 2"}, None),
+        (4, {}, "id is not null"),
+    ],
+    ids=["take", "every-row", "saved-filter", "filtered"],
+)
+def test_samples_without_row_id_ignore_saved_row_id(tmp_path, n, saved, filt):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    view = lance.dataset(tmp_path, default_scan_options={"with_row_id": True, **saved})
+
+    def names(**kwargs):
+        batches = maybe_sample(view, n, ["id"], filt=filt, **kwargs)
+        return pa.Table.from_batches(batches).column_names
+
+    assert names() == names(with_row_id=True) == ["id", "_rowid"]
+    assert names(with_row_id=False) == ["id"]
+    # Any truthy or falsy value works.
+    assert names(with_row_id=1) == ["id", "_rowid"]
+    assert names(with_row_id=0) == ["id"]
+
+    # The loader's own with_row_id is False by default.
+    torch = pytest.importorskip("torch")
+    from lance.torch.data import LanceDataset as TorchDataset
+
+    loader = TorchDataset(view, batch_size=8, columns=["id"], samples=n, filter=filt)
+    batches = list(loader)
+    assert all(isinstance(batch, torch.Tensor) for batch in batches)
+    assert sum(map(len, batches)) == n
+
+
+@pytest.mark.parametrize("n,filt", [(6, None), (4, "id is not null")])
+def test_samples_of_dataset_subclass_without_row_id_option(tmp_path, n, filt):
+    class Dataset(lance.LanceDataset):
+        def to_table(self, columns, offset, limit, batch_size):
+            return super().to_table(
+                columns, offset=offset, limit=limit, batch_size=batch_size
+            )
+
+        def to_batches(self, columns, batch_size, filter):
+            return super().to_batches(columns, filter=filter, batch_size=batch_size)
+
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    batches = maybe_sample(Dataset(tmp_path), n, ["id"], filt=filt, with_row_id=False)
+    assert pa.Table.from_batches(batches).num_rows == n
+
+
 def test_filtered_sample_with_expression_projection(tmp_path):
     ds = lance.write_dataset(
         pa.table({"id": [None, None, 7]}), tmp_path, max_rows_per_file=2

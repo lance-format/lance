@@ -143,7 +143,7 @@ def _filtered_efficient_sample(
     batch_size: int,
     target_takes: int,
     filter: str,
-    with_row_id: bool,
+    with_row_id: Optional[bool],
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
@@ -184,7 +184,7 @@ def _filtered_efficient_sample(
             offset=offset + start,
             limit=(end - start),
             batch_size=shard_size,
-            **({"with_row_id": True} if with_row_id else {}),
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
         if len(columns) == 1 and filter.lower() in (
             f"{columns[0]} is not null".lower(),
@@ -469,7 +469,7 @@ def maybe_sample(
     max_takes: int = 2048,
     filt: Optional[str] = None,
     *,
-    with_row_id: bool = False,
+    with_row_id: Optional[bool] = None,
 ) -> Generator[pa.RecordBatch, None, None]:
     """Sample n records from the dataset.
 
@@ -496,7 +496,9 @@ def maybe_sample(
     with_row_id : bool, optional
         Include the dataset row ID. For example,
         ``maybe_sample(dataset, 10, "value", with_row_id=True)`` yields
-        batches with ``value`` and ``_rowid`` columns.
+        batches with ``value`` and ``_rowid`` columns. By default, None uses the
+        dataset's saved ``with_row_id``. False leaves the row ID out, unless the
+        dataset saves ``include_deleted_rows``, which needs it.
 
     Returns
     -------
@@ -533,6 +535,12 @@ def maybe_sample(
     full_scan = n >= live_rows
     defaults = getattr(dataset, "_default_scan_options", None) or {}
     include_deleted = defaults.get("include_deleted_rows", False)
+    if with_row_id is not None:
+        with_row_id = bool(with_row_id)
+    if not with_row_id and (include_deleted or not defaults.get("with_row_id")):
+        # A scan of deleted rows needs its saved row ID. With nothing saved, leave
+        # the option out: a dataset subclass may not accept it.
+        with_row_id = None
     scoped_sample = filt is None and (
         include_deleted or _has_saved_row_selection(dataset)
     )
@@ -541,7 +549,7 @@ def maybe_sample(
             columns=columns,
             batch_size=batch_size,
             filter=filt,
-            **({"with_row_id": True} if with_row_id else {}),
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
         # A scan including deleted rows can exceed the live row count even
         # when the requested sample covers every live row.
@@ -559,7 +567,7 @@ def maybe_sample(
         )
         return
 
-    columns = _take_columns(dataset, columns, True if with_row_id else None)
+    columns = _take_columns(dataset, columns, with_row_id)
     if n > max_takes:
         yield from _efficient_sample(dataset, n, columns, batch_size, max_takes)
     else:
