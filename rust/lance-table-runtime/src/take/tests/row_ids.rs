@@ -421,3 +421,22 @@ async fn an_id_live_in_two_fragments_is_an_error(#[case] fragments: [FragmentRow
         );
     }
 }
+
+#[tokio::test]
+async fn a_small_take_ignores_a_duplicate_id_it_did_not_request() {
+    let fragments = [[0, 3, 7], [3, 4, 9]].map(|ids| FragmentRows::new(ids.as_slice()));
+    let fixture = RowIdTable::write(fragments.into(), 10).await;
+
+    fixture
+        .check(&fixture.table, &[0, 9], "3 is live twice")
+        .await;
+    let error = take_ids(&fixture.table, &[0, 3], TakeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("stable row id 3 is live in multiple fragments"),
+        "{error}"
+    );
+}

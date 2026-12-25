@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
@@ -15,16 +15,12 @@ use lance_table::rowids::{
     InlineRowIdSpan, inspect_inline_row_id_span, read_row_ids, segment::U64Segment,
 };
 
-use super::get_row_id_index_with_cache;
-use crate::Table;
+use crate::TableView;
 use crate::caches::RowIdIndexKey;
-use crate::io::deletion::read_table_deletion_file;
 
 /// Maximum number of span-overlapping candidate fragments handled by direct
-/// inline wire lookup in `Dataset` before falling back to the general index /
-/// group path.
-#[doc(hidden)]
-pub const INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS: usize = 16;
+/// inline wire lookup before falling back to the general index / group path.
+pub(super) const INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS: usize = 16;
 
 /// A dense fragment maps an ID to a physical offset by subtraction. Cache only
 /// its endpoints and manifest slot. Prefix maxima let a point lookup skip
@@ -68,9 +64,9 @@ impl CacheKey for InlineRowIdRangesKey<'_> {
     }
 }
 
-fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> {
+fn inline_row_id_ranges(view: TableView<'_>) -> Result<Option<Vec<InlineRowIdRange>>> {
     let mut ranges = Vec::new();
-    for (slot, fragment) in table.iter_fragments().enumerate() {
+    for (slot, fragment) in view.iter_fragments().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
@@ -86,7 +82,7 @@ fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> 
         // Leave legacy or unrepresentable physical addresses to the existing index.
         if u32::try_from(fragment.id).is_err()
             || range.end.saturating_sub(range.start) > u64::from(u32::MAX) + 1
-            || slot > 0 && table.manifest.fragments[slot - 1].id >= fragment.id
+            || slot > 0 && view.manifest.fragments[slot - 1].id >= fragment.id
         {
             return Ok(None);
         }
@@ -110,20 +106,19 @@ fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> 
 }
 
 /// Declared inclusive ID span of one validated inline fragment in a snapshot,
-/// used by `Dataset`'s bounded direct wire lookup path (`with_deletions=true`).
+/// used by the bounded direct wire lookup path (`with_deletions=true`).
 ///
 /// Prefix maxima let a lookup skip disjoint spans in O(log F) and still find
 /// old and new copies after an update.
-#[doc(hidden)]
 #[derive(Debug, Clone, Copy, DeepSizeOf)]
-pub struct InlineRowIdSpanEntry {
+pub(super) struct InlineRowIdSpanEntry {
     /// Declared inclusive minimum row ID in this fragment.
     pub start: u64,
     /// Declared inclusive maximum row ID in this fragment.
     pub end: u64,
     /// Maximum `end` across `0..=idx` in sorted-by-`start` order.
     pub prefix_end: u64,
-    /// Index into `table.manifest.fragments`.
+    /// Index into `view.manifest.fragments`.
     pub slot: usize,
     /// `Some(start)` when the entire fragment sequence is a single non-empty
     /// `U64Segment::Range(start..end)`, enabling O(1) subtraction lookup.
@@ -163,15 +158,15 @@ impl CacheKey for InlineRowIdSpansKey<'_> {
     }
 }
 
-fn inline_row_id_spans(table: &Table) -> Result<Option<Vec<InlineRowIdSpanEntry>>> {
+fn inline_row_id_spans(view: TableView<'_>) -> Result<Option<Vec<InlineRowIdSpanEntry>>> {
     let mut spans = Vec::new();
-    for (slot, fragment) in table.iter_fragments().enumerate() {
+    for (slot, fragment) in view.iter_fragments().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             return Ok(None);
         };
         // Leave legacy or unrepresentable fragment IDs to the existing index.
         if u32::try_from(fragment.id).is_err()
-            || slot > 0 && table.manifest.fragments[slot - 1].id >= fragment.id
+            || slot > 0 && view.manifest.fragments[slot - 1].id >= fragment.id
         {
             return Ok(None);
         }
@@ -208,20 +203,18 @@ fn inline_row_id_spans(table: &Table) -> Result<Option<Vec<InlineRowIdSpanEntry>
 
 /// Load or compute the cached declared-bound spans for a snapshot whose
 /// fragments are all eligible for bounded direct inline wire lookup.
-///
-/// Workspace-internal helper shared by `lance-table-runtime` and `lance`.
-#[doc(hidden)]
-pub async fn cached_inline_row_id_spans(
-    table: &Table,
-    cache: &LanceCache,
+pub(super) async fn cached_inline_row_id_spans(
+    view: TableView<'_>,
 ) -> Result<Arc<Option<Vec<InlineRowIdSpanEntry>>>> {
-    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
+    let (cache, e_tag) = view
+        .state
+        .row_visibility_cache(view.manifest, &view.state.index_cache);
     let key = InlineRowIdSpansKey {
-        version: table.manifest.version,
+        version: view.manifest.version,
         e_tag,
     };
     cache
-        .get_or_insert_with_key(key, || async { inline_row_id_spans(table) })
+        .get_or_insert_with_key(key, || async { inline_row_id_spans(view) })
         .await
 }
 
@@ -229,18 +222,19 @@ pub async fn cached_inline_row_id_spans(
 /// deletion files. The outer None means the snapshot needs the general index;
 /// the inner None means the ID is missing or deleted.
 async fn lookup_inline_row_id(
-    table: &Table,
+    view: TableView<'_>,
     row_id: u64,
     with_deletions: bool,
-    cache: &LanceCache,
 ) -> Result<Option<Option<RowAddress>>> {
-    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
+    let (cache, e_tag) = view
+        .state
+        .row_visibility_cache(view.manifest, &view.state.index_cache);
     let key = InlineRowIdRangesKey {
-        version: table.manifest.version,
+        version: view.manifest.version,
         e_tag,
     };
     let ranges = cache
-        .get_or_insert_with_key(key, || async { inline_row_id_ranges(table) })
+        .get_or_insert_with_key(key, || async { inline_row_id_ranges(view) })
         .await?;
     let Some(ranges) = ranges.as_ref() else {
         return Ok(None);
@@ -253,7 +247,7 @@ async fn lookup_inline_row_id(
         if range.end <= row_id {
             continue;
         }
-        let fragment = &table.manifest.fragments[range.slot];
+        let fragment = &view.manifest.fragments[range.slot];
         let address = RowAddress::new_from_parts(fragment.id as u32, (row_id - range.start) as u32);
         // The general ignore-deletions index also applies tombstones to a
         // fragment whose span overlaps another, even for its unique IDs.
@@ -264,7 +258,8 @@ async fn lookup_inline_row_id(
         lookups.push(async move {
             if (with_deletions || overlaps)
                 && let Some(file) = &fragment.deletion_file
-                && read_table_deletion_file(table, fragment.id, file)
+                && view
+                    .read_deletion_file(fragment.id, file)
                     .await?
                     .contains(address.row_offset())
             {
@@ -275,7 +270,7 @@ async fn lookup_inline_row_id(
     }
     let mut live = None;
     let mut candidates =
-        futures::stream::iter(lookups).buffer_unordered(table.state.storage.io_parallelism());
+        futures::stream::iter(lookups).buffer_unordered(view.state.storage.io_parallelism());
     while let Some(candidate) = candidates.try_next().await? {
         if let Some(address) = candidate
             && live.replace(address).is_some()
@@ -286,21 +281,20 @@ async fn lookup_inline_row_id(
     Ok(Some(live))
 }
 
-#[doc(hidden)]
-pub async fn try_resolve_point_take_row_id(
-    table: &Table,
+/// Resolve one stable ID from a resident complete index or a snapshot of dense
+/// inline ranges. The outer None means that neither can answer; the inner None
+/// means the ID is missing or deleted.
+pub(super) async fn try_resolve_point_take_row_id(
+    view: TableView<'_>,
     row_id: u64,
     with_deletions: bool,
 ) -> Result<Option<Option<RowAddress>>> {
-    let cache = table
+    let (scoped_cache, e_tag) = view
         .state
-        .session
-        .index_cache()
-        .with_key_prefix(table.uri());
-    let (scoped_cache, e_tag) = table.state.row_visibility_cache(&table.manifest, &cache);
+        .row_visibility_cache(view.manifest, &view.state.index_cache);
     if let Some(index) = scoped_cache
         .get_with_key(&RowIdIndexKey {
-            version: table.manifest.version,
+            version: view.manifest.version,
             with_deletions,
             e_tag,
         })
@@ -308,37 +302,15 @@ pub async fn try_resolve_point_take_row_id(
     {
         return Ok(Some(index.get(row_id)?));
     }
-    lookup_inline_row_id(table, row_id, with_deletions, &cache).await
-}
-
-pub async fn resolve_take_row_ids(
-    table: &Table,
-    row_ids: &[u64],
-    with_deletions: bool,
-) -> Result<Option<Vec<Option<RowAddress>>>> {
-    if !table.manifest.uses_stable_row_ids() {
-        return Ok(None);
-    }
-    if let [id] = row_ids
-        && let Some(address) = try_resolve_point_take_row_id(table, *id, with_deletions).await?
-    {
-        return Ok(Some(vec![address]));
-    }
-    let cache = table
-        .state
-        .session
-        .index_cache()
-        .with_key_prefix(table.uri());
-    get_row_id_index_with_cache(table, with_deletions, &cache)
-        .await?
-        .map(|index| index.get_many(row_ids))
-        .transpose()
+    lookup_inline_row_id(view, row_id, with_deletions).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::TableBuilder;
+    use crate::rowids::get_row_id_index_with_cache;
+    use crate::rowids::resolve::{RowIdLookup, resolve_take_row_ids};
     use crate::test_util::{publish_manifest, write_file};
     use arrow_array::record_batch;
     use lance_core::datatypes::Schema;
@@ -440,27 +412,19 @@ mod tests {
             .load()
             .await
             .unwrap();
-        let table_cache = table
-            .state
-            .session
-            .index_cache()
-            .with_key_prefix(table.uri());
-        let spans = cached_inline_row_id_spans(&table, &table_cache)
-            .await
-            .unwrap();
+        let spans = cached_inline_row_id_spans(table.view()).await.unwrap();
         let spans = spans.as_ref().as_ref().expect("inline spans computed");
         assert_eq!(spans.len(), 2);
         assert_eq!((spans[0].start, spans[0].end), (10, 12));
         assert_eq!((spans[1].start, spans[1].end), (10, 10));
-        // Table's point-take fast path falls back on non-range bitmap fragments
-        // to preserve Table's missing-deletion-file error boundary.
+        // The point lookup leaves non-range bitmap fragments to the complete index.
         assert_eq!(
-            try_resolve_point_take_row_id(&table, 11, false)
+            try_resolve_point_take_row_id(table.view(), 11, false)
                 .await
                 .unwrap(),
             None
         );
-        let resolved = resolve_take_row_ids(&table, &[11], false)
+        let resolved = resolve_take_row_ids(table.view(), &[11], false, RowIdLookup::CompleteIndex)
             .await
             .unwrap()
             .unwrap();
@@ -484,7 +448,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn table_multi_id_take_preserves_missing_deletion_file_error_outside_candidates() {
+    async fn multi_id_take_skips_an_unreadable_deletion_file_outside_candidates() {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
         let store = Storage::local();
@@ -547,14 +511,26 @@ mod tests {
             .load()
             .await
             .unwrap();
-        // Multi-ID `Table::resolve_take_row_ids` with `with_deletions = true`
-        // must still load all deletion files and fail on frag1's missing file.
-        assert!(resolve_take_row_ids(&table, &[0, 1], true).await.is_err());
+        // Only fragment 0 can hold these IDs, so fragment 1's file is not read.
+        assert_eq!(
+            resolve_take_row_ids(table.view(), &[0, 1], true, RowIdLookup::CompleteIndex)
+                .await
+                .unwrap(),
+            Some(vec![
+                Some(RowAddress::new_from_parts(0, 0)),
+                Some(RowAddress::new_from_parts(0, 1))
+            ])
+        );
+        // An ID in its span needs the file, and reports that it is missing.
+        assert!(
+            resolve_take_row_ids(table.view(), &[0, 100], true, RowIdLookup::CompleteIndex)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
-    async fn table_single_id_bitmap_take_preserves_missing_deletion_file_error_outside_candidates()
-    {
+    async fn single_id_bitmap_take_skips_an_unreadable_deletion_file_outside_candidates() {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
         let store = Storage::local();
@@ -631,9 +607,17 @@ mod tests {
             .load()
             .await
             .unwrap();
-        // Single-ID `Table::resolve_take_row_ids` over a bitmap fragment must
-        // fall back to full index load and surface frag1's missing deletion file.
-        assert!(resolve_take_row_ids(&table, &[0], true).await.is_err());
+        assert_eq!(
+            resolve_take_row_ids(table.view(), &[0], true, RowIdLookup::CompleteIndex)
+                .await
+                .unwrap(),
+            Some(vec![Some(RowAddress::new_from_parts(0, 0))])
+        );
+        assert!(
+            resolve_take_row_ids(table.view(), &[100], true, RowIdLookup::CompleteIndex)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -717,17 +701,17 @@ mod tests {
             .load()
             .await
             .unwrap();
-        // Matches baseline single-range folding: querying id 0 succeeds without
-        // touching unrelated frag1's missing deletion file.
+        // Only fragment 0 can hold these IDs, so frag1's missing deletion file
+        // is not read.
         assert_eq!(
-            resolve_take_row_ids(&table, &[0], true)
+            resolve_take_row_ids(table.view(), &[0], true, RowIdLookup::CompleteIndex)
                 .await
                 .unwrap()
                 .unwrap(),
             vec![Some(RowAddress::new_from_parts(0, 0))]
         );
         assert_eq!(
-            resolve_take_row_ids(&table, &[3], true)
+            resolve_take_row_ids(table.view(), &[3], true, RowIdLookup::CompleteIndex)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -736,8 +720,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn table_single_id_five_adjacent_wire_ranges_over_32_bytes_surfaces_unrelated_missing_deletion()
-     {
+    async fn single_id_five_adjacent_wire_ranges_skip_an_unrelated_unreadable_deletion_file() {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
         let store = Storage::local();
@@ -760,9 +743,8 @@ mod tests {
         )
         .await;
 
-        // Five contiguous wire ranges `0..2`..`8..10` encode to > 32 bytes, so
-        // Table's 32-byte eligibility gate falls back to full index load and
-        // surfaces frag1's missing deletion file.
+        // Five contiguous wire ranges `0..2`..`8..10` encode to > 32 bytes, too
+        // long for the single-range decoder; frag1's file still is not needed.
         use prost::Message;
         let seq0_bytes = lance_table::format::pb::RowIdSequence {
             segments: [(0, 2), (2, 4), (4, 6), (6, 8), (8, 10)]
@@ -815,7 +797,12 @@ mod tests {
             .load()
             .await
             .unwrap();
-        assert!(resolve_take_row_ids(&table, &[0], true).await.is_err());
+        assert_eq!(
+            resolve_take_row_ids(table.view(), &[0], true, RowIdLookup::CompleteIndex)
+                .await
+                .unwrap(),
+            Some(vec![Some(RowAddress::new_from_parts(0, 0))])
+        );
     }
 
     #[tokio::test]
@@ -902,7 +889,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            resolve_take_row_ids(&table, &[0], true)
+            resolve_take_row_ids(table.view(), &[0], true, RowIdLookup::CompleteIndex)
                 .await
                 .unwrap()
                 .unwrap(),

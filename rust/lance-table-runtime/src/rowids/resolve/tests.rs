@@ -1680,7 +1680,7 @@ async fn dataset_inline_take_matches_oracle_on_bitmap_and_sorted_array_batches()
 
     // Single-row cold takes (bitmap hit, bitmap hole, updated SortedArray hit, missing).
     for id in [0u64, 10, 90, 555, 990, 1500] {
-        let got = try_resolve_inline_take_row_ids(table.view(), &[id], true)
+        let got = try_resolve_inline_take_row_ids(table.view(), &[id])
             .await
             .unwrap()
             .expect("compact inline bitmap + sorted-array snapshot must hit wire fast path");
@@ -1692,7 +1692,7 @@ async fn dataset_inline_take_matches_oracle_on_bitmap_and_sorted_array_batches()
         .rev()
         .map(|i| if i % 10 == 0 { 90 } else { i * 11 })
         .collect();
-    let got = try_resolve_inline_take_row_ids(table.view(), &batch_ids, true)
+    let got = try_resolve_inline_take_row_ids(table.view(), &batch_ids)
         .await
         .unwrap()
         .expect("100-row batch must hit wire fast path");
@@ -1729,7 +1729,7 @@ async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolati
     // Out-of-bounds IDs (>= next_row_id) must short-circuit before fragment
     // metadata validation, matching `resolve_row_ids`.
     assert_eq!(
-        resolve_take_row_ids(table.view(), &[500, 501], true)
+        resolve_take_row_ids(table.view(), &[500, 501], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -1737,7 +1737,7 @@ async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolati
     );
 
     // Unknown base_id must still error even on an in-bounds span-exterior miss.
-    let err = resolve_take_row_ids(table.view(), &[250], true)
+    let err = resolve_take_row_ids(table.view(), &[250], true, RowIdLookup::Fragments)
         .await
         .unwrap_err();
     assert!(
@@ -1751,7 +1751,7 @@ async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolati
     f0_missing.deletion_file.as_mut().unwrap().base_id = None;
     Arc::make_mut(&mut table_missing_del.manifest).fragments = Arc::new(vec![f0_missing]);
     assert!(
-        resolve_take_row_ids(table_missing_del.view(), &[5], true)
+        resolve_take_row_ids(table_missing_del.view(), &[5], true, RowIdLookup::Fragments)
             .await
             .is_err()
     );
@@ -1768,9 +1768,14 @@ async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolati
     f0_dup.files = vec![c1, c2];
     Arc::make_mut(&mut table_dup_carrier.manifest).fragments = Arc::new(vec![f0_dup]);
     assert!(
-        resolve_take_row_ids(table_dup_carrier.view(), &[250], true)
-            .await
-            .is_err()
+        resolve_take_row_ids(
+            table_dup_carrier.view(),
+            &[250],
+            true,
+            RowIdLookup::Fragments
+        )
+        .await
+        .is_err()
     );
 
     // Shared-session manifest views with different base_paths must use distinct deletion vectors.
@@ -1848,14 +1853,14 @@ async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolati
     );
 
     assert_eq!(
-        resolve_take_row_ids(view_a.view(), &[0, 500, 1], true)
+        resolve_take_row_ids(view_a.view(), &[0, 500, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
         vec![None, None, Some(RowAddress::new_from_parts(0, 1))]
     );
     assert_eq!(
-        resolve_take_row_ids(view_b.view(), &[0, 500, 1], true)
+        resolve_take_row_ids(view_b.view(), &[0, 500, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -1867,14 +1872,14 @@ async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolati
     let _ = get_row_id_index(&view_a).await.unwrap().unwrap();
     let _ = get_row_id_index(&view_b).await.unwrap().unwrap();
     assert_eq!(
-        resolve_take_row_ids(view_a.view(), &[0, 1], true)
+        resolve_take_row_ids(view_a.view(), &[0, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
         vec![None, Some(RowAddress::new_from_parts(0, 1))]
     );
     assert_eq!(
-        resolve_take_row_ids(view_b.view(), &[0, 1], true)
+        resolve_take_row_ids(view_b.view(), &[0, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -1922,14 +1927,14 @@ async fn dataset_ignore_deletions_uses_declared_bitmap_bounds_for_overlap() {
     // Declared bounds (10..=12 vs 10..=10) overlap at 10, so `with_deletions = false`
     // must still filter deleted row_id 11 in fragment 0, matching `resolve_row_ids`.
     assert_eq!(
-        resolve_take_row_ids(table.view(), &[11], false)
+        resolve_take_row_ids(table.view(), &[11], false, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
         vec![None]
     );
     assert_eq!(
-        resolve_take_row_ids(table.view(), &[12], false)
+        resolve_take_row_ids(table.view(), &[12], false, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -1957,7 +1962,7 @@ async fn dataset_warm_tail_point_take_above_segment_cap_uses_inline_wire_index()
 
     let tail_id = 4_095 * 2;
     assert_eq!(
-        resolve_take_row_ids(table.view(), &[tail_id], true)
+        resolve_take_row_ids(table.view(), &[tail_id], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -2116,7 +2121,7 @@ async fn dataset_warm_merged_group_preserves_ignore_deletions_and_view_isolation
     // disjoint fragment 65 must NOT reuse the deletion-filtering group and
     // must return the physical address of deleted row 100_000.
     assert_eq!(
-        resolve_take_row_ids(view_a.view(), &[100_000], false)
+        resolve_take_row_ids(view_a.view(), &[100_000], false, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -2136,10 +2141,15 @@ async fn dataset_warm_merged_group_preserves_ignore_deletions_and_view_isolation
         ),
     );
     assert_eq!(
-        resolve_take_row_ids(view_b.view(), &[100_000, 100_001], true)
-            .await
-            .unwrap()
-            .unwrap(),
+        resolve_take_row_ids(
+            view_b.view(),
+            &[100_000, 100_001],
+            true,
+            RowIdLookup::Fragments
+        )
+        .await
+        .unwrap()
+        .unwrap(),
         vec![Some(RowAddress::new_from_parts(65, 0)), None]
     );
 }
@@ -2274,14 +2284,14 @@ async fn dataset_cross_bucket_manifest_views_isolate_base_storages() {
 
     // Cold reads on both views must resolve distinct bucket stores.
     assert_eq!(
-        resolve_take_row_ids(view_a.view(), &[0, 1], true)
+        resolve_take_row_ids(view_a.view(), &[0, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
         vec![None, Some(RowAddress::new_from_parts(0, 1))]
     );
     assert_eq!(
-        resolve_take_row_ids(view_b.view(), &[0, 1], true)
+        resolve_take_row_ids(view_b.view(), &[0, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -2292,14 +2302,14 @@ async fn dataset_cross_bucket_manifest_views_isolate_base_storages() {
     let _ = get_row_id_index(&view_a).await.unwrap().unwrap();
     let _ = get_row_id_index(&view_b).await.unwrap().unwrap();
     assert_eq!(
-        resolve_take_row_ids(view_a.view(), &[0, 1], true)
+        resolve_take_row_ids(view_a.view(), &[0, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
         vec![None, Some(RowAddress::new_from_parts(0, 1))]
     );
     assert_eq!(
-        resolve_take_row_ids(view_b.view(), &[0, 1], true)
+        resolve_take_row_ids(view_b.view(), &[0, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -2324,7 +2334,7 @@ async fn dataset_warm_row_id_index_honors_next_row_id_upper_bound() {
 
     // Cold path filters id 2 out while preserving order.
     assert_eq!(
-        resolve_take_row_ids(table.view(), &[2, 0, 2, 1], true)
+        resolve_take_row_ids(table.view(), &[2, 0, 2, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -2339,7 +2349,7 @@ async fn dataset_warm_row_id_index_honors_next_row_id_upper_bound() {
     // Pre-warmed full RowIdIndex must return the exact same result.
     let _ = get_row_id_index(&table).await.unwrap().unwrap();
     assert_eq!(
-        resolve_take_row_ids(table.view(), &[2, 0, 2, 1], true)
+        resolve_take_row_ids(table.view(), &[2, 0, 2, 1], true, RowIdLookup::Fragments)
             .await
             .unwrap()
             .unwrap(),
@@ -2412,7 +2422,7 @@ async fn dataset_ignore_deletions_bitmap_snapshot_preserves_overlapping_missing_
     // on a bitmap snapshot still loads deletion files for overlapping fragments 0 & 1
     // and surfaces fragment 1's missing deletion file error.
     assert!(
-        resolve_take_row_ids(table.view(), &[100], false)
+        resolve_take_row_ids(table.view(), &[100], false, RowIdLookup::Fragments)
             .await
             .is_err()
     );
@@ -2518,4 +2528,16 @@ async fn new_overlap_changes_effective_deletions(#[case] spilled: bool) {
         .unwrap();
     assert_eq!(revisited.get(7).unwrap(), old_index.get(7).unwrap());
     assert_ne!(revisited.get(7).unwrap(), index.get(7).unwrap());
+}
+
+/// Repeated takes from a snapshot rely on this index; resolving them from the
+/// fragments again is many times slower.
+#[tokio::test]
+async fn table_take_caches_the_complete_index() {
+    let table = cold_table(shuffled_table(true, true).await, 1 << 20, 0);
+    let resident = || try_resolve_point_take_row_id(table.view(), 1, true);
+    assert_eq!(resident().await.unwrap(), None);
+    let batch = table.take_rows(&[1, 2], table.schema()).await.unwrap();
+    assert_eq!(batch.num_rows(), 2);
+    assert!(resident().await.unwrap().is_some());
 }

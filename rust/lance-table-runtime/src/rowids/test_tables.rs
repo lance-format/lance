@@ -19,7 +19,7 @@ use lance_table::rowids::version::RowDatasetVersionSequence;
 use lance_table::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
 use roaring::RoaringTreemap;
 
-use super::resolve::resolve_take_row_ids;
+use super::resolve::{RowIdLookup, resolve_take_row_ids};
 use super::{
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
     place_row_lineage,
@@ -290,7 +290,7 @@ pub(super) async fn move_row(table: &mut Table, id: u64, position: usize) {
 
 /// Resolve `ids` and read `column` at the addresses that have a live row.
 pub(super) async fn take_column(table: &Table, ids: &[u64], column: &str) -> Arc<dyn Array> {
-    let addresses: Vec<u64> = resolve_take_row_ids(table.view(), ids, true)
+    let addresses: Vec<u64> = resolve_take_row_ids(table.view(), ids, true, RowIdLookup::Fragments)
         .await
         .unwrap()
         .unwrap()
