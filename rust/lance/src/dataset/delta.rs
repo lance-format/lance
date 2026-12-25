@@ -108,6 +108,8 @@ pub struct DatasetDeltaBuilder {
     /// [`Self::begin_timestamp`] and [`Self::end_timestamp`].
     caller_begin_timestamp: Option<DateTime<Utc>>,
     caller_end_timestamp: Option<DateTime<Utc>>,
+    expected_begin_version: Option<u64>,
+    expected_end_version: Option<u64>,
 }
 
 impl DatasetDeltaBuilder {
@@ -122,6 +124,8 @@ impl DatasetDeltaBuilder {
             end_timestamp: None,
             caller_begin_timestamp: None,
             caller_end_timestamp: None,
+            expected_begin_version: None,
+            expected_end_version: None,
         }
     }
 
@@ -158,7 +162,8 @@ impl DatasetDeltaBuilder {
     /// `timestamp`. Comparison uses the full [`DateTime<Utc>`], including
     /// sub-microsecond digits stored on the manifest.
     ///
-    /// Must be used together with `with_end_date`.
+    /// Omit `with_end_date` to read through the latest version. Use
+    /// [`Self::with_expected_begin_version`] to check a saved boundary.
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_begin_date(mut self, timestamp: DateTime<Utc>) -> Self {
         self.begin_timestamp = Some(timestamp);
@@ -174,6 +179,43 @@ impl DatasetDeltaBuilder {
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
         self.end_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Require the date window's excluded baseline to resolve to `version`.
+    ///
+    /// A date-only query searches retained history. After expiry the same date
+    /// may select an older baseline and replay changes. Use the version saved
+    /// with the date to detect this on each read. Zero denotes the empty
+    /// baseline. This checks version numbers, not table identity.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn resume(ds: &Dataset, start: chrono::DateTime<chrono::Utc>, version: u64) -> Result<()> {
+    /// let delta = ds.delta().with_begin_date(start)
+    ///     .with_expected_begin_version(version).build()?;
+    /// let changes = delta.get_inserted_rows().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_expected_begin_version(mut self, version: u64) -> Self {
+        self.expected_begin_version = Some(version);
+        self
+    }
+
+    /// Require the inclusive [end date](Self::with_end_date) to resolve to
+    /// `version` on each read. Zero denotes an end before the first commit.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # fn window(ds: &Dataset, start: chrono::DateTime<chrono::Utc>, end: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    /// let delta = ds.delta().with_begin_date(start).with_end_date(end)
+    ///     .with_expected_end_version(5).build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_expected_end_version(mut self, version: u64) -> Self {
+        self.expected_end_version = Some(version);
         self
     }
 
@@ -205,11 +247,22 @@ impl DatasetDeltaBuilder {
     ///
     /// Returns an error if:
     /// - Both `compared_against_version` and explicit version range are specified
-    /// - Neither `compared_against_version` nor explicit version range are specified
+    /// - No comparison, version range or date window is specified
+    /// - An expected version is given without its corresponding date
     /// - Only one of `with_begin_version` or `with_end_version` is specified
     /// - The dataset is an uncommitted staged dataset
     pub fn build(self) -> Result<DatasetDelta> {
         self.dataset.ensure_published()?;
+        if self.expected_begin_version.is_some() && self.begin_timestamp.is_none() {
+            return Err(Error::invalid_input(
+                "expected_begin_version requires begin_date",
+            ));
+        }
+        if self.expected_end_version.is_some() && self.end_timestamp.is_none() {
+            return Err(Error::invalid_input(
+                "expected_end_version requires end_date",
+            ));
+        }
         // Validate incompatible combinations
         if self.compared_against_version.is_some()
             && (self.begin_version.is_some()
@@ -273,6 +326,8 @@ impl DatasetDeltaBuilder {
             end_timestamp: end_ts,
             caller_begin_timestamp: self.caller_begin_timestamp,
             caller_end_timestamp: self.caller_end_timestamp,
+            expected_begin_version: self.expected_begin_version,
+            expected_end_version: self.expected_end_version,
         })
     }
 }
@@ -324,6 +379,8 @@ pub struct DatasetDelta {
     pub(crate) end_timestamp: Option<DateTime<Utc>>,
     caller_begin_timestamp: Option<DateTime<Utc>>,
     caller_end_timestamp: Option<DateTime<Utc>>,
+    expected_begin_version: Option<u64>,
+    expected_end_version: Option<u64>,
 }
 
 /// Options for one row scan on a [`DatasetDelta`].
@@ -435,6 +492,18 @@ impl DatasetDelta {
             return Err(Error::invalid_input(format!(
                 "begin version {begin_version} is newer than end version {end_version}"
             )));
+        }
+        for (boundary, expected, resolved) in [
+            ("begin", self.expected_begin_version, begin_version),
+            ("end", self.expected_end_version, end_version),
+        ] {
+            if let Some(expected) = expected
+                && expected != resolved
+            {
+                return Err(Error::invalid_input(format!(
+                    "{boundary} date resolved to version {resolved}, expected {expected}"
+                )));
+            }
         }
         Ok((begin_version, end_version))
     }
@@ -3367,7 +3436,9 @@ mod tests {
         let ended = ds
             .delta()
             .with_begin_date(before)
+            .with_expected_begin_version(0)
             .with_end_date(midpoint)
+            .with_expected_end_version(1)
             .build()
             .unwrap();
         assert_eq!(
@@ -3395,6 +3466,7 @@ mod tests {
         let skipped = ds
             .delta()
             .with_begin_date(super::exclusive_begin_for_microsecond(shared))
+            .with_expected_begin_version(2)
             .with_end_date(super::inclusive_end_for_microsecond(after))
             .build()
             .unwrap();
@@ -3976,6 +4048,89 @@ mod tests {
         assert_eq!(keys, (0..10).collect::<Vec<_>>());
     }
 
+    #[rstest]
+    #[case::pinned(1)]
+    #[case::latest_only(0)]
+    #[tokio::test]
+    async fn test_delta_date_checkpoint_expiry(#[case] retained: u64) {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        for version in 1..=4 {
+            MockClock::set_system_time(std::time::Duration::from_secs(version * 10));
+            write_dataset_temp(&dir, version as i32, 1, 1, "row", true, version > 1).await;
+        }
+        MockClock::set_system_time(std::time::Duration::from_secs(50));
+        let ds = write_dataset_temp(&dir, 5, 1, 1, "row", true, true).await;
+        if retained == 1 {
+            ds.tags().create("keep", 1).await.unwrap();
+        }
+        let date = |s| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let window = ds.delta().with_begin_date(date(31));
+        let checked = window.clone().with_expected_begin_version(3);
+        let open = checked.clone().build().unwrap();
+        let closed = checked
+            .with_end_date(date(50))
+            .with_expected_end_version(5)
+            .build()
+            .unwrap();
+        assert_eq!(open.change_counts().await.unwrap().inserted, 2);
+        assert_eq!(closed.list_transactions().await.unwrap().len(), 2);
+
+        MockClock::set_system_time(std::time::Duration::from_secs(60));
+        ds.cleanup_old_versions(Duration::seconds(1), Some(true), Some(false))
+            .await
+            .unwrap();
+
+        // The default is deliberately a query on the retained history.
+        let unchecked = window.build().unwrap();
+        assert_eq!(
+            unchecked.change_counts().await.unwrap().inserted,
+            5 - retained
+        );
+        for delta in [open, closed] {
+            let expected = format!("begin date resolved to version {retained}, expected 3");
+            for error in [
+                delta.get_inserted_rows().await.err().unwrap(),
+                delta.get_deleted_row_ids().await.err().unwrap(),
+                delta.change_counts().await.unwrap_err(),
+                delta.list_transactions().await.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, lance_core::Error::InvalidInput { .. }),
+                    "{error}"
+                );
+                assert!(error.to_string().contains(&expected), "{error}");
+            }
+        }
+
+        // Both dates now map to the same version. Check the end before
+        // short-circuiting the apparent empty range.
+        let start = ds
+            .delta()
+            .with_begin_date(date(11))
+            .with_expected_begin_version(retained);
+        let shortened = start
+            .clone()
+            .with_end_date(date(30))
+            .with_expected_end_version(3)
+            .build()
+            .unwrap();
+        let error = shortened.list_transactions().await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "end date resolved to version {retained}, expected 3"
+            )),
+            "{error}"
+        );
+
+        // Retained endpoints don't require intermediate transaction history.
+        let valid = start
+            .with_end_date(date(50))
+            .with_expected_end_version(5)
+            .build()
+            .unwrap();
+        assert_eq!(valid.change_counts().await.unwrap().inserted, 5 - retained);
+    }
+
     #[tokio::test]
     async fn test_open_ended_date_delta_reads_other_writers_rows() {
         MockClock::set_system_time(std::time::Duration::from_secs(10));
@@ -3989,7 +4144,12 @@ mod tests {
         assert_eq!(writer.version().version, 2);
         assert_eq!(original.version().version, 1);
 
-        let delta = original.delta().with_begin_date(begin_ts).build().unwrap();
+        let delta = original
+            .delta()
+            .with_begin_date(begin_ts)
+            .with_expected_begin_version(1)
+            .build()
+            .unwrap();
         assert_eq!(delta.list_transactions().await.unwrap().len(), 1);
         let batch = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
         let keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();

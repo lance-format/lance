@@ -7852,6 +7852,8 @@ class LanceDataset(pa.dataset.Dataset):
         end_version: Optional[int] = None,
         begin_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
+        expected_begin_version: Optional[int] = None,
+        expected_end_version: Optional[int] = None,
     ) -> "DatasetDelta":
         """
         Compare changes between two versions of this dataset.
@@ -7897,6 +7899,15 @@ class LanceDataset(pa.dataset.Dataset):
             ``begin_date``. When omitted, the latest committed version is the
             end, including commits from another writer, and row reads use that
             same snapshot.
+        expected_begin_version : int, optional
+            Require the excluded baseline for ``begin_date`` to match this
+            saved version. Date windows search retained history, so expiry
+            can otherwise move the start back and replay earlier changes.
+        expected_end_version : int, optional
+            Require the inclusive boundary for ``end_date`` to match this
+            version. Each expectation requires its date. Accessors raise
+            ``ValueError`` on a mismatch. Zero denotes an empty snapshot.
+            These checks compare version numbers only.
 
         Returns
         -------
@@ -7934,6 +7945,11 @@ class LanceDataset(pa.dataset.Dataset):
 
             # Or using explicit version range
             delta = ds.delta(begin_version=1, end_version=2)
+
+            # Check a date checkpoint against the previously seen version.
+            delta = ds.delta(
+                begin_date=ds.versions()[0]["timestamp"], expected_begin_version=1
+            )
         """
         builder = _DatasetDeltaBuilder(self._ds.delta())
 
@@ -7949,6 +7965,10 @@ class LanceDataset(pa.dataset.Dataset):
             builder = builder.with_begin_date(begin_date)
         if end_date is not None:
             builder = builder.with_end_date(end_date)
+        if expected_begin_version is not None:
+            builder = builder.with_expected_begin_version(expected_begin_version)
+        if expected_end_version is not None:
+            builder = builder.with_expected_end_version(expected_end_version)
 
         return builder.build()
 
