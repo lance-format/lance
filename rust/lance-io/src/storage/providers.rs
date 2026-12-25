@@ -921,6 +921,7 @@ impl StorageRegistry {
             directory_backend: config.directory_backend,
             local_fsync: config.local_fsync,
             local_writer_thread: config.local_writer_thread,
+            staged_manifest_write: None,
             direct_local_io: config.direct_local_io,
             local_io: config.local_io,
             is_local: config.is_local,

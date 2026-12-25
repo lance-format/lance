@@ -67,6 +67,7 @@ pub use scan_postings::StoredPostingStatistics;
 #[cfg(test)]
 mod remap_compat_tests;
 pub mod seed;
+pub mod sort;
 pub mod tuple;
 pub mod zoned;
 pub mod zonemap;

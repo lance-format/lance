@@ -101,12 +101,54 @@ pub trait CommitIndexHook: Send + Sync {
     }
 }
 
+/// A verified manifest and transaction read under a caller's resource grant.
+#[doc(hidden)]
+pub struct CommitVerification {
+    pub manifest: Manifest,
+    pub location: lance_table::io::commit::ManifestLocation,
+    pub transaction: Option<lance_table::format::pb::Transaction>,
+}
+
 /// Host actions that surround manifest publication.
 #[doc(hidden)]
 #[async_trait]
 pub trait CommitLifecycleHook: Send + Sync {
     /// The native history lock held while copying files for a deep clone.
     fn initial_history_lock(&self) -> Option<&InitialHistoryLock> {
+        None
+    }
+
+    /// Called immediately before submitting a manifest through the standard writer.
+    fn before_manifest_publication(&self) {}
+
+    /// Called after verification finds a different writer's manifest at a
+    /// write-once location.
+    fn on_manifest_publication_conflict(&self) {}
+
+    /// Use the native staged writer with an owned publication grant.
+    fn staged_manifest_write(&self) -> Option<lance_io::object_writer::StagedManifestWrite> {
+        None
+    }
+
+    /// Write an external transaction under the publication grant.
+    async fn write_transaction_sidecar(
+        &self,
+        _storage: &Storage,
+        _path: &Path,
+        _transaction: &lance_table::format::pb::Transaction,
+    ) -> Option<Result<()>> {
+        None
+    }
+
+    /// Supply accounted conflict verification. Returning None selects the
+    /// runtime's standard verification reader.
+    async fn read_commit_verification(
+        &self,
+        _storage: &Storage,
+        _handler: &dyn lance_table::io::commit::CommitHandler,
+        _base: &Path,
+        _version: u64,
+    ) -> Option<Result<Option<CommitVerification>>> {
         None
     }
 

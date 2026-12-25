@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod resources;
+pub use resources::{MemoryOwned, ResourceCpuTask, cpu_task_with_resources};
 use std::cell::UnsafeCell;
 use std::num::NonZeroUsize;
 use std::pin::Pin;

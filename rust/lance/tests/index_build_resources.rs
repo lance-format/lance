@@ -4,11 +4,16 @@
 use std::{any::Any, path::Path, process::Command, sync::Arc};
 
 use arrow_array::{
-    FixedSizeListArray, RecordBatch, RecordBatchIterator, record_batch, types::Float32Type,
+    Array, FixedSizeListArray, RecordBatch, RecordBatchIterator,
+    cast::AsArray,
+    record_batch,
+    types::Float32Type,
+    types::{Int32Type, UInt32Type, UInt64Type},
 };
 use arrow_schema::{DataType, Schema};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::StreamExt;
 use lance::dataset::{WriteParams, builder::DatasetBuilder};
 use lance::index::{
     CreateIndexBuilder, DatasetIndexExt, optimize::plan_optimize_indices,
@@ -26,11 +31,13 @@ use lance_core::{
     utils::{
         row_addr_remap::RowAddrRemap,
         tempfile::{TempDir, TempStrDir},
+        tokio::MemoryOwned,
     },
 };
 use lance_datafusion::exec::{
     LanceExecutionOptions, get_session_context, get_task_context, new_session_context_with_runtime,
 };
+use lance_encoding::utils::batch::ResourceBatchStream;
 use lance_index::{
     IndexType,
     optimize::OptimizeOptions,
@@ -41,6 +48,7 @@ use lance_index::{
             BloomFilterIndex, BloomFilterIndexBuilder, BloomFilterIndexPlugin,
             merge_bloomfilter_indices_with_new_data,
         },
+        btree::train_btree_index_with_resources,
         inverted::{
             InvertedIndex, InvertedIndexBuilder, InvertedIndexParams, InvertedIndexPlugin,
             builder::InnerBuilder,
@@ -48,6 +56,7 @@ use lance_index::{
         lance_format::LanceIndexStore,
         ngram::NGramIndexBuilder,
         registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME},
+        sort::{BatchSpillWriter, merge_batch_spills},
         zonemap::{
             ReusedZones, ScannedZones, ZoneMapIndex, ZoneMapIndexBuilder, ZoneMapIndexPlugin,
             ZoneMapSegmentBase, build_zonemap_segment, merge_zonemap_indices_with_filters,
@@ -62,6 +71,7 @@ use lance_io::{
 };
 use lance_linalg::distance::DistanceType;
 use roaring::RoaringBitmap;
+use tokio::io::AsyncWriteExt;
 
 async fn write_dataset(uri: &str) -> Dataset {
     let batch = record_batch!(
@@ -116,7 +126,7 @@ async fn bounded_builds_refuse_before_polling_input() {
         .execute_uncommitted()
         .await
         .unwrap_err();
-    assert_unsupported(error, "BTree create");
+    assert_unsupported(error, "dataset-owned training inputs");
 
     let error = dataset
         .index_segment_builder(&["id"], IndexType::BTree, &params)
@@ -124,12 +134,12 @@ async fn bounded_builds_refuse_before_polling_input() {
         .execute()
         .await
         .unwrap_err();
-    assert_unsupported(error, "BTree create");
+    assert_unsupported(error, "local main-branch table");
 
     let optimize = OptimizeOptions::new().with_index_build_options(options);
     assert_unsupported(
         dataset.optimize_indices(&optimize).await.unwrap_err(),
-        "optimize indices",
+        "local main-branch table",
     );
     assert_unsupported(
         plan_optimize_indices(&dataset, &optimize)
@@ -234,7 +244,7 @@ async fn process_defaults_and_guards_across_sessions() {
     let error = first
         .create_index(
             &["id"],
-            IndexType::BTree,
+            IndexType::NGram,
             None,
             &ScalarIndexParams::default(),
             false,
@@ -679,5 +689,826 @@ async fn maintenance_admission_at_direct_entry_points() {
     }
 }
 
+#[path = "index_build_resources/publication.rs"]
+mod publication;
+
 #[path = "index_build_resources/maintenance.rs"]
 mod maintenance;
+
+#[rstest::rstest]
+#[case::btree(IndexType::BTree, BuiltinIndexType::BTree, false)]
+#[case::bitmap(IndexType::Bitmap, BuiltinIndexType::Bitmap, true)]
+#[tokio::test]
+async fn bounded_scalar_create_and_optimize(
+    #[case] index_type: IndexType,
+    #[case] kind: BuiltinIndexType,
+    #[case] stable_row_ids: bool,
+) {
+    let dir = TempStrDir::default();
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (
+            "value",
+            Utf8,
+            [
+                None,
+                Some("e"),
+                Some("a"),
+                Some("c"),
+                None,
+                Some("a"),
+                Some("d"),
+                Some("a")
+            ]
+        )
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.slice(0, 7))], batch.schema()),
+        dir.as_ref(),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 2").await.unwrap();
+    let read_budget = Arc::new(lance_io::read_budget::ReadMemoryBudget::new(1));
+    if stable_row_ids {
+        dataset = DatasetBuilder::from_uri(dir.as_ref())
+            .with_session(Arc::new(
+                Session::default().with_read_memory_budget(read_budget.clone()),
+            ))
+            .load()
+            .await
+            .unwrap();
+    }
+    let options = IndexBuildOptions {
+        memory_limit_bytes: Some(64 << 20),
+        spill_limit_bytes: Some(16 << 20),
+    };
+    let params = ScalarIndexParams::for_builtin(kind);
+    let context = dataset
+        .acquire_index_build_resources(options.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mismatch = CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+        .with_index_build_options(IndexBuildOptions {
+            spill_limit_bytes: Some(8 << 20),
+            ..options.clone()
+        })
+        .with_index_build_resources(context.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch, Error::InvalidInput { .. }), "{mismatch}");
+    assert!(
+        mismatch
+            .to_string()
+            .contains("do not match the resolved build options")
+    );
+    assert_eq!(context.memory_pool().reserved(), 0);
+
+    let index = CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+        .with_index_build_options(options.clone())
+        .with_index_build_resources(context.clone())
+        .await
+        .unwrap();
+    assert_eq!(index.fragment_bitmap.unwrap().len(), 3);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    if stable_row_ids {
+        assert!(read_budget.stats().overdrawn_bytes > 0);
+        assert_eq!(read_budget.reserved_bytes(), 0);
+    }
+    let before = dataset.version_id();
+    let reused = CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+        .with_index_build_options(options.clone())
+        .with_index_build_resources(context)
+        .await
+        .unwrap_err();
+    assert!(matches!(reused, Error::InvalidInput { .. }), "{reused}");
+    assert!(reused.to_string().contains("already ran an invocation"));
+    assert_eq!(dataset.version_id(), before);
+
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch.slice(7, 1))], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(1).with_index_build_options(options))
+        .await
+        .unwrap();
+    for (predicate, expected) in [("value = 'a'", vec![5, 7]), ("value IS NULL", vec![0, 4])] {
+        let result = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = result["id"]
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+    }
+}
+
+#[tokio::test]
+async fn bounded_btree_refuses_an_insufficient_grant_before_publication() {
+    let dir = TempStrDir::default();
+    let mut dataset = write_dataset(dir.as_ref()).await;
+    let version = dataset.version_id();
+    let error = CreateIndexBuilder::new(
+        &mut dataset,
+        &["id"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .with_index_build_options(IndexBuildOptions {
+        memory_limit_bytes: Some(512 << 10),
+        spill_limit_bytes: Some(1 << 20),
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::External { .. }), "{error}");
+    assert!(
+        error.to_string().contains("index publication metadata"),
+        "{error}"
+    );
+    assert_eq!(dataset.version_id(), version);
+    assert!(dataset.load_indices().await.unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::empty(0, 0, 8, 0)]
+#[case::all_null(9, 9, 4, 0)]
+#[case::null_prefix(17, 5, 4, 0)]
+#[case::high_cardinality(129, 1, 64, 8)]
+#[case::wide_value(3, 1, 2, 131072)]
+#[tokio::test]
+async fn test_resource_btree_sorted_output(
+    #[case] rows: usize,
+    #[case] nulls: usize,
+    #[case] page_rows: usize,
+    #[case] key_bytes: usize,
+    #[values(0_u8, 1, 2)] batching: u8,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = local_index_store(directory.path());
+    let resources = lance_index::resources::IndexBuildResources::try_new(
+        IndexBuildOptions {
+            memory_limit_bytes: Some(16 * 1024 * 1024),
+            spill_limit_bytes: Some(8 * 1024 * 1024),
+        },
+        Arc::new(LocalSpillStore::new().unwrap()),
+    )
+    .unwrap();
+    let pool = resources.memory_pool().clone();
+    let callback = resources.scratch_memory_pool();
+    let schema = Arc::new(
+        MemoryOwned::try_new(callback.as_ref(), "test source schema", 4096, || {
+            Ok(Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("_rowaddr", arrow_schema::DataType::UInt64, false),
+            ])))
+        })
+        .unwrap(),
+    );
+    let input_schema = schema.clone();
+    let input_pool = callback.clone();
+    let source = futures::stream::iter(0..rows)
+        .map(move |row| {
+            MemoryOwned::try_new(
+                input_pool.as_ref(),
+                "test source row",
+                4096 + key_bytes * 4,
+                || {
+                    let value =
+                        (row >= nulls).then(|| format!("{row:04}{}", "x".repeat(key_bytes)));
+                    Ok(arrow_array::RecordBatch::try_new(
+                        input_schema.value().clone(),
+                        vec![
+                            Arc::new(arrow_array::StringArray::from(vec![value])),
+                            Arc::new(arrow_array::UInt64Array::from(vec![row as u64])),
+                        ],
+                    )?)
+                },
+            )
+            .and_then(|batch| batch.with_owner(input_schema.clone()))
+        })
+        .boxed();
+    let mut batches =
+        ResourceBatchStream::try_new(source, schema, callback.clone(), page_rows).unwrap();
+    batches = match batching {
+        1 => batches.with_byte_target(1).unwrap(),
+        2 => batches.with_input_boundaries().unwrap(),
+        _ => batches,
+    };
+    let files = train_btree_index_with_resources(batches, &store, resources.clone())
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    drop(resources);
+    drop(callback);
+    assert_eq!(pool.reserved(), 0);
+    let pages = store.open_index_file("page_data.lance").await.unwrap();
+    assert_eq!(pages.num_rows(), rows);
+    let actual = pages.read_range(0..rows, None).await.unwrap();
+    let values = actual.column_by_name("values").unwrap().as_string::<i32>();
+    let ids = actual
+        .column_by_name("ids")
+        .unwrap()
+        .as_primitive::<UInt64Type>();
+    for row in 0..rows {
+        assert_eq!(values.is_null(row), row < nulls);
+        if row >= nulls {
+            assert_eq!(
+                values.value(row),
+                format!("{row:04}{}", "x".repeat(key_bytes))
+            );
+        }
+        assert_eq!(ids.value(row), row as u64);
+    }
+    let lookup = store.open_index_file("page_lookup.lance").await.unwrap();
+    let count = rows.div_ceil(page_rows);
+    assert_eq!(lookup.num_rows(), count);
+    let stats = lookup.read_range(0..count, None).await.unwrap();
+    let minimums = stats.column_by_name("min").unwrap().as_string::<i32>();
+    let maximums = stats.column_by_name("max").unwrap().as_string::<i32>();
+    let null_counts = stats
+        .column_by_name("null_count")
+        .unwrap()
+        .as_primitive::<UInt32Type>();
+    let page_numbers = stats
+        .column_by_name("page_idx")
+        .unwrap()
+        .as_primitive::<UInt32Type>();
+    for page in 0..count {
+        let start = page * page_rows;
+        let end = ((page + 1) * page_rows).min(rows) - 1;
+        assert_eq!(minimums.is_null(page), start < nulls);
+        assert_eq!(maximums.is_null(page), end < nulls);
+        if start >= nulls {
+            assert_eq!(
+                minimums.value(page),
+                format!("{start:04}{}", "x".repeat(key_bytes))
+            );
+        }
+        if end >= nulls {
+            assert_eq!(
+                maximums.value(page),
+                format!("{end:04}{}", "x".repeat(key_bytes))
+            );
+        }
+        assert_eq!(
+            null_counts.value(page) as usize,
+            nulls.saturating_sub(start).min(end - start + 1)
+        );
+        assert_eq!(page_numbers.value(page) as usize, page);
+    }
+}
+
+#[rstest::rstest]
+#[case::empty(0)]
+#[case::nullable(3)]
+#[tokio::test]
+async fn test_resource_batch_spill_roundtrip(#[case] rows: usize) {
+    let resources = lance_index::resources::IndexBuildResources::try_new(
+        IndexBuildOptions {
+            memory_limit_bytes: Some(8 * 1024 * 1024),
+            spill_limit_bytes: Some(1024 * 1024),
+        },
+        Arc::new(LocalSpillStore::new().unwrap()),
+    )
+    .unwrap();
+    let pool = resources.memory_pool().clone();
+    let callback = resources.scratch_memory_pool();
+    let schema = Arc::new(
+        MemoryOwned::try_new(callback.as_ref(), "test schema", 8192, || {
+            Ok(Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("id", arrow_schema::DataType::UInt64, false),
+            ])))
+        })
+        .unwrap(),
+    );
+    let mut writer = BatchSpillWriter::try_new(schema.clone(), resources.clone())
+        .await
+        .unwrap();
+    for frame in 0..2 {
+        let batch = MemoryOwned::try_new(callback.as_ref(), "test frame", 8192, || {
+            Ok(arrow_array::RecordBatch::try_new(
+                schema.value().clone(),
+                vec![
+                    Arc::new(arrow_array::StringArray::from(
+                        (0..rows)
+                            .map(|row| (row != 1).then(|| format!("value-{}", frame * rows + row)))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(arrow_array::UInt64Array::from(
+                        (0..rows)
+                            .map(|row| (frame * rows + row) as u64)
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )?)
+        })
+        .unwrap()
+        .with_owner(schema.clone())
+        .unwrap();
+        writer.append(batch).await.unwrap();
+    }
+    let run = Arc::new(writer.finish().await.unwrap());
+    assert_eq!(run.num_rows(), (rows * 2) as u64);
+    let mut reader = run.clone().reader().await.unwrap();
+    for frame in 0..2 {
+        let batch = reader.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.value().num_rows(), rows);
+        let values = batch.value()["value"].as_string::<i32>();
+        let ids = batch.value()["id"].as_primitive::<UInt64Type>();
+        for row in 0..rows {
+            assert_eq!(values.is_null(row), row == 1);
+            if row != 1 {
+                assert_eq!(values.value(row), format!("value-{}", frame * rows + row));
+            }
+            assert_eq!(ids.value(row), (frame * rows + row) as u64);
+        }
+    }
+    assert!(reader.next_batch().await.unwrap().is_none());
+    drop(reader);
+    let mut reader = run.clone().reader().await.unwrap();
+    let output = reader.next_batch().await.unwrap().unwrap();
+    drop(reader);
+    drop(run);
+    drop(schema);
+    drop(resources);
+    drop(callback);
+    assert!(pool.reserved() > 0);
+    assert_eq!(output.value().num_rows(), rows);
+    drop(output);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn test_resource_batch_spill_disk_failure_releases_quota() {
+    let resources = lance_index::resources::IndexBuildResources::try_new(
+        IndexBuildOptions {
+            memory_limit_bytes: Some(8 * 1024 * 1024),
+            spill_limit_bytes: Some(64),
+        },
+        Arc::new(LocalSpillStore::new().unwrap()),
+    )
+    .unwrap();
+    let pool = resources.memory_pool().clone();
+    let callback = resources.scratch_memory_pool();
+    let schema = Arc::new(
+        MemoryOwned::try_new(callback.as_ref(), "test schema", 8192, || {
+            Ok(Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Int32, false),
+            ])))
+        })
+        .unwrap(),
+    );
+    let mut writer = BatchSpillWriter::try_new(schema.clone(), resources.clone())
+        .await
+        .unwrap();
+    let input = MemoryOwned::try_new(callback.as_ref(), "test frame", 8192, || {
+        Ok(arrow_array::RecordBatch::try_new(
+            schema.value().clone(),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3]))],
+        )?)
+    })
+    .unwrap()
+    .with_owner(schema.clone())
+    .unwrap();
+    let error = writer.append(input).await.unwrap_err();
+    assert!(matches!(error, Error::DiskCapExceeded { .. }));
+    let error = writer.finish().await.err().unwrap();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("failed or cancelled"));
+    let (mut writer, spill) = resources.spill_store().new_spill().await.unwrap();
+    writer.write_all(&[0_u8; 64]).await.unwrap();
+    lance_io::traits::Writer::shutdown(&mut writer)
+        .await
+        .unwrap();
+    drop(writer);
+    drop(spill);
+    drop(schema);
+    drop(callback);
+    drop(resources);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[rstest::rstest]
+#[case::both_empty(0, 0, 3)]
+#[case::empty_left(0, 5, 3)]
+#[case::empty_right(5, 0, 3)]
+#[case::interleaved(5, 5, 3)]
+#[case::one_row_frames(5, 5, 1)]
+#[tokio::test]
+async fn test_resource_batch_spill_merge(
+    #[case] left_rows: usize,
+    #[case] right_rows: usize,
+    #[case] output_rows: usize,
+) {
+    let resources = lance_index::resources::IndexBuildResources::try_new(
+        IndexBuildOptions {
+            memory_limit_bytes: Some(8 * 1024 * 1024),
+            spill_limit_bytes: Some(4 * 1024 * 1024),
+        },
+        Arc::new(LocalSpillStore::new().unwrap()),
+    )
+    .unwrap();
+    let pool = resources.memory_pool().clone();
+    let callback = resources.scratch_memory_pool();
+    let schema = Arc::new(
+        MemoryOwned::try_new(callback.as_ref(), "test schema", 8192, || {
+            Ok(Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Int32, true),
+                arrow_schema::Field::new("id", arrow_schema::DataType::UInt64, false),
+            ])))
+        })
+        .unwrap(),
+    );
+    let mut runs = Vec::with_capacity(2);
+    for (side, rows) in [left_rows, right_rows].into_iter().enumerate() {
+        let mut writer = BatchSpillWriter::try_new(schema.clone(), resources.clone())
+            .await
+            .unwrap();
+        for start in (0..rows).step_by(2) {
+            let end = (start + 2).min(rows);
+            let batch = MemoryOwned::try_new(callback.as_ref(), "test merge frame", 8192, || {
+                Ok(arrow_array::RecordBatch::try_new(
+                    schema.value().clone(),
+                    vec![
+                        Arc::new(arrow_array::Int32Array::from(
+                            (start..end)
+                                .map(|row| (row != 0).then_some((row * 2 + side) as i32))
+                                .collect::<Vec<_>>(),
+                        )),
+                        Arc::new(arrow_array::UInt64Array::from(
+                            (start..end)
+                                .map(|row| (row * 2 + side) as u64)
+                                .collect::<Vec<_>>(),
+                        )),
+                    ],
+                )?)
+            })
+            .unwrap()
+            .with_owner(schema.clone())
+            .unwrap();
+            writer.append(batch).await.unwrap();
+        }
+        runs.push(Arc::new(writer.finish().await.unwrap()));
+    }
+    let right = runs.pop().unwrap();
+    let left = runs.pop().unwrap();
+    let merged = Arc::new(
+        merge_batch_spills(left, right, "value", Default::default(), output_rows)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(merged.num_rows(), (left_rows + right_rows) as u64);
+    let mut reader = merged.clone().reader().await.unwrap();
+    let mut values = Vec::new();
+    let mut ids = Vec::new();
+    while let Some(batch) = reader.next_batch().await.unwrap() {
+        assert!(batch.value().num_rows() <= output_rows);
+        let keys = batch.value()["value"].as_primitive::<Int32Type>();
+        let addresses = batch.value()["id"].as_primitive::<UInt64Type>();
+        for row in 0..batch.value().num_rows() {
+            values.push((!keys.is_null(row)).then(|| keys.value(row)));
+            ids.push(addresses.value(row));
+        }
+    }
+    let mut expected = [left_rows, right_rows]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(side, rows)| {
+            (0..rows).map(move |row| (row != 0).then_some((row * 2 + side) as i32))
+        })
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(values, expected);
+    ids.sort_unstable();
+    let mut expected_ids = [left_rows, right_rows]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(side, rows)| (0..rows).map(move |row| (row * 2 + side) as u64))
+        .collect::<Vec<_>>();
+    expected_ids.sort_unstable();
+    assert_eq!(ids, expected_ids);
+    drop(reader);
+    drop(merged);
+    drop(schema);
+    drop(callback);
+    drop(resources);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[rstest::rstest]
+#[case::empty(0, 0, 8, false, false, false)]
+#[case::ample(513, 128, 64, false, false, false)]
+#[case::wide_pressure(4097, 128, 8, true, false, false)]
+#[tokio::test]
+async fn test_resource_external_sort(
+    #[case] rows: usize,
+    #[case] key_bytes: usize,
+    #[case] memory_mb: usize,
+    #[case] expect_spill: bool,
+    #[case] all_null: bool,
+    #[case] descending: bool,
+) {
+    let resources = lance_index::resources::IndexBuildResources::try_new(
+        IndexBuildOptions {
+            memory_limit_bytes: Some(memory_mb * 1024 * 1024),
+            spill_limit_bytes: Some(16 * 1024 * 1024),
+        },
+        Arc::new(LocalSpillStore::new().unwrap()),
+    )
+    .unwrap();
+    let pool = resources.memory_pool().clone();
+    let callback = resources.scratch_memory_pool();
+    let schema = Arc::new(
+        MemoryOwned::try_new(callback.as_ref(), "test schema", 8192, || {
+            Ok(Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("id", arrow_schema::DataType::UInt64, false),
+            ])))
+        })
+        .unwrap(),
+    );
+    let input_schema = schema.clone();
+    let input_pool = callback.clone();
+    let source = futures::stream::iter(
+        std::iter::once(None)
+            .chain((0..rows).step_by(17).map(Some))
+            .chain([None, None]),
+    )
+    .map(move |start| {
+        MemoryOwned::try_new(
+            input_pool.as_ref(),
+            "test sort input",
+            8192 + 17 * (key_bytes + 128),
+            || {
+                let Some(start) = start else {
+                    return Ok(RecordBatch::new_empty(input_schema.value().clone()));
+                };
+                let ids = (start..(start + 17).min(rows))
+                    .map(|row| (rows - row - 1) as u64)
+                    .collect::<Vec<_>>();
+                let values = ids
+                    .iter()
+                    .map(|id| {
+                        (!all_null && id % 11 != 0)
+                            .then(|| format!("{:03}{}", id % 97, "x".repeat(key_bytes)))
+                    })
+                    .collect::<Vec<_>>();
+                Ok(arrow_array::RecordBatch::try_new(
+                    input_schema.value().clone(),
+                    vec![
+                        Arc::new(arrow_array::StringArray::from(values)),
+                        Arc::new(arrow_array::UInt64Array::from(ids)),
+                    ],
+                )?)
+            },
+        )
+        .and_then(|batch| batch.with_owner(input_schema.clone()))
+    })
+    .boxed();
+    let mut sorted = lance_index::scalar::sort::ResourceSortStream::try_new(
+        source,
+        schema.clone(),
+        resources.clone(),
+        "value",
+        arrow_schema::SortOptions {
+            descending,
+            nulls_first: !descending,
+        },
+        64,
+    )
+    .unwrap();
+    let mut values = Vec::with_capacity(rows);
+    let mut ids = Vec::with_capacity(rows);
+    while let Some(batch) = sorted.next_batch().await.unwrap() {
+        assert!(batch.value().num_rows() <= 64);
+        let keys = batch.value()["value"].as_string::<i32>();
+        let addresses = batch.value()["id"].as_primitive::<UInt64Type>();
+        for row in 0..batch.value().num_rows() {
+            let id = addresses.value(row);
+            let value = (!keys.is_null(row)).then(|| keys.value(row).to_owned());
+            let expected = (!all_null && id % 11 != 0)
+                .then(|| format!("{:03}{}", id % 97, "x".repeat(key_bytes)));
+            assert_eq!(value, expected);
+            values.push(value);
+            ids.push(id);
+        }
+    }
+    assert_eq!(sorted.spill_count() > 0, expect_spill);
+    assert!(values.windows(2).all(|pair| if descending {
+        match (&pair[0], &pair[1]) {
+            (None, Some(_)) => false,
+            (Some(_), None) | (None, None) => true,
+            (Some(left), Some(right)) => left >= right,
+        }
+    } else {
+        pair[0] <= pair[1]
+    }));
+    ids.sort_unstable();
+    assert_eq!(ids, (0..rows as u64).collect::<Vec<_>>());
+    drop(sorted);
+    drop(schema);
+    drop(callback);
+    drop(resources);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn test_resource_external_sort_cancel_source() {
+    let resources = lance_index::resources::IndexBuildResources::try_new(
+        IndexBuildOptions {
+            memory_limit_bytes: Some(8 * 1024 * 1024),
+            ..Default::default()
+        },
+        Arc::new(LocalSpillStore::new().unwrap()),
+    )
+    .unwrap();
+    let pool = resources.memory_pool().clone();
+    let callback = resources.scratch_memory_pool();
+    let schema = Arc::new(
+        MemoryOwned::try_new(callback.as_ref(), "test schema", 8192, || {
+            Ok(Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("value", arrow_schema::DataType::Int32, true),
+            ])))
+        })
+        .unwrap(),
+    );
+    let mut sorted = lance_index::scalar::sort::ResourceSortStream::try_new(
+        futures::stream::pending().boxed(),
+        schema,
+        resources.clone(),
+        "value",
+        Default::default(),
+        64,
+    )
+    .unwrap();
+    assert!(futures::FutureExt::now_or_never(sorted.next_batch()).is_none());
+    let error = sorted.next_batch().await.err().unwrap();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("cannot resume"));
+    drop(sorted);
+    drop(callback);
+    drop(resources);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn test_resource_btree_byte_limited_pages() {
+    let dir = TempStrDir::default();
+    let key = |id| format!("{id:03}{}", "x".repeat(4096));
+    let batch = record_batch!(
+        ("id", Int32, (0..43).rev().collect::<Vec<_>>()),
+        ("value", Utf8, (0..43).rev().map(key).collect::<Vec<_>>())
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir.as_ref(),
+        Some(WriteParams {
+            max_rows_per_file: 15,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
+        .with_params(&serde_json::json!({ "zone_size": 7 }));
+    CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+        .with_index_build_options(IndexBuildOptions {
+            memory_limit_bytes: Some(32 << 20),
+            spill_limit_bytes: Some(8 << 20),
+        })
+        .await
+        .unwrap();
+    let result = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .filter(&format!(
+            "value IN ('{}','{}','{}')",
+            key(6),
+            key(7),
+            key(42)
+        ))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = result["id"]
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [6, 7, 42]);
+}
+
+#[tokio::test]
+async fn bounded_scalar_publication_catches_up_to_append() {
+    let dir = TempStrDir::default();
+    let mut building = write_dataset(dir.as_ref()).await;
+    let read_version = building.version_id();
+    let mut writer = building.clone();
+    let data = writer
+        .scan()
+        .limit(Some(1), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    writer
+        .append(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let segment = CreateIndexBuilder::new(
+        &mut building,
+        &["id"],
+        IndexType::Bitmap,
+        &ScalarIndexParams::default(),
+    )
+    .with_index_build_options(IndexBuildOptions {
+        memory_limit_bytes: Some(64 << 20),
+        spill_limit_bytes: Some(16 << 20),
+    })
+    .await
+    .unwrap();
+    assert_eq!(segment.dataset_version, read_version);
+    assert_eq!(segment.fragment_bitmap.unwrap().len(), 2);
+    assert_eq!(building.version_id(), writer.version_id() + 1);
+    assert_eq!(building.count_rows(None).await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn bounded_bitmap_sorts_boolean_input() {
+    let dir = TempStrDir::default();
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4]),
+        (
+            "value",
+            Boolean,
+            [Some(true), None, Some(false), Some(true), None]
+        )
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir.as_ref(),
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    CreateIndexBuilder::new(
+        &mut dataset,
+        &["value"],
+        IndexType::Bitmap,
+        &ScalarIndexParams::default(),
+    )
+    .with_index_build_options(IndexBuildOptions {
+        memory_limit_bytes: Some(32 << 20),
+        spill_limit_bytes: Some(8 << 20),
+    })
+    .await
+    .unwrap();
+    for (predicate, expected) in [("value = true", vec![0, 3]), ("value IS NULL", vec![1, 4])] {
+        let result = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+    }
+}

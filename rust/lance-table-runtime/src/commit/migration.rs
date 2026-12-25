@@ -41,6 +41,18 @@ pub fn manifest_needs_migration(manifest: &Manifest, indices: &[IndexMetadata]) 
             .any(|i| must_recalculate_fragment_bitmap(i, manifest.writer_version.as_ref()))
 }
 
+/// Whether publication can preserve fragment metadata without reading files.
+pub fn manifest_can_skip_migration(manifest: &Manifest, recompute_stats: bool) -> bool {
+    !recompute_stats
+        && manifest.fragments.iter().all(|fragment| {
+            fragment.num_rows().is_some_and(|rows| rows > 0)
+                && fragment
+                    .files
+                    .iter()
+                    .all(|file| file.file_size_bytes.get().is_some())
+        })
+}
+
 /// Update manifest with new metadata fields.
 ///
 /// Fields such as `physical_rows` and `num_deleted_rows` may not have been
@@ -50,12 +62,7 @@ pub(super) async fn migrate_manifest(
     manifest: &mut Manifest,
     recompute_stats: bool,
 ) -> Result<()> {
-    if !recompute_stats
-        && manifest.fragments.iter().all(|f| {
-            f.num_rows().map(|n| n > 0).unwrap_or(false)
-                && f.files.iter().all(|f| f.file_size_bytes.get().is_some())
-        })
-    {
+    if manifest_can_skip_migration(manifest, recompute_stats) {
         return Ok(());
     }
 
@@ -206,10 +213,18 @@ fn must_recalculate_fragment_bitmap(
 /// the only changes here that alter what an index covers, and the caller has to
 /// withdraw MemWAL catch-up for them: this runs after the coverage derivation,
 /// and it keeps the segment's UUID.
+#[derive(Clone, Copy, Default)]
+pub(super) enum IndexFileSizeBackfill {
+    #[default]
+    Enabled,
+    Skip,
+}
+
 pub(super) async fn migrate_indices(
     dataset: &Table,
     indices: &mut [IndexMetadata],
     index_hook: Option<&dyn CommitIndexHook>,
+    file_size_backfill: IndexFileSizeBackfill,
 ) -> Result<Vec<String>> {
     let Some(index_hook) = index_hook else {
         return Ok(Vec::new());
@@ -302,7 +317,10 @@ pub(super) async fn migrate_indices(
 
         // Migrate file sizes for indices that don't have them.
         // Use indice_files_dir to handle shallow-cloned indices with base_id.
-        if index.files.is_none() && !is_system_index(index) {
+        if matches!(file_size_backfill, IndexFileSizeBackfill::Enabled)
+            && index.files.is_none()
+            && !is_system_index(index)
+        {
             let result = async {
                 let index_dir = dataset
                     .view()

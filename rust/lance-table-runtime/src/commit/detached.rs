@@ -193,6 +193,7 @@ async fn do_commit_detached_transaction(
                     version: transaction.read_version,
                 },
                 hooks.index,
+                Default::default(),
             )
             .await?;
             dataset.view().ensure_branch_exists().await?;

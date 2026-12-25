@@ -13,6 +13,7 @@ nav:
     - Indexing and Search:
       - Overview: indexing.md
       - Scalar Indexes: scalar_indexing.md
+      - Bounded Rust Index Builds: index_build_resources.md
       - Full-Text Search: full_text_search.md
       - Vector Search: vector_search.md
       - Tokenizers: tokenizer.md

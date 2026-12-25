@@ -658,7 +658,11 @@ impl Dataset {
 
     /// Replace the manifest, refreshing derived state. Base stores are kept
     /// when `base_paths` is unchanged.
-    fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
+    pub(crate) fn set_manifest(
+        &mut self,
+        manifest: Arc<Manifest>,
+        manifest_location: ManifestLocation,
+    ) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
         self.reset_snapshot_caches();

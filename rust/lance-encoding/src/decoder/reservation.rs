@@ -159,6 +159,7 @@ const fn arc_allocation<T>() -> usize {
 
 fn array_handoff_workspace(data_type: &DataType) -> Result<BatchDecodeWorkspace> {
     let (array, data_buffers, offset_bytes, child) = match data_type {
+        DataType::Boolean => (arc_allocation::<arrow_array::BooleanArray>(), 1, 0, None),
         DataType::Utf8 | DataType::Binary => (arc_allocation::<LargeStringArray>(), 2, 4, None),
         DataType::LargeUtf8 | DataType::LargeBinary => {
             (arc_allocation::<LargeStringArray>(), 2, 8, None)

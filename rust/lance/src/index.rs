@@ -33,6 +33,7 @@ pub mod prefilter;
 mod prewarm;
 pub(crate) mod provenance;
 pub(crate) mod remap;
+mod resources;
 pub mod scalar;
 pub(crate) mod scalar_logical;
 mod scan_statistics;

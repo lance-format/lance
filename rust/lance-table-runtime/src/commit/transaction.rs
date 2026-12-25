@@ -39,10 +39,10 @@ use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
 use super::lineage::load_attempt_lineage;
-use super::migration::migrate_manifest;
+use super::migration::{IndexFileSizeBackfill, manifest_can_skip_migration, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
-    verify_commit_outcome, write_manifest_file_for_transaction_with_barrier,
+    verify_commit_outcome_with_hooks, write_manifest_file_for_transaction_with_barrier,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, slot_backoff_unit, timeout_error};
 use super::transactions::{
@@ -223,6 +223,7 @@ pub(super) async fn prepare_manifest_for_commit(
     frag_reuse_operation: &Operation,
     read_snapshot: ReadSnapshot<'_>,
     index_hook: Option<&dyn CommitIndexHook>,
+    file_size_backfill: IndexFileSizeBackfill,
 ) -> Result<()> {
     manifest.version = version;
 
@@ -232,8 +233,14 @@ pub(super) async fn prepare_manifest_for_commit(
     // Runs after the coverage derivation and can replace a fragment bitmap
     // while keeping its UUID, so anything it narrowed loses its position.
     Box::pin(async {
-        let recovered =
-            finalize_index_coverage(dataset, attempt_operation, indices, index_hook).await?;
+        let recovered = finalize_index_coverage(
+            dataset,
+            attempt_operation,
+            indices,
+            index_hook,
+            file_size_backfill,
+        )
+        .await?;
         Transaction::withdraw_coverage_invalidated_after_build(indices, &recovered, version)?;
         validate_frag_reuse_history(
             frag_reuse_operation,
@@ -567,6 +574,7 @@ pub struct CommitTransactionOptions<'a> {
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'a>>,
     pub expected_latest_version: Option<u64>,
+    require_manifest_fast_path: bool,
     /// Whether this commit is a tagged fragment-reuse-index trim derived by the
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
@@ -593,6 +601,7 @@ impl<'a> CommitTransactionOptions<'a> {
             inserted_row_count: None,
             append_idempotency_key: None,
             expected_latest_version: None,
+            require_manifest_fast_path: false,
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
@@ -636,6 +645,15 @@ impl<'a> CommitTransactionOptions<'a> {
 
     pub fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.expected_latest_version = Some(version);
+        self
+    }
+
+    /// Pin publication to the checked snapshot and require its fragment metadata
+    /// to be complete enough to skip migration.
+    #[doc(hidden)]
+    pub fn with_checked_manifest(mut self, version: u64) -> Self {
+        self.expected_latest_version = Some(version);
+        self.require_manifest_fast_path = true;
         self
     }
 
@@ -1161,6 +1179,7 @@ async fn commit_transaction_inner(
         inserted_row_count,
         append_idempotency_key,
         expected_latest_version,
+        require_manifest_fast_path,
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
         pending_data_uploads,
@@ -1168,6 +1187,18 @@ async fn commit_transaction_inner(
         restore_source,
         ..
     } = options;
+    if require_manifest_fast_path
+        && (dataset
+            .state
+            .commit_handler
+            .version_tag_resolver()
+            .is_some()
+            || commit_handler.version_tag_resolver().is_some())
+    {
+        return Err(Error::not_supported(
+            "bounded index publication does not support managed history",
+        ));
+    }
     let restore_source = restore_source.unwrap_or(dataset);
     commit_handler.check_can_commit()?;
     // Direct callers can supply a distinct publication handler. Only a
@@ -1202,6 +1233,7 @@ async fn commit_transaction_inner(
     // Only the supplied storage is guaranteed to use the current WriteParams.
     let read_version = transaction.read_version;
     let mut target_version = read_version + 1;
+    let checked_manifest = require_manifest_fast_path.then(|| dataset.manifest_location().clone());
     let original_dataset = dataset.clone();
     // Read-side locations are authoritative for publication only when both
     // bindings match; callers may override the write handler or store.
@@ -1332,6 +1364,18 @@ async fn commit_transaction_inner(
                          before the conditional commit could be applied",
                         location.version
                     ),
+                ));
+            }
+            if let Some(checked) = &checked_manifest
+                && (checked.version != location.version
+                    || checked.path != location.path
+                    || checked.naming_scheme != location.naming_scheme
+                    || checked.e_tag != location.e_tag
+                    || checked.identity != location.identity)
+            {
+                return Err(ConcurrentVersion::conflict(
+                    expected_version,
+                    "the checked manifest location changed before index publication".into(),
                 ));
             }
             // The registered head pins the version even if the writer overrides
@@ -1568,6 +1612,11 @@ async fn commit_transaction_inner(
         // make sure to recompute them.
         // See: https://github.com/lance-format/lance/issues/1531
         let recompute_stats = previous_writer_version.is_none();
+        if require_manifest_fast_path && !manifest_can_skip_migration(&manifest, recompute_stats) {
+            return Err(Error::not_supported(
+                "bounded index publication requires complete manifest fragment metadata to skip migration",
+            ));
+        }
 
         prepare_manifest_for_commit(
             &dataset,
@@ -1582,6 +1631,11 @@ async fn commit_transaction_inner(
                 indices: read_version_indices.as_slice(),
             },
             hooks.index,
+            if require_manifest_fast_path {
+                IndexFileSizeBackfill::Skip
+            } else {
+                IndexFileSizeBackfill::Enabled
+            },
         )
         .await?;
 
@@ -1593,6 +1647,7 @@ async fn commit_transaction_inner(
                 &dataset.state.base,
                 &current_transaction_file,
                 &pb_transaction,
+                hooks.lifecycle,
             )
             .await?;
         }
@@ -1677,7 +1732,7 @@ async fn commit_transaction_inner(
         };
 
         // Even a reported conflict can be a lost acknowledgement of our PUT.
-        let outcome = verify_commit_outcome(
+        let outcome = verify_commit_outcome_with_hooks(
             storage,
             commit_handler,
             &dataset.state.base,
@@ -1685,6 +1740,7 @@ async fn commit_transaction_inner(
             Some(manifest_naming_scheme),
             &attempt_transaction,
             append_idempotency_key.map(|key| (key, transaction_file)),
+            hooks,
         )
         .await;
         // A replacement branch can reuse the same path and version number.
@@ -1709,7 +1765,8 @@ async fn commit_transaction_inner(
                 .await?;
                 attempt.publication = ManifestPublication::Published(committed_manifest.version);
                 if let CommitError::OtherError(err) = error
-                    && commit_handler.propagate_commit_error_after_success()
+                    && (commit_handler.propagate_commit_error_after_success()
+                        || lance_io::object_writer::manifest_durability_unconfirmed(&err))
                 {
                     return Err(err);
                 }
@@ -1718,6 +1775,9 @@ async fn commit_transaction_inner(
             CommitOutcome::Foreign { duplicate_append } => {
                 if commit_handler.is_manifest_write_once() {
                     attempt.publication = prior_publication;
+                    if let Some(hook) = hooks.lifecycle {
+                        hook.on_manifest_publication_conflict();
+                    }
                     cleanup_transaction_file(
                         storage,
                         &dataset.state.base,

@@ -1793,6 +1793,31 @@ impl FileReader {
         Ok(Self::read_schema_and_global_buffers(scheduler).await?.0)
     }
 
+    /// Read the schema under the file's payload budget. Keep the returned owner
+    /// alive while using the decoded schema.
+    #[doc(hidden)]
+    pub async fn read_admitted_schema(
+        scheduler: &FileScheduler,
+    ) -> Result<(Schema, Arc<dyn Send + Sync>)> {
+        if !scheduler.has_payload_read_budget() {
+            return Err(Error::invalid_input(
+                "admitted schema read requires a payload budget",
+            ));
+        }
+        let scheduler = scheduler.with_metadata_read_size(FOOTER_LEN)?;
+        let (tail, file_size) = Self::read_tail(&scheduler).await?;
+        let footer = Self::decode_footer(&tail)?;
+        let table_owner = scheduler
+            .reserve_payload_workspace(u64::from(footer.num_global_buffers) * 32 + 8192)?;
+        let (_, version, tables) = Self::read_current_footer(&scheduler, &tail, file_size).await?;
+        let range = tables[0].checked_range(0, file_size)?;
+        let schema_bytes = scheduler.submit_single(range, 0).await?;
+        let schema_owner = scheduler
+            .reserve_payload_workspace(metadata_budget::index_schema_workspace(&schema_bytes)?)?;
+        let (_, schema) = Self::decode_schema(schema_bytes, version)?;
+        Ok((schema, Arc::new((table_owner, schema_owner))))
+    }
+
     /// Reads the schema and the validated locations of the global buffers in one
     /// footer lookup. A caller can range-read part of a buffer without opening
     /// the file's columns. Buffer zero describes the schema itself.
@@ -3285,6 +3310,93 @@ impl FileReader {
             )),
             versions::OpenedFileReader::Current(reader) => Ok(reader),
         }
+    }
+
+    /// Open one admitted flat training column from a current v2.2 data file.
+    /// The caller supplies the field and physical column mapping from its
+    /// snapshot. The returned reader exposes that column at projection index 0.
+    #[doc(hidden)]
+    pub async fn try_open_admitted_flat_column(
+        scheduler: FileScheduler,
+        schema: Arc<Schema>,
+        column_index: u32,
+    ) -> Result<Self> {
+        if !scheduler.has_payload_read_budget()
+            || !matches!(schema.fields.as_slice(), [field] if field.children.is_empty())
+        {
+            return Err(Error::invalid_input(
+                "admitted scalar reader requires a flat field and a payload budget",
+            ));
+        }
+        let scheduler = scheduler.with_metadata_read_size(FOOTER_LEN)?;
+        let (tail, file_size) = Self::read_tail(&scheduler).await?;
+        let footer = Self::decode_footer(&tail)?;
+        if Self::current_file_version(&footer)? != ConcreteFileVersion::V2_2 {
+            return Err(Error::not_supported(
+                "admitted scalar training requires Lance v2.2 data files",
+            ));
+        }
+        Self::validate_footer(&footer, file_size)?;
+        let table_bytes = (u64::from(footer.num_columns) + u64::from(footer.num_global_buffers))
+            .checked_mul(32)
+            .and_then(|bytes| bytes.checked_add(8192))
+            .ok_or_else(|| Error::backpressure("scalar file metadata table size overflow"))?;
+        let table_owner = scheduler.reserve_payload_workspace(table_bytes)?;
+        let (_, version, buffers) = Self::read_current_footer(&scheduler, &tail, file_size).await?;
+        let cmo = scheduler
+            .submit_single(
+                footer.column_meta_offsets_start..footer.global_buff_offsets_start,
+                0,
+            )
+            .await?;
+        let columns = Self::decode_cmo_table(cmo, &footer)?;
+        let &(start, size) = columns.get(column_index as usize).ok_or_else(|| {
+            Error::corrupt_file(
+                scheduler.reader().path().clone(),
+                format!("scalar projection refers to missing physical column {column_index}"),
+            )
+        })?;
+        let column = scheduler.submit_single(start..start + size, 0).await?;
+        let metadata_owner = scheduler
+            .reserve_payload_workspace(metadata_budget::index_column_workspace(&column)?)?;
+        let column_metadata = pbfile::ColumnMetadata::decode(column)?;
+        let num_rows = column_metadata.pages.iter().try_fold(0_u64, |rows, page| {
+            rows.checked_add(page.length).ok_or_else(|| {
+                Error::corrupt_file_named("scalar training column", "column length overflow")
+            })
+        })?;
+        let metadata = versions::finish_metadata(
+            version,
+            RawFileMetadata {
+                file_schema: schema.clone(),
+                column_metadatas: vec![column_metadata],
+                num_rows,
+                file_buffers: buffers,
+                num_data_bytes: footer.column_meta_start,
+                num_column_metadata_bytes: size,
+                num_global_buffer_bytes: 0,
+                num_footer_bytes: FOOTER_LEN as u64,
+                footer,
+                file_size_bytes: file_size,
+                retained_global_buffers: BTreeMap::new(),
+            },
+        )?;
+        let path = scheduler.reader().path().clone();
+        let io = LanceEncodingsIo::new(scheduler)
+            .with_metadata_reservation(Some(Arc::new((table_owner, metadata_owner))));
+        Self::try_open_with_file_metadata(
+            Arc::new(io),
+            path,
+            Some(ReaderProjection {
+                schema,
+                column_indices: vec![0],
+            }),
+            Default::default(),
+            Arc::new(metadata),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
     }
 
     pub async fn try_open_for_dispatch(

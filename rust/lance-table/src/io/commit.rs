@@ -255,13 +255,9 @@ pub fn write_manifest_file_to_path<'a>(
     transaction: Option<Transaction>,
 ) -> BoxFuture<'a, Result<WriteResult>> {
     Box::pin(async move {
-        let mut object_writer = ObjectWriter::new(storage, path).await?;
-        let pos = write_manifest(&mut object_writer, manifest, indices, transaction).await?;
-        object_writer
-            .write_magics(pos, MAJOR_VERSION, MINOR_VERSION, MAGIC)
-            .await?;
-        let res = Writer::shutdown(&mut object_writer).await?;
-        info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_MANIFEST, path = path.to_string(), size_bytes = res.size, version = manifest.version);
+        let mut writer = ObjectWriter::new(storage, path).await?;
+        let res = finish_manifest_write(&mut writer, manifest, indices, transaction).await?;
+        audit_manifest_write(path, manifest.version, res.size);
         debug!(
             version = manifest.version,
             size_bytes = res.size,
@@ -270,6 +266,49 @@ pub fn write_manifest_file_to_path<'a>(
         );
         Ok(res)
     })
+}
+
+/// Write an admitted manifest through the handler's native staging path.
+#[doc(hidden)]
+pub fn write_staged_manifest_file_to_path<'a>(
+    storage: &'a Storage,
+    manifest: &'a mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    path: &'a Path,
+    transaction: Option<Transaction>,
+) -> BoxFuture<'a, Result<WriteResult>> {
+    Box::pin(async move {
+        let write = storage.staged_manifest_write().ok_or_else(|| {
+            Error::not_supported(
+                "bounded manifest publication requires the handler's native storage view",
+            )
+        })?;
+        let (mut writer, stage) = storage
+            .create_staged_with_resources(path, write.resources.clone())
+            .await?;
+        let result = finish_manifest_write(writer.as_mut(), manifest, indices, transaction).await?;
+        drop(writer);
+        write.stage(stage)?;
+        audit_manifest_write(path, manifest.version, result.size);
+        Ok(result)
+    })
+}
+
+fn audit_manifest_write(path: &Path, version: u64, size: usize) {
+    info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_MANIFEST, path = path.to_string(), size_bytes = size, version = version);
+}
+
+async fn finish_manifest_write(
+    writer: &mut dyn Writer,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    transaction: Option<Transaction>,
+) -> Result<WriteResult> {
+    let pos = write_manifest(writer, manifest, indices, transaction).await?;
+    writer
+        .write_magics(pos, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+        .await?;
+    writer.shutdown().await
 }
 
 /// Tag names grouped by branch and version. The same name can protect
@@ -1153,6 +1192,16 @@ pub trait CommitHandler: Debug + Send + Sync {
         false
     }
 
+    /// Whether this handler supports admitted publication on native local storage.
+    ///
+    /// An implementation opting in must use the supplied manifest writer and
+    /// storage view, and publish its temporary file through the storage view's
+    /// accounted final handoff. Delegating to a handler that preserves this
+    /// path also satisfies the contract.
+    fn supports_bounded_local_manifest_publication(&self) -> bool {
+        false
+    }
+
     /// Whether a not-found result from [`Self::resolve_version_location`] is
     /// definitive immediately after a commit attempt.
     ///
@@ -1390,7 +1439,9 @@ pub trait CommitHandler: Debug + Send + Sync {
         default_list_manifest_locations_since(base_path, storage, since_version)
     }
 
-    /// Commit a manifest.
+    /// Commit a manifest using the supplied writer. For admitted local
+    /// publication, pass the supplied storage view to the writer. It
+    /// carries the resource grant and visibility notification for this attempt.
     ///
     /// This function should return an [CommitError::CommitConflict] if another
     /// transaction has already been committed to the path.
@@ -2326,6 +2377,13 @@ impl RenameCommitHandler {
         size: usize,
     ) -> std::result::Result<ManifestLocation, CommitError> {
         let storage = target.storage;
+        if let Some(write) = storage.staged_manifest_write() {
+            if !write.publish_final(tmp_path, &target.path).await? {
+                return Err(CommitError::CommitConflict);
+            }
+            let e_tag = storage.stat(&target.path).await.map_err(Error::from)?.e_tag;
+            return Ok(target.finish(size, e_tag).await);
+        }
         match storage.rename_if_not_exists(tmp_path, &target.path).await {
             Ok(_) => {
                 let mut location = target.finish(size, None).await;
@@ -2391,6 +2449,10 @@ impl CommitHandler for RenameCommitHandler {
     }
 
     fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
+    fn supports_bounded_local_manifest_publication(&self) -> bool {
         true
     }
 
@@ -2461,15 +2523,21 @@ impl CommitHandler for RenameCommitHandler {
         let res = match (barrier_res, stage_res) {
             (Ok(()), Ok(res)) => res,
             (Err(barrier_err), Ok(_)) => {
-                let _ = storage.delete(&tmp_path).await;
+                if storage.staged_manifest_write().is_none() {
+                    let _ = storage.delete(&tmp_path).await;
+                }
                 return Err(CommitError::OtherError(barrier_err));
             }
             (Err(barrier_err), Err(_)) => {
-                let _ = storage.delete(&tmp_path).await;
+                if storage.staged_manifest_write().is_none() {
+                    let _ = storage.delete(&tmp_path).await;
+                }
                 return Err(CommitError::OtherError(barrier_err));
             }
             (Ok(()), Err(stage_err)) => {
-                let _ = storage.delete(&tmp_path).await;
+                if storage.staged_manifest_write().is_none() {
+                    let _ = storage.delete(&tmp_path).await;
+                }
                 return Err(stage_err.into());
             }
         };
@@ -2502,6 +2570,10 @@ impl CommitHandler for ConditionalPutCommitHandler {
         true
     }
 
+    fn supports_bounded_local_manifest_publication(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -2530,6 +2602,19 @@ impl CommitHandler for ConditionalPutCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
+        if storage.staged_manifest_write().is_some() {
+            return RenameCommitHandler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    storage,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await;
+        }
         let target = ManifestTarget::new(storage, base_path, manifest.version, naming_scheme);
 
         let memory_store = Storage::memory();

@@ -1095,7 +1095,9 @@ impl Writer for ObjectWriter {
 }
 
 mod staged;
-pub use staged::StagedLocalOutput;
+#[cfg(feature = "test-util")]
+pub use staged::{FinalManifestPhase, with_final_manifest_observer, with_staged_write_observer};
+pub use staged::{StagedLocalOutput, StagedManifestWrite, manifest_durability_unconfirmed};
 
 /// Writes to a local file, staged and then persisted on [`Writer::shutdown`].
 ///

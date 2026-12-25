@@ -182,6 +182,15 @@ impl OutputRegistry {
         );
     }
 
+    pub(super) fn publication_conflicted(&self) {
+        let _ = self.outcome.compare_exchange(
+            PUBLISHING,
+            BUILDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     pub(super) fn finish(&self, successful: bool) {
         let mut records = self
             .records

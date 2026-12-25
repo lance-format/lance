@@ -412,6 +412,7 @@ impl FileReader {
                 ("float", _) => DataType::Float32,
                 ("binary", _) => DataType::Binary,
                 ("large_binary", _) => DataType::LargeBinary,
+                ("bool", false) => DataType::Boolean,
                 ("int8", false) => DataType::Int8,
                 ("int16", false) => DataType::Int16,
                 ("int32", false) => DataType::Int32,
@@ -616,8 +617,7 @@ impl FileReader {
         let PageEncoding::Structural(layout) = &page.encoding else {
             return Err(unsupported_layout());
         };
-        let width = data_type.primitive_width();
-        let bits = width.map(|w| w as u64 * 8);
+        let (width, bits) = flat_value_width(data_type);
         match &layout.layout {
             Some(Layout::MiniBlockLayout(layout))
                 if layout.num_items == page.num_rows
@@ -956,6 +956,17 @@ pub(super) fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
     false
 }
 
+fn flat_value_width(data_type: &DataType) -> (Option<usize>, Option<u64>) {
+    if *data_type == DataType::Boolean {
+        // The codec represents a Boolean with one bit. Round up for temporary
+        // scalar storage and row-proportional Arrow allocation estimates.
+        (Some(1), Some(1))
+    } else {
+        let width = data_type.primitive_width();
+        (width, width.map(|bytes| bytes as u64 * 8))
+    }
+}
+
 fn try_plain_page_workspace(
     page: &PageInfo,
     data_type: &DataType,
@@ -964,8 +975,7 @@ fn try_plain_page_workspace(
     let PageEncoding::Structural(layout) = &page.encoding else {
         return Err(unsupported_layout());
     };
-    let width = data_type.primitive_width();
-    let bits = width.map(|width| width as u64 * 8);
+    let (width, bits) = flat_value_width(data_type);
     let codec_workspace = match &layout.layout {
         Some(Layout::MiniBlockLayout(layout))
             if layout.num_items == page.num_rows

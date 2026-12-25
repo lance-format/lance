@@ -2866,7 +2866,9 @@ impl DatasetIndexExt for Dataset {
     #[instrument(skip_all)]
 
     async fn optimize_indices(&mut self, options: &OptimizeOptions) -> Result<()> {
-        optimize::check_build_resources(options)?;
+        if optimize::optimize_indices_with_resources(self, options).await? {
+            return Ok(());
+        }
         let num_threads = options
             .num_threads
             .map(|num_threads| {

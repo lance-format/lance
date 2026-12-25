@@ -4,6 +4,7 @@
 //! Abstract scalar index traits and types for Lance index plugins
 
 use crate::remapping::{RowAddrTranslator, materialize_remap};
+use crate::resources::IndexBuildResources;
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use bytes::Bytes;
@@ -162,10 +163,54 @@ pub trait IndexWriter: Send {
     ///
     /// E.g. if this is the third time this is called this method will return 2
     async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64>;
+    /// Write an already-accounted batch while retaining its parent owners
+    /// through buffering, CPU work, and destination I/O. The default refuses
+    /// this mode rather than dropping ownership before an ordinary write.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::RecordBatch;
+    /// # use lance_core::Result;
+    /// # use lance_index_core::scalar::IndexWriter;
+    /// async fn write(writer: &mut dyn IndexWriter, owner: Arc<dyn Send + Sync>, batch: RecordBatch) -> Result<u64> {
+    ///     writer.write_record_batch_with_resources(owner, batch).await
+    /// }
+    /// ```
+    async fn write_record_batch_with_resources(
+        &mut self,
+        _input_owner: Arc<dyn Send + Sync>,
+        _batch: RecordBatch,
+    ) -> Result<u64> {
+        Err(Error::not_supported(
+            "index writer does not support resource-aware record batches",
+        ))
+    }
+
     /// Adds a global buffer and returns its index.
     async fn add_global_buffer(&mut self, _data: Bytes) -> Result<u32> {
         Err(Error::not_supported(
             "global buffers are not supported by this index writer",
+        ))
+    }
+    /// Write an admitted global buffer, retaining its backing through destination I/O.
+    /// Stores without resource-aware global buffers reject before writing.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use bytes::Bytes;
+    /// # use lance_core::Result;
+    /// # use lance_index_core::scalar::IndexWriter;
+    /// async fn write(writer: &mut dyn IndexWriter, owner: Arc<dyn Send + Sync>, bytes: Bytes) -> Result<u32> {
+    ///     writer.add_global_buffer_with_resources(owner, bytes).await
+    /// }
+    /// ```
+    async fn add_global_buffer_with_resources(
+        &mut self,
+        _input_owner: Arc<dyn Send + Sync>,
+        _data: Bytes,
+    ) -> Result<u32> {
+        Err(Error::not_supported(
+            "index writer does not support resource-aware global buffers",
         ))
     }
     /// Finishes writing the file and closes the file
@@ -175,6 +220,35 @@ pub trait IndexWriter: Send {
         &mut self,
         metadata: HashMap<String, String>,
     ) -> Result<IndexFile>;
+
+    /// Append one global buffer from independently accounted byte chunks.
+    /// Chunk boundaries do not change the stored bytes. Implementations must
+    /// preserve each chunk's owners through its write and reject further use
+    /// after failure or cancellation. The default declines streaming support.
+    ///
+    /// ```
+    /// # use bytes::Bytes;
+    /// # use futures::stream::BoxStream;
+    /// # use lance_core::{Result, utils::tokio::MemoryOwned};
+    /// # use lance_index_core::scalar::IndexWriter;
+    /// # async fn example(writer: &mut dyn IndexWriter,
+    /// # chunks: BoxStream<'static, Result<MemoryOwned<Bytes>>>) -> Result<()> {
+    /// let index = writer.add_global_buffer_stream_with_resources(chunks).await?;
+    /// # let _ = index;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn add_global_buffer_stream_with_resources(
+        &mut self,
+        _chunks: futures::stream::BoxStream<
+            'static,
+            Result<lance_core::utils::tokio::MemoryOwned<Bytes>>,
+        >,
+    ) -> Result<u32> {
+        Err(Error::not_supported(
+            "index writer has no owned streaming global-buffer implementation",
+        ))
+    }
 }
 
 /// Prepared byte-range access to one binary value in an immutable index file.
@@ -512,6 +586,31 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// Create a new file and return a writer to store data in the file
     async fn new_index_file(&self, name: &str, schema: Arc<Schema>)
     -> Result<Box<dyn IndexWriter>>;
+
+    /// Create an output file using the operation's encoding, scratch, and I/O
+    /// allowances. Unsupported stores decline before creating output.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_schema::Schema;
+    /// # use lance_core::Result;
+    /// # use lance_index_core::{scalar::IndexStore, resources::IndexBuildResources};
+    /// async fn create(store: &dyn IndexStore, schema: Arc<Schema>, resources: Arc<IndexBuildResources>) -> Result<()> {
+    ///     let writer = store.new_index_file_with_resources("pages.lance", schema, resources).await?;
+    ///     drop(writer);
+    ///     Ok(())
+    /// }
+    /// ```
+    async fn new_index_file_with_resources(
+        &self,
+        _name: &str,
+        _schema: Arc<Schema>,
+        _resources: Arc<IndexBuildResources>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        Err(Error::not_supported(
+            "index store does not support resource-aware output files",
+        ))
+    }
 
     /// Open an existing file for retrieval
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>>;
@@ -1139,6 +1238,31 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex>;
+
+    /// Update with the caller's shared build resources. The default declines a
+    /// bounded request before polling input, preserving existing plugin APIs.
+    async fn update_with_resources(
+        &self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        old_data_filter: Option<OldIndexDataFilter>,
+        resources: Arc<IndexBuildResources>,
+    ) -> Result<CreatedIndex> {
+        resources.require_unbounded("scalar update")?;
+        self.update(new_data, dest_store, old_data_filter).await
+    }
+
+    /// Translate addresses under the same resource allowance as the enclosing
+    /// operation. Unsupported bounded maintenance fails before materialization.
+    async fn remap_streaming_with_resources(
+        &self,
+        translator: &RowAddrTranslator,
+        dest_store: &dyn IndexStore,
+        resources: Arc<IndexBuildResources>,
+    ) -> Result<CreatedIndex> {
+        resources.require_unbounded("scalar remap")?;
+        self.remap_streaming(translator, dest_store).await
+    }
 
     /// Returns the criteria that will be used to update the index
     fn update_criteria(&self) -> UpdateCriteria;

@@ -309,6 +309,15 @@ impl CoveringContract {
 pub const ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV: &str = "LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES";
 
 pub(crate) const AUTO_CLEANUP_INTERVAL_KEY: &str = "lance.auto_cleanup.interval";
+const AUTO_CLEANUP_POLICY_INTERVAL_KEY: &str = "lance.auto_cleanup.policy_interval";
+
+/// The active automatic version cleanup interval, including an explicit zero.
+#[doc(hidden)]
+pub fn auto_cleanup_interval(manifest: &Manifest) -> Option<(&'static str, &str)> {
+    [AUTO_CLEANUP_POLICY_INTERVAL_KEY, AUTO_CLEANUP_INTERVAL_KEY]
+        .into_iter()
+        .find_map(|key| manifest.config.get(key).map(|value| (key, value.as_str())))
+}
 
 /// Validate a change to automatic cleanup configuration.
 ///
@@ -336,7 +345,7 @@ pub fn validate_auto_cleanup_config(manifest: &Manifest) -> Result<()> {
             .any(|key| key.starts_with("lance.auto_cleanup.keep_one."));
     let has_policy_interval = manifest
         .config
-        .contains_key("lance.auto_cleanup.policy_interval");
+        .contains_key(AUTO_CLEANUP_POLICY_INTERVAL_KEY);
     if (has_retention_config || has_policy_interval)
         && manifest.config.contains_key(AUTO_CLEANUP_INTERVAL_KEY)
     {

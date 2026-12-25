@@ -32,15 +32,15 @@ pub use builder::{can_retry_on_conflict, resolve_commit_handler, run_decision_lo
 pub use create::{assign_new_table_field_ids, commit_new_dataset};
 pub use hooks::CommitIndexHook;
 #[doc(hidden)]
-pub use hooks::{CommitHooks, CommitLifecycleHook};
+pub use hooks::{CommitHooks, CommitLifecycleHook, CommitVerification};
 #[doc(hidden)]
 pub use index::{load_all_indices, load_all_indices_from_metadata};
 #[doc(hidden)]
 pub use lineage::{load_last_updated_at_lineage_for_rewrites, load_rewrite_row_lineage};
 #[doc(hidden)]
 pub use migration::{
-    BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,
-    migrate_fragments,
+    BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_can_skip_migration,
+    manifest_needs_migration, migrate_fragments,
 };
 #[doc(hidden)]
 pub use publish::{
@@ -55,9 +55,11 @@ pub use transaction::{
     check_versions_since_read, commit_attempt_budget, commit_transaction,
     commit_transaction_with_stats,
 };
-pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 #[doc(hidden)]
-pub(crate) use transactions::{read_rebase_parent_manifest, same_read_snapshot};
+pub(crate) use transactions::read_rebase_parent_manifest;
+#[doc(hidden)]
+pub use transactions::same_read_snapshot;
+pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 
 #[cfg(feature = "dynamodb")]
 pub use lance_table::io::commit::dynamodb;

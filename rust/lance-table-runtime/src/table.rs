@@ -134,6 +134,7 @@ pub struct TableState {
     /// A cold cursor snapshot's manifest and table binding share one lease.
     pub(crate) _admitted_snapshot: Option<Arc<dyn Send + Sync>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
+    pub(crate) admitted_index_metadata: Option<Arc<Vec<IndexMetadata>>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
     pub(crate) manifest_source: ManifestSource,
@@ -194,6 +195,7 @@ impl TableState {
             snapshot_manifest: None,
             _admitted_snapshot: None,
             tagged_manifest: None,
+            admitted_index_metadata: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
             manifest_source: ManifestSource::Storage,
@@ -234,6 +236,13 @@ impl TableState {
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
         self.clear_loaded_index_metadata();
+    }
+
+    /// Bind an already admitted catalog to a private view of this snapshot.
+    /// The caller retains its reservation for the lifetime of the view.
+    #[doc(hidden)]
+    pub fn set_admitted_index_metadata(&mut self, metadata: Arc<Vec<IndexMetadata>>) {
+        self.admitted_index_metadata = Some(metadata);
     }
 
     /// Discard any snapshot-retained index metadata listing.
@@ -320,6 +329,7 @@ impl TableState {
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
+        self.admitted_index_metadata = None;
         let snapshot = SnapshotIdentity::new(&self.storage);
         if !self.snapshot.backend.ptr_eq(&snapshot.backend) {
             // Adopt the checkout scope when advancing a rebound handle in place.

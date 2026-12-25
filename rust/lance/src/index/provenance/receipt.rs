@@ -7,10 +7,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
-use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::{metrics::NoOpMetricsCollector, resources::IndexBuildResources};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use super::{Snapshot, StagedCoverageMode, indexed_data_differs, same_physical_segment, staged_v0};
@@ -271,6 +272,14 @@ pub(in crate::index) async fn record_built_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
+    record_built_coverage_with_resources(dataset, segment, None).await
+}
+
+pub(in crate::index) async fn record_built_coverage_with_resources(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    resources: Option<&IndexBuildResources>,
+) -> Result<()> {
     if segment.base_id.is_some() {
         return Ok(());
     }
@@ -293,6 +302,7 @@ pub(in crate::index) async fn record_built_coverage(
         segment.dataset_version,
         bitmap,
         segment.files.as_deref().unwrap_or_default(),
+        resources,
     )
     .await
 }
@@ -301,6 +311,7 @@ pub(in crate::index) async fn record_built_coverage(
 pub(in crate::index) async fn record_built_segment_coverage(
     dataset: &Dataset,
     segment: &crate::index::IndexSegment,
+    resources: Option<&IndexBuildResources>,
 ) -> Result<()> {
     let store = dataset.table_state.storage.clone();
     let directory = dataset.indices_dir().join(segment.uuid().to_string());
@@ -316,6 +327,7 @@ pub(in crate::index) async fn record_built_segment_coverage(
         segment.dataset_version(),
         segment.fragment_bitmap(),
         segment.files(),
+        resources,
     )
     .await
 }
@@ -333,6 +345,7 @@ async fn record_built_coverage_parts(
     dataset_version: u64,
     bitmap: &RoaringBitmap,
     segment_files: &[lance_table::format::IndexFile],
+    resources: Option<&IndexBuildResources>,
 ) -> Result<()> {
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
     let covered = bitmap & dataset.fragment_bitmap().as_ref();
@@ -378,9 +391,23 @@ async fn record_built_coverage_parts(
         let payload = serde_json::to_vec(&record).map_err(|error| {
             Error::internal(format!("Could not encode staged index coverage: {error}"))
         })?;
-        store
-            .put(&directory.clone().join(STAGED_COVERAGE_FILE), &payload)
-            .await?;
+        let path = directory.clone().join(STAGED_COVERAGE_FILE);
+        if let Some(resources) = resources {
+            let lifecycle =
+                resources.output_lifecycle(&lance_io::local::path_to_filesystem(&path)?)?;
+            let (mut writer, output) = store
+                .create_staged_with_resources(&path, resources.writer_resources())
+                .await?;
+            writer.write_all(&payload).await?;
+            writer.shutdown().await?;
+            drop(writer);
+            output.publish()?;
+            if let Some(lifecycle) = lifecycle {
+                lifecycle.published();
+            }
+        } else {
+            store.put(&path, &payload).await?;
+        }
     }
     if scoped {
         LOCAL_OPTIMIZE_COVERAGE.with(|records| {

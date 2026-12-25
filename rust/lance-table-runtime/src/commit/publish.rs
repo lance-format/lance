@@ -21,7 +21,7 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
-    write_manifest_file_to_path,
+    ManifestWriter, write_manifest_file_to_path, write_staged_manifest_file_to_path,
 };
 use lance_table::io::manifest::read_manifest;
 use lance_table::system_index::is_system_index;
@@ -163,6 +163,30 @@ pub(super) async fn verify_commit_outcome(
     transaction: &Transaction,
     keyed_append: Option<(AppendIdempotencyKey<'_>, &str)>,
 ) -> CommitOutcome {
+    verify_commit_outcome_with_hooks(
+        storage,
+        commit_handler,
+        base_path,
+        version,
+        required_scheme,
+        transaction,
+        keyed_append,
+        CommitHooks::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_commit_outcome_with_hooks(
+    storage: &Storage,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    version: u64,
+    required_scheme: Option<ManifestNamingScheme>,
+    transaction: &Transaction,
+    keyed_append: Option<(AppendIdempotencyKey<'_>, &str)>,
+    hooks: CommitHooks<'_>,
+) -> CommitOutcome {
     enum VerificationFailure {
         NotFound,
         Read(Error),
@@ -174,6 +198,33 @@ pub(super) async fn verify_commit_outcome(
     let Ok(transaction_pb) = pb::Transaction::try_from(transaction) else {
         return CommitOutcome::Unknown;
     };
+
+    if let Some(hook) = hooks.lifecycle
+        && let Some(result) = hook
+            .read_commit_verification(storage, commit_handler, base_path, version)
+            .await
+    {
+        return match result {
+            Ok(Some(verified))
+                if required_scheme
+                    .is_none_or(|scheme| verified.location.naming_scheme == scheme)
+                    && validate_paired_feature_flags(&verified.manifest).is_ok() =>
+            {
+                if verified.transaction.as_ref() == Some(&transaction_pb) {
+                    CommitOutcome::Ours {
+                        manifest: Box::new(verified.manifest),
+                        location: verified.location,
+                    }
+                } else {
+                    CommitOutcome::Foreign {
+                        duplicate_append: false,
+                    }
+                }
+            }
+            Ok(None) if commit_handler.is_version_not_found_definitive() => CommitOutcome::Absent,
+            _ => CommitOutcome::Unknown,
+        };
+    }
 
     let mut backoff = Backoff::default();
     let failure = loop {
@@ -318,7 +369,7 @@ pub async fn write_transaction_file(
     transaction: &pb::Transaction,
 ) -> Result<String> {
     let file_name = new_transaction_file_name(transaction);
-    put_transaction_file(storage, base_path, &file_name, transaction).await?;
+    put_transaction_file(storage, base_path, &file_name, transaction, None).await?;
     Ok(file_name)
 }
 
@@ -333,8 +384,16 @@ pub(super) async fn put_transaction_file(
     base_path: &Path,
     file_name: &str,
     transaction: &pb::Transaction,
+    lifecycle: Option<&dyn super::CommitLifecycleHook>,
 ) -> Result<()> {
     let path = base_path.clone().join(TRANSACTIONS_DIR).join(file_name);
+    if let Some(hook) = lifecycle
+        && let Some(result) = hook
+            .write_transaction_sidecar(storage, &path, transaction)
+            .await
+    {
+        return result;
+    }
     storage.put(&path, &transaction.encode_to_vec()).await?;
     Ok(())
 }
@@ -612,6 +671,23 @@ async fn publish_manifest(
 
     manifest.update_max_fragment_id();
 
+    let staged_write = hooks
+        .lifecycle
+        .and_then(|hook| hook.staged_manifest_write());
+    if staged_write.is_some() && !commit_handler.supports_bounded_local_manifest_publication() {
+        return Err(Error::not_supported(
+            "the commit handler does not support staged local manifest publication",
+        )
+        .into());
+    }
+    let staged_storage = staged_write.map(|write| storage.with_staged_manifest_write(write));
+    let storage = staged_storage.as_ref().unwrap_or(storage);
+    let writer: ManifestWriter = if staged_storage.is_some() {
+        write_staged_manifest_file_to_path
+    } else {
+        write_manifest_file_to_path
+    };
+
     match attempted {
         Some((attempted, submitted, Some(initial_publication))) => {
             if let Some(barrier) = durability_barrier {
@@ -624,7 +700,7 @@ async fn publish_manifest(
                     indices,
                     base_path,
                     storage,
-                    write_manifest_file_to_path,
+                    writer,
                     naming_scheme,
                     transaction,
                     &attempted.uuid,
@@ -635,7 +711,7 @@ async fn publish_manifest(
                 .await
         }
         Some((attempted, submitted, None)) => {
-            if let Some(barrier) = durability_barrier {
+            let result = if let Some(barrier) = durability_barrier {
                 let barrier_failed = Arc::new(AtomicBool::new(false));
                 let barrier_failed_flag = barrier_failed.clone();
                 let wrapped_barrier: BoxFuture<'static, Result<()>> = Box::pin(async move {
@@ -651,7 +727,7 @@ async fn publish_manifest(
                         indices,
                         base_path,
                         storage,
-                        write_manifest_file_to_path,
+                        writer,
                         naming_scheme,
                         transaction,
                         &attempted.uuid,
@@ -664,21 +740,36 @@ async fn publish_manifest(
                 }
                 res
             } else {
-                *submitted = true;
+                if staged_storage.is_none() {
+                    if let Some(hook) = hooks.lifecycle {
+                        hook.before_manifest_publication();
+                    }
+                    *submitted = true;
+                }
                 commit_handler
                     .commit_with_transaction_id(
                         manifest,
                         indices,
                         base_path,
                         storage,
-                        write_manifest_file_to_path,
+                        writer,
                         naming_scheme,
                         transaction,
                         &attempted.uuid,
                         attempted.read_version,
                     )
                     .await
+            };
+            if let Some(write) = storage.staged_manifest_write() {
+                *submitted = write.is_dispatched();
+                if !*submitted && result.is_ok() {
+                    return Err(Error::internal(
+                        "commit handler reported success before dispatching the final manifest link",
+                    )
+                    .into());
+                }
             }
+            result
         }
         None => {
             if let Some(barrier) = durability_barrier {
@@ -690,7 +781,7 @@ async fn publish_manifest(
                     indices,
                     base_path,
                     storage,
-                    write_manifest_file_to_path,
+                    writer,
                     naming_scheme,
                     transaction,
                 )
