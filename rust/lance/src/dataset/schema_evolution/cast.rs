@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashSet;
+
 use arrow::compute::{CastOptions, can_cast_types};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, FixedSizeListArray, GenericListArray, OffsetSizeTrait,
+    Array, ArrayRef, BooleanArray, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait,
     StructArray,
 };
-use arrow_buffer::BooleanBufferBuilder;
+use arrow_buffer::{BooleanBufferBuilder, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{cast, cast_with_options};
 use arrow_schema::{DataType, FieldRef};
 use arrow_select::nullif::nullif;
+use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, Schema};
 
 use crate::{Error, Result};
 
@@ -20,6 +23,57 @@ const STRICT: CastOptions<'static> = CastOptions {
     safe: false,
     format_options: FormatOptions::new(),
 };
+
+/// Expands any cast targeting a descendant of a `Map` column to rewrite the
+/// outermost enclosing `Map` under fresh field IDs.
+///
+/// A map's key and value subtrees must stay together in one data file, so
+/// casting any descendant rewrites the whole enclosing map.
+pub(super) fn expand_map_cast_fields(
+    dataset_schema: &Schema,
+    new_schema: &mut Schema,
+    cast_fields: Vec<(Field, Field)>,
+    next_field_id: &mut i64,
+) -> Result<Vec<(Field, Field)>> {
+    let mut expanded_maps = HashSet::new();
+    let mut rewritten = Vec::with_capacity(cast_fields.len());
+    for (old, new) in cast_fields {
+        let Some(map_old) =
+            outermost_map_ancestor(dataset_schema, old.id).filter(|map_old| map_old.id != old.id)
+        else {
+            rewritten.push((old, new));
+            continue;
+        };
+        if !expanded_maps.insert(map_old.id) {
+            continue;
+        }
+        let map_dest = new_schema.mut_field_by_id(map_old.id).ok_or_else(|| {
+            Error::internal(format!(
+                "Could not find enclosing map field id {} while casting",
+                map_old.id
+            ))
+        })?;
+        reset_field_ids(map_dest);
+        map_dest.try_set_id(map_old.parent_id, next_field_id)?;
+        rewritten.push((map_old.clone(), map_dest.clone()));
+    }
+    Ok(rewritten)
+}
+
+fn outermost_map_ancestor(schema: &Schema, field_id: i32) -> Option<&Field> {
+    schema
+        .field_ancestry_by_id(field_id)?
+        .into_iter()
+        .find(|field| field.logical_type.is_map())
+}
+
+fn reset_field_ids(field: &mut Field) {
+    field.id = -1;
+    field.metadata.remove(LANCE_FIELD_ID_KEY);
+    for child in &mut field.children {
+        reset_field_ids(child);
+    }
+}
 
 /// Casts the values of column `name` for `alter_columns`, failing if a value
 /// cannot be represented in `to_type`.
@@ -45,6 +99,9 @@ pub(super) fn cast_column(name: &str, column: &ArrayRef, to_type: &DataType) -> 
 
 /// In a cast rewrite, both projections follow the original schema order.
 fn cast_projected_column(column: &ArrayRef, to_type: &DataType) -> Result<ArrayRef> {
+    if column.data_type() == to_type {
+        return Ok(column.clone());
+    }
     let fields = match (column.data_type(), to_type) {
         (DataType::Struct(_), DataType::Struct(fields)) => fields,
         // The list can be a projection wrapper around nested cast fields. Keep
@@ -68,6 +125,9 @@ fn cast_projected_column(column: &ArrayRef, to_type: &DataType) -> Result<ArrayR
                     source.len(),
                 )?,
             ));
+        }
+        (DataType::Map(_, _), DataType::Map(entries, keys_sorted)) => {
+            return cast_projected_map(column, entries, *keys_sorted);
         }
         _ => return Ok(cast_with_options(column, to_type, &STRICT)?),
     };
@@ -107,8 +167,50 @@ fn cast_projected_list<O: OffsetSizeTrait>(column: &ArrayRef, item: &FieldRef) -
     )?))
 }
 
+fn cast_projected_map(
+    column: &ArrayRef,
+    entries: &FieldRef,
+    keys_sorted: bool,
+) -> Result<ArrayRef> {
+    let source = column.as_map();
+    let offsets = source.offsets();
+    let start = offsets[0] as usize;
+    let end = offsets[source.len()] as usize;
+    let (source_offsets, source_entries): (OffsetBuffer<i32>, ArrayRef) =
+        if start == 0 && end == source.entries().len() {
+            (
+                offsets.clone(),
+                std::sync::Arc::new(source.entries().clone()),
+            )
+        } else {
+            let base = offsets[0];
+            let rebased: Vec<i32> = offsets.iter().map(|&offset| offset - base).collect();
+            (
+                OffsetBuffer::new(rebased.into()),
+                std::sync::Arc::new(source.entries().slice(start, end - start)),
+            )
+        };
+    let casted_entries = cast_projected_column(&source_entries, entries.data_type())?;
+    let casted_entries = casted_entries.as_struct_opt().ok_or_else(|| {
+        Error::internal(format!(
+            "Expected map entries struct while casting, got {:?}",
+            casted_entries.data_type()
+        ))
+    })?;
+    Ok(std::sync::Arc::new(MapArray::try_new(
+        entries.clone(),
+        source_offsets,
+        casted_entries.clone(),
+        source.nulls().cloned(),
+        keys_sorted,
+    )?))
+}
+
 /// Returns the first value of `original` that `casted` does not represent.
 fn first_unrepresentable(original: &ArrayRef, casted: &ArrayRef) -> Result<Option<String>> {
+    if original.data_type() == casted.data_type() {
+        return Ok(None);
+    }
     use DataType::*;
     let index = match (original.data_type(), casted.data_type()) {
         (Dictionary(_, value_type), _) => {
@@ -118,18 +220,28 @@ fn first_unrepresentable(original: &ArrayRef, casted: &ArrayRef) -> Result<Optio
             return first_unrepresentable(original, &cast(casted, value_type)?);
         }
         (Struct(_), Struct(_)) => {
+            let hidden = original
+                .nulls()
+                .filter(|nulls| nulls.null_count() > 0)
+                .map(|nulls| BooleanArray::new(!nulls.inner(), None));
             // The cast rewrite preserves the order of the projected children.
-            for (original, casted) in original
-                .as_struct()
-                .columns()
-                .iter()
-                .zip(casted.as_struct().columns())
-            {
-                if let Some(value) = first_unrepresentable(original, casted)? {
-                    return Ok(Some(value));
-                }
-            }
-            return Ok(None);
+            return first_unrepresentable_children(
+                original.as_struct().columns(),
+                casted.as_struct().columns(),
+                hidden.as_ref(),
+            );
+        }
+        (Map(_, _), Map(_, _)) => {
+            let original_map = original.as_map();
+            let casted_map = casted.as_map();
+            let hidden = hidden_map_entries(original_map);
+            let original_entries = visible_map_entries(original_map);
+            let casted_entries = visible_map_entries(casted_map);
+            return first_unrepresentable_children(
+                original_entries.columns(),
+                casted_entries.columns(),
+                hidden.as_ref(),
+            );
         }
         (
             List(item) | LargeList(item) | FixedSizeList(item, _),
@@ -195,6 +307,52 @@ fn mask(array: &ArrayRef, hidden: &BooleanArray) -> Result<ArrayRef> {
         return Ok(array.clone());
     }
     Ok(nullif(array.as_ref(), hidden)?)
+}
+
+fn first_unrepresentable_children(
+    original: &[ArrayRef],
+    casted: &[ArrayRef],
+    hidden: Option<&BooleanArray>,
+) -> Result<Option<String>> {
+    for (original, casted) in original.iter().zip(casted) {
+        if original.data_type() == casted.data_type() {
+            continue;
+        }
+        let value = if let Some(hidden) = hidden {
+            let original = mask(original, hidden)?;
+            let casted = mask(casted, hidden)?;
+            first_unrepresentable(&original, &casted)?
+        } else {
+            first_unrepresentable(original, casted)?
+        };
+        if let Some(value) = value {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn hidden_map_entries(array: &MapArray) -> Option<BooleanArray> {
+    if array.null_count() == 0 {
+        return None;
+    }
+    let offsets = array.offsets();
+    let visible_len = (offsets[array.len()] - offsets[0]) as usize;
+    let mut hidden = BooleanBufferBuilder::new(visible_len);
+    for slot in 0..array.len() {
+        hidden.append_n(
+            (offsets[slot + 1] - offsets[slot]) as usize,
+            array.is_null(slot),
+        );
+    }
+    Some(BooleanArray::new(hidden.finish(), None))
+}
+
+fn visible_map_entries(array: &MapArray) -> StructArray {
+    let offsets = array.offsets();
+    let start = offsets[0] as usize;
+    let end = offsets[array.len()] as usize;
+    array.entries().slice(start, end - start)
 }
 
 /// Marks the items of a list that a reader cannot observe: the items of a null
@@ -269,5 +427,147 @@ fn list_values(array: &ArrayRef) -> Result<&ArrayRef> {
         other => Err(Error::internal(format!(
             "Expected a list array while checking a cast, got {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Float32Type, Int32Type, Int64Type};
+    use arrow_array::{
+        Array, ArrayRef, Decimal128Array, Float64Array, Int32Array, Int64Array, MapArray,
+        StringArray, StructArray,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field as ArrowField, Fields};
+
+    use super::cast_column;
+    use crate::{Error, Result};
+
+    fn map_ty(k: DataType, v: DataType) -> DataType {
+        let ef = Fields::from(vec![
+            ArrowField::new("key", k, false),
+            ArrowField::new("value", v, true),
+        ]);
+        let f = Arc::new(ArrowField::new("entries", DataType::Struct(ef), false));
+        DataType::Map(f, false)
+    }
+
+    fn map_arr(k: ArrayRef, v: ArrayRef, lens: &[usize], nulls: Option<NullBuffer>) -> ArrayRef {
+        let ef = Fields::from(vec![
+            ArrowField::new("key", k.data_type().clone(), false),
+            ArrowField::new("value", v.data_type().clone(), true),
+        ]);
+        let entries = StructArray::try_new(ef.clone(), vec![k, v], None).unwrap();
+        let f = Arc::new(ArrowField::new("entries", DataType::Struct(ef), false));
+        let off = OffsetBuffer::from_lengths(lens.iter().copied());
+        Arc::new(MapArray::try_new(f, off, entries, nulls, false).unwrap())
+    }
+
+    fn strs(v: &[&str]) -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(v.iter().copied()))
+    }
+
+    fn f64s(v: &[f64]) -> ArrayRef {
+        Arc::new(Float64Array::from_iter_values(v.iter().copied()))
+    }
+
+    #[test]
+    fn test_cast_map_rejects_unrepresentable_values() {
+        let dec = Decimal128Array::from(vec![123])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let i1: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let inner = map_arr(i1, f64s(&[1e100]), &[1], None);
+        let msg = "value 1e100 cannot be represented";
+        let dm = map_arr(strs(&["a"]), Arc::new(dec), &[1], None);
+        let nm = map_arr(strs(&["outer"]), inner, &[1], None);
+        let (vf, kf) = (
+            map_arr(strs(&["a", "b"]), f64s(&[1.5, 1e100]), &[1, 1], None),
+            map_arr(f64s(&[1.5, 1e100]), strs(&["a", "b"]), &[1, 1], None),
+        );
+        let dm_ty = map_ty(DataType::Utf8, DataType::Decimal128(10, 0));
+        let nm_ty = map_ty(DataType::Utf8, map_ty(DataType::Int32, DataType::Float32));
+        for (values, to_type, expected) in [
+            (vf, map_ty(DataType::Utf8, DataType::Float32), msg),
+            (kf, map_ty(DataType::Float32, DataType::Utf8), msg),
+            (dm, dm_ty, "value 1.23 cannot be represented"),
+            (nm, nm_ty, msg),
+        ] {
+            let err = cast_column("m", &values, &to_type).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_cast_map_ignores_hidden_entries_under_nulls() -> Result<()> {
+        let nulls = Some(NullBuffer::from(vec![false, true]));
+        let m = map_arr(f64s(&[1e300, 1.5]), f64s(&[1e300, 2.5]), &[1, 1], nulls);
+        let c = cast_column("m", &m, &map_ty(DataType::Float32, DataType::Float32))?;
+        assert!(c.as_map().is_null(0) && c.as_map().is_valid(1));
+        let r1 = c.as_map().value(1);
+        assert_eq!(r1.column(0).as_primitive::<Float32Type>().value(0), 1.5);
+        assert_eq!(r1.column(1).as_primitive::<Float32Type>().value(0), 2.5);
+
+        let sf = Fields::from(vec![ArrowField::new("f", DataType::Float64, true)]);
+        let sn = Some(NullBuffer::from(vec![false, true, true]));
+        let sv: ArrayRef = Arc::new(StructArray::try_new(
+            sf,
+            vec![f64s(&[1e300, 1.5, 1e300])],
+            sn,
+        )?);
+        let mn = Some(NullBuffer::from(vec![true, false]));
+        let sm = map_arr(strs(&["bad", "ok", "hidden"]), sv, &[2, 1], mn);
+        let tf = ArrowField::new("f", DataType::Float32, true);
+        let ty = map_ty(DataType::Utf8, DataType::Struct(Fields::from(vec![tf])));
+        let cs = cast_column("m", &sm, &ty)?;
+        let vals = cs.as_map().values().as_struct();
+        assert!(cs.as_map().is_null(1) && vals.is_null(0));
+        assert_eq!(vals.column(0).as_primitive::<Float32Type>().value(1), 1.5);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_map_ignores_entries_outside_slice() -> Result<()> {
+        let ks = strs(&["bad", "ok"]);
+        let fm = map_arr(ks.clone(), f64s(&[1e300, 1.5]), &[1, 1], None);
+        let f_ty = map_ty(DataType::Utf8, DataType::Float32);
+        let cf = cast_column("m", &fm.slice(1, 1), &f_ty)?;
+        let cf0 = cf.as_map().value(0);
+        assert_eq!(cf.len(), 1);
+        assert_eq!(cf0.column(1).as_primitive::<Float32Type>().value(0), 1.5);
+
+        let iv: ArrayRef = Arc::new(Int64Array::from(vec![1_i64 << 40, 42]));
+        let im = map_arr(ks, iv, &[1, 1], None);
+        let i_ty = map_ty(DataType::Utf8, DataType::Int32);
+        let ci = cast_column("m", &im.slice(1, 1), &i_ty)?;
+        let ci0 = ci.as_map().value(0);
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci0.column(1).as_primitive::<Int32Type>().value(0), 42);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_map_casts_struct_value_positionally_on_rename() -> Result<()> {
+        let f = |n: &str, t: DataType| ArrowField::new(n, t, true);
+        let vf = Fields::from(vec![f("a", DataType::Int32), f("b", DataType::Int32)]);
+        let c0: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let c1: ArrayRef = Arc::new(Int32Array::from(vec![2]));
+        let s: ArrayRef = Arc::new(StructArray::try_new(vf, vec![c0, c1], None)?);
+        let map = map_arr(strs(&["k"]), s, &[1], None);
+        let target = DataType::Struct(Fields::from(vec![
+            f("b", DataType::Int64),
+            f("a", DataType::Int32),
+        ]));
+        let c = cast_column("m", &map, &map_ty(DataType::Utf8, target))?;
+        let vals = c.as_map().values().as_struct();
+        assert_eq!(vals.fields()[0].name(), "b");
+        assert_eq!(vals.column(0).as_primitive::<Int64Type>().value(0), 1);
+        assert_eq!(vals.fields()[1].name(), "a");
+        assert_eq!(vals.column(1).as_primitive::<Int32Type>().value(0), 2);
+        Ok(())
     }
 }
