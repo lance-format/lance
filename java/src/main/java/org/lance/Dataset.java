@@ -72,6 +72,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.ValueVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
@@ -2846,8 +2847,8 @@ public class Dataset implements Closeable {
    * <p>The zonemap index file is typically small (one row per zone), so this is a lightweight
    * metadata-only operation suitable for calling on the driver during scan planning.
    *
-   * <p>Each zone names its index and segment. A segment can keep zones that no longer describe the
-   * data; see {@link #getAllZonemapStats(String)} for which zones to keep.
+   * <p>A segment can keep zones that no longer describe the data. Prune only on zones that are
+   * {@link ZoneStats#isCurrent() current}, and scan every fragment that has none.
    *
    * @param columnName the column name
    * @return list of per-zone statistics, ordered by (fragment_id, zone_start)
@@ -2878,27 +2879,15 @@ public class Dataset implements Closeable {
    * an unsigned 64-bit column, a value above {@link Long#MAX_VALUE} in any segment of any of these
    * indices yields an empty list.
    *
-   * <p>The segments read are the ones {@link #getIndexes()} lists, so the segment of every zone can
-   * be looked up there. The dataset can keep a segment on record without listing it, for example
-   * once a fragment reuse index leaves it no live fragment. Such a segment is not read, and none of
-   * its zones could pass the checks below.
+   * <p>The result is not a snapshot of the current data. A segment keeps the zones of a fragment
+   * that was deleted or compacted away, or whose column was rewritten, after the segment was built,
+   * so a fragment can appear in several segments with values from different times. Prune only on
+   * zones that are {@link ZoneStats#isCurrent() current}, and scan every fragment that has none.
    *
-   * <p>Like the Rust {@code zone_statistics}, the result is not a snapshot of the current data. A
-   * segment keeps the zones of a fragment that was deleted, or whose column was replaced in place,
-   * after the segment was built, so a fragment can appear in several segments with values from
-   * different times. A caller that needs the current values keeps a zone only when the zone's
-   * fragment is still in the dataset and the fragment set of the zone's segment ({@link
-   * org.lance.index.Index#fragments()}) contains it; that set can still list removed fragments.
-   * Fragment ids and zone starts stay in the address space the segment was built in: after a
-   * compaction that deferred index remapping, a segment's zones name the fragments it replaced, so
-   * the check above keeps none of them.
-   *
-   * <p>These two checks are necessary but not sufficient. A data overlay committed after a segment
-   * was built can change the column in a fragment that stays in the dataset and in the segment's
-   * fragment set, and the segment's zones keep the old bounds. Pruning on them can skip rows that
-   * match under the new values. A caller must scan such a fragment instead of pruning it, unless it
-   * can verify that no overlay newer than the segment changed the column. A fragment without
-   * overlay files, as counted by {@link #getColumnLayoutStatistics()}, is not affected.
+   * <p>The segments read are the ones {@link #getIndexes()} lists. The dataset can keep a segment
+   * on record without listing it, for example once a fragment reuse index leaves it no live
+   * fragment. Queries do not use such a segment and none of its zones is current, so no zone that a
+   * caller could prune on is missing.
    *
    * @param columnName the column name
    * @return the zones, grouped by index and then by segment
@@ -2943,6 +2932,7 @@ public class Dataset implements Closeable {
         ValueVector maxs = zones.getChild("max");
         BigIntVector nullCounts = (BigIntVector) zones.getChild("null_count");
         BigIntVector nanCounts = (BigIntVector) zones.getChild("nan_count");
+        BitVector current = (BitVector) zones.getChild("current");
         for (int i = 0; i < zones.getValueCount(); i++) {
           stats.add(
               new ZoneStats(
@@ -2954,7 +2944,8 @@ public class Dataset implements Closeable {
                   nullCounts.get(i),
                   nanCounts.get(i),
                   indexName,
-                  segmentUuid));
+                  segmentUuid,
+                  current.get(i) != 0));
         }
       }
     } catch (IOException e) {

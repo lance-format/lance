@@ -369,25 +369,25 @@ public class ZonemapStatsTest {
   }
 
   @Test
-  public void testZoneBoundsPredateNewerOverlay(@TempDir Path tempDir) throws Exception {
+  public void testOutdatedZonesAreNotCurrent(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("overlay_after_zonemap").toString();
     try (BufferAllocator allocator = new RootAllocator()) {
       Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
       writeIntFragment(allocator, path, 1, 0, 50).close();
+      writeIntFragment(allocator, path, 2, 50, 50).close();
 
       try (Dataset dataset = Dataset.open(path, allocator)) {
         IndexParams indexParams =
             IndexParams.builder()
                 .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{}"))
                 .build();
-        Index segment =
-            dataset.createIndex(
-                IndexOptions.builder(
-                        Collections.singletonList("value"), IndexType.ZONEMAP, indexParams)
-                    .withIndexName("zm")
-                    .build());
+        dataset.createIndex(
+            IndexOptions.builder(Collections.singletonList("value"), IndexType.ZONEMAP, indexParams)
+                .withIndexName("zm")
+                .build());
+        assertTrue(dataset.getAllZonemapStats("value").stream().allMatch(ZoneStats::isCurrent));
 
-        // The zone's max is 490. An overlay then moves the first row's value above it.
+        // The first zone's max is 490. An overlay then moves its first row's value above it.
         Fragment fragment = dataset.getFragments().get(0);
         DataOverlay.DataOverlayGroup group;
         try (OverlayWriter writer = fragment.writeOverlay(Collections.singletonList("value"));
@@ -410,23 +410,20 @@ public class ZonemapStatsTest {
                         DataOverlay.builder().groups(Collections.singletonList(group)).build())
                     .build();
             Dataset committed = staged.commit()) {
-          // The fragment is still in the dataset and in the segment's fragment set, yet the
-          // zone keeps the bounds from before the overlay.
+          // The overlaid fragment's zone keeps its old bounds; the other fragment is untouched.
           List<ZoneStats> zones = committed.getAllZonemapStats("value");
-          assertEquals(1, zones.size());
-          ZoneStats zone = zones.get(0);
-          assertEquals(fragment.getId(), zone.getFragmentId());
-          Index listed =
-              committed.getIndexes().stream()
-                  .filter(index -> index.uuid().equals(segment.uuid()))
-                  .findFirst()
-                  .orElseThrow();
-          assertTrue(listed.fragments().orElseThrow().contains(zone.getFragmentId()));
-          assertEquals(490L, ((Number) zone.getMax()).longValue());
-
-          // The overlay file is what tells a caller not to prune this fragment by that zone.
-          assertEquals(1, committed.getColumnLayoutStatistics().getOverlayCounts()[0]);
+          assertEquals(2, zones.size());
+          assertEquals(fragment.getId(), zones.get(0).getFragmentId());
+          assertEquals(490L, zones.get(0).getMax());
+          assertFalse(zones.get(0).isCurrent());
+          assertTrue(zones.get(1).isCurrent());
           assertEquals(1, committed.countRows("value = 1000"));
+
+          // Deleting every row of the other fragment removes it from the dataset.
+          committed.delete("id >= 50");
+          assertEquals(1, committed.getFragments().size());
+          assertTrue(
+              committed.getAllZonemapStats("value").stream().noneMatch(ZoneStats::isCurrent));
         }
       }
     }

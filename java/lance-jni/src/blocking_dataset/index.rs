@@ -14,10 +14,12 @@ use crate::index_progress::JavaIndexBuildProgress;
 use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_rust};
 use crate::utils::{get_scalar_index_params, get_vector_index_params};
 use crate::{block_on, traits::IntoJava};
-use arrow::array::{Array, ArrayRef, Float32Array, ListArray, StringArray, StructArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Float32Array, ListArray, StringArray, StructArray,
+};
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
@@ -42,6 +44,7 @@ use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
 use lance_index::{FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions};
 use lance_linalg::distance::DistanceType;
 use lance_table::io::manifest::read_manifest_indexes;
+use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -1552,6 +1555,9 @@ fn inner_get_zonemap_stats(
     use lance::index::DatasetIndexExt;
     use lance_index::scalar::lance_format::LanceIndexStore;
     use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexVersion};
+    use lance_table::format::overlay::staleness::{
+        collect_overlay_stale_frags, overlaid_fragments,
+    };
 
     let column_name: String = jcolumn_name.extract(env)?;
 
@@ -1605,6 +1611,7 @@ fn inner_get_zonemap_stats(
                 .filter(|desc| desc.index_type().to_lowercase().contains("zonemap"))
                 .take(if every_index { usize::MAX } else { 1 });
 
+            let overlaid = overlaid_fragments(dataset.fragments());
             let mut batches = Vec::new();
             for desc in zonemap_descs {
                 let mut indices = dataset
@@ -1619,6 +1626,15 @@ fn inner_get_zonemap_stats(
                 });
 
                 for index in &indices {
+                    // The live fragments whose values the segment still
+                    // describes. Unknown coverage counts as none.
+                    let mut stale = RoaringBitmap::new();
+                    collect_overlay_stale_frags(index, &overlaid, &mut stale, dataset.schema())?;
+                    let current = index
+                        .effective_fragment_bitmap(dataset.fragment_bitmap())
+                        .unwrap_or_default()
+                        - stale;
+
                     // Decode through the index's own reader (version check,
                     // invariants, typed bounds) but read only the zones:
                     // no null bitmap, no cache entry.
@@ -1639,6 +1655,7 @@ fn inner_get_zonemap_stats(
                         )
                         .await
                         .map_err(Error::from)?,
+                        current,
                     ));
                 }
             }
@@ -1648,7 +1665,7 @@ fn inner_get_zonemap_stats(
             if field.data_type() == arrow_schema::DataType::UInt64
                 && batches
                     .iter()
-                    .any(|(_, _, batch)| uint64_max_exceeds_java_long(batch))
+                    .any(|(_, _, batch, _)| uint64_max_exceeds_java_long(batch))
             {
                 return Ok(Vec::new());
             }
@@ -1658,8 +1675,8 @@ fn inner_get_zonemap_stats(
 
     let batches = zonemap_batches
         .iter()
-        .map(|(index_name, segment_uuid, zones)| {
-            segment_zones_batch(index_name, segment_uuid, zones_for_java(zones)?)
+        .map(|(index_name, segment_uuid, zones, current)| {
+            segment_zones_batch(index_name, segment_uuid, zones_for_java(zones, current)?)
         })
         .collect::<Result<Vec<_>>>()?;
     export_zone_stats(batches, stream_addr)
@@ -1690,8 +1707,9 @@ fn java_zone_type(data_type: &DataType) -> Option<DataType> {
 }
 
 /// The columns of a segment's zones that `ZoneStats` holds, in their Java types.
-fn zones_for_java(zones: &RecordBatch) -> Result<RecordBatch> {
-    let columns = [
+/// A zone is current when `current` has its fragment.
+fn zones_for_java(zones: &RecordBatch, current: &RoaringBitmap) -> Result<RecordBatch> {
+    let mut columns = [
         "fragment_id",
         "zone_start",
         "zone_length",
@@ -1714,6 +1732,14 @@ fn zones_for_java(zones: &RecordBatch) -> Result<RecordBatch> {
         Ok((name, cast(column, &java_type)?, true))
     })
     .collect::<Result<Vec<_>>>()?;
+    let is_current: BooleanArray = columns[0]
+        .1
+        .as_primitive::<Int64Type>()
+        .values()
+        .iter()
+        .map(|&id| Some(u32::try_from(id).is_ok_and(|id| current.contains(id))))
+        .collect();
+    columns.push(("current", Arc::new(is_current), true));
     Ok(RecordBatch::try_from_iter_with_nullable(columns)?)
 }
 

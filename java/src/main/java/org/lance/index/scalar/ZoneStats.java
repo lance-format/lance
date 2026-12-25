@@ -47,6 +47,7 @@ public class ZoneStats implements Serializable {
   private final long nanCount;
   private final String indexName;
   private final UUID segmentUuid;
+  private final boolean current;
 
   /**
    * Constructs a zone read from an index segment.
@@ -61,6 +62,7 @@ public class ZoneStats implements Serializable {
    * @param nanCount the number of NaN values in the zone; see {@link #getNanCount()}
    * @param indexName the name of the zonemap index the zone was read from
    * @param segmentUuid the UUID of the index segment the zone was read from
+   * @param current whether the zone still describes the data; see {@link #isCurrent()}
    */
   public ZoneStats(
       int fragmentId,
@@ -71,7 +73,8 @@ public class ZoneStats implements Serializable {
       long nullCount,
       long nanCount,
       String indexName,
-      UUID segmentUuid) {
+      UUID segmentUuid,
+      boolean current) {
     this.fragmentId = fragmentId;
     this.zoneStart = zoneStart;
     this.zoneLength = zoneLength;
@@ -81,6 +84,7 @@ public class ZoneStats implements Serializable {
     this.nanCount = nanCount;
     this.indexName = indexName;
     this.segmentUuid = segmentUuid;
+    this.current = current;
   }
 
   /**
@@ -103,7 +107,7 @@ public class ZoneStats implements Serializable {
       Comparable<?> max,
       long nullCount,
       long nanCount) {
-    this(fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount, null, null);
+    this(fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount, null, null, false);
   }
 
   /** Constructs a zone with no NaN values; see {@link #getNanCount()}. */
@@ -187,9 +191,7 @@ public class ZoneStats implements Serializable {
   }
 
   /**
-   * Returns the UUID of the index segment this zone was read from. A segment can keep the zones of
-   * a fragment it no longer covers; {@link org.lance.Dataset#getAllZonemapStats(String)} tells how
-   * to keep only the zones that still describe the data.
+   * Returns the UUID of the index segment this zone was read from.
    *
    * @return the segment UUID, or null if the zone was not read from an index
    */
@@ -197,11 +199,38 @@ public class ZoneStats implements Serializable {
     return segmentUuid;
   }
 
+  /**
+   * Returns whether the bounds still hold in the dataset version the zone was read from: its
+   * fragment is in the dataset, its segment covers the fragment, and no data overlay committed
+   * after the segment was built changed the column in the fragment. Pruning on a zone that is not
+   * current can skip matching rows.
+   *
+   * <p>All zones of a fragment in the same segment are current or none is, so dropping the others
+   * never leaves a fragment partly described. Deleted rows do not matter here: the bounds hold for
+   * the remaining rows, but the null and NaN counts can include deleted ones.
+   *
+   * @return true if the zone can be used for pruning; false if it cannot, or if the zone was not
+   *     read from an index
+   */
+  public boolean isCurrent() {
+    return current;
+  }
+
   @Override
   public String toString() {
     return String.format(
         "ZoneStats{fragmentId=%d, zoneStart=%d, zoneLength=%d,"
-            + " min=%s, max=%s, nullCount=%d, nanCount=%d, indexName=%s, segmentUuid=%s}",
-        fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount, indexName, segmentUuid);
+            + " min=%s, max=%s, nullCount=%d, nanCount=%d, indexName=%s, segmentUuid=%s,"
+            + " current=%b}",
+        fragmentId,
+        zoneStart,
+        zoneLength,
+        min,
+        max,
+        nullCount,
+        nanCount,
+        indexName,
+        segmentUuid,
+        current);
   }
 }
