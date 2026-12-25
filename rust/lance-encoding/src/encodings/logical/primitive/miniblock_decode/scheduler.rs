@@ -940,6 +940,22 @@ pub(in super::super) fn inspect_miniblock_frames(
     read: &impl Fn(Range<u64>) -> Result<Bytes>,
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    inspect_miniblock_values(layout, buffers, ranges, read, |_, values| {
+        let frame = values.first().ok_or_else(|| {
+            Error::corrupt_file_named("miniblock_metadata", "compressed chunk has no values")
+        })?;
+        visit(frame.as_ref())
+    })
+}
+
+/// Visit the encoded value buffers and row span of each touched flat mini-block.
+pub(in super::super) fn inspect_miniblock_values(
+    layout: &metadata::MiniBlockLayout,
+    buffers: MiniBlockBuffers,
+    ranges: &[Range<u64>],
+    read: &impl Fn(Range<u64>) -> Result<Bytes>,
+    mut visit: impl FnMut(Range<u64>, Vec<LanceBuffer>) -> Result<()>,
+) -> Result<()> {
     let (meta_start, meta_size) = buffers.chunk_metadata;
     let words = Words::from_bytes(
         read(meta_start..meta_start + meta_size)?,
@@ -948,17 +964,16 @@ pub(in super::super) fn inspect_miniblock_frames(
     let (data_start, data_size) = buffers.chunk_data;
     let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
 
-    let mut chunks = Vec::new();
+    let mut selected = vec![false; index.num_chunks()];
     for rows in ranges {
         if rows.start < rows.end {
-            for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
-                chunks.push(chunk);
-            }
+            selected[index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1)].fill(true);
         }
     }
-    chunks.sort_unstable();
-    chunks.dedup();
-    for chunk in chunks {
+    for (chunk, selected) in selected.into_iter().enumerate() {
+        if !selected {
+            continue;
+        }
         let range = index.byte_range(chunk);
         let buffer = LanceBuffer::from_bytes(read(range)?, 1);
         let sections = DecodeMiniBlockTask::split_miniblock_chunk(
@@ -968,10 +983,11 @@ pub(in super::super) fn inspect_miniblock_frames(
             layout.num_buffers,
             layout.has_large_chunk,
         )?;
-        let first = sections.value_buffers.first().ok_or_else(|| {
-            Error::corrupt_file_named("miniblock_metadata", "compressed chunk has no values")
-        })?;
-        visit(first.as_ref())?;
+        let start = index.first_row(chunk);
+        visit(
+            start..start + index.rows_in_chunk(chunk),
+            sections.value_buffers,
+        )?;
     }
     Ok(())
 }

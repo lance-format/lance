@@ -42,13 +42,13 @@ mod structure;
 
 use decoder::MiniBlockDecoder;
 use repdef_cursor::ChunkRepDefCursor;
-pub(super) use scheduler::inspect_miniblock_frames;
 use scheduler::{
     ChunkDrainInstructions, ChunkInstructions, PreambleAction, Words, build_chunk_index,
 };
 pub use scheduler::{MiniBlockBuffers, MiniBlockScheduler};
 #[cfg(test)]
 use scheduler::{MiniBlockCacheableState, MiniBlockSchedulerDictionary, ensure_scheduled_rows};
+pub(super) use scheduler::{inspect_miniblock_frames, inspect_miniblock_values};
 
 use super::chunk_index::MiniBlockChunkIndex;
 #[cfg(test)]
