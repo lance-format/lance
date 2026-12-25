@@ -40,6 +40,7 @@ import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.index.vector.VectorIndexCandidates;
 import org.lance.ipc.DataStatistics;
+import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.FtsGlobalStatistics;
 import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
@@ -2255,6 +2256,42 @@ public class Dataset implements Closeable {
   }
 
   private native int[] nativeCandidateFragmentIds(String filter);
+
+  /**
+   * Experimental: encodes one split of this snapshot for {@link LanceScanner#scanPartialState}. The
+   * state holds only the fragments that {@code slices} name, so a worker reads the split without
+   * downloading the full manifest. Use a split from {@link LanceScanner#planSplits} and send the
+   * worker the bytes, this table's URI, and the planning scan's columns and SQL filter.
+   *
+   * <p>The bytes are opaque and valid only for the same Lance version. See {@link
+   * LanceScanner#scanPartialState} for the limits of this step.
+   *
+   * <pre>{@code
+   * List<List<FragmentSlice>> splits;
+   * try (LanceScanner planner = dataset.newScan(scan)) {
+   *   splits = planner.planSplits(SplitOptions.builder().maxRows(1_000_000).build());
+   * }
+   * byte[] state = dataset.serializePartialState(splits.get(0));
+   * }</pre>
+   *
+   * @param slices the split to encode
+   * @return the encoded state
+   * @throws IllegalArgumentException if the dataset is closed or unpublished, or a slice names a
+   *     fragment that is not in this snapshot, its end overflows, or it ends past the fragment's
+   *     trusted physical row count, which needs a manifest writer version. Without a trusted count,
+   *     the worker checks the range.
+   * @throws UnsupportedOperationException for legacy (v1) storage
+   */
+  public byte[] serializePartialState(List<FragmentSlice> slices) {
+    // Copy before taking the lock: reading a lazy list can call back into this dataset.
+    List<FragmentSlice> split = new ArrayList<>(Preconditions.checkNotNull(slices, "slices"));
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeSerializePartialState(Optional.of(split));
+    }
+  }
+
+  private native byte[] nativeSerializePartialState(Optional<List<FragmentSlice>> slices);
 
   /**
    * Returns the session associated with this dataset.

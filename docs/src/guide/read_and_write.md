@@ -923,6 +923,37 @@ columns and filter of the planning scan.
     .await?;
     ```
 
+=== "Java"
+
+    `LanceScanner.scanPartialState` takes the storage options, base store
+    parameters and session of a `ReadOptions`, and read options in a
+    `PartialScanOptions`. It returns an `ArrowReader`. Any version or ref
+    on the `ReadOptions` is replaced by the encoded snapshot.
+
+    ```java
+    import org.lance.ipc.PartialScanOptions;
+
+    // On the coordinator:
+    byte[] state = dataset.serializePartialState(split);
+
+    // On a worker:
+    ReadOptions readOptions = new ReadOptions.Builder().setStorageOptions(options).build();
+    PartialScanOptions scanOptions = new PartialScanOptions.Builder().batchSize(1024).build();
+    try (ArrowReader reader =
+        LanceScanner.scanPartialState(
+            allocator,
+            uri,
+            state,
+            Collections.singletonList("image"),
+            Optional.of("label = 2"),
+            readOptions,
+            scanOptions)) {
+        while (reader.loadNextBatch()) {
+            consume(reader.getVectorSchemaRoot());
+        }
+    }
+    ```
+
 The worker sends no request for the manifest file. Filters use no
 scalar indices and `_rowoffset` is rejected. Workers that share a session
 cache the metadata of data files, as full opens of the table do. Deletion
