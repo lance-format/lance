@@ -19,7 +19,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::storage::Path;
 use lance_core::{Error, Result};
 use lance_index::INDEX_FILE_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -29,7 +28,7 @@ use lance_index::vector::distributed::index_merger::{
     read_segment_ivf_centroids,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_io::storage::Storage;
+use lance_io::storage::{Path, Storage};
 use lance_io::utils::CachedFileSize;
 use lance_table::format::overlay::staleness::overlay_affects_index;
 use lance_table::format::{IndexFile, IndexMetadata, list_index_files_with_sizes};

@@ -6,7 +6,7 @@
 use super::*;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
 use crate::index::merge::{resolve_merge_sources, resolve_vector_source_dirs};
-use lance_core::storage::Path;
+use lance_io::storage::Path;
 
 async fn write_vector_segment_metadata(
     dataset: &mut Dataset,

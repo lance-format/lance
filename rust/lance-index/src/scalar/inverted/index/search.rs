@@ -3037,6 +3037,8 @@ fn group_candidate_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
 
     #[test]
     fn ranked_segment_merge_moves_coordinate_reservations() -> Result<()> {
@@ -3153,15 +3155,13 @@ mod tests {
         docs: &[TestDoc<'_>],
         cache: &Arc<LanceCache>,
     ) -> (
-        lance_core::utils::tempfile::TempObjDir,
+        TempObjDir,
         Arc<crate::scalar::lance_format::LanceIndexStore>,
         Arc<InvertedIndex>,
     ) {
         use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
         use crate::scalar::inverted::index::{InvertedIndexParams, TokenSetFormat};
         use crate::scalar::lance_format::LanceIndexStore;
-        use lance_core::utils::tempfile::TempObjDir;
-        use lance_io::storage::Storage;
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::with_format_version(
@@ -3336,7 +3336,6 @@ mod tests {
         use crate::scalar::lance_format::LanceIndexStore;
         use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use lance_core::cache::QuickCacheBackend;
-        use lance_io::storage::Storage;
 
         let docs: Vec<TestDoc<'_>> = (0..10u64)
             .map(|row| {
@@ -3624,13 +3623,11 @@ mod tests {
         scale_max_score_by_k1_plus_1: bool,
         posting_schema_metadata: HashMap<String, String>,
         cache: &Arc<LanceCache>,
-    ) -> (lance_core::utils::tempfile::TempObjDir, Arc<InvertedIndex>) {
+    ) -> (TempObjDir, Arc<InvertedIndex>) {
         use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
         use crate::scalar::inverted::index::{InvertedIndexParams, TokenSetFormat};
         use crate::scalar::inverted::scorer::{bm25_length_norm, idf};
         use crate::scalar::lance_format::LanceIndexStore;
-        use lance_core::utils::tempfile::TempObjDir;
-        use lance_io::storage::Storage;
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::with_format_version(
@@ -3947,7 +3944,6 @@ mod tests {
     #[tokio::test]
     async fn test_cached_bm25_upper_bound_released_fixture_markers() {
         use crate::scalar::lance_format::LanceIndexStore;
-        use lance_io::storage::Storage;
 
         let load_fixture = |rel_path: &str| {
             let rel_path = rel_path.to_owned();
