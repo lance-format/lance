@@ -4113,6 +4113,7 @@ mod tests {
         }
 
         // Reversed and out-of-bounds ranges fail cleanly.
+        #[allow(clippy::reversed_empty_ranges)]
         for bad in [&[3..2][..], &[0..6][..]] {
             assert!(
                 dec.plan_variable_ranges(&buffers, values.len() as u64, bad)
@@ -4222,7 +4223,7 @@ mod tests {
         let mut d = b"xx".to_vec();
         let mut o = super::VariableWidthOffsets::U32(vec![0, 1]);
         let err = dec32
-            .decompress_ranges_into(valid.clone(), 1, &[0..1], &mut d, &mut o)
+            .decompress_ranges_into(valid, 1, &[0..1], &mut d, &mut o)
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert_eq!(d, b"xx");

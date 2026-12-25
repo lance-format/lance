@@ -1149,7 +1149,7 @@ mod tests {
                     &[("lance-encoding:compression", "none")],
                 ));
                 let mut arr: ArrayRef = Arc::new(ListArray::new(
-                    item_field.clone(),
+                    item_field,
                     OffsetBuffer::from_lengths(lens),
                     Arc::new(StringArray::from(vals)),
                     Some(NullBuffer::from(valid)),
@@ -1217,7 +1217,7 @@ mod tests {
                 let item_field = Arc::new(ArrowField::new("item", DataType::Boolean, true));
                 let arr: ArrayRef = Arc::new(FixedSizeListArray::new(
                     item_field,
-                    dim as i32,
+                    dim,
                     vals,
                     Some(NullBuffer::from_iter((0..n).map(|i| i % 13 != 0))),
                 ));

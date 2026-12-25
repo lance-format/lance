@@ -404,7 +404,7 @@ fn test_decode_miniblock_task_bridges_disjoint_and_caches_levels(#[case] bits_pe
         plan,
         VariablePageDecodePlan {
             num_values: 5,
-            decompressed_bytes: 2 + 0 + 0 + 1 + 3,
+            decompressed_bytes: 6, // 2 + 0 + 0 + 1 + 3
             bits_per_offset,
         }
     );
@@ -655,7 +655,7 @@ fn test_composite_bridges_generic_miniblock_pages(#[case] bits_per_offset: u8) {
         DataType::LargeUtf8
     };
     let mut field =
-        StructuralPrimitiveFieldDecoder::new(&Arc::new(Field::new("v", dt.clone(), false)), true);
+        StructuralPrimitiveFieldDecoder::new(&Arc::new(Field::new("v", dt, false)), true);
     let d0 = generic_miniblock_decoder_from_values(&[b"alpha", b"", b"be"], bits_per_offset, 0);
     let d1 = generic_miniblock_decoder_from_values(&[b"gamma", b"z"], bits_per_offset, 0);
     field
@@ -838,8 +838,8 @@ fn test_sharded_miniblock_retained_bytes_strictly_bounded() {
     ]);
     for shard in 0..2_usize {
         let vals: Vec<&[u8]> = vec![b"hello", b"world", b"lance"];
-        let rep = vec![1_u16, 0, 1, 1, 1];
-        let def = vec![0_u16, 0, 1, 2, 0];
+        let rep = [1_u16, 0, 1, 1, 1];
+        let def = [0_u16, 0, 1, 2, 0];
         let val_buf = binary_value_buffer(&vals, 32);
         let mut buf = Vec::new();
         buf.extend_from_slice(&(rep.len() as u16).to_le_bytes());
@@ -1320,8 +1320,8 @@ fn test_short_bool_and_list_bool_sharded_miniblock() {
     ]);
     for shard in 0..2_usize {
         // 4 list rows: [true, false], null, [], [true]
-        let rep = vec![1_u16, 0, 1, 1, 1];
-        let def = vec![0_u16, 0, 1, 2, 0];
+        let rep = [1_u16, 0, 1, 1, 1];
+        let def = [0_u16, 0, 1, 2, 0];
         let val_buf = [0b0000_0101_u8]; // 3 packed items: [true, false, true]
         let mut buf = Vec::new();
         buf.extend_from_slice(&(rep.len() as u16).to_le_bytes());
