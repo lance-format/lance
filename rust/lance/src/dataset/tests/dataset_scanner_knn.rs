@@ -1258,10 +1258,17 @@ async fn test_batch_knn_indexed() {
 }
 
 async fn single_partition_fixture(index: IndexType, stable_row_ids: bool) -> TestVectorDataset {
+    single_partition_fixture_with_metric(index, MetricType::L2, stable_row_ids).await
+}
+
+async fn single_partition_fixture_with_metric(
+    index: IndexType,
+    metric: MetricType,
+    stable_row_ids: bool,
+) -> TestVectorDataset {
     let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, stable_row_ids)
         .await
         .unwrap();
-    let metric = MetricType::L2;
     let ivf = IvfBuildParams::new(1);
     let hnsw = HnswBuildParams::default().num_edges(4).ef_construction(16);
     let pq = PQBuildParams::new(2, 8);
@@ -8563,5 +8570,160 @@ async fn test_cosine_ivf_indexes_treat_element_nulls_as_zero() {
                 "{name} refine={refine:?}: unexpected distances {dists_x:?}"
             );
         }
+    }
+}
+
+#[rstest]
+#[case::sq(IndexType::IvfSq)]
+#[case::rq(IndexType::IvfRq)]
+#[case::hnsw_flat(IndexType::IvfHnswFlat)]
+#[case::hnsw_sq(IndexType::IvfHnswSq)]
+#[tokio::test]
+async fn test_cosine_zero_query_returns_empty(#[case] index: IndexType) {
+    let fx = Box::pin(single_partition_fixture_with_metric(
+        index,
+        MetricType::Cosine,
+        true,
+    ))
+    .await;
+    let q0 = Float32Array::from(vec![0.0_f32; 32]);
+    let qv = Float32Array::from_iter_values((1..=32).map(|d| d as f32));
+    let mixed_vals = [0.0; 32].into_iter().chain(qv.values().iter().copied());
+    let fsl = |a: Float32Array| FixedSizeListArray::try_new_from_values(a, 32).unwrap();
+    let mixed = fsl(Float32Array::from_iter_values(mixed_vals));
+    let all0 = fsl(Float32Array::from(vec![0.0; 64]));
+    let run = async |key: &dyn Array, dr: bool| {
+        let mut s = fx.dataset.scan();
+        s.nearest("vec", key, 5).unwrap().nprobes(1);
+        if dr {
+            s.distance_range(Some(0.0), Some(2.0));
+        }
+        s.try_into_batch().await.unwrap()
+    };
+    let i32s = |b: &RecordBatch, c: &str| b[c].as_primitive::<Int32Type>().values().to_vec();
+    let (s0, sr) = (run(&q0, false).await, run(&q0, true).await);
+    assert_eq!((s0.num_rows(), sr.num_rows()), (0, 0));
+    let (valid, mb, zb) = (
+        run(&qv, false).await,
+        run(&mixed, false).await,
+        run(&all0, false).await,
+    );
+    assert_query_index_field(&mb);
+    assert_eq!(i32s(&mb, QUERY_INDEX_COL), vec![1; 5]);
+    assert_eq!(i32s(&mb, "i"), i32s(&valid, "i"));
+    assert_query_index_field(&zb);
+    assert_eq!(zb.num_rows(), 0);
+    assert_eq!((s0.schema(), zb.schema()), (valid.schema(), mb.schema()));
+    // HNSW plans each query alone when it refines, and the plans must share one schema.
+    let mut s = fx.dataset.scan();
+    s.nearest("vec", &mixed, 5).unwrap().nprobes(1).refine(2);
+    let refined = s.try_into_batch().await.unwrap();
+    assert_eq!(i32s(&refined, QUERY_INDEX_COL), vec![1; 5]);
+}
+
+#[tokio::test]
+async fn test_cosine_zero_query_prefilter_multivec_and_types() {
+    use arrow_array::{Float16Array, Float64Array};
+    use half::f16;
+
+    // Selective prefilter with low search_effort (unseen-row shortcut returns +inf on main).
+    let mut pf = Box::pin(TestVectorDataset::new(LanceFileVersion::Stable, true))
+        .await
+        .unwrap();
+    let (bt, flat) = (
+        ScalarIndexParams::default(),
+        VectorIndexParams::ivf_flat(8, MetricType::Cosine),
+    );
+    let d = &mut pf.dataset;
+    Box::pin(d.create_index(&["i"], IndexType::BTree, None, &bt, true))
+        .await
+        .unwrap();
+    Box::pin(d.create_index(&["vec"], IndexType::Vector, None, &flat, true))
+        .await
+        .unwrap();
+    let q0 = Float32Array::from(vec![0.0_f32; 32]);
+    let mv_vals = [0.0; 32].into_iter().chain((1..=32).map(|x| x as f32));
+    let mx = FixedSizeListArray::try_new_from_values(Float32Array::from_iter_values(mv_vals), 32)
+        .unwrap();
+    for (key, n) in [(&q0 as &dyn Array, 0), (&mx as &dyn Array, 3)] {
+        let mut s = d.scan();
+        s.nearest("vec", key, 5)
+            .unwrap()
+            .minimum_nprobes(1)
+            .maximum_nprobes(8);
+        s.search_effort(0.0)
+            .unwrap()
+            .prefilter(true)
+            .filter("i < 3")
+            .unwrap();
+        let b = s.try_into_batch().await.unwrap();
+        assert_eq!(b.num_rows(), n);
+        if n > 0 {
+            assert_eq!(
+                b[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
+                &[1; 3]
+            );
+        }
+    }
+
+    // Tiny nonzero f16/f64 norms and IVF_HNSW_SQ multivector on one dataset.
+    let raw: Vec<f32> = (0..128 * 16).map(|i| (i % 19 + 1) as f32).collect();
+    let v16 = FixedSizeListArray::try_new_from_values(
+        Float16Array::from_iter_values(raw.iter().copied().map(f16::from_f32)),
+        16,
+    )
+    .unwrap();
+    let v64 = FixedSizeListArray::try_new_from_values(
+        Float64Array::from_iter_values(raw.iter().copied().map(f64::from)),
+        16,
+    )
+    .unwrap();
+    let mf = FixedSizeListArray::try_new_from_values(Float32Array::from(raw), 8).unwrap();
+    let it = Arc::new(ArrowField::new("item", mf.data_type().clone(), true));
+    let mv = ListArray::try_new(
+        it,
+        OffsetBuffer::from_lengths(vec![2; 128]),
+        Arc::new(mf),
+        None,
+    )
+    .unwrap();
+    let fld = |n, dt: &DataType| ArrowField::new(n, dt.clone(), false);
+    let sc = Arc::new(ArrowSchema::new(vec![
+        fld("v16", v16.data_type()),
+        fld("v64", v64.data_type()),
+        fld("mv", mv.data_type()),
+    ]));
+    let cols: Vec<ArrayRef> = vec![Arc::new(v16), Arc::new(v64), Arc::new(mv)];
+    let rdr = RecordBatchIterator::new([Ok(RecordBatch::try_new(sc.clone(), cols).unwrap())], sc);
+    let mut ds = Box::pin(Dataset::write(rdr, "memory://", None))
+        .await
+        .unwrap();
+    let (ivf, sqp) = (IvfBuildParams::new(1), SQBuildParams::default());
+    let sq = VectorIndexParams::with_ivf_sq_params(MetricType::Cosine, ivf.clone(), sqp.clone());
+    let hnsw = HnswBuildParams::default().num_edges(4).ef_construction(16);
+    let hsq = VectorIndexParams::with_ivf_hnsw_sq_params(MetricType::Cosine, ivf, hnsw, sqp);
+    for (col, p) in [("v16", &sq), ("v64", &sq), ("mv", &hsq)] {
+        Box::pin(ds.create_index(&[col], IndexType::Vector, None, p, false))
+            .await
+            .unwrap();
+    }
+    let rows = async |col: &str, key: &dyn Array| {
+        let mut s = ds.scan();
+        s.nearest(col, key, 5).unwrap().nprobes(1);
+        s.try_into_batch().await.unwrap().num_rows()
+    };
+    let z16 = Float16Array::from(vec![f16::ZERO; 16]);
+    let t16 = Float16Array::from(vec![f16::from_bits(1); 16]);
+    let z64 = Float64Array::from(vec![0.0_f64; 16]);
+    let t64 = Float64Array::from(vec![1e-50_f64; 16]);
+    assert_eq!((rows("v16", &z16).await, rows("v16", &t16).await), (0, 5));
+    assert_eq!((rows("v64", &z64).await, rows("v64", &t64).await), (0, 5));
+    for (vals, n) in [
+        (vec![0.0_f32; 16], 0),
+        ([0.0_f32; 8].into_iter().chain([1.0_f32; 8]).collect(), 0),
+        (vec![1.0_f32; 16], 5),
+    ] {
+        let q = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), 8).unwrap();
+        assert_eq!(rows("mv", &q).await, n);
     }
 }

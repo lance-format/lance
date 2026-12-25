@@ -25,7 +25,9 @@ use lance_table_runtime::{BaseSchedulers, FragReadConfig, TakeOptions, TakeSelec
 use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::vector_index_distance_scales;
-use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
+use crate::index::vector::utils::{
+    get_vector_dim, get_vector_type, has_zero_norm, validate_distance_type_for,
+};
 use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::{Dataset, Error, Result};
 
@@ -498,6 +500,14 @@ pub async fn search_vector_segment(
         return Ok(VectorCandidates::empty(is_batch, score_domain));
     }
 
+    // A zero vector has no cosine distance to any row, so it has no candidates.
+    let is_zero = |idx: usize| {
+        metric == DistanceType::Cosine && has_zero_norm(&query.key.slice(idx * dim, dim))
+    };
+    if (0..query_count).all(is_zero) {
+        return Ok(VectorCandidates::empty(is_batch, score_domain));
+    }
+
     let mut query = query.clone();
     query.metric_type = Some(metric);
     query.k = k;
@@ -509,6 +519,12 @@ pub async fn search_vector_segment(
             normalize_batch_query_for_index(index.as_ref(), query.clone(), query_count, dim)?;
         let mut rankings = Vec::with_capacity(query_count);
         for query_index in 0..query_count {
+            if is_zero(query_index) {
+                let ids = Arc::new(UInt32Array::from(Vec::<u32>::new()));
+                let distances = Arc::new(Float32Array::from(Vec::<f32>::new()));
+                rankings.push((ids, distances, 0, 0));
+                continue;
+            }
             let mut single = normalized.clone();
             single.key = normalized.key.slice(query_index * dim, dim);
             let (partitions, distances, initial, maximum) = match preselected_partitions {
@@ -591,6 +607,9 @@ pub async fn search_vector_segment(
         }
     } else {
         for idx in 0..query_count {
+            if is_zero(idx) {
+                continue;
+            }
             let mut single = query.clone();
             single.key = query.key.slice(idx * dim, dim);
             single = normalize_query_for_index(index.as_ref(), single)?;
