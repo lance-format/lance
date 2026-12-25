@@ -3,9 +3,7 @@
 
 use std::time::Duration;
 
-use http::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER,
-};
+use http::header::{ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, RANGE, RETRY_AFTER};
 use http::{Method, Request, Response, StatusCode};
 use opendal::BytesRange;
 use opendal::layers::RetryLayer;
@@ -85,24 +83,20 @@ impl HttpTransport for IdentityEncodingTransport {
             .entry(ACCEPT_ENCODING)
             .or_insert(HeaderValue::from_static("identity"));
 
-        if self.validate_snapshot && req.method() == Method::HEAD {
-            // A separate stat cannot establish the metadata for this body.
-            return Err(snapshot_error(
-                "snapshot metadata must come from the GET response",
-            ));
-        }
-        let validate_resp = self.validate_snapshot && req.method() == Method::GET;
-        let requested = if validate_resp {
+        let snapshot = self.validate_snapshot && req.method() == Method::GET;
+        let requested = if snapshot {
             req.headers()
                 .get(RANGE)
-                .map(parse_snapshot_range)
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map_err(|_| snapshot_error("invalid snapshot request range"))?
+                        .parse::<BytesRange>()
+                })
                 .transpose()?
         } else {
             None
         };
-        let if_match = validate_resp
-            .then(|| req.headers().get(IF_MATCH).cloned())
-            .flatten();
         let deleting = req.method() == Method::DELETE
             && req.extensions().get::<Operation>() == Some(&Operation::Delete);
         let response = self.inner.fetch(req).await?;
@@ -114,21 +108,20 @@ impl HttpTransport for IdentityEncodingTransport {
                 response.into_parts().0,
             ));
         }
-        if validate_resp && response.status().is_success() {
-            if let Some(tag) = if_match.as_ref()
-                && tag != "*"
-                && response.headers().get(ETAG) != Some(tag)
-            {
-                return Err(snapshot_error(
-                    "snapshot response did not match its requested ETag",
-                ));
-            }
-            if requested.is_some()
+        // HF may answer a ranged Xet probe with file metadata before
+        // OpenDAL fetches the actual bytes.
+        if snapshot
+            && response.status().is_success()
+            && (requested.is_some()
                 || response.status() == StatusCode::PARTIAL_CONTENT
-                || response.headers().contains_key(CONTENT_RANGE)
-            {
-                validate_snapshot_range(requested.as_ref(), &response)?;
-            }
+                || response.headers().contains_key(CONTENT_RANGE))
+            && !response.headers().contains_key("x-xet-hash")
+            && !response
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_some_and(|v| v == "application/vnd.xet-fileinfo+json")
+        {
+            validate_snapshot_range(requested.as_ref(), &response)?;
         }
         if !self.honor_retry_after || response.status() != StatusCode::TOO_MANY_REQUESTS {
             return Ok(response);
@@ -161,26 +154,6 @@ impl HttpTransport for IdentityEncodingTransport {
 
 fn snapshot_error(message: &str) -> Error {
     Error::new(ErrorKind::ConditionNotMatch, message)
-}
-
-fn parse_snapshot_range(header: &HeaderValue) -> opendal::Result<BytesRange> {
-    fn parse(header: &HeaderValue) -> Option<BytesRange> {
-        let (start, end) = header
-            .to_str()
-            .ok()?
-            .strip_prefix("bytes=")?
-            .split_once('-')?;
-        if start.is_empty() {
-            return Some(BytesRange::suffix(end.parse().ok()?));
-        }
-        let start = start.parse().ok()?;
-        if end.is_empty() {
-            return Some(BytesRange::new(start, None));
-        }
-        let end = end.parse::<u64>().ok()?.checked_add(1)?;
-        Some(BytesRange::new(start, Some(end.checked_sub(start)?)))
-    }
-    parse(header).ok_or_else(|| snapshot_error("invalid snapshot request range"))
 }
 
 fn validate_snapshot_range(
@@ -262,12 +235,6 @@ fn finish_opendal_store_inner(
     let snapshot = configure_transport(operator.clone(), honor_retry_after, true);
     let publisher = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
     let reader = with_retry_layer(publisher.clone(), max_retries);
-    #[cfg(feature = "aws")]
-    let publisher = if publisher.info().scheme() == "s3" {
-        super::aws::publication_operator(&publisher, max_retries)
-    } else {
-        publisher
-    };
     OpendalBackend::new(publisher).with_readers(reader, snapshot)
 }
 
@@ -328,8 +295,7 @@ mod tests {
         Buffer, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext, Result,
     };
     use rstest::rstest;
-    #[cfg(feature = "goosefs")]
-    use tokio::io::AsyncWriteExt;
+
     #[cfg(feature = "aws")]
     use wiremock::matchers::{header, method, path};
     #[cfg(feature = "aws")]
@@ -493,10 +459,7 @@ mod tests {
             ))
         }
 
-        fn write(&self, _: &OperationContext, _: &str, args: OpWrite) -> Result<Self::Writer> {
-            if self.info.scheme() == "goosefs" {
-                assert!(args.if_not_exists(), "GooseFS must use no-replace rename");
-            }
+        fn write(&self, _: &OperationContext, _: &str, _: OpWrite) -> Result<Self::Writer> {
             Ok(RetryTestWriter {
                 write_attempts: self.write_attempts.clone(),
                 write_failures: self.write_failures,
@@ -626,56 +589,35 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "goosefs")]
     #[tokio::test]
-    async fn goosefs_requires_create_for_atomic_writes() {
-        let operator =
-            Operator::new(opendal::services::GooseFs::default().master_addr("127.0.0.1:1"))
-                .unwrap();
-        // Keep the native identity and capabilities, replacing master RPCs
-        // with the recording writer.
-        let service = RetryTestService {
-            info: operator.base_service().info(),
-            capability: operator.base_service().capability(),
-            ..RetryTestService::new(0, false)
-        };
-        let backend = test_backend(service.clone(), 0);
-        let path = Path::from("file");
-        assert!(matches!(
-            backend
-                .write(&path, "data".into(), WriteCondition::Overwrite)
-                .await,
-            Err(StorageError::NotSupported { .. })
-        ));
-        assert!(matches!(
-            backend.writer(&path, WriteCondition::Overwrite).await,
-            Err(StorageError::NotSupported { .. })
-        ));
-        let (store, base) = crate::storage::Storage::from_uri("goosefs://127.0.0.1:1/table")
-            .await
-            .unwrap();
-        let store = store.as_ref().clone().with_test_backend(Arc::new(backend));
-        for size in [4, 6 * 1024 * 1024] {
-            let path = base.clone().join("data").join(format!("{size}.lance"));
-            let mut writer = store.create_new_data_file(&path).await.unwrap();
-            writer.write_all(&vec![1; size]).await.unwrap();
-            writer.shutdown().await.unwrap();
-        }
-        store
-            .put(&base.join("_transactions").join("fresh.txn"), b"txn")
-            .await
-            .unwrap();
-        assert_eq!(service.close_attempts(), 3);
-        let payloads = service.write_payloads();
-        assert_eq!(payloads[0], &[1; 4][..]);
-        assert_eq!(
-            payloads[1..payloads.len() - 1]
-                .iter()
-                .map(Bytes::len)
-                .sum::<usize>(),
-            6 * 1024 * 1024
+    async fn snapshot_allows_ranged_hf_xet_resolve() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::header("range", "bytes=2-4"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("x-xet-hash", "abc")
+                    .set_body_raw(r#"{"hash":"abc","size":8}"#, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let operator = configure_transport(
+            Operator::new(opendal::services::Memory::default()).unwrap(),
+            true,
+            true,
         );
-        assert_eq!(payloads.last().unwrap(), "txn");
+        let request = Request::get(format!("{}/resolve/main/file", server.uri()))
+            .header("accept", "application/vnd.xet-fileinfo+json")
+            .header(RANGE, "bytes=2-4")
+            .body(Buffer::new())
+            .unwrap();
+        let response = operator
+            .base_context()
+            .http_transport()
+            .fetch(request)
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-xet-hash"], "abc");
     }
 
     #[rstest]

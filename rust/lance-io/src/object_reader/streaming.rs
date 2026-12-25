@@ -459,12 +459,7 @@ mod tests {
         if is_replaced {
             let error = next.unwrap_err();
             assert!(matches!(error, StorageError::Precondition { .. }));
-            let message = if snapshot {
-                "did not match its requested ETag"
-            } else {
-                "object changed"
-            };
-            assert!(error.to_string().contains(message), "{error}");
+            assert!(error.to_string().contains("object changed"), "{error}");
         } else if retry_count == 2 {
             let error = next.unwrap_err();
             assert!(error.is_retryable_read());

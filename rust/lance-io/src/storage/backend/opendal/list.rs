@@ -41,7 +41,7 @@ impl Listing {
             ));
         }
         let requested = Path::parse(req.prefix.as_deref().unwrap_or_default())?;
-        let mut prefix = key(&requested)?;
+        let mut prefix = key(&requested)?.into_owned();
         if !prefix.is_empty() {
             prefix.push('/');
         }
@@ -91,20 +91,20 @@ impl Listing {
             }
             // A non-UTF8 escape makes OpenDAL treat the entire path
             // literally, including the listed suffix.
-            let suffix = if self.literal {
-                Path::parse(suffix)?
-            } else {
-                Path::from(suffix)
-            };
             let mut location = self.requested.clone();
-            location.extend(suffix.parts());
-            // Reopening a listed location must target the same physical key,
-            // even after OpenDAL trims whitespace and collapses repeated '/'.
-            let mut encoded = key(&location)?;
-            if entry.metadata().is_dir() {
-                encoded.push('/');
+            if self.literal {
+                location.extend(Path::parse(suffix)?.parts());
+            } else {
+                location.extend(suffix.split('/'));
             }
-            if opendal::raw::normalize_path(&encoded) != raw {
+            // Reopening must address the same key after OpenDAL trims
+            // whitespace and Path removes empty components.
+            let expected = if entry.metadata().is_dir() {
+                raw.strip_suffix('/')
+            } else {
+                Some(raw)
+            };
+            if raw.trim() != raw || Some(key(&location)?.as_ref()) != expected {
                 return Err(Error::InvalidPath {
                     source: format!("OpenDAL cannot represent listed key {raw:?} losslessly")
                         .into(),
@@ -116,23 +116,8 @@ impl Listing {
             let entry = if entry.metadata().is_dir() {
                 ListEntry::Prefix { location, raw_key }
             } else {
-                // HF tree and stat both request expanded PathInfo. Stat cannot
-                // supply a missing commit date and may see a different revision.
-                let operator = &self.backend.reader;
-                let stat;
-                let metadata = if entry.metadata().last_modified().is_none()
-                    && !matches!(operator.info().scheme(), "hf" | "huggingface")
-                {
-                    stat = operator
-                        .stat(raw)
-                        .await
-                        .map_err(|e| from_error(e, &location))?;
-                    &stat
-                } else {
-                    entry.metadata()
-                };
                 ListEntry::Object {
-                    meta: self.backend.metadata(location, metadata),
+                    meta: self.backend.metadata(location, entry.metadata()),
                     raw_key,
                 }
             };

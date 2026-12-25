@@ -9,11 +9,10 @@ mod list;
 mod read;
 mod writer;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroUsize;
-#[cfg(any(test, feature = "test-util", feature = "aws"))]
 use std::sync::Arc;
-#[cfg(feature = "aws")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
@@ -33,6 +32,8 @@ pub(in crate::storage) struct OpendalBackend {
     cached_reader: Option<Operator>,
     snapshot: Operator,
     publisher: Operator,
+    #[cfg(feature = "aws")]
+    s3_part_retries: Option<usize>,
     caps: Capabilities,
     constant_parts: bool,
 }
@@ -53,6 +54,8 @@ impl OpendalBackend {
             cached_reader: None,
             snapshot: operator.clone(),
             publisher: operator,
+            #[cfg(feature = "aws")]
+            s3_part_retries: None,
             caps: capabilities(true),
             constant_parts: false,
         }
@@ -85,7 +88,12 @@ impl OpendalBackend {
     }
 
     #[cfg(feature = "aws")]
-    pub(in crate::storage) fn with_s3(mut self, conditional_updates: bool) -> Self {
+    pub(in crate::storage) fn with_s3(
+        mut self,
+        conditional_updates: bool,
+        part_retries: usize,
+    ) -> Self {
+        self.s3_part_retries = Some(part_retries);
         if conditional_updates && self.publisher.info().capability().write_with_if_match {
             self.caps.cas = crate::storage::Cas::ContentETag;
         }
@@ -105,11 +113,22 @@ impl OpendalBackend {
         self
     }
 
+    fn publication_operator(&self) -> (Operator, Option<Arc<AtomicBool>>) {
+        #[cfg(feature = "aws")]
+        if let Some(retries) = self.s3_part_retries {
+            let publishing = Arc::new(AtomicBool::new(false));
+            let operator = crate::storage::providers::aws::publication_operator(
+                &self.publisher,
+                retries,
+                publishing.clone(),
+            );
+            return (operator, Some(publishing));
+        }
+        (self.publisher.clone(), None)
+    }
+
     fn check_publication(&self, condition: &WriteCondition) -> Result<()> {
         match self.publisher.info().scheme() {
-            "goosefs" if *condition == WriteCondition::Overwrite => Err(unsupported(
-                "GooseFS deletes the destination before renaming the staged file",
-            )),
             "azdls" => Err(unsupported(
                 "AzDLS cannot stage writes privately before publication",
             )),
@@ -126,7 +145,7 @@ impl OpendalBackend {
         };
         let mut key = key(path)?;
         if matches!(target, DeleteTarget::DirectoryMarker(_)) {
-            key.push('/');
+            key.to_mut().push('/');
         }
         // Preserve an explicit NotFound from the service. A successful
         // idempotent delete (e.g. S3 204) says nothing about prior existence,
@@ -138,15 +157,18 @@ impl OpendalBackend {
     }
 }
 
-fn key(path: &Path) -> Result<String> {
+fn key(path: &Path) -> Result<Cow<'_, str>> {
     let raw = path.as_ref();
+    if !raw.contains('%') {
+        return Ok(Cow::Borrowed(raw));
+    }
     // Decoding an escaped slash would address a different hierarchy.
     if raw.contains("%2F") || raw.contains("%2f") {
         return Err(unsupported(format!(
             "path {path} contains an encoded slash within a path part"
         )));
     }
-    Ok(opendal::raw::percent_decode_path(raw))
+    Ok(Cow::Owned(opendal::raw::percent_decode_path(raw)))
 }
 
 impl fmt::Debug for OpendalBackend {
@@ -197,22 +219,16 @@ impl StorageBackend for OpendalBackend {
 
     async fn copy(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()> {
         self.check_publication(&condition)?;
-        let cap = self.publisher.info().capability();
         let create = match condition {
-            WriteCondition::Overwrite if cap.copy => false,
-            WriteCondition::Create if cap.copy && cap.copy_with_if_not_exists => true,
+            WriteCondition::Overwrite => false,
+            WriteCondition::Create => true,
             _ => return Err(unsupported(format!("OpenDAL copy with {condition:?}"))),
         };
-        #[cfg(feature = "aws")]
-        if self.publisher.info().scheme() == "s3" {
+        let (operator, publishing) = self.publication_operator();
+        if let Some(publishing) = publishing {
             // Operator::copy_with aborts on every close error. OpenDAL drives
             // both UploadPartCopy and CompleteMultipartUpload inside close,
             // so only the transport can tell whether publication has started.
-            let publishing = Arc::new(AtomicBool::new(false));
-            let operator = crate::storage::providers::aws::track_completion(
-                &self.publisher,
-                publishing.clone(),
-            );
             let mut copier = operator
                 .copier_with(&key(from)?, &key(to)?)
                 .if_not_exists(create)
@@ -230,7 +246,7 @@ impl StorageBackend for OpendalBackend {
                 Err(error) => Err(publication(error, to, create)),
             };
         }
-        self.publisher
+        operator
             .copy_with(&key(from)?, &key(to)?)
             .if_not_exists(create)
             .await
@@ -240,13 +256,7 @@ impl StorageBackend for OpendalBackend {
 
     async fn rename(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()> {
         self.check_publication(&condition)?;
-        let info = self.publisher.info();
-        // GooseFS uses a native no-replace rename for create, but deletes the
-        // destination first for overwrite. Other providers may emulate a move.
-        if info.scheme() != "goosefs"
-            || condition != WriteCondition::Create
-            || !info.capability().rename_with_if_not_exists
-        {
+        if condition != WriteCondition::Create {
             return Err(unsupported(format!(
                 "atomic OpenDAL rename with {condition:?}"
             )));

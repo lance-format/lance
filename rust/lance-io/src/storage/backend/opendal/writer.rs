@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::fmt;
-#[cfg(feature = "aws")]
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -25,8 +24,7 @@ impl OpendalBackend {
     fn write_options(&self, condition: &WriteCondition) -> Result<WriteOptions> {
         self.check_publication(condition)?;
         let info = self.publisher.info();
-        let cap = info.capability();
-        if !cap.write {
+        if !info.capability().write {
             return Err(unsupported(format!(
                 "{} does not support writes",
                 info.scheme()
@@ -35,19 +33,9 @@ impl OpendalBackend {
         let mut opts = WriteOptions::default();
         match condition {
             WriteCondition::Overwrite => {}
-            WriteCondition::Create if cap.write_with_if_not_exists => opts.if_not_exists = true,
-            WriteCondition::IfMatch(tag) if cap.write_with_if_match => {
-                opts.if_match = Some(tag.clone())
-            }
-            WriteCondition::IfVersion(id) if cap.write_with_if_version_match => {
-                opts.if_version_match = Some(id.clone())
-            }
-            _ => {
-                return Err(unsupported(format!(
-                    "{} cannot publish with {condition:?}",
-                    info.scheme()
-                )));
-            }
+            WriteCondition::Create => opts.if_not_exists = true,
+            WriteCondition::IfMatch(tag) => opts.if_match = Some(tag.clone()),
+            WriteCondition::IfVersion(id) => opts.if_version_match = Some(id.clone()),
         }
         Ok(opts)
     }
@@ -65,14 +53,15 @@ impl OpendalBackend {
             let mut writer = self
                 .open_writer(path, condition, Some(payload.len()))
                 .await?;
-            if let Err(error) = writer.active()?.write(payload).await {
+            if let Err(error) = writer.active().write(payload).await {
                 writer.cancel().await;
                 return Err(write_error(error, path, writer.create));
             }
             return Box::new(writer).finish().await;
         }
         let options = self.write_options(&condition)?;
-        self.publisher
+        let (operator, _) = self.publication_operator();
+        operator
             .write_options(&key(path)?, payload, options)
             .await
             .map(|meta| meta.etag().map(str::to_owned))
@@ -122,14 +111,7 @@ impl OpendalBackend {
             options.chunk =
                 Some(initial_upload_size().max(size.unwrap_or_default().div_ceil(10_000)));
         }
-        let operator = &self.publisher;
-        #[cfg(feature = "aws")]
-        let publishing = (scheme == "s3").then(|| Arc::new(AtomicBool::new(false)));
-        #[cfg(feature = "aws")]
-        let operator = match &publishing {
-            Some(flag) => &crate::storage::providers::aws::track_completion(operator, flag.clone()),
-            None => operator,
-        };
+        let (operator, publishing) = self.publication_operator();
         let writer = operator
             .writer_options(&key(path)?, options)
             .await
@@ -142,7 +124,6 @@ impl OpendalBackend {
             create: condition == WriteCondition::Create,
             runtime: Handle::try_current().ok(),
             closing: false,
-            #[cfg(feature = "aws")]
             publishing,
         })
     }
@@ -189,7 +170,6 @@ pub(super) struct OpendalWriter {
     create: bool,
     runtime: Option<Handle>,
     closing: bool,
-    #[cfg(feature = "aws")]
     publishing: Option<Arc<AtomicBool>>,
 }
 
@@ -202,16 +182,13 @@ impl fmt::Debug for OpendalWriter {
 }
 
 impl OpendalWriter {
-    fn active(&mut self) -> Result<&mut Writer> {
-        self.writer.as_mut().ok_or_else(|| Error::InvalidInput {
-            source: "upload already closed".into(),
-        })
+    fn active(&mut self) -> &mut Writer {
+        self.writer.as_mut().expect("upload is active")
     }
 
     fn can_abort(&self) -> bool {
         // S3 can prove close is still staging parts. Otherwise close itself
         // is the point from which publication can no longer be ruled out.
-        #[cfg(feature = "aws")]
         if let Some(flag) = &self.publishing {
             return !flag.load(Ordering::Acquire);
         }
@@ -262,7 +239,7 @@ impl StorageWriter for OpendalWriter {
             } else {
                 Buffer::from(std::mem::take(&mut data))
             };
-            self.active()?
+            self.active()
                 .write(chunk)
                 .await
                 .map_err(|e| write_error(e, &self.path, self.create))?;
@@ -280,13 +257,13 @@ impl StorageWriter for OpendalWriter {
         }
         if let Some(parts) = self.parts.take()
             && parts.buffered > 0
-            && let Err(error) = self.active()?.write(Buffer::from_iter(parts.pending)).await
+            && let Err(error) = self.active().write(Buffer::from_iter(parts.pending)).await
         {
             self.cancel().await;
             return Err(write_error(error, &self.path, self.create));
         }
         self.closing = true;
-        match self.active()?.close().await {
+        match self.active().close().await {
             Ok(meta) => {
                 self.writer.take();
                 Ok(meta.etag().map(str::to_owned))
@@ -300,8 +277,48 @@ impl StorageWriter for OpendalWriter {
     }
 
     async fn abort(mut self: Box<Self>) -> Result<()> {
-        let result = self.active()?.abort().await;
+        let result = self.active().abort().await;
         self.writer.take();
         result.map_err(|e| from_error(e, &self.path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object_writer::{INITIAL_UPLOAD_STEP, upload_memory_bound_bytes};
+
+    #[test]
+    fn adaptive_parts_cover_five_tib() {
+        let mut parts = StreamingParts {
+            limit: 10_000,
+            ..Default::default()
+        };
+        let chunk = Bytes::from(vec![0; INITIAL_UPLOAD_STEP]);
+        let total = 52_u64 << 30;
+        let mut remaining = total;
+        let mut uploaded = 0;
+        let mut largest = 0;
+        while remaining > 0 {
+            let len = remaining.min(chunk.len() as u64);
+            remaining -= len;
+            let mut bytes = chunk.slice(..len as usize);
+            while !bytes.is_empty() {
+                if let Some(part) = parts.push(&mut bytes).unwrap() {
+                    uploaded += part.len() as u64;
+                    largest = largest.max(part.len() as u64);
+                }
+            }
+        }
+        assert!(parts.submitted < 2_000);
+        assert_eq!(uploaded + parts.buffered as u64, total);
+        assert_eq!(
+            upload_memory_bound_bytes(total, false),
+            largest * (max_upload_parallelism() as u64 + 2)
+        );
+        let capacity: u64 = (0..parts.limit / 100)
+            .map(|tier| 100 * streaming_part_size(tier) as u64)
+            .sum();
+        assert!(capacity >= 5 << 40);
     }
 }

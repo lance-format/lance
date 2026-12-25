@@ -35,36 +35,6 @@ fn opendal_path_decodes_supported_keys(#[case] path: &str, #[case] expected: &st
     assert_eq!(key(&Path::parse(path).unwrap()).unwrap(), expected);
 }
 
-#[rstest]
-#[case::escaped("db%23x", "db#x")]
-#[case::literal_percent("db%2523x", "db%23x")]
-#[tokio::test]
-async fn explicit_offset_uses_the_physical_key(#[case] prefix: &str, #[case] raw: &str) {
-    let storage = Storage::opendal_memory_for_test();
-    let dir = crate::storage::Path::parse(prefix)
-        .unwrap()
-        .join("_versions");
-    let offset = dir.clone().join("d");
-    let manifest = dir.clone().join("d1.manifest");
-    for key in [&offset, &manifest] {
-        storage
-            .put_payload(key, Bytes::from_static(b"x").into())
-            .await
-            .unwrap();
-    }
-    assert_eq!(storage.object_key(&offset), format!("{raw}/_versions/d"));
-    let files = storage
-        .list_with_options(
-            Some(&dir),
-            crate::storage::ListOptions::default().with_offset(offset),
-        )
-        .map_ok(|meta| meta.location)
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(files, [manifest]);
-}
-
 #[cfg(feature = "aws")]
 fn s3(server: &MockServer, retries: usize) -> OpendalBackend {
     let service = opendal::services::S3::default()
@@ -78,6 +48,7 @@ fn s3(server: &MockServer, retries: usize) -> OpendalBackend {
         Operator::new(service).unwrap(),
         retries,
     )
+    .with_s3(true, retries)
 }
 
 #[cfg(feature = "aws")]
@@ -246,9 +217,7 @@ async fn mixed_delete_keeps_marker_and_duplicate_indices() {
 ).unwrap()))]
 #[tokio::test]
 async fn streaming_part_sizes(#[case] op: Operator, #[values(false, true)] constant: bool) {
-    use crate::object_writer::{
-        INITIAL_UPLOAD_STEP, max_upload_parallelism, upload_memory_bound_bytes,
-    };
+    use crate::object_writer::INITIAL_UPLOAD_STEP;
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
     use std::sync::Mutex;
 
@@ -313,45 +282,18 @@ async fn streaming_part_sizes(#[case] op: Operator, #[values(false, true)] const
         .unwrap();
     // Reuse one allocation. Count actual HTTP bodies without sending them.
     let chunk = Bytes::from(vec![0; INITIAL_UPLOAD_STEP]);
-    let total = if constant {
-        104 * INITIAL_UPLOAD_STEP as u64 + 4
-    } else {
-        52_u64 << 30
-    };
-    for _ in 0..total / chunk.len() as u64 {
+    for _ in 0..104 {
         writer.write(chunk.clone()).await.unwrap();
     }
-    let tail = (total % chunk.len() as u64) as usize;
-    writer.write(chunk.slice(..tail)).await.unwrap();
+    writer.write(chunk.slice(..4)).await.unwrap();
     writer.finish().await.unwrap();
-    let sizes = counter.sizes.lock().unwrap();
-    assert_eq!(sizes.iter().map(|&n| n as u64).sum::<u64>(), total);
-    let largest = *sizes.iter().max().unwrap() as u64;
-    assert_eq!(
-        upload_memory_bound_bytes(total, constant),
-        largest * (max_upload_parallelism() as u64 + 2)
-    );
-    if constant {
-        assert_eq!(
-            sizes.iter().filter(|&&n| n == INITIAL_UPLOAD_STEP).count(),
-            104
-        );
-        assert!(sizes.contains(&4));
-    } else {
-        assert!(sizes.len() < 2_000, "{} parts", sizes.len());
-        assert!(sizes.iter().any(|&n| n > INITIAL_UPLOAD_STEP));
-    }
-}
-
-#[test]
-fn streaming_schedule_covers_five_tib() {
-    use crate::object_writer::streaming_part_size;
-    assert!(
-        (0..100)
-            .map(|tier| 100 * streaming_part_size(tier) as u64)
-            .sum::<u64>()
-            > 5 << 40
-    );
+    let mut sizes = counter.sizes.lock().unwrap();
+    sizes.sort_unstable();
+    let (small, large) = if constant { (104, 0) } else { (100, 2) };
+    let mut expected = vec![4];
+    expected.extend(std::iter::repeat_n(INITIAL_UPLOAD_STEP, small));
+    expected.extend(std::iter::repeat_n(2 * INITIAL_UPLOAD_STEP, large));
+    assert_eq!(*sizes, expected);
 }
 
 #[cfg(feature = "aws")]
@@ -566,36 +508,56 @@ async fn opendal_delete_preserves_service_errors(
 }
 
 #[rstest]
-#[case::plain("tables/plain")]
-#[case::reserved("tables/run~1")]
-#[case::mixed("tables/run~1/hash%2523/t.lance")]
-#[case::literal_separator("tables/run%25252F%25252Fone/t.lance")]
-#[case::invalid_utf8_escape("tables/%25FF")]
-#[case::root("")]
+#[case::plain("tables/plain", "tables/plain")]
+#[case::reserved("tables/run~1", "tables/run~1")]
+#[case::escaped("db%23x", "db#x")]
+#[case::literal_percent("db%2523x", "db%23x")]
+#[case::mixed("tables/run~1/hash%2523/t.lance", "tables/run~1/hash%23/t.lance")]
+#[case::literal_separator("tables/run%252F%252Fone/t.lance", "tables/run%2F%2Fone/t.lance")]
+#[case::invalid_utf8_escape("tables/%FF", "tables/%FF")]
+#[case::root("", "")]
 #[tokio::test]
-async fn test_delimited_location_reopens_listed_key(#[case] base_url: &str) {
+async fn listing_preserves_paths_and_offsets(#[case] prefix_path: &str, #[case] raw: &str) {
+    use crate::storage::ListOptions;
+
     let store = Storage::opendal_memory_for_test();
-    let base = crate::storage::Path::from_url_path(base_url).unwrap();
-    let report = base.clone().join("July%20report.json");
-    store.put(&report, b"monthly totals").await.unwrap();
+    let base = Path::parse(prefix_path).unwrap();
+    let prefix = (!prefix_path.is_empty()).then_some(&base);
+    let dir = base.clone().join("data");
+    let nested = dir.clone().join("a%2Fb");
+    let direct = base.clone().join("manifest%20report.json");
+    for path in [&nested, &direct] {
+        store.put(path, path.as_ref().as_bytes()).await.unwrap();
+    }
+    let mut paths = store
+        .list(prefix)
+        .map_ok(|meta| meta.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    paths.sort();
+    assert_eq!(paths, [nested.clone(), direct.clone()]);
+    for path in &paths {
+        assert_eq!(store.read_one_all(path).await.unwrap(), path.as_ref());
+    }
 
-    let prefix = (!base.as_ref().is_empty()).then_some(&base);
     let listed = store.list_with_delimiter(prefix).await.unwrap();
+    assert_eq!(listed.common_prefixes, std::slice::from_ref(&dir));
     assert_eq!(listed.objects.len(), 1);
-    let selected = &listed.objects[0].location;
-
-    assert_eq!(selected, &report, "listed location must reopen the report");
-    assert_eq!(
-        store
-            .inner
-            .read(selected, Default::default())
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap(),
-        &b"monthly totals"[..]
-    );
+    assert_eq!(listed.objects[0].location, direct);
+    let physical = if raw.is_empty() {
+        "data".to_owned()
+    } else {
+        format!("{raw}/data")
+    };
+    assert_eq!(store.object_key(&dir), physical);
+    let after = store
+        .list_with_options(prefix, ListOptions::default().with_offset(nested))
+        .map_ok(|meta| meta.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(after, [direct]);
 }
 
 #[rstest]
@@ -629,57 +591,6 @@ async fn raw_listing_offset_preserves_physical_key_order(#[case] offset: &str, #
         next
     );
     assert!(pages.try_next().await.unwrap().is_none());
-}
-
-#[rstest]
-#[case::raw_reserved_character("tables/run~1/t.lance")]
-#[case::literal_percent_escape("tables/run%25231/t.lance")]
-#[case::invalid_utf8_escape("tables/%25FF")]
-#[tokio::test]
-async fn test_list_preserves_request_path_spelling(#[case] base_url: &str) {
-    let store = Storage::opendal_memory_for_test();
-    let base = Path::from_url_path(base_url).unwrap();
-    let direct_location = base.clone().join("manifest.lance");
-    let nested_location = base.clone().join("data").join("a%2Fb");
-    for location in [&direct_location, &nested_location] {
-        store.put(location, b"data").await.unwrap();
-    }
-
-    let listed = store
-        .list(Some(&base))
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let mut listed_locations = listed
-        .into_iter()
-        .map(|meta| meta.location)
-        .collect::<Vec<_>>();
-    listed_locations.sort();
-    let mut expected_locations = vec![direct_location.clone(), nested_location.clone()];
-    expected_locations.sort();
-    assert_eq!(listed_locations, expected_locations);
-    for location in &listed_locations {
-        assert_eq!(
-            store.read_one_all(location).await.unwrap(),
-            Bytes::from_static(b"data")
-        );
-    }
-
-    let listed_after_nested = store
-        .list_with_options(
-            Some(&base),
-            crate::storage::ListOptions::default().with_offset(nested_location),
-        )
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(listed_after_nested.len(), 1);
-    assert_eq!(listed_after_nested[0].location, direct_location);
-
-    let delimited = store.list_with_delimiter(Some(&base)).await.unwrap();
-    assert_eq!(delimited.objects.len(), 1);
-    assert_eq!(delimited.objects[0].location, direct_location);
-    assert_eq!(delimited.common_prefixes, vec![base.clone().join("data")]);
 }
 
 #[tokio::test]
@@ -719,7 +630,7 @@ async fn writer_stages_in_order_and_checks_create_on_close() {
 }
 
 #[rstest]
-#[case::crossing(ReadSpan::Range(2..10), Some("cd"))]
+#[case::open_ended(ReadSpan::Range(2..u64::MAX), Some("cd"))]
 #[case::bounded(ReadSpan::Range(1..3), Some("bc"))]
 #[case::suffix(ReadSpan::Suffix(2), Some("cd"))]
 #[case::long_suffix(ReadSpan::Suffix(9), Some("abcd"))]

@@ -12,18 +12,11 @@ use crate::storage::{
     Error, Metadata, Path, ReadGuard, ReadOptions, ReadResponse, ReadSpan, Result, StatOptions,
 };
 
-fn guards(
-    guard: &Option<ReadGuard>,
-    etag: bool,
-    version: bool,
-) -> Result<(Option<String>, Option<String>)> {
+fn guards(guard: &Option<ReadGuard>) -> (Option<String>, Option<String>) {
     match guard {
-        Some(ReadGuard::IfMatch(value)) if etag => Ok((Some(value.clone()), None)),
-        Some(ReadGuard::Version(value)) if version => Ok((None, Some(value.clone()))),
-        None => Ok((None, None)),
-        _ => Err(unsupported(format!(
-            "unsupported OpenDAL read guard {guard:?}"
-        ))),
+        Some(ReadGuard::IfMatch(value)) => (Some(value.clone()), None),
+        Some(ReadGuard::Version(value)) => (None, Some(value.clone())),
+        None => (None, None),
     }
 }
 
@@ -49,9 +42,7 @@ impl OpendalBackend {
     }
 
     pub(super) async fn stat_object(&self, path: &Path, opts: StatOptions) -> Result<Metadata> {
-        let cap = self.reader.info().capability();
-        let (if_match, version) =
-            guards(&opts.guard, cap.stat_with_if_match, cap.stat_with_version)?;
+        let (if_match, version) = guards(&opts.guard);
         let metadata = self
             .reader
             .stat_options(
@@ -78,8 +69,7 @@ impl OpendalBackend {
             &self.reader
         };
         let cap = operator.info().capability();
-        let (if_match, version) =
-            guards(&opts.guard, cap.read_with_if_match, cap.read_with_version)?;
+        let (if_match, version) = guards(&opts.guard);
         let invalid = || Error::InvalidRange {
             path: path.to_string(),
             source: format!("invalid read span {:?}", opts.span).into(),
@@ -112,25 +102,11 @@ impl OpendalBackend {
             )
             .await
             .map_err(map_error)?;
-        // Memory rejects a bounded span crossing EOF before returning any
-        // metadata. Slice its zero-copy tail locally in the same response.
-        let local_slice =
-            operator.info().scheme() == "memory" && matches!(opts.span, ReadSpan::Range(_));
-        let request = if local_slice {
-            BytesRange::from(requested.offset()..)
-        } else {
-            requested
-        };
-        let mut stream = reader.into_stream(request).await.map_err(map_error)?;
+        let mut stream = reader.into_stream(requested).await.map_err(map_error)?;
         let metadata = stream.metadata().await.map_err(map_error)?;
         let meta = self.metadata(path.clone(), &metadata);
         verify_read(&meta, &opts)?;
-        let range = match &opts.span {
-            ReadSpan::Full => 0..meta.size,
-            ReadSpan::Range(r) if r.start >= meta.size => return Err(invalid()),
-            ReadSpan::Range(r) => r.start..r.end.min(meta.size),
-            ReadSpan::Suffix(n) => meta.size.saturating_sub(*n)..meta.size,
-        };
+        let range = opts.span.resolve(meta.size).ok_or_else(invalid)?;
         let resume = resume_guard(
             &meta,
             opts.guard,
@@ -147,10 +123,10 @@ impl OpendalBackend {
         let body = stream::try_unfold(
             (stream, remaining, path.clone()),
             move |(mut stream, remaining, path)| async move {
-                if (local_slice || clipped) && remaining == 0 {
+                if clipped && remaining == 0 {
                     return Ok(None);
                 }
-                let Some(mut buffer) = stream.try_next().await.map_err(|e| from_error(e, &path))?
+                let Some(buffer) = stream.try_next().await.map_err(|e| from_error(e, &path))?
                 else {
                     if remaining == 0 {
                         return Ok(None);
@@ -161,9 +137,6 @@ impl OpendalBackend {
                         source: format!("{path} ended {remaining} bytes early").into(),
                     });
                 };
-                if local_slice && buffer.len() as u64 > remaining {
-                    buffer.truncate(remaining as usize);
-                }
                 let remaining =
                     remaining
                         .checked_sub(buffer.len() as u64)

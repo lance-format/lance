@@ -2082,8 +2082,7 @@ impl Storage {
             .await
     }
 
-    /// Create a new file. On GooseFS publication fails if the file already
-    /// exists because the service cannot replace it atomically.
+    /// Create a new file.
     pub async fn create(&self, path: &Path) -> Result<Box<dyn Writer>> {
         self.create_with_diagnostics(path, &CopyDiagnostics::default())
             .await
@@ -2114,7 +2113,7 @@ impl Storage {
         {
             let mut writer = ObjectWriter::new(self, path)
                 .await?
-                .with_create_on_single_put();
+                .with_single_put_mode(WriteCondition::Create);
             if let Some(collector) = pending_single_puts {
                 writer = writer.with_pending_single_put_collector(collector);
             }
@@ -2332,7 +2331,7 @@ impl Storage {
         self.inner.copy(from, to, WriteCondition::Create).await
     }
 
-    /// Write content using the same publication policy as [`Self::create`].
+    /// A helper function to create a file and write content to it.
     pub async fn put(&self, path: &Path, content: &[u8]) -> Result<WriteResult> {
         let mut writer = self.create(path).await?;
         let direct_local = self.local_io == LocalIo::Direct && self.has_direct_local_paths();

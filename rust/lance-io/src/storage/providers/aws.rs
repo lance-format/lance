@@ -54,9 +54,7 @@ mod multipart_update;
 use super::opendal::finish_opendal_store;
 use conditional_copy::ConditionalS3Store;
 use multipart_update::MultipartUpdate;
-pub(in crate::storage) use multipart_update::{
-    S3Contention, publication_operator, track_completion,
-};
+pub(in crate::storage) use multipart_update::{S3Contention, publication_operator};
 
 #[derive(Default, Debug)]
 pub struct AwsStoreProvider;
@@ -350,7 +348,7 @@ impl StorageProvider for AwsStoreProvider {
                 .await?;
             Arc::new(
                 store
-                    .with_s3(update_conditions)
+                    .with_s3(update_conditions, storage_options.client_max_retries())
                     .with_constant_parts(use_constant_size_upload_parts)
                     .with_ordered_list(!is_s3_express),
             ) as Arc<dyn crate::storage::StorageBackend>

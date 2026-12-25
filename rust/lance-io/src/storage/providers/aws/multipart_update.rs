@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::{Error as StorageError, Result as StorageResult};
 use futures::future::BoxFuture;
 use std::sync::{
     Arc,
@@ -14,11 +13,13 @@ use tokio::task::JoinHandle;
 pub(in crate::storage) fn publication_operator(
     operator: &opendal::Operator,
     part_retries: usize,
+    publishing: Arc<AtomicBool>,
 ) -> opendal::Operator {
     let context = operator.base_context();
     let transport = ConditionalTransport {
         inner: context.http_transport().clone(),
         part_retries,
+        publishing,
     };
     operator
         .clone()
@@ -29,6 +30,7 @@ pub(in crate::storage) fn publication_operator(
 struct ConditionalTransport {
     inner: opendal::HttpTransporter,
     part_retries: usize,
+    publishing: Arc<AtomicBool>,
 }
 
 impl ConditionalTransport {
@@ -94,11 +96,14 @@ impl opendal::HttpTransport for ConditionalTransport {
         req: http::Request<opendal::Buffer>,
     ) -> opendal::Result<http::Response<opendal::HttpBody>> {
         use opendal::{Error, ErrorKind};
-        if req.method() == http::Method::PUT
-            && req.uri().query().is_some_and(|q| {
-                url::form_urlencoded::parse(q.as_bytes()).any(|(key, _)| key == "partNumber")
-            })
-        {
+        let mut params =
+            url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes());
+        let completion = match *req.method() {
+            http::Method::POST if params.any(|(key, _)| key == "uploadId") => true,
+            http::Method::PUT => false,
+            _ => return self.inner.fetch(req).await,
+        };
+        if !completion && params.any(|(key, _)| key == "partNumber") {
             // Reusing the upload ID, part number and bytes replaces the same
             // staged part. Dropping this future leaves the writer free to abort.
             let mut backoff = lance_core::utils::backoff::Backoff::default()
@@ -119,13 +124,9 @@ impl opendal::HttpTransport for ConditionalTransport {
             }
             return self.inner.fetch(req).await;
         }
-        let completion = req.method() == http::Method::POST
-            && req.uri().query().is_some_and(|q| {
-                url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| k == "uploadId")
-            });
-        if !completion && req.method() != http::Method::PUT {
-            return self.inner.fetch(req).await;
-        }
+        // Close may still be flushing parts. Only a single PUT or a
+        // CompleteMultipartUpload crosses the publication boundary.
+        self.publishing.store(true, Ordering::Release);
         let mut response = self.inner.fetch(req).await.map_err(Error::set_permanent)?;
         let status = response.status();
         // The service adapter loses the S3 error code on conditional multipart
@@ -172,64 +173,26 @@ impl opendal::HttpTransport for ConditionalTransport {
 #[error("S3 conditional write lost a race")]
 pub(in crate::storage) struct S3Contention;
 
-pub(in crate::storage) fn track_completion(
-    operator: &opendal::Operator,
-    publishing: Arc<AtomicBool>,
-) -> opendal::Operator {
-    let context = operator.base_context();
-    let transport = CompletionTransport {
-        inner: context.http_transport().clone(),
-        publishing,
-    };
-    operator
-        .clone()
-        .with_context(context.with_http_transport(opendal::HttpTransporter::new(transport)))
-}
-
-// OpenDAL flushes queued parts during close. Cancellation can still abort
-// until the completion request is handed to the transport.
-#[derive(Debug)]
-struct CompletionTransport {
-    inner: opendal::HttpTransporter,
-    publishing: Arc<AtomicBool>,
-}
-
-impl opendal::HttpTransport for CompletionTransport {
-    async fn fetch(
-        &self,
-        req: http::Request<opendal::Buffer>,
-    ) -> opendal::Result<http::Response<opendal::HttpBody>> {
-        let upload_id = req.uri().query().is_some_and(|query| {
-            url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "uploadId")
-        });
-        if (req.method() == http::Method::POST && upload_id)
-            || (req.method() == http::Method::PUT && !upload_id)
-        {
-            self.publishing.store(true, Ordering::Release);
-        }
-        self.inner.fetch(req).await
-    }
-}
-
 #[derive(Clone)]
-pub(in crate::storage) struct MultipartUpdate {
+pub(super) struct MultipartUpdate {
     pub(super) etag: String,
     pub(super) part_size: usize,
     pub(super) concurrency: usize,
 }
 
 impl MultipartUpdate {
-    pub(in crate::storage) fn for_payload(
+    pub(super) fn for_payload(
         etag: Option<&str>,
         size: usize,
-    ) -> StorageResult<Option<Self>> {
+    ) -> object_store::Result<Option<Self>> {
         let initial = crate::object_writer::initial_upload_size();
         let Some(etag) = etag.filter(|_| size > initial) else {
             return Ok(None);
         };
         let concurrency = crate::object_writer::max_upload_parallelism();
         if concurrency == 0 {
-            return Err(StorageError::InvalidInput {
+            return Err(object_store::Error::Generic {
+                store: "S3 conditional update",
                 source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
             });
         }

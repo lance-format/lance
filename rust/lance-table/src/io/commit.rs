@@ -59,7 +59,6 @@ pub use local_initial::InitialHistoryLock;
 use manifest_target::ManifestTarget;
 
 use lance_core::{Error, Result};
-use lance_io::storage::providers::BuiltinPhysicalStoreKind;
 use lance_io::storage::{CommitHandlerType, Storage, StorageParams, StorageRegistry};
 use lance_io::traits::{WriteExt, Writer};
 
@@ -433,11 +432,7 @@ fn version_hint_globally_enabled() -> bool {
 /// S3 Express and the local filesystem. Can be force-disabled with the
 /// `LANCE_USE_VERSION_HINT=0` environment variable.
 pub fn uses_version_hint(storage: &Storage) -> bool {
-    // GooseFS cannot atomically replace a hint. A create-only hint would
-    // stay at the first version and force readers to probe the entire history.
-    version_hint_globally_enabled()
-        && !storage.capabilities().ordered_list
-        && storage.builtin_physical_store_kind() != Some(BuiltinPhysicalStoreKind::GooseFs)
+    version_hint_globally_enabled() && !storage.capabilities().ordered_list
 }
 
 /// Path to the JSON version hint file for a dataset.
