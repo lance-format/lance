@@ -328,6 +328,8 @@ mod tests {
         Buffer, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext, Result,
     };
     use rstest::rstest;
+    #[cfg(feature = "goosefs")]
+    use tokio::io::AsyncWriteExt;
     #[cfg(feature = "aws")]
     use wiremock::matchers::{header, method, path};
     #[cfg(feature = "aws")]
@@ -649,15 +651,31 @@ mod tests {
             backend.writer(&path, WriteCondition::Overwrite).await,
             Err(StorageError::NotSupported { .. })
         ));
-        backend
-            .write(&path, "one".into(), WriteCondition::Create)
+        let (store, base) = crate::storage::Storage::from_uri("goosefs://127.0.0.1:1/table")
             .await
             .unwrap();
-        let mut writer = backend.writer(&path, WriteCondition::Create).await.unwrap();
-        writer.write(Bytes::from_static(b"two")).await.unwrap();
-        writer.finish().await.unwrap();
-        assert_eq!(service.write_payloads(), ["one", "two"]);
-        assert_eq!(service.close_attempts(), 2);
+        let store = store.as_ref().clone().with_test_backend(Arc::new(backend));
+        for size in [4, 6 * 1024 * 1024] {
+            let path = base.clone().join("data").join(format!("{size}.lance"));
+            let mut writer = store.create_new_data_file(&path).await.unwrap();
+            writer.write_all(&vec![1; size]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        }
+        store
+            .put(&base.join("_transactions").join("fresh.txn"), b"txn")
+            .await
+            .unwrap();
+        assert_eq!(service.close_attempts(), 3);
+        let payloads = service.write_payloads();
+        assert_eq!(payloads[0], &[1; 4][..]);
+        assert_eq!(
+            payloads[1..payloads.len() - 1]
+                .iter()
+                .map(Bytes::len)
+                .sum::<usize>(),
+            6 * 1024 * 1024
+        );
+        assert_eq!(payloads.last().unwrap(), "txn");
     }
 
     #[rstest]

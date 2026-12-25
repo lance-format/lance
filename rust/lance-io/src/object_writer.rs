@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use crate::storage::Storage;
 use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation};
+use crate::storage::providers::BuiltinPhysicalStoreKind;
 use crate::storage::{Error as StorageError, Path, StorageBackend, StorageWriter, WriteCondition};
 use bytes::Bytes;
 use futures::FutureExt;
@@ -259,6 +260,14 @@ pub fn initial_upload_size() -> usize {
     })
 }
 
+#[derive(Clone, Copy)]
+enum PublicationMode {
+    Overwrite,
+    Create,
+    // Native S3 can enforce create-only PUTs but not multipart completion.
+    CreateOnSinglePut,
+}
+
 /// Writer to an object in an object store.
 ///
 /// If the object is small enough, the writer will upload the object in a single
@@ -279,7 +288,7 @@ pub struct ObjectWriter {
     cursor: usize,
 
     buffer: Vec<u8>,
-    single_put_mode: WriteCondition,
+    mode: PublicationMode,
     pending_single_puts: Option<PendingSinglePutCollector>,
 }
 
@@ -371,6 +380,12 @@ enum UploadState {
 impl ObjectWriter {
     /// Creates a buffered writer. The backend validates multipart settings when streaming starts.
     pub async fn new(storage: &Storage, path: &Path) -> Result<Self> {
+        // GooseFS must rename without replacing the destination for both
+        // buffered and streaming writes to be atomic.
+        let mode = match storage.builtin_physical_store_kind() {
+            Some(BuiltinPhysicalStoreKind::GooseFs) => PublicationMode::Create,
+            _ => PublicationMode::Overwrite,
+        };
         Ok(Self {
             state: UploadState::Started(storage.backend()),
             diagnostics: CopyDiagnostics::default(),
@@ -381,7 +396,7 @@ impl ObjectWriter {
             // (manifests, transactions, small data files) avoid allocating a full
             // initial_upload_size() (5 MiB+) buffer up front.
             buffer: Vec::new(),
-            single_put_mode: WriteCondition::Overwrite,
+            mode,
             pending_single_puts: None,
         })
     }
@@ -397,8 +412,8 @@ impl ObjectWriter {
         self
     }
 
-    pub(crate) fn with_single_put_mode(mut self, mode: WriteCondition) -> Self {
-        self.single_put_mode = mode;
+    pub(crate) fn with_create_on_single_put(mut self) -> Self {
+        self.mode = PublicationMode::CreateOnSinglePut;
         self
     }
 
@@ -408,14 +423,17 @@ impl ObjectWriter {
         let path = self.path.clone();
         let diagnostics = self.diagnostics.clone();
         let index = self.part_index;
+        let mode = match self.mode {
+            PublicationMode::Create => WriteCondition::Create,
+            PublicationMode::Overwrite | PublicationMode::CreateOnSinglePut => {
+                WriteCondition::Overwrite
+            }
+        };
         self.part_index = self.part_index.saturating_add(1);
         self.state = UploadState::Writing(Box::pin(async move {
             let mut writer = match state {
                 UploadState::Started(store) => diagnostics
-                    .run(
-                        CopyOperation::CreateMultipart,
-                        store.writer(&path, WriteCondition::Overwrite),
-                    )
+                    .run(CopyOperation::CreateMultipart, store.writer(&path, mode))
                     .await
                     .map_err(|e| {
                         UploadFailure::new(
@@ -498,7 +516,10 @@ impl ObjectWriter {
         let path = self.path.clone();
         let size = self.cursor;
         let diagnostics = self.diagnostics.clone();
-        let mode = std::mem::take(&mut self.single_put_mode);
+        let mode = match self.mode {
+            PublicationMode::Create | PublicationMode::CreateOnSinglePut => WriteCondition::Create,
+            PublicationMode::Overwrite => WriteCondition::Overwrite,
+        };
         let bytes = std::mem::take(&mut self.buffer);
         let single = matches!(state, UploadState::Started(_));
         let publish = async move {

@@ -96,11 +96,7 @@ async fn test_lance_storage_put_get() {
     // Cleanup
     let _ = store.delete(&path).await;
 
-    // Write
-    store
-        .put_if_absent(&path, "lance-goosefs-test".into())
-        .await
-        .unwrap();
+    store.put(&path, b"lance-goosefs-test").await.unwrap();
 
     assert!(matches!(
         store.put_payload(&path, "overwrite".into()).await,
@@ -150,14 +146,13 @@ async fn test_lance_storage_large_file() {
     let path = Path::from("large_file.bin");
     let _ = store.delete(&path).await;
 
-    // Write 5MB file
-    let data = vec![42u8; 5 * 1024 * 1024];
-    store.put_if_absent(&path, data.into()).await.unwrap();
+    // Cross the default single-PUT threshold.
+    let data = vec![42u8; 6 * 1024 * 1024];
+    store.put(&path, &data).await.unwrap();
 
     let result = store.read_object(&path).await.unwrap();
     let bytes = result.bytes().await.unwrap();
-    assert_eq!(bytes.len(), 5 * 1024 * 1024);
-    assert_eq!(&bytes[..10], &[42u8; 10]);
+    assert_eq!(bytes, data);
 
     store.delete(&path).await.unwrap();
 }

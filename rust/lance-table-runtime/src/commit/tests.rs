@@ -1383,6 +1383,59 @@ async fn standalone_conflicting_overwrite_leaves_winner() {
     );
 }
 
+#[cfg(feature = "goosefs")]
+#[tokio::test]
+async fn goosefs_create_and_append_publish_fresh_transactions() {
+    // Keep the GooseFS provider and commit policy, replacing RPCs with
+    // OpenDAL memory so both versions and their transactions can be read back.
+    let backend = Storage::opendal_memory_backend_for_test().backend;
+    let mut params = WriteParams {
+        store_params: Some(lance_io::storage::StorageParams {
+            backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |_| backend.clone()))],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let uri = "goosefs://127.0.0.1:1/table";
+    for version in 1..=2 {
+        let table = InsertBuilder::new(uri)
+            .with_params(&params)
+            .execute(vec![initial_batch(version)])
+            .await
+            .unwrap();
+        assert_eq!(table.version_id(), version as u64);
+        assert_eq!(table.count_rows().await.unwrap(), version as usize);
+        let file = table.manifest.transaction_file.as_deref().unwrap();
+        let mut store = table.state.storage.as_ref().clone();
+        let base = &table.state.base;
+        let txn = read_transaction_file(&store, base, file).await.unwrap();
+        assert_eq!(txn.read_version, version as u64 - 1);
+        let error = super::publish::put_transaction_file(&store, base, file, &Default::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(
+            read_transaction_file(&store, base, file)
+                .await
+                .unwrap()
+                .uuid,
+            txn.uuid
+        );
+
+        // The memory service reports ordered listings. Restore GooseFS's
+        // unordered listing behavior before exercising the best-effort hint.
+        lance_io::utils::testing::disable_ordered_listing(&mut store);
+        lance_table::io::commit::write_version_hint(&store, base, table.version_id()).await;
+        let hint = base
+            .clone()
+            .join("_versions")
+            .join("latest_version_hint.json");
+        assert!(!store.exists(&hint).await.unwrap());
+        params.mode = WriteMode::Append;
+    }
+}
+
 /// A committed transaction can be submitted again, e.g. a retry after an
 /// ambiguous timeout. If that attempt fails, its cleanup must not delete the
 /// transaction file the committed version references.
