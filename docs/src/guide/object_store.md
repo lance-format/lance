@@ -494,9 +494,10 @@ This can also be done with the `AWS_ENDPOINT` and `AWS_DEFAULT_REGION` environme
     writes, or configure a [custom distributed commit lock](#custom-commit-locks)
     shared by every writer. Reads do not require a commit lock.
 
-    The default native S3 `copy_if_not_exists` implementation uses multipart copy
-    and also requires `CompleteMultipartUpload` to enforce the destination
-    `If-None-Match: *` condition. Configurations using conditional `CopyObject`
+    The default native S3 `copy_if_not_exists` implementation streams bounded
+    source ranges through the client into a multipart upload. It requires
+    `CompleteMultipartUpload` to enforce the destination `If-None-Match: *`
+    condition. Configurations using conditional `CopyObject`
     require the same condition on that API. Support for conditional `PutObject`
     does not imply support for either copy API. S3 namespace reservation and
     deregistration markers use conditional `PutObject`, but other conditional-copy
@@ -617,9 +618,9 @@ support. The table and examples below use the default Azure backend.
 | Azure Data Lake Storage Gen2 | `abfss://<filesystem>/<path>` | Set `account_name` in storage options or `AZURE_STORAGE_ACCOUNT_NAME` in the environment. |
 | Microsoft Fabric OneLake | `abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<item>.lakehouse/Files/<path>` | The URI supplies the account and selects the Fabric endpoint. |
 
-Use the default Azure backend (`use_opendal=false`) for datasets with a non-empty
-URI path. With `use_opendal=true`, requests for `az://` and `abfss://` can repeat
-the dataset prefix in the object path.
+Use the default Azure backend (`use_opendal=false`) to write to `abfss://`.
+OpenDAL's AzDLS backend supports reads. Lance rejects writes and copies to
+AzDLS destinations because it cannot yet guarantee atomic publication.
 
 The qualified `az://` form requires a full account hostname. A bare authority
 such as `az://container@account/path` fails Azure URL validation. The default
@@ -891,7 +892,7 @@ format is either:
 `/path` is the filesystem path within GooseFS.
 
 Manifest commits on `goosefs://` use `ConditionalPutCommitHandler`
-(`PutMode::Create` / if-not-exists), backed by GooseFS master's atomic
+(`WriteCondition::Create` / if-not-exists), backed by GooseFS master's atomic
 no-replace rename so concurrent writers cannot clobber each other's
 versioned manifests.
 
@@ -1171,3 +1172,21 @@ by [`object_store_opendal`](https://docs.rs/object_store_opendal/latest/object_s
 adapt it with `backend::object_store::from_object_store` in your provider.
 See the [Rust storage migration guide](migration.md#unreleased-rust-storage-api)
 for renamed APIs and credential refresh.
+
+Set `snapshot` to `true` in `ReadOptions` when metadata and body must refer to the same
+generation. If a response stream fails, reopen only with its `resume` guard
+and request the first undelivered byte. A missing guard ends that read.
+A content ETag alone cannot protect a tag snapshot against a change from A
+to B and back to A. Use a generation ETag, a generation version or the local
+mutation API for that operation.
+
+An `OutcomeUnknown` error means a publication may already be visible.
+Reconcile the destination before retrying. A `RetryableContention` error
+permits retrying the same conditional operation. Keep the same destination
+and condition. When deleting a batch, inspect `request_error` as well as
+every indexed outcome before recording cleanup progress.
+
+HTTP wrappers receive the signed method, URI, version, headers and shared
+payload in `transport::HttpRequest`. Return a `transport::HttpResponse` with
+the status, version, headers and a streaming body. Forward trailers and
+body errors even after headers have arrived.

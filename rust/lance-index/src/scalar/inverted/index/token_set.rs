@@ -917,10 +917,10 @@ mod tests {
     use lance_core::cache::{
         CacheBackend, CacheEntry, CacheLoader, CacheOperationContext, InternalCacheKey,
     };
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
     use lance_file::version::ConcreteFileVersion;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use rstest::rstest;
     use tokio::sync::{Notify, Semaphore};
 

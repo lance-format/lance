@@ -489,7 +489,6 @@ mod tests {
         CacheKey, CacheMissReason, LanceCache,
     };
     use lance_core::deepsize::DeepSizeOf;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_index::Index;
     use lance_index::metrics::MetricsCollector;
     use lance_index::progress::noop_progress;
@@ -497,6 +496,7 @@ mod tests {
     use lance_index::scalar::registry::{BasicTrainer, VALUE_COLUMN_NAME};
     use lance_index::scalar::{ScalarIndex, SearchResult};
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_select::RowAddrTreeMap;
 
     use super::*;

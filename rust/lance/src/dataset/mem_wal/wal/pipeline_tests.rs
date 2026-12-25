@@ -2306,6 +2306,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_fence_read_recovers_wit
 
     let recovered = result
         .expect("lost-ack PUT must recover cleanly in-place despite transient fence read error");
+    assert_eq!(controls.attempts(), 1);
     assert_eq!(
         recovered.entry_position, 1,
         "must recover the landed entry at pos=1 instead of advancing to pos=2 and duplicating"
@@ -2333,10 +2334,8 @@ async fn test_put_encoded_at_position_lost_ack_transient_verify_epoch_fails_clos
         serialize_appender_batches(&[batch], appender.writer_epoch(), Some(1), None).unwrap(),
     );
 
-    // First WAL PUT is a lost ack; first `check_fenced()` succeeds, then the
-    // retry hits `AlreadyExists` and `verify_writer_epoch()` hits a manifest
-    // read error, which must fail closed as terminal `PersistenceFailure` so no
-    // rollback/duplicate can occur.
+    // The initial fence check succeeds. After reading back the WAL bytes,
+    // verification must still fail closed if it cannot establish ownership.
     controls.set_lost_ack(true);
     controls.fail_wal_puts(1);
     let manifest_path = shard_manifest_path(&base, "", &shard_id).join(manifest_filename(1));
@@ -2347,7 +2346,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_verify_epoch_fails_clos
         tokio::join!(
             appender.put_encoded_at_position(1, wal_data, 1, 4, true, None),
             async {
-                // Wait until retry enters `wal_entry_matches` on `AlreadyExists`.
+                // Pause the read-back before the final epoch check.
                 wal_get_started.await.unwrap();
                 // Arm a transient manifest read failure right before `verify_writer_epoch`.
                 let (manifest_started, resume_manifest) =

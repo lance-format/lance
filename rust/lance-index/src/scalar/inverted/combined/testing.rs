@@ -18,8 +18,8 @@ use futures::stream;
 use lance_core::Result;
 use lance_core::cache::{LanceCache, WeakLanceCache};
 use lance_core::error::DataFusionResult;
-use lance_core::utils::tempfile::TempObjDir;
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempObjDir;
 use lance_select::RowAddrTreeMap;
 use roaring::RoaringTreemap;
 

@@ -7,14 +7,13 @@
 //! additional features:
 //!
 //! * There are wrappers around temporary directories and files that expose
-//!   the dir/file as an object store path, std path, or string, which can save
+//!   the dir/file as a std path or string, which can save
 //!   some boilerplate.
 //! * We work around a current bug in the `url` crate which fails to parse
 //!   Windows paths like `C:\` correctly.  We do so by replacing all `\` with
 //!   `/` in the path.  This is not safe in general (e.g. paths may use `\` as
 //!   an escape) but it should be safe for temporary paths.
 
-use crate::storage::Path as ObjPath;
 use std::{
     ops::Deref,
     path::{Path as StdPath, PathBuf},
@@ -28,10 +27,7 @@ use crate::Result;
 /// This create a temporary directory using [`tempfile::tempdir`].  It will
 /// generally be cleaned up when the object is dropped.
 ///
-/// This type is primarily useful when you need multiple representations (string,
-/// path, object store path) of the same temporary directory.  If you only need
-/// a single representation you can use the [`TempStdDir`], [`TempStrDir`], or
-/// [`TempObjDir`] types.
+/// Use [`TempStdDir`] or [`TempStrDir`] if you only need one representation.
 #[derive(Debug)]
 pub struct TempDir {
     tempdir: tempfile::TempDir,
@@ -73,53 +69,11 @@ impl TempDir {
     pub fn std_path(&self) -> &StdPath {
         self.tempdir.path()
     }
-
-    /// Get the path as an object store path
-    ///
-    /// This path will be safe to use as a URI on Windows
-    pub fn obj_path(&self) -> ObjPath {
-        ObjPath::parse(self.path_str()).unwrap()
-    }
 }
 
 impl Default for TempDir {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// A temporary directory that is exposed as an object store path
-///
-/// This is a wrapper around [`TempDir`] that exposes the path as an object store path.
-/// It is useful when you need to create a temporary directory that is only
-/// used as an object store path.
-pub struct TempObjDir {
-    _tempdir: TempDir,
-    path: ObjPath,
-}
-
-impl Deref for TempObjDir {
-    type Target = ObjPath;
-
-    fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-impl AsRef<ObjPath> for TempObjDir {
-    fn as_ref(&self) -> &ObjPath {
-        &self.path
-    }
-}
-
-impl Default for TempObjDir {
-    fn default() -> Self {
-        let tempdir = TempDir::default();
-        let path = tempdir.obj_path();
-        Self {
-            _tempdir: tempdir,
-            path,
-        }
     }
 }
 
@@ -230,13 +184,6 @@ impl TempFile {
     pub fn std_path(&self) -> &StdPath {
         self.temppath.path()
     }
-
-    /// Get the path as an object store path
-    ///
-    /// This path will be safe to use as a URI on Windows
-    pub fn obj_path(&self) -> ObjPath {
-        ObjPath::parse(self.path_str()).unwrap()
-    }
 }
 
 impl Default for TempFile {
@@ -265,42 +212,6 @@ impl Deref for TempStdFile {
 
     fn deref(&self) -> &Self::Target {
         self.tempfile.std_path()
-    }
-}
-
-/// A unique path to a temporary file, exposed as an object store path
-///
-/// Unlike [`TempFile`], this does not create an empty file. We create a
-/// temporary directory and then construct a path inside it, following the
-/// same pattern as [`TempStdPath`]. This avoids holding an open file handle,
-/// which on Windows would prevent atomic renames to the same path.
-pub struct TempObjFile {
-    _tempdir: TempDir,
-    path: ObjPath,
-}
-
-impl AsRef<ObjPath> for TempObjFile {
-    fn as_ref(&self) -> &ObjPath {
-        &self.path
-    }
-}
-
-impl std::ops::Deref for TempObjFile {
-    type Target = ObjPath;
-
-    fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-impl Default for TempObjFile {
-    fn default() -> Self {
-        let tempdir = TempDir::default();
-        let path = ObjPath::parse(format!("{}/some_file", tempdir.path_str())).unwrap();
-        Self {
-            _tempdir: tempdir,
-            path,
-        }
     }
 }
 

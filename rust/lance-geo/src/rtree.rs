@@ -48,6 +48,7 @@ use lance_index_core::remapping::{
 };
 use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempDirExt;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1826,10 +1827,10 @@ mod tests {
     use geoarrow_array::builder::{LineStringBuilder, PointBuilder, RectBuilder};
     use geoarrow_schema::{Dimension, LineStringType, PointType, RectType};
     use lance_core::cache::{CacheDecode, CacheEntry, CacheKey, CacheMissReason};
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_index::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::registry::VALUE_COLUMN_NAME;
+    use lance_io::utils::tempfile::TempObjDir;
     use rand::Rng;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

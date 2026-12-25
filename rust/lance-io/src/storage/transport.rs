@@ -5,7 +5,7 @@
 //!
 //! [`HttpClientWrapper`] receives a client with the provider's resolved transport
 //! settings. It may decorate that client or replace it. Requests contain a
-//! cheaply cloneable [`PutPayload`]; response bodies remain streaming.
+//! cheaply cloneable [`WritePayload`]; response bodies remain streaming.
 
 use std::sync::Arc;
 
@@ -14,14 +14,27 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, combinators::BoxBody};
 use object_store::client as native;
 
-use super::PutPayload;
+use super::WritePayload;
 
 /// A signed request for one HTTP attempt. Multipart parts are separate requests.
-pub type HttpRequest = http::Request<PutPayload>;
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: http::Method,
+    pub uri: http::Uri,
+    pub version: http::Version,
+    pub headers: http::HeaderMap,
+    pub body: WritePayload,
+}
 /// A streaming response body, including trailers and errors after the headers.
 pub type HttpBody = BoxBody<Bytes, HttpError>;
 /// HTTP status failures are responses, not transport errors.
-pub type HttpResponse = http::Response<HttpBody>;
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: http::StatusCode,
+    pub version: http::Version,
+    pub headers: http::HeaderMap,
+    pub body: HttpBody,
+}
 
 /// Transport failure categories used by the provider's retry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,18 +147,33 @@ struct ConfiguredClient(native::HttpClient);
 #[async_trait]
 impl HttpClient for ConfiguredClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let (parts, payload) = request.into_parts();
+        let HttpRequest {
+            method,
+            uri,
+            version,
+            headers,
+            body: payload,
+        } = request;
         let body = match payload.iter().as_slice() {
             [] => native::HttpRequestBody::empty(),
             [bytes] => bytes.clone().into(),
-            _ => native::HttpRequestBody::from(object_store::PutPayload::from(payload)),
+            _ => native::HttpRequestBody::from(crate::storage::backend::object_store::payload(
+                payload,
+            )),
         };
-        let response = self
-            .0
-            .execute(http::Request::from_parts(parts, body))
-            .await
-            .map_err(from_error)?;
-        Ok(response.map(|body| body.map_err(from_error).boxed()))
+        let mut native_request = http::Request::new(body);
+        *native_request.method_mut() = method;
+        *native_request.uri_mut() = uri;
+        *native_request.version_mut() = version;
+        *native_request.headers_mut() = headers;
+        let response = self.0.execute(native_request).await.map_err(from_error)?;
+        let (parts, body) = response.into_parts();
+        Ok(HttpResponse {
+            status: parts.status,
+            version: parts.version,
+            headers: parts.headers,
+            body: body.map_err(from_error).boxed(),
+        })
     }
 }
 
@@ -162,7 +190,7 @@ impl native::HttpService for CustomizedClient {
         // Native request bodies are already materialized. Keep the shared chunks
         // instead of concatenating multipart payloads into another allocation.
         let payload = if let Some(bytes) = body.as_bytes() {
-            PutPayload::from(bytes.clone())
+            WritePayload::from(bytes.clone())
         } else {
             let mut chunks = Vec::new();
             while let Some(frame) = body.frame().await {
@@ -174,10 +202,22 @@ impl native::HttpService for CustomizedClient {
         };
         let response = self
             .0
-            .execute(http::Request::from_parts(parts, payload))
+            .execute(HttpRequest {
+                method: parts.method,
+                uri: parts.uri,
+                version: parts.version,
+                headers: parts.headers,
+                body: payload,
+            })
             .await
             .map_err(to_error)?;
-        Ok(response.map(|body| native::HttpResponseBody::new(body.map_err(to_error))))
+        let mut native_response = http::Response::new(native::HttpResponseBody::new(
+            response.body.map_err(to_error),
+        ));
+        *native_response.status_mut() = response.status;
+        *native_response.headers_mut() = response.headers;
+        *native_response.version_mut() = response.version;
+        Ok(native_response)
     }
 }
 
@@ -221,15 +261,14 @@ mod tests {
     #[derive(Debug)]
     struct InspectClient {
         inner: Arc<dyn HttpClient>,
-        payload: PutPayload,
+        payload: WritePayload,
     }
 
     #[async_trait]
     impl HttpClient for InspectClient {
         async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-            assert_eq!(request.extensions().get::<usize>(), Some(&42));
-            assert_eq!(request.body().iter().len(), self.payload.iter().len());
-            for (actual, expected) in request.body().iter().zip(self.payload.iter()) {
+            assert_eq!(request.body.iter().len(), self.payload.iter().len());
+            for (actual, expected) in request.body.iter().zip(self.payload.iter()) {
                 assert_eq!(actual, expected);
                 assert_eq!(actual.as_ptr(), expected.as_ptr(), "payload was copied");
             }
@@ -238,7 +277,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct InspectWrapper(PutPayload);
+    struct InspectWrapper(WritePayload);
 
     impl HttpClientWrapper for InspectWrapper {
         fn wrap(&self, client: Arc<dyn HttpClient>) -> lance_core::Result<Arc<dyn HttpClient>> {
@@ -265,7 +304,7 @@ mod tests {
             })
             .mount(&server)
             .await;
-        let payload: PutPayload = [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        let payload: WritePayload = [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
             .into_iter()
             .collect();
         let wrapper: Arc<dyn HttpClientWrapper> = Arc::new(InspectWrapper(payload.clone()));
@@ -280,14 +319,14 @@ mod tests {
                     }),
             )
             .unwrap();
-        let mut request = http::Request::builder()
+        let request = http::Request::builder()
             .method("PUT")
             .uri(server.uri())
             .body(native::HttpRequestBody::from(
-                object_store::PutPayload::from(payload),
+                crate::storage::backend::object_store::payload(payload),
             ))
             .unwrap();
-        request.extensions_mut().insert(42_usize);
+
         let result = client.execute(request).await;
         if timeout {
             assert_eq!(result.unwrap_err().kind(), native::HttpErrorKind::Timeout);
@@ -315,14 +354,14 @@ mod tests {
                     std::io::Error::other("injected transport failure"),
                 ));
             }
-            Ok(http::Response::builder()
-                .status(404)
-                .body(
-                    http_body_util::Full::new(Bytes::new())
-                        .map_err(|never| match never {})
-                        .boxed(),
-                )
-                .unwrap())
+            Ok(HttpResponse {
+                status: http::StatusCode::NOT_FOUND,
+                version: Default::default(),
+                headers: Default::default(),
+                body: http_body_util::Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            })
         }
     }
 
@@ -397,7 +436,12 @@ mod tests {
             )
             .map_err(|source| HttpError::new(HttpErrorKind::Decode, source))
             .boxed();
-            Ok(http::Response::new(body))
+            Ok(HttpResponse {
+                status: http::StatusCode::OK,
+                version: Default::default(),
+                headers: Default::default(),
+                body,
+            })
         }
     }
 

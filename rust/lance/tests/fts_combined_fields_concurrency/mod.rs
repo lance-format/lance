@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,8 +11,6 @@ use tokio::sync::Notify;
 
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{RecordBatchIterator, cast::AsArray, record_batch};
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use lance::dataset::builder::DatasetBuilder;
 use lance::index::DatasetIndexExt;
 use lance::{Dataset, Result};
@@ -31,10 +28,8 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as OSResult, StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_select::RowAddrTreeMap;
@@ -181,8 +176,9 @@ impl FtsReadProbeStore {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            return Err(StorageError::Generic {
-                store: "FtsReadProbeStore",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: message.into(),
             });
         }
@@ -212,8 +208,9 @@ impl FtsReadProbeStore {
                     break;
                 }
                 if gate.failed.load(Ordering::SeqCst) {
-                    return Err(StorageError::Generic {
-                        store: "FtsReadProbeStore",
+                    return Err(StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: "expected FTS reads to reach the concurrency target".into(),
                     });
                 }
@@ -221,8 +218,9 @@ impl FtsReadProbeStore {
                     if gate.target <= 2 {
                         gate.failed.store(true, Ordering::SeqCst);
                         gate.reached.notify_waiters();
-                        return Err(StorageError::Generic {
-                            store: "FtsReadProbeStore",
+                        return Err(StorageError::Io {
+                            status: None,
+                            retryable: true,
                             source: "expected FTS reads to reach the concurrency target".into(),
                         });
                     }
@@ -236,74 +234,49 @@ impl FtsReadProbeStore {
 
 #[async_trait]
 impl StorageBackend for FtsReadProbeStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
+        self.inner.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        let _guard = if options.head {
-            None
-        } else {
-            self.before_read(location).await?
-        };
-        self.inner.get_opts(location, options).await
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
+        self.inner.stat(location, options).await
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
         let _guard = self.before_read(location).await?;
-        self.inner.get_ranges(location, ranges).await
+        self.inner.read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.inner.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> OSResult<()> {
+        self.inner.copy(from, to, options).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> OSResult<()> {
+        self.inner.rename(from, to, options).await
     }
 }
 

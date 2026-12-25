@@ -2,20 +2,18 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    ops::Range,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use crate::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, Result, UploadPart, path::Path,
+    Metadata, ReadOptions, ReadResponse, Result, StatOptions, WriteCondition, WritePayload,
+    path::Path,
 };
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures::{StreamExt, stream::BoxStream};
+use futures::StreamExt;
 
-use crate::storage::backend::{MultipartUpload, StorageBackend};
+use crate::storage::backend::{StorageBackend, StorageWriter};
 
 /// Per-operation delays for exercising concurrent IO paths with [`DelayedBackend`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -79,67 +77,49 @@ impl std::fmt::Display for DelayedBackend {
 
 #[async_trait]
 impl StorageBackend for DelayedBackend {
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: crate::storage::PaginatedListOptions,
-    ) -> crate::storage::Result<crate::storage::PaginatedListResult> {
-        let delay = self.config.lock().unwrap().wait_list_per_call;
-        tokio::time::sleep(delay).await;
-        self.inner.list_paginated(prefix, options).await
+    fn capabilities(&self) -> crate::storage::Capabilities {
+        self.inner.capabilities()
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> Result<PutResult> {
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> Result<Option<String>> {
         tokio::time::sleep(self.config().wait_put_per_call).await;
-        self.inner.put_opts(location, payload, opts).await
+        self.inner.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> Result<Box<dyn MultipartUpload>> {
+        opts: WriteCondition,
+    ) -> Result<Box<dyn StorageWriter>> {
         Ok(Box::new(DelayedUpload {
-            inner: self.inner.put_multipart_opts(location, opts).await?,
+            inner: self.inner.writer(location, opts).await?,
             delay: self.config().wait_put_per_call,
         }))
     }
-
-    async fn get_opts(&self, location: &Path, opts: GetOptions) -> Result<GetResult> {
+    async fn stat(&self, location: &Path, opts: StatOptions) -> Result<Metadata> {
         tokio::time::sleep(self.config().wait_get_per_call).await;
-        self.inner.get_opts(location, opts).await
+        self.inner.stat(location, opts).await
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+    async fn read(&self, location: &Path, opts: ReadOptions) -> Result<ReadResponse> {
         tokio::time::sleep(self.config().wait_get_per_call).await;
-        self.inner.get_ranges(location, ranges).await
+        self.inner.read(location, opts).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, Result<Path>>,
-    ) -> BoxStream<'static, Result<Path>> {
-        let delay = self.config().wait_delete_per_call;
-        self.inner.delete_stream(
-            locations
-                .then(move |location| async move {
-                    if location.is_ok() {
-                        tokio::time::sleep(delay).await;
-                    }
-                    location
-                })
-                .boxed(),
-        )
+        targets: &[crate::storage::DeleteTarget],
+    ) -> crate::storage::Result<crate::storage::DeleteReport> {
+        tokio::time::sleep(self.config().wait_delete_per_call).await;
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+    fn list(
+        &self,
+        req: crate::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>> {
         let config = self.config();
-        let stream = self.inner.list(prefix);
+        let stream = self.inner.list(req);
         futures::stream::once(async move {
             tokio::time::sleep(config.wait_list_per_call).await;
             stream.then(move |item| async move {
@@ -152,64 +132,32 @@ impl StorageBackend for DelayedBackend {
         .flatten()
         .boxed()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let config = self.config();
-        let stream = self.inner.list_with_offset(prefix, offset);
-        futures::stream::once(async move {
-            tokio::time::sleep(config.wait_list_per_call).await;
-            stream.then(move |item| async move {
-                if item.is_ok() {
-                    tokio::time::sleep(config.wait_list_per_entry).await;
-                }
-                item
-            })
-        })
-        .flatten()
-        .boxed()
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> Result<()> {
         tokio::time::sleep(self.config().wait_put_per_call).await;
-        self.inner.copy_opts(from, to, opts).await
+        self.inner.copy(from, to, opts).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> Result<()> {
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> Result<()> {
         tokio::time::sleep(self.config().wait_put_per_call).await;
-        self.inner.rename_opts(from, to, opts).await
+        self.inner.rename(from, to, opts).await
     }
 }
 
 #[derive(Debug)]
 struct DelayedUpload {
-    inner: Box<dyn MultipartUpload>,
+    inner: Box<dyn StorageWriter>,
     delay: Duration,
 }
 
 #[async_trait]
-impl MultipartUpload for DelayedUpload {
-    fn put_part(&mut self, payload: PutPayload) -> UploadPart {
-        let upload = self.inner.put_part(payload);
-        let delay = self.delay;
-        Box::pin(async move {
-            tokio::time::sleep(delay).await;
-            upload.await
-        })
+impl crate::storage::StorageWriter for DelayedUpload {
+    async fn write(&mut self, payload: bytes::Bytes) -> crate::storage::Result<()> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.write(payload).await
     }
-
-    async fn complete(&mut self) -> Result<PutResult> {
-        self.inner.complete().await
+    async fn finish(self: Box<Self>) -> crate::storage::Result<Option<String>> {
+        self.inner.finish().await
     }
-
-    async fn abort(&mut self) -> Result<()> {
+    async fn abort(self: Box<Self>) -> crate::storage::Result<()> {
         self.inner.abort().await
     }
 }
@@ -217,7 +165,8 @@ impl MultipartUpload for DelayedUpload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::GetResultPayload;
+    use bytes::Bytes;
+
     use crate::storage::backend::object_store::from_object_store;
     use ::object_store::local::LocalFileSystem;
     use futures::TryStreamExt;
@@ -238,17 +187,17 @@ mod tests {
         );
         let start = Instant::now();
         let result = backend
-            .get_opts(&"file".into(), GetOptions::default())
+            .read(&"file".into(), ReadOptions::default())
             .await
             .unwrap();
         assert!(start.elapsed() >= Duration::from_secs(1));
-        assert!(matches!(&result.payload, GetResultPayload::File(..)));
+        assert_eq!(result.range, 0..result.meta.size);
         assert_eq!(result.bytes().await.unwrap(), "contents");
 
         backend.config_mut(|config| config.wait_get_per_call = Duration::ZERO);
         let start = Instant::now();
         backend
-            .get_opts(&"file".into(), GetOptions::default())
+            .read(&"file".into(), ReadOptions::default())
             .await
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -268,17 +217,17 @@ mod tests {
             },
         );
         let backend = &backend as &dyn StorageBackend;
-        let mut upload = backend.put_multipart(&"a".into()).await.unwrap();
-        let start = Instant::now();
-        upload
-            .put_part(Bytes::from_static(b"payload").into())
+        let mut upload = backend
+            .writer(&"a".into(), Default::default())
             .await
             .unwrap();
+        let start = Instant::now();
+        upload.write(Bytes::from_static(b"payload")).await.unwrap();
         assert!(start.elapsed() >= Duration::from_secs(1));
-        upload.complete().await.unwrap();
+        upload.finish().await.unwrap();
         assert_eq!(
             backend
-                .get(&"a".into())
+                .read(&"a".into(), Default::default())
                 .await
                 .unwrap()
                 .bytes()
@@ -287,20 +236,19 @@ mod tests {
             "payload"
         );
 
-        let mut aborted = backend.put_multipart(&"b".into()).await.unwrap();
-        aborted
-            .put_part(Bytes::from_static(b"discard").into())
+        let mut aborted = backend
+            .writer(&"b".into(), Default::default())
             .await
             .unwrap();
+        aborted.write(Bytes::from_static(b"discard")).await.unwrap();
         aborted.abort().await.unwrap();
         assert!(matches!(
-            backend.head(&"b".into()).await,
+            backend.stat(&"b".into(), Default::default()).await,
             Err(crate::storage::Error::NotFound { .. })
         ));
 
         let start = Instant::now();
-        let objects = backend
-            .list_with_offset(None, &Path::default())
+        let objects = crate::storage::operations::objects(backend, None, Some(&Path::default()))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();

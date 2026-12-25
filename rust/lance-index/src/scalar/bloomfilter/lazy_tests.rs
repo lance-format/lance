@@ -25,10 +25,10 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
-use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{Error, ROW_ADDR};
 use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
+use lance_io::utils::tempfile::TempObjDir;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 

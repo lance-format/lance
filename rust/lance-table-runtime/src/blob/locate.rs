@@ -19,8 +19,9 @@ use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
 use crate::session::UnregisteredExternalBlobPolicy;
 use crate::{Table, TableView};
 use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion};
-use lance_core::utils::blob::{blob_path, validate_managed_reference};
+use lance_core::utils::blob::validate_managed_reference;
 use lance_core::{Error, Result, utils::address::RowAddress};
+use lance_io::utils::blob::blob_path;
 
 fn blob_descriptor_fields_match(
     actual: &arrow_schema::Fields,
@@ -275,7 +276,6 @@ pub struct BlobLocator<'a> {
     locations: HashMap<(u32, Option<usize>), BlobReadLocation>,
     base_roots: HashMap<u32, Path>,
     stores: HashMap<u32, Arc<Storage>>,
-    external_stores: HashMap<u32, Arc<Storage>>,
     unregistered_targets: HashMap<String, (Arc<Storage>, Path)>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
     external_sizes: ExternalBlobSizes,
@@ -289,7 +289,6 @@ impl<'a> BlobLocator<'a> {
             locations: HashMap::new(),
             base_roots: HashMap::new(),
             stores: HashMap::new(),
-            external_stores: HashMap::new(),
             unregistered_targets: HashMap::new(),
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
@@ -333,7 +332,7 @@ impl<'a> BlobLocator<'a> {
             }
             let (store, path) = self.external_target(base_id, uri).await?;
             // Keep weak registry bindings alive until the prefetched blobs are located.
-            let source = shared_blob_source(&mut self.sources, store, &path);
+            let source = shared_blob_source(&mut self.sources, store, &path, false);
             pending.push((key, source));
         }
         let sizes: Vec<_> = stream::iter(pending)
@@ -382,7 +381,7 @@ impl<'a> BlobLocator<'a> {
             return Ok(target);
         }
         let root = self.base_root(Some(base_id))?;
-        let store = self.external_store(base_id).await?;
+        let store = self.store(Some(base_id)).await?;
         Ok((store, join_base_and_relative_path(&root, uri)?))
     }
 
@@ -506,7 +505,12 @@ impl<'a> BlobLocator<'a> {
         kind: BlobKind,
         uri: Option<&str>,
     ) -> BlobFile {
-        let source = shared_blob_source(&mut self.sources, store, path);
+        let source = shared_blob_source(
+            &mut self.sources,
+            store,
+            path,
+            !matches!(kind, BlobKind::External),
+        );
         BlobFile::with_source(source, position, size, kind, uri.map(str::to_string))
     }
 
@@ -568,17 +572,6 @@ impl<'a> BlobLocator<'a> {
         let root = self.view.blob_base_path(Some(base_id))?;
         self.base_roots.insert(base_id, root.clone());
         Ok(root)
-    }
-
-    async fn external_store(&mut self, base_id: u32) -> Result<Arc<Storage>> {
-        if let Some(store) = self.external_stores.get(&base_id) {
-            return Ok(store.clone());
-        }
-        // Reuse the resolved base binding, including its credentials, endpoint,
-        // connection pool, and provider-local state. Only wrapping differs.
-        let store = self.store(Some(base_id)).await?.for_external_blobs();
-        self.external_stores.insert(base_id, store.clone());
-        Ok(store)
     }
 
     async fn store(&mut self, base_id: Option<u32>) -> Result<Arc<Storage>> {

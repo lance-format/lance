@@ -10,7 +10,7 @@ use std::time::Duration;
 use lance_core::{Error, Result};
 use lance_io::local::path_to_filesystem;
 use lance_io::storage::Storage;
-use lance_io::storage::{Error as StorageError, ObjectMeta, Path as ObjectPath};
+use lance_io::storage::{Error as StorageError, Metadata, Path as ObjectPath};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -33,7 +33,7 @@ struct CloneReceipt {
     destination_digest: String,
 }
 
-fn copy_generation(meta: ObjectMeta) -> Option<(Option<String>, Option<String>, u64)> {
+fn copy_generation(meta: Metadata) -> Option<(Option<String>, Option<String>, u64)> {
     if meta.version.is_none() && meta.e_tag.is_none() {
         return None;
     }
@@ -468,11 +468,10 @@ pub(super) async fn commit(
             }
         }
     } else {
-        // The stock local provider's conditional PUT and conditional rename
-        // both link a complete file without replacing the destination. Retain
-        // that per-key behavior on mounts without attested native locking.
+        // On mounts without native locking the stock local provider can still
+        // publish a complete file atomically by hard link.
         store
-            .rename_if_not_exists(&stage_location, &path)
+            .publish_staged_if_absent(&stage_location, &path)
             .await
             .map_err(|error| match error {
                 StorageError::AlreadyExists { .. } | StorageError::Precondition { .. } => {

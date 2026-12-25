@@ -9,7 +9,7 @@ use futures::TryStreamExt;
 use lance_core::cache::LanceCache;
 use lance_core::{Error, Result};
 use lance_io::storage::Storage;
-use lance_io::storage::{Error as StorageError, GetOptions, Result as StorageResult};
+use lance_io::storage::{Error as StorageError, ReadOptions, Result as StorageResult};
 use lance_io::traits::Reader;
 use lance_io::utils::{
     read_message, read_message_from_buf, read_metadata_offset, read_struct_from_buf,
@@ -109,8 +109,8 @@ pub(super) async fn read_record_tail(
             }
         },
     };
-    let options = GetOptions {
-        range: Some(start..u64::MAX),
+    let options = ReadOptions {
+        span: lance_io::storage::ReadSpan::Range(start..u64::MAX),
         ..Default::default()
     };
     let (meta, observed, body) = store
@@ -223,9 +223,9 @@ pub(super) async fn read_range(
     let (meta, observed, body) = store
         .read_object_stream(
             &location.path,
-            GetOptions {
-                range: Some(range.clone()),
-                if_match: etag.map(str::to_owned),
+            ReadOptions {
+                span: lance_io::storage::ReadSpan::Range(range.clone()),
+                guard: etag.map(|v| lance_io::storage::ReadGuard::IfMatch(v.to_owned())),
                 ..Default::default()
             },
         )
@@ -440,8 +440,8 @@ impl TaggedManifest {
                     let (_, observed, body) = store
                         .read_object_stream(
                             &location.path,
-                            GetOptions {
-                                range: Some(first as u64..u64::MAX),
+                            ReadOptions {
+                                span: lance_io::storage::ReadSpan::Range(first as u64..u64::MAX),
                                 ..Default::default()
                             },
                         )

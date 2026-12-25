@@ -2,19 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use lance::dataset::NewColumnTransform;
 use lance_file::reader::FileReaderOptions;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as StoreResult, StatOptions, StorageBackend, StorageWriter, WriteCondition,
+    WritePayload,
 };
 use tokio::sync::{Notify, Semaphore};
 
@@ -173,8 +169,9 @@ impl PayloadReads {
             permit.forget();
         }
         if self.fail.load(Ordering::SeqCst) {
-            return Err(StorageError::Generic {
-                store: "hybrid payload test",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: std::io::Error::other("injected payload read failure").into(),
             });
         }
@@ -210,64 +207,49 @@ impl std::fmt::Display for PayloadStore {
 // the existing controlled-store fixtures. RAII counts cancelled reads too.
 #[lance_derive::async_trait]
 impl StorageBackend for PayloadStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.target.capabilities()
+    }
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StoreResult<PutResult> {
-        self.target.put_opts(path, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StoreResult<Option<String>> {
+        self.target.write(path, payload, opts).await
     }
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        opts: PutMultipartOptions,
-    ) -> StoreResult<Box<dyn MultipartUpload>> {
-        self.target.put_multipart_opts(path, opts).await
+        opts: WriteCondition,
+    ) -> StoreResult<Box<dyn StorageWriter>> {
+        self.target.writer(path, opts).await
     }
-    async fn get_opts(&self, path: &Path, opts: GetOptions) -> StoreResult<GetResult> {
-        let _active = if opts.head {
-            None
-        } else {
-            self.reads.read(path).await?
-        };
-        self.target.get_opts(path, opts).await
+    async fn stat(&self, path: &Path, opts: StatOptions) -> StoreResult<Metadata> {
+        self.target.stat(path, opts).await
     }
-    async fn get_ranges(&self, path: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> {
+    async fn read(&self, path: &Path, opts: ReadOptions) -> StoreResult<ReadResponse> {
         let _active = self.reads.read(path).await?;
-        self.target.get_ranges(path, ranges).await
+        self.target.read(path, opts).await
     }
-    fn delete_stream(
+    async fn delete(
         &self,
-        paths: BoxStream<'static, StoreResult<Path>>,
-    ) -> BoxStream<'static, StoreResult<Path>> {
-        self.target.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.target.delete(targets).await
     }
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.target.list(prefix)
-    }
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
-        self.target.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.target.list(req)
     }
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
-        self.target.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StoreResult<()> {
+        self.target.copy(from, to, opts).await
     }
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StoreResult<PaginatedListResult> {
-        self.target.list_paginated(prefix, options).await
-    }
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StoreResult<()> {
-        self.target.copy_opts(from, to, opts).await
-    }
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StoreResult<()> {
-        self.target.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StoreResult<()> {
+        self.target.rename(from, to, opts).await
     }
 }
 

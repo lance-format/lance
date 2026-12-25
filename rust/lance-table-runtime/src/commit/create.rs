@@ -628,7 +628,9 @@ pub(super) async fn commit_new_dataset_with_publication(
                         &location,
                     )
                     .await;
-                    if commit_handler.propagate_commit_error_after_success() {
+                    if !err.is_commit_status_unknown()
+                        && commit_handler.propagate_commit_error_after_success()
+                    {
                         return Err(err);
                     }
                     return Ok((committed_manifest, location));
@@ -638,6 +640,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                         **publication = ManifestPublication::NotPublished;
                     }
                 }
+                _ if err.is_commit_status_unknown() => return Err(err),
                 CommitOutcome::Absent | CommitOutcome::Foreign { .. } => return Err(err),
                 CommitOutcome::Unknown => {
                     return Err(Error::commit_status_unknown_source(
@@ -648,7 +651,11 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             cleanup_transaction_file(storage, base_path, &transaction_file).await;
             cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
-            Err(err)
+            if err.is_commit_status_unknown() {
+                Err(Error::dataset_already_exists(base_path.to_string()))
+            } else {
+                Err(err)
+            }
         }
     }
 }

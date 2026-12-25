@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::io;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,14 +9,14 @@ use std::task::Poll;
 use std::time::Instant;
 
 use crate::storage::Storage;
-use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
-use crate::storage::{Error as StorageError, MultipartUpload, Path, PutMode, StorageBackend};
+use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation};
+use crate::storage::{Error as StorageError, Path, StorageBackend, StorageWriter, WriteCondition};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_derive::async_trait;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 use lance_core::{Error, Result};
 use tracing::Instrument;
@@ -27,7 +26,7 @@ use crate::utils::tracking_store::{IOTracker, IoMetricsGuard};
 use tokio::runtime::Handle;
 
 /// Start at 5MB.
-const INITIAL_UPLOAD_STEP: usize = 1024 * 1024 * 5;
+pub(crate) const INITIAL_UPLOAD_STEP: usize = 1024 * 1024 * 5;
 
 /// Maximum aggregate in-flight single-PUT payload bytes eligible for deferred
 /// upload behind a single [`PendingSinglePutCollector`]. Once this budget is
@@ -188,7 +187,7 @@ pub fn max_upload_parallelism() -> usize {
 
 /// Upper bound on the bytes one multipart upload of `total_bytes` holds at
 /// once: the parts in flight plus the buffer being filled, each at the part
-/// size the growth rule in `ObjectWriter::next_part_buffer` has reached by the
+/// size the growth rule in the object store adapter has reached by the
 /// end of the upload.
 pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -> u64 {
     let initial = initial_upload_size() as u64;
@@ -211,7 +210,7 @@ pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -
 /// `EntityTooLarge`, so we clamp `LANCE_INITIAL_UPLOAD_SIZE` one byte
 /// below that threshold to keep the buffer-fills-to-clamp single-PUT
 /// path safe. See lance#6750 for the related txn-file write fix.
-const MAX_UPLOAD_PART_SIZE: usize = {
+pub(crate) const MAX_UPLOAD_PART_SIZE: usize = {
     let s3_max = 5_u64 * 1024 * 1024 * 1024 - 1;
     if s3_max < isize::MAX as u64 {
         s3_max as usize
@@ -264,14 +263,13 @@ pub fn initial_upload_size() -> usize {
 pub struct ObjectWriter {
     state: UploadState,
     pub(crate) diagnostics: CopyDiagnostics,
+    part_index: u16,
     path: Arc<Path>,
     cursor: usize,
-    upload_parallelism: NonZeroUsize,
+
     buffer: Vec<u8>,
-    single_put_mode: PutMode,
+    single_put_mode: WriteCondition,
     pending_single_puts: Option<PendingSinglePutCollector>,
-    // TODO: use constant size to support R2
-    use_constant_size_upload_parts: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -293,47 +291,16 @@ pub struct WriteResult {
 #[derive(Debug)]
 struct UploadFailure {
     context: String,
-    /// The kind `into_io_error` restores. Without it every contextualized
-    /// failure would collapse to `ErrorKind::Other`, changing what callers
-    /// matching on the kind observe.
-    kind: io::ErrorKind,
-    source: Box<dyn std::error::Error + Send + Sync>,
+    source: StorageError,
 }
 
 impl UploadFailure {
-    /// Wraps an object store error.
-    ///
-    /// The `io::ErrorKind` is taken from `object_store`'s own conversion rather
-    /// than a local copy of its mapping, and the error itself is kept as the
-    /// source, so both callers matching on the kind and `Error::is_not_found`
-    /// (which downcasts along the source chain) keep working.
     fn new(context: String, source: StorageError) -> Self {
-        let mapped = io::Error::from(source);
-        let kind = mapped.kind();
-        let source: Box<dyn std::error::Error + Send + Sync> =
-            match mapped.downcast::<StorageError>() {
-                Ok(source) => Box::new(source),
-                Err(mapped) => Box::new(mapped),
-            };
-        Self {
-            context,
-            kind,
-            source,
-        }
-    }
-
-    /// Wraps a failure that carries no object store error to map a kind from.
-    fn from_task(context: String, source: tokio::task::JoinError) -> Self {
-        Self {
-            context,
-            kind: io::ErrorKind::Other,
-            source: Box::new(source),
-        }
+        Self { context, source }
     }
 
     fn into_io_error(self) -> io::Error {
-        let kind = self.kind;
-        io::Error::new(kind, self)
+        io::Error::new(self.source.io_kind(), self)
     }
 }
 
@@ -345,33 +312,12 @@ impl std::fmt::Display for UploadFailure {
 
 impl std::error::Error for UploadFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
+        Some(&self.source)
     }
 }
 
 type UploadResult<T> = std::result::Result<T, UploadFailure>;
 
-/// Identifies a single part upload, for its failure message.
-struct PartUpload {
-    path: Arc<Path>,
-    part_idx: u16,
-    /// Concurrent part uploads, counting this one, when it was submitted.
-    parts_in_flight: usize,
-    /// The part size in effect, which is the buffer capacity this part was
-    /// filled to. [`ObjectWriter::next_part_buffer`] grows the part size every
-    /// 100 parts so one upload can cover a very large object within the
-    /// 10,000-part limit, so on a long upload this is a multiple of
-    /// `LANCE_INITIAL_UPLOAD_SIZE` rather than equal to it. A body smaller than
-    /// this is the final flush.
-    part_size: usize,
-}
-
-/// Describes the upload knobs in effect, for inclusion in failure messages.
-///
-/// Both are process-global and read from the environment, so a failure that is
-/// sensitive to either is impossible to interpret without them. Note that
-/// `LANCE_INITIAL_UPLOAD_SIZE` is the starting part size, not the size in
-/// effect: see [`PartUpload::part_size`].
 fn upload_settings() -> String {
     format!(
         "LANCE_INITIAL_UPLOAD_SIZE={} bytes, LANCE_UPLOAD_CONCURRENCY={}",
@@ -381,183 +327,29 @@ fn upload_settings() -> String {
 }
 
 enum UploadState {
-    /// The writer has been opened but no data has been written yet. Will be in
-    /// this state until the buffer is full or the writer is shut down.
     Started(Arc<dyn StorageBackend>),
-    /// The writer is in the process of creating a multipart upload.
-    CreatingUpload(BoxFuture<'static, UploadResult<Box<dyn MultipartUpload>>>),
-    /// The writer is in the process of uploading parts.
-    InProgress {
-        part_idx: u16,
-        upload: Box<dyn MultipartUpload>,
-        futures: JoinSet<(Option<Operation>, UploadResult<()>)>,
-    },
-    /// The writer is in the process of uploading data in a single PUT request.
-    /// This happens when shutdown is called before the buffer is full.
-    PuttingSingle(BoxFuture<'static, UploadResult<WriteResult>>),
-    /// The writer is in the process of completing the multipart upload.
-    Completing(BoxFuture<'static, UploadResult<WriteResult>>),
-    /// The writer has been shut down and all data has been written.
+    Writing(BoxFuture<'static, UploadResult<Box<dyn StorageWriter>>>),
+    Streaming(Box<dyn StorageWriter>),
+    Publishing(BoxFuture<'static, UploadResult<WriteResult>>),
     Done(WriteResult),
-}
-
-/// Methods for state transitions.
-impl UploadState {
-    fn started_to_putting_single(
-        &mut self,
-        path: Arc<Path>,
-        buffer: Vec<u8>,
-        mode: PutMode,
-        diagnostics: CopyDiagnostics,
-    ) {
-        // To get owned self, we temporarily swap with Done.
-        let this = std::mem::replace(self, Self::Done(WriteResult::default()));
-        *self = match this {
-            Self::Started(store) => {
-                tracing::Span::current().record("part_count", 1_u64);
-                let started_at = Instant::now();
-                let fut = async move {
-                    let size = buffer.len();
-                    let res = diagnostics
-                        .run(
-                            CopyOperation::SinglePut,
-                            store.put_opts(&path, buffer.into(), mode.into()),
-                        )
-                        .await
-                        .map_err(|source| {
-                            UploadFailure::new(
-                                format!(
-                                    "single PUT of {path} failed after {:?} ({size} bytes, {})",
-                                    started_at.elapsed(),
-                                    upload_settings()
-                                ),
-                                source,
-                            )
-                        })?;
-                    Ok(WriteResult {
-                        size,
-                        e_tag: res.e_tag,
-                    })
-                };
-                Self::PuttingSingle(Box::pin(fut))
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn in_progress_to_completing(
-        &mut self,
-        path: Arc<Path>,
-        bytes_written: usize,
-        diagnostics: CopyDiagnostics,
-    ) {
-        // To get owned self, we temporarily swap with Done.
-        let this = std::mem::replace(self, Self::Done(WriteResult::default()));
-        *self = match this {
-            Self::InProgress {
-                mut upload,
-                futures,
-                part_idx,
-            } => {
-                debug_assert!(futures.is_empty());
-                tracing::Span::current().record("part_count", part_idx as u64);
-                let started_at = Instant::now();
-                let fut = async move {
-                    let res = match diagnostics
-                        .run(CopyOperation::CompleteMultipart, upload.complete())
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(source) => {
-                            let elapsed = started_at.elapsed();
-                            if let Err(error) = upload.abort().await {
-                                tracing::warn!(
-                                    path = %path,
-                                    error = %error,
-                                    "Failed to abort multipart upload after completion error"
-                                );
-                            }
-                            return Err(UploadFailure::new(
-                                format!(
-                                    "completing multipart upload of {path} failed after {:?} \
-                                 ({part_idx} parts, {bytes_written} bytes, {})",
-                                    elapsed,
-                                    upload_settings()
-                                ),
-                                source,
-                            ));
-                        }
-                    };
-                    Ok(WriteResult {
-                        size: 0, // This will be set properly later.
-                        e_tag: res.e_tag,
-                    })
-                };
-                Self::Completing(Box::pin(fut))
-            }
-            _ => unreachable!(),
-        };
-    }
-}
-
-fn effective_upload_parallelism(
-    configured: usize,
-    explicit_env: bool,
-    memory_limit: Option<u64>,
-    part_bytes: usize,
-) -> usize {
-    if explicit_env || configured == 0 {
-        return configured;
-    }
-    let Some(limit) = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) else {
-        return configured;
-    };
-    // Under constrained Linux cgroups (< 2 GiB), keep a single writer's
-    // staging + in-flight multipart buffers within ~1/16 of the container
-    // limit (2 in-flight parts = 15 MiB total at 256 MiB with 5 MiB parts,
-    // down from 10 in-flight = 55 MiB). >= 2 GiB pods and uncapped hosts
-    // keep full upload parallelism.
-    let total_parts = (limit / 16) / (part_bytes.max(1) as u64);
-    let in_flight = total_parts.saturating_sub(1).max(1) as usize;
-    configured.min(in_flight)
+    Failed,
 }
 
 impl ObjectWriter {
-    /// Creates a writer, rejecting `LANCE_UPLOAD_CONCURRENCY=0` before allocating
-    /// an upload buffer or issuing any requests.
+    /// Creates a buffered writer. The backend validates multipart settings when streaming starts.
     pub async fn new(storage: &Storage, path: &Path) -> Result<Self> {
-        let parallelism = effective_upload_parallelism(
-            max_upload_parallelism(),
-            std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
-            lance_core::memory::cgroup_memory_limit_bytes(),
-            initial_upload_size(),
-        );
-        Self::with_upload_parallelism(storage, path, parallelism)
-    }
-
-    fn with_upload_parallelism(
-        storage: &Storage,
-        path: &Path,
-        upload_parallelism: usize,
-    ) -> Result<Self> {
-        let upload_parallelism = NonZeroUsize::new(upload_parallelism).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "LANCE_UPLOAD_CONCURRENCY must be greater than zero, got {upload_parallelism}"
-            ))
-        })?;
         Ok(Self {
             state: UploadState::Started(storage.backend()),
             diagnostics: CopyDiagnostics::default(),
+            part_index: 0,
             cursor: 0,
-            upload_parallelism,
             path: Arc::new(path.clone()),
             // Grow lazily while in UploadState::Started so small single-PUT objects
             // (manifests, transactions, small data files) avoid allocating a full
             // initial_upload_size() (5 MiB+) buffer up front.
             buffer: Vec::new(),
-            single_put_mode: PutMode::Overwrite,
+            single_put_mode: WriteCondition::Overwrite,
             pending_single_puts: None,
-            use_constant_size_upload_parts: storage.use_constant_size_upload_parts,
         })
     }
 
@@ -572,463 +364,234 @@ impl ObjectWriter {
         self
     }
 
-    fn current_part_capacity(&self) -> usize {
-        match self.state {
-            UploadState::Started(_) | UploadState::CreatingUpload(_) => initial_upload_size(),
-            _ => self.buffer.capacity(),
-        }
-    }
-
-    pub(crate) fn with_single_put_mode(mut self, mode: PutMode) -> Self {
+    pub(crate) fn with_single_put_mode(mut self, mode: WriteCondition) -> Self {
         self.single_put_mode = mode;
         self
     }
 
-    /// Returns the contents of `buffer` as a `Bytes` object and resets `buffer`.
-    /// The new capacity of `buffer` is determined by the current part index.
-    fn next_part_buffer(buffer: &mut Vec<u8>, part_idx: u16, constant_upload_size: bool) -> Bytes {
-        let new_capacity = if constant_upload_size {
-            // The store does not support variable part sizes, so use the initial size.
-            initial_upload_size()
-        } else {
-            // Increase the upload size every 100 parts. This gives maximum part size of 2.5TB.
-            initial_upload_size().max(((part_idx / 100) as usize + 1) * INITIAL_UPLOAD_STEP)
-        };
-        let new_buffer = Vec::with_capacity(new_capacity);
-        let part = std::mem::replace(buffer, new_buffer);
-        Bytes::from(part)
-    }
-
-    fn put_part(
-        upload: &mut dyn MultipartUpload,
-        buffer: Bytes,
-        part: PartUpload,
-        diagnostics: CopyDiagnostics,
-    ) -> BoxFuture<'static, (Option<Operation>, UploadResult<()>)> {
-        let body_size = buffer.len();
-        log::debug!("MultipartUpload submitting part with {} bytes", body_size);
-        // Stamped before the future is spawned so the reported duration covers
-        // any time the task spent waiting to be polled, not just the request.
-        let queued_at = Instant::now();
-        let operation = diagnostics.submit(CopyOperation::UploadPart {
-            index: part.part_idx,
-            bytes: body_size,
-        });
-        let fut = diagnostics.in_scope(operation, || upload.put_part(buffer.into()));
-        Box::pin(async move {
-            let result = diagnostics
-                .run_submitted(operation, fut)
-                .await
-                .map_err(|source| {
-                    let PartUpload {
-                        path,
-                        part_idx,
-                        parts_in_flight,
-                        part_size,
-                    } = part;
-                    UploadFailure::new(
-                        format!(
-                            "multipart upload of part {part_idx} of {path} failed after {:?} \
-                         ({body_size} bytes, part_size={part_size} bytes, \
-                          parts_in_flight={parts_in_flight} at submission, {})",
-                            queued_at.elapsed(),
-                            upload_settings()
-                        ),
-                        source,
+    fn send_buffer(&mut self) {
+        let data = Bytes::from(std::mem::take(&mut self.buffer));
+        let state = std::mem::replace(&mut self.state, UploadState::Failed);
+        let path = self.path.clone();
+        let diagnostics = self.diagnostics.clone();
+        let index = self.part_index;
+        self.part_index = self.part_index.saturating_add(1);
+        self.state = UploadState::Writing(Box::pin(async move {
+            let mut writer = match state {
+                UploadState::Started(store) => diagnostics
+                    .run(
+                        CopyOperation::CreateMultipart,
+                        store.writer(&path, WriteCondition::Overwrite),
                     )
-                });
-            (operation, result)
-        })
+                    .await
+                    .map_err(|e| {
+                        UploadFailure::new(
+                            format!(
+                                "failed to create multipart upload for {path} ({})",
+                                upload_settings()
+                            ),
+                            e,
+                        )
+                    })?,
+                UploadState::Streaming(writer) => writer,
+                _ => unreachable!(),
+            };
+            let size = data.len();
+            let operation = diagnostics.submit(CopyOperation::UploadPart { index, bytes: size });
+            let started = Instant::now();
+            let result = diagnostics
+                .run_submitted(operation, writer.write(data))
+                .await;
+            diagnostics.collected(operation);
+            if let Err(error) = result {
+                if let Err(e) = writer.abort().await {
+                    log::warn!("Aborting upload for {path}: {e}");
+                }
+                return Err(UploadFailure::new(
+                    format!(
+                        "multipart upload of part {index} ({size} bytes) to {path} failed after {:?} ({})",
+                        started.elapsed(),
+                        upload_settings()
+                    ),
+                    error,
+                ));
+            }
+            Ok(writer)
+        }));
     }
 
-    fn poll_tasks(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::result::Result<(), io::Error> {
-        let mut_self = &mut *self;
-        loop {
-            match &mut mut_self.state {
-                UploadState::Started(_) | UploadState::Done(_) => break,
-                UploadState::CreatingUpload(fut) => match fut.poll_unpin(cx) {
-                    Poll::Ready(Ok(mut upload)) => {
-                        let mut futures = JoinSet::new();
-
-                        // Read before the buffer is swapped out: while creating the
-                        // upload, part 0 was filled to initial_upload_size().
-                        let part_size = mut_self.current_part_capacity();
-                        let data = Self::next_part_buffer(
-                            &mut mut_self.buffer,
-                            0,
-                            mut_self.use_constant_size_upload_parts,
-                        );
-                        futures.spawn(Self::put_part(
-                            upload.as_mut(),
-                            data,
-                            PartUpload {
-                                path: mut_self.path.clone(),
-                                part_idx: 0,
-                                parts_in_flight: 1,
-                                part_size,
-                            },
-                            mut_self.diagnostics.clone(),
-                        ));
-
-                        mut_self.state = UploadState::InProgress {
-                            part_idx: 1, // We just used 0
-                            futures,
-                            upload,
-                        };
-                    }
-                    Poll::Ready(Err(err)) => return Err(err.into_io_error()),
-                    Poll::Pending => break,
-                },
-                UploadState::InProgress { futures, .. } => {
-                    while let Poll::Ready(Some(res)) = futures.poll_join_next(cx) {
-                        match res {
-                            Ok((operation, result)) => {
-                                mut_self.diagnostics.collected(operation);
-                                result.map_err(UploadFailure::into_io_error)?;
-                            }
-                            Err(err) => {
-                                return Err(UploadFailure::from_task(
-                                    format!(
-                                        "multipart upload task for {} did not complete",
-                                        mut_self.path
-                                    ),
-                                    err,
-                                )
-                                .into_io_error());
-                            }
-                        }
-                    }
-                    break;
-                }
-                UploadState::PuttingSingle(fut) | UploadState::Completing(fut) => {
-                    match fut.poll_unpin(cx) {
-                        Poll::Ready(Ok(mut res)) => {
-                            res.size = mut_self.cursor;
-                            mut_self.state = UploadState::Done(res)
-                        }
-                        Poll::Ready(Err(err)) => return Err(err.into_io_error()),
-                        Poll::Pending => break,
-                    }
-                }
+    fn poll_pending(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        let result = match &mut self.state {
+            UploadState::Writing(f) => {
+                std::task::ready!(f.as_mut().poll(cx)).map(UploadState::Streaming)
+            }
+            UploadState::Publishing(f) => {
+                std::task::ready!(f.as_mut().poll(cx)).map(UploadState::Done)
+            }
+            UploadState::Failed => {
+                return Poll::Ready(Err(io::Error::other(format!(
+                    "upload of {} failed or was aborted",
+                    self.path
+                ))));
+            }
+            _ => return Poll::Ready(Ok(())),
+        };
+        match result {
+            Ok(next) => {
+                self.state = next;
+                Poll::Ready(Ok(()))
+            }
+            Err(error) => {
+                self.state = UploadState::Failed;
+                Poll::Ready(Err(error.into_io_error()))
             }
         }
-        Ok(())
     }
 
+    /// Stop staging data. A publication already in progress cannot safely be aborted.
     pub async fn abort(&mut self) {
-        let state = std::mem::replace(&mut self.state, UploadState::Done(WriteResult::default()));
-        if let UploadState::InProgress { mut upload, .. } = state {
-            let _ = upload.abort().await;
+        let state = std::mem::replace(&mut self.state, UploadState::Failed);
+        // Dropping a pending write cancels it. Awaiting it here can block
+        // forever on the very backpressure that prompted cancellation.
+        if let UploadState::Streaming(writer) = state
+            && let Err(error) = writer.abort().await
+        {
+            log::warn!("Aborting upload for {}: {error}", self.path)
+        }
+    }
+
+    fn publish(&mut self) {
+        let state = std::mem::replace(&mut self.state, UploadState::Failed);
+        let path = self.path.clone();
+        let size = self.cursor;
+        let diagnostics = self.diagnostics.clone();
+        let mode = std::mem::take(&mut self.single_put_mode);
+        let bytes = std::mem::take(&mut self.buffer);
+        let single = matches!(state, UploadState::Started(_));
+        let publish = async move {
+            let start = Instant::now();
+            let (stage, result) = match state {
+                UploadState::Started(store) => (
+                    "single PUT",
+                    diagnostics
+                        .run(
+                            CopyOperation::SinglePut,
+                            store.write(&path, bytes.into(), mode),
+                        )
+                        .await,
+                ),
+                UploadState::Streaming(writer) => (
+                    "completing multipart upload",
+                    diagnostics
+                        .run(CopyOperation::CompleteMultipart, writer.finish())
+                        .await,
+                ),
+                _ => unreachable!(),
+            };
+            result
+                .map(|e_tag| WriteResult { size, e_tag })
+                .map_err(|error| {
+                    UploadFailure::new(
+                        format!(
+                            "{stage} of {path} failed after {:?} ({size} bytes, {})",
+                            start.elapsed(),
+                            upload_settings()
+                        ),
+                        error,
+                    )
+                })
+        };
+        if single
+            && let Some(collector) = &self.pending_single_puts
+            && let Ok(handle) = Handle::try_current()
+            && let Some(reservation) = collector.try_reserve(size)
+        {
+            let join = handle.spawn(
+                async move {
+                    let _reservation = reservation;
+                    publish
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| Error::io_source(Box::new(e)))
+                }
+                .in_current_span(),
+            );
+            collector.push(join);
+            self.state = UploadState::Done(WriteResult { size, e_tag: None });
+        } else {
+            self.state = UploadState::Publishing(Box::pin(publish));
         }
     }
 }
 
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
-        // If there is a multipart upload started but not finished, we should abort it.
-        if matches!(self.state, UploadState::InProgress { .. }) {
-            // Take ownership of the state.
-            let state =
-                std::mem::replace(&mut self.state, UploadState::Done(WriteResult::default()));
-            if let UploadState::InProgress { mut upload, .. } = state
-                && let Ok(handle) = Handle::try_current()
-            {
-                handle.spawn(async move {
-                    let _ = upload.abort().await;
-                });
-            }
+        if let UploadState::Streaming(writer) =
+            std::mem::replace(&mut self.state, UploadState::Failed)
+            && let Ok(handle) = Handle::try_current()
+        {
+            handle.spawn(writer.abort());
         }
     }
 }
 
 impl AsyncWrite for ObjectWriter {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<std::result::Result<usize, std::io::Error>> {
-        loop {
-            self.as_mut().poll_tasks(cx)?;
-            // Nothing would wake a Pending zero-length write.
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            if matches!(self.state, UploadState::Done(_)) {
-                return Poll::Ready(Err(io::Error::other(format!(
-                    "cannot write to ObjectWriter for {} after shutdown",
-                    self.path
-                ))));
-            }
-
-            // Fill buffer up to remaining part capacity.
-            let part_capacity = self.current_part_capacity();
-            let remaining_capacity = part_capacity - self.buffer.len();
-            let bytes_to_write = std::cmp::min(remaining_capacity, buf.len());
-            let next = self.cursor.checked_add(bytes_to_write).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    format!("object size exceeds usize::MAX at offset {}", self.cursor),
-                )
-            })?;
-            if bytes_to_write > 0 && matches!(self.state, UploadState::Started(_)) {
-                let new_len = self.buffer.len() + bytes_to_write;
-                if new_len > self.buffer.capacity() {
-                    // Grow lazily for small objects, but cap at part_capacity so
-                    // part 0 never overshoots initial_upload_size().
-                    let target_cap = if self.buffer.capacity() == 0 {
-                        new_len.min(part_capacity)
-                    } else {
-                        self.buffer
-                            .capacity()
-                            .saturating_mul(2)
-                            .max(new_len)
-                            .min(part_capacity)
-                    };
-                    let additional = target_cap - self.buffer.len();
-                    self.buffer.reserve_exact(additional);
-                }
-            }
-            self.buffer.extend_from_slice(&buf[..bytes_to_write]);
-            self.cursor = next;
-
-            // Rust needs a little help to borrow self mutably and immutably at the same time
-            // through a Pin.
-            let mut_self = &mut *self;
-
-            // Instantiate next request, if available.
-            if part_capacity == mut_self.buffer.len() {
-                match &mut mut_self.state {
-                    UploadState::Started(store) => {
-                        let path = mut_self.path.clone();
-                        let store = store.clone();
-                        let started_at = Instant::now();
-                        let diagnostics = mut_self.diagnostics.clone();
-                        let fut = Box::pin(async move {
-                            diagnostics.run(CopyOperation::CreateMultipart, store.put_multipart(path.as_ref())).await.map_err(|source| {
-                                    UploadFailure::new(
-                                        format!(
-                                            "failed to create multipart upload for {path} after {:?} ({})",
-                                            started_at.elapsed(),
-                                            upload_settings()
-                                        ),
-                                        source,
-                                    )
-                                })
-                        });
-                        self.state = UploadState::CreatingUpload(fut);
-                    }
-                    UploadState::InProgress {
-                        upload,
-                        part_idx,
-                        futures,
-                        ..
-                    } if futures.len() < mut_self.upload_parallelism.get() => {
-                        // Read before the buffer is swapped out: capacity is the
-                        // part size this body was filled to, which grows as the
-                        // upload progresses.
-                        let part_size = mut_self.buffer.capacity();
-                        let data = Self::next_part_buffer(
-                            &mut mut_self.buffer,
-                            *part_idx,
-                            mut_self.use_constant_size_upload_parts,
-                        );
-                        let part = PartUpload {
-                            path: mut_self.path.clone(),
-                            part_idx: *part_idx,
-                            parts_in_flight: futures.len() + 1,
-                            part_size,
-                        };
-                        futures.spawn(
-                            Self::put_part(
-                                upload.as_mut(),
-                                data,
-                                part,
-                                mut_self.diagnostics.clone(),
-                            )
-                            .instrument(tracing::Span::current()),
-                        );
-                        *part_idx += 1;
-                    }
-                    _ => {}
-                }
-            }
-
-            self.as_mut().poll_tasks(cx)?;
-
-            if bytes_to_write > 0 {
-                return Poll::Ready(Ok(bytes_to_write));
-            }
-
-            // The final poll can reap parts or finish creating the upload after
-            // the checks above, freeing buffer space or an upload slot. Retry
-            // instead of returning Pending while progress is already possible.
-            if self.buffer.len() < self.current_part_capacity()
-                || matches!(&self.state, UploadState::InProgress { futures, .. }
-                    if futures.len() < self.upload_parallelism.get())
-            {
-                continue;
-            }
-            return Poll::Pending;
+    ) -> Poll<io::Result<usize>> {
+        std::task::ready!(self.poll_pending(cx))?;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        if matches!(self.state, UploadState::Done(_)) {
+            return Poll::Ready(Err(io::Error::other(format!(
+                "cannot write to ObjectWriter for {} after shutdown",
+                self.path
+            ))));
+        }
+        if self.buffer.len() == initial_upload_size() {
+            self.send_buffer();
+            std::task::ready!(self.poll_pending(cx))?;
+        }
+        let n = buf.len().min(initial_upload_size() - self.buffer.len());
+        let cursor = self.cursor.checked_add(n).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::FileTooLarge, "ObjectWriter cursor overflow")
+        })?;
+        if self.buffer.len() + n > self.buffer.capacity() {
+            let desired = (self.buffer.capacity() * 2)
+                .max(self.buffer.len() + n)
+                .min(initial_upload_size());
+            let extra = desired - self.buffer.len();
+            self.buffer.reserve_exact(extra);
+        }
+        self.buffer.extend_from_slice(&buf[..n]);
+        self.cursor = cursor;
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-        self.as_mut().poll_tasks(cx)?;
-
-        match &self.state {
-            UploadState::Started(_) | UploadState::Done(_) => Poll::Ready(Ok(())),
-            UploadState::CreatingUpload(_)
-            | UploadState::Completing(_)
-            | UploadState::PuttingSingle(_) => Poll::Pending,
-            // In-flight parts are spawned tasks, so the runtime drives them
-            // whether or not this writer is polled again; `poll_tasks` above
-            // only reaps them. Waiting for them here would serialize every part
-            // upload behind the caller's next batch, because callers flush once
-            // per batch. `poll_shutdown` still drains them before completing the
-            // upload, which is the only point at which the object becomes
-            // readable. Note this never flushed the tail buffer either, so it
-            // was not a "all data has reached the destination" barrier to begin
-            // with.
-            UploadState::InProgress { .. } => Poll::Ready(Ok(())),
-        }
+    ) -> Poll<io::Result<()>> {
+        self.poll_pending(cx)
     }
 
     fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), std::io::Error>> {
-        loop {
-            self.as_mut().poll_tasks(cx)?;
-
-            // Rust needs a little help to borrow self mutably and immutably at the same time
-            // through a Pin.
-            let mut_self = &mut *self;
-            match &mut mut_self.state {
-                UploadState::Done(_) => return Poll::Ready(Ok(())),
-                UploadState::CreatingUpload(_)
-                | UploadState::PuttingSingle(_)
-                | UploadState::Completing(_) => return Poll::Pending,
-                UploadState::Started(_) => {
-                    // If we didn't start a multipart upload, we can just do a single put.
-                    let part = std::mem::take(&mut mut_self.buffer);
-                    let path = mut_self.path.clone();
-                    let mode = std::mem::take(&mut mut_self.single_put_mode);
-                    let diagnostics = mut_self.diagnostics.clone();
-                    if let Some(collector) = mut_self.pending_single_puts.as_ref()
-                        && let Ok(handle) = Handle::try_current()
-                        && let Some(reservation) = collector.try_reserve(part.len())
-                    {
-                        let size = part.len();
-                        let this = std::mem::replace(
-                            &mut mut_self.state,
-                            UploadState::Done(WriteResult { size, e_tag: None }),
-                        );
-                        let UploadState::Started(store) = this else {
-                            unreachable!();
-                        };
-                        tracing::Span::current().record("part_count", 1_u64);
-                        let started_at = Instant::now();
-                        let span = tracing::Span::current();
-                        let join = handle.spawn(
-                            async move {
-                                let _reservation = reservation;
-                                diagnostics
-                                    .run(
-                                        CopyOperation::SinglePut,
-                                        store.put_opts(&path, part.into(), mode.into()),
-                                    )
-                                    .await
-                                    .map_err(|source| {
-                                        Error::io(
-                                            UploadFailure::new(
-                                                format!(
-                                                    "single PUT of {path} failed after {:?} ({size} bytes, {})",
-                                                    started_at.elapsed(),
-                                                    upload_settings()
-                                                ),
-                                                source,
-                                            )
-                                            .to_string(),
-                                        )
-                                    })?;
-                                Ok(())
-                            }
-                            .instrument(span),
-                        );
-                        collector.push(join);
-                        return Poll::Ready(Ok(()));
-                    }
-                    mut_self
-                        .state
-                        .started_to_putting_single(path, part, mode, diagnostics);
-                }
-                UploadState::InProgress {
-                    upload,
-                    futures,
-                    part_idx,
-                } => {
-                    // Flush final batch
-                    if !mut_self.buffer.is_empty()
-                        && futures.len() < mut_self.upload_parallelism.get()
-                    {
-                        // We can just use `take` since we don't need the buffer anymore.
-                        let part_size = mut_self.buffer.capacity();
-                        let data = Bytes::from(std::mem::take(&mut mut_self.buffer));
-                        let part = PartUpload {
-                            path: mut_self.path.clone(),
-                            part_idx: *part_idx,
-                            parts_in_flight: futures.len() + 1,
-                            part_size,
-                        };
-                        // Counted like every other part so the part total
-                        // reported when completing the upload is accurate.
-                        *part_idx += 1;
-                        futures.spawn(
-                            Self::put_part(
-                                upload.as_mut(),
-                                data,
-                                part,
-                                mut_self.diagnostics.clone(),
-                            )
-                            .instrument(tracing::Span::current()),
-                        );
-                        // We need to go back to beginning of loop to poll the
-                        // new feature and get the waker registered on the ctx.
-                        continue;
-                    }
-
-                    // We handle the transition from in progress to completing here.
-                    if futures.is_empty() {
-                        // No task can wake this writer if the tail could not be submitted.
-                        // Never report success while accepted bytes remain buffered.
-                        if !mut_self.buffer.is_empty() {
-                            return Poll::Ready(Err(io::Error::other(format!(
-                                "cannot complete multipart upload of {}: {} bytes remain buffered \
-                                 with no outstanding parts (LANCE_UPLOAD_CONCURRENCY={})",
-                                mut_self.path,
-                                mut_self.buffer.len(),
-                                mut_self.upload_parallelism
-                            ))));
-                        }
-                        let path = mut_self.path.clone();
-                        let bytes_written = mut_self.cursor;
-                        mut_self.state.in_progress_to_completing(
-                            path,
-                            bytes_written,
-                            mut_self.diagnostics.clone(),
-                        );
-                    } else {
-                        return Poll::Pending;
-                    }
-                }
-            }
+    ) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_pending(cx))?;
+        if matches!(self.state, UploadState::Done(_)) {
+            return Poll::Ready(Ok(()));
         }
+        if matches!(self.state, UploadState::Streaming(_)) && !self.buffer.is_empty() {
+            self.send_buffer();
+            std::task::ready!(self.poll_pending(cx))?;
+        }
+        self.publish();
+        self.poll_pending(cx)
     }
 }
 
@@ -1431,10 +994,10 @@ fn get_inode(_metadata: &std::fs::Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use crate::storage::{
-        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, UploadPart,
+        Metadata, ReadOptions, ReadResponse, Result as StorageResult, StatOptions, WriteCondition,
+        WritePayload,
     };
-    use futures::stream::BoxStream;
+
     use rstest::rstest;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -1477,8 +1040,9 @@ mod tests {
     }
 
     fn rejected(stage: &'static str) -> StorageError {
-        StorageError::Generic {
-            store: "FailingUploadStore",
+        StorageError::Io {
+            status: None,
+            retryable: true,
             source: format!("{stage} rejected by test").into(),
         }
     }
@@ -1491,48 +1055,51 @@ mod tests {
         gate: Option<Arc<Semaphore>>,
         observations: Arc<UploadObservations>,
         next_part: usize,
+        pending: tokio::task::JoinSet<StorageResult<()>>,
     }
 
     #[async_trait]
-    impl MultipartUpload for FailingUpload {
-        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+    impl crate::storage::StorageWriter for FailingUpload {
+        async fn write(&mut self, data: bytes::Bytes) -> crate::storage::Result<()> {
             let fails = self.fail_at == FailAt::PutPart;
-            let part_idx = self.next_part;
+            let part = self.next_part;
             self.next_part += 1;
-            let gate = self.gate.clone();
             let observations = self.observations.clone();
-            Box::pin(async move {
+            let gate = self.gate.clone();
+            let gated = gate.is_some();
+            let write = async move {
                 observations.started.add_permits(1);
                 if let Some(gate) = gate {
-                    // `forget` keeps the permit from being returned on drop, so
-                    // adding N permits releases exactly N parts.
                     gate.acquire_owned().await.unwrap().forget();
                 }
                 if fails {
                     return Err(rejected("part"));
                 }
-                let body = data
-                    .iter()
-                    .flat_map(|chunk| chunk.iter().copied())
-                    .collect();
-                observations.parts.lock().unwrap().push((part_idx, body));
+                observations
+                    .parts
+                    .lock()
+                    .unwrap()
+                    .push((part, data.to_vec()));
                 Ok(())
-            })
+            };
+            if gated {
+                self.pending.spawn(write);
+                Ok(())
+            } else {
+                write.await
+            }
         }
-
-        async fn complete(&mut self) -> StorageResult<PutResult> {
+        async fn finish(mut self: Box<Self>) -> crate::storage::Result<Option<String>> {
+            while let Some(result) = self.pending.join_next().await {
+                result.unwrap()?;
+            }
             if self.fail_at == FailAt::Complete {
                 Err(rejected("complete"))
             } else {
-                Ok(PutResult {
-                    e_tag: None,
-                    version: None,
-                    extensions: Default::default(),
-                })
+                Ok(None)
             }
         }
-
-        async fn abort(&mut self) -> StorageResult<()> {
+        async fn abort(self: Box<Self>) -> crate::storage::Result<()> {
             Ok(())
         }
     }
@@ -1576,28 +1143,26 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for FailingUploadStore {
-        async fn put_opts(
+        fn capabilities(&self) -> crate::storage::Capabilities {
+            Default::default()
+        }
+        async fn write(
             &self,
             _location: &Path,
-            _bytes: PutPayload,
-            _opts: PutOptions,
-        ) -> StorageResult<PutResult> {
+            _bytes: WritePayload,
+            _opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
             if self.fail_at == FailAt::SinglePut {
                 Err(rejected("single put"))
             } else {
-                Ok(PutResult {
-                    e_tag: None,
-                    version: None,
-                    extensions: Default::default(),
-                })
+                Ok(None)
             }
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             _location: &Path,
-            _opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
+            _opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
             if self.fail_at == FailAt::CreateMultipart {
                 Err(rejected("create multipart"))
             } else {
@@ -1606,71 +1171,41 @@ mod tests {
                     gate: self.gate.clone(),
                     observations: self.observations.clone(),
                     next_part: 0,
+                    pending: tokio::task::JoinSet::new(),
                 }))
             }
         }
-
-        async fn get_opts(
+        async fn stat(&self, _location: &Path, _options: StatOptions) -> StorageResult<Metadata> {
+            unimplemented!()
+        }
+        async fn read(
             &self,
             _location: &Path,
-            _options: GetOptions,
-        ) -> StorageResult<GetResult> {
+            _options: ReadOptions,
+        ) -> StorageResult<ReadResponse> {
             unimplemented!()
         }
-
-        async fn get_ranges(
+        async fn delete(
             &self,
-            _location: &Path,
-            _ranges: &[std::ops::Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
+            _targets: &[crate::storage::DeleteTarget],
+        ) -> crate::storage::Result<crate::storage::DeleteReport> {
             unimplemented!()
         }
-
-        fn delete_stream(
+        fn list(
             &self,
-            _locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
+            _req: crate::storage::ListRequest,
+        ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>>
+        {
             unimplemented!()
         }
-
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        async fn copy(&self, _from: &Path, _to: &Path, _opts: WriteCondition) -> StorageResult<()> {
             unimplemented!()
         }
-
-        fn list_with_offset(
-            &self,
-            _prefix: Option<&Path>,
-            _offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            unimplemented!()
-        }
-
-        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
-            unimplemented!()
-        }
-
-        async fn list_paginated(
-            &self,
-            _prefix: Option<&str>,
-            _options: crate::storage::PaginatedListOptions,
-        ) -> StorageResult<crate::storage::PaginatedListResult> {
-            unimplemented!()
-        }
-
-        async fn copy_opts(
+        async fn rename(
             &self,
             _from: &Path,
             _to: &Path,
-            _opts: CopyOptions,
-        ) -> StorageResult<()> {
-            unimplemented!()
-        }
-
-        async fn rename_opts(
-            &self,
-            _from: &Path,
-            _to: &Path,
-            _opts: RenameOptions,
+            _opts: WriteCondition,
         ) -> StorageResult<()> {
             unimplemented!()
         }
@@ -1721,14 +1256,6 @@ mod tests {
             "should report the body size: {message}"
         );
         assert!(
-            message.contains(&format!("part_size={} bytes", initial_upload_size())),
-            "should report the part size in effect: {message}"
-        );
-        assert!(
-            message.contains("parts_in_flight="),
-            "should report upload concurrency in use: {message}"
-        );
-        assert!(
             message.contains("LANCE_INITIAL_UPLOAD_SIZE")
                 && message.contains("LANCE_UPLOAD_CONCURRENCY"),
             "should report the knobs governing the request: {message}"
@@ -1749,38 +1276,6 @@ mod tests {
             message.contains("failed after"),
             "should report how long the request took: {message}"
         );
-    }
-
-    // `part_size` in the failure message is the live buffer capacity, which is
-    // what makes it report the size actually in effect. The part size grows
-    // every 100 parts, so on a long upload that diverges from
-    // LANCE_INITIAL_UPLOAD_SIZE by a multiple; reporting only the configured
-    // value would understate a late part by that factor. Reaching part 100
-    // through the writer would mean allocating hundreds of MiB, so the growth
-    // is asserted on the buffer the message reads from.
-    #[test]
-    fn test_part_buffer_capacity_tracks_grown_part_size() {
-        let mut buffer = Vec::<u8>::with_capacity(initial_upload_size());
-        assert_eq!(buffer.capacity(), initial_upload_size());
-
-        let _ = ObjectWriter::next_part_buffer(&mut buffer, 0, false);
-        assert_eq!(
-            buffer.capacity(),
-            initial_upload_size(),
-            "early parts stay at the configured size"
-        );
-
-        let _ = ObjectWriter::next_part_buffer(&mut buffer, 100, false);
-        assert_eq!(
-            buffer.capacity(),
-            initial_upload_size().max(2 * INITIAL_UPLOAD_STEP),
-            "the part size has grown past the first step"
-        );
-
-        // A store pinned to constant part sizes never grows, so the reported
-        // size stays equal to the configured one.
-        let _ = ObjectWriter::next_part_buffer(&mut buffer, 100, true);
-        assert_eq!(buffer.capacity(), initial_upload_size());
     }
 
     #[tokio::test]
@@ -1999,19 +1494,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_zero_upload_parallelism_rejected() {
-        let store = Storage::memory();
-        let path = Path::from("zero-concurrency.lance");
-        let error = ObjectWriter::with_upload_parallelism(&store, &path, 0)
-            .err()
-            .expect("zero concurrency must be rejected");
-
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("LANCE_UPLOAD_CONCURRENCY"));
-        assert!(error.to_string().contains("got 0"));
-    }
-
     #[rstest]
     #[case::empty(0, 0)]
     #[case::below_boundary(1, -1)]
@@ -2019,19 +1501,10 @@ mod tests {
     #[case::above_boundary(1, 16)]
     #[case::multipart_tail(2, 1)]
     #[tokio::test]
-    async fn test_upload_parallelism_round_trip(
-        #[case] full_parts: usize,
-        #[case] tail: isize,
-        #[values(Some(1), None)] upload_parallelism: Option<usize>,
-    ) {
+    async fn test_upload_size_boundaries(#[case] full_parts: usize, #[case] tail: isize) {
         let store = Storage::memory();
         let path = Path::from("round-trip.lance");
-        let mut writer = match upload_parallelism {
-            Some(upload_parallelism) => {
-                ObjectWriter::with_upload_parallelism(&store, &path, upload_parallelism).unwrap()
-            }
-            None => ObjectWriter::new(&store, &path).await.unwrap(),
-        };
+        let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
         let size = (initial_upload_size() * full_parts)
             .checked_add_signed(tail)
             .unwrap();
@@ -2080,13 +1553,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_shutdown_waits_for_tail_at_concurrency_one() {
+    async fn test_shutdown_waits_for_tail() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
         let lance_store = Storage::memory().with_test_backend(Arc::new(store));
-        let mut writer =
-            ObjectWriter::with_upload_parallelism(&lance_store, &Path::from("gated-tail.lance"), 1)
-                .unwrap();
+        let mut writer = ObjectWriter::new(&lance_store, &Path::from("gated-tail.lance"))
+            .await
+            .unwrap();
         let payload = (0..initial_upload_size() + 16)
             .map(|i| i as u8)
             .collect::<Vec<_>>();
@@ -2094,9 +1567,7 @@ mod tests {
         await_part_in_flight(&observations).await;
 
         assert!(futures::poll!(Box::pin(AsyncWriteExt::shutdown(&mut writer))).is_pending());
-        assert_eq!(writer.buffer.len(), 16);
-        assert!(matches!(writer.state, UploadState::InProgress { .. }));
-
+        assert!(matches!(writer.state, UploadState::Publishing(_)));
         gate.add_permits(GATE_RELEASE);
         let result = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(result.size, payload.len());
@@ -2157,16 +1628,12 @@ mod tests {
         let mut writer = ObjectWriter::new(&lance_store, &path).await.unwrap();
         let upload = lance_store
             .backend()
-            .put_multipart_opts(&path, PutMultipartOptions::default())
+            .writer(&path, WriteCondition::default())
             .await
             .unwrap();
 
         // Construct the post-drain state directly, without a timing-dependent race.
-        writer.state = UploadState::InProgress {
-            part_idx: 0,
-            upload,
-            futures: JoinSet::new(),
-        };
+        writer.state = UploadState::Streaming(upload);
         writer.buffer = vec![0; 32];
         let capacity = writer.buffer.capacity();
         writer.buffer.resize(capacity, 0);
@@ -2209,14 +1676,10 @@ mod tests {
 
         let upload = store
             .backend()
-            .put_multipart_opts(&path, PutMultipartOptions::default())
+            .writer(&path, WriteCondition::default())
             .await
             .unwrap();
-        writer.state = UploadState::InProgress {
-            part_idx: 0,
-            upload,
-            futures: JoinSet::new(),
-        };
+        writer.state = UploadState::Streaming(upload);
         writer.buffer = vec![0; 32];
         writer.buffer.resize(writer.buffer.capacity(), 0);
         writer.cursor = writer.buffer.len();
@@ -2267,6 +1730,15 @@ mod tests {
             .await
             .unwrap();
         object_writer.abort().await;
+        assert!(object_writer.write_all(b"x").await.is_err());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        object_writer.state = UploadState::Writing(Box::pin(async move {
+            rx.await.unwrap();
+            panic!("cancelled write resumed")
+        }));
+        assert!(futures::poll!(Box::pin(object_writer.abort())).is_ready());
+        assert!(tx.is_closed());
     }
 
     #[tokio::test]
@@ -2543,44 +2015,6 @@ mod tests {
         assert_eq!(on_disk, expected);
     }
 
-    #[test]
-    fn test_effective_upload_parallelism_respects_cgroup_and_env_override() {
-        let mib = 1024 * 1024;
-        let part = 5 * mib as usize;
-        // Constrained cgroups (< 2 GiB) bound in-flight multipart upload buffers.
-        assert_eq!(
-            effective_upload_parallelism(10, false, Some(256 * mib), part),
-            2
-        );
-        assert_eq!(
-            effective_upload_parallelism(10, false, Some(512 * mib), part),
-            5
-        );
-        assert_eq!(
-            effective_upload_parallelism(10, false, Some(64 * mib), part),
-            1
-        );
-        // >= 2 GiB production pods and uncapped hosts keep full parallelism.
-        assert_eq!(
-            effective_upload_parallelism(10, false, Some(2048 * mib), part),
-            10
-        );
-        assert_eq!(
-            effective_upload_parallelism(10, false, Some(4096 * mib), part),
-            10
-        );
-        assert_eq!(effective_upload_parallelism(10, false, None, part), 10);
-        // Explicit LANCE_UPLOAD_CONCURRENCY override and zero-validation stay untouched.
-        assert_eq!(
-            effective_upload_parallelism(10, true, Some(256 * mib), part),
-            10
-        );
-        assert_eq!(
-            effective_upload_parallelism(0, false, Some(256 * mib), part),
-            0
-        );
-    }
-
     #[tokio::test]
     async fn test_object_writer_grows_initial_buffer_lazily() {
         let store = Storage::memory();
@@ -2647,13 +2081,10 @@ mod tests {
         let bytes = vec![0xab_u8; 1024 * 1024];
 
         for i in 0..32 {
-            let mut writer = ObjectWriter::with_upload_parallelism(
-                &store,
-                &Path::from(format!("data/{i}.lance")),
-                1,
-            )
-            .unwrap()
-            .with_pending_single_put_collector(pending.clone());
+            let mut writer = ObjectWriter::new(&store, &Path::from(format!("data/{i}.lance")))
+                .await
+                .unwrap()
+                .with_pending_single_put_collector(pending.clone());
             writer.write_all(&bytes).await.unwrap();
             Writer::shutdown(&mut writer).await.unwrap();
             assert!(
@@ -2702,7 +2133,8 @@ mod tests {
         assert_eq!(pending.reserved_bytes(), 2048);
 
         let path = Path::from("data/awaited_fallback.lance");
-        let mut writer = ObjectWriter::with_upload_parallelism(&store, &path, 1)
+        let mut writer = ObjectWriter::new(&store, &path)
+            .await
             .unwrap()
             .with_pending_single_put_collector(pending.clone());
         writer.write_all(&payload).await.unwrap();
@@ -2719,7 +2151,8 @@ mod tests {
         assert_eq!(pending.reserved_bytes(), 0);
 
         let path2 = Path::from("data/deferred_after_release.lance");
-        let mut writer = ObjectWriter::with_upload_parallelism(&store, &path2, 1)
+        let mut writer = ObjectWriter::new(&store, &path2)
+            .await
             .unwrap()
             .with_pending_single_put_collector(pending.clone());
         writer.write_all(&payload).await.unwrap();

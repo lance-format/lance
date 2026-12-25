@@ -1113,7 +1113,10 @@ impl<'a> CleanupTask<'a> {
         let batch_size = if execution.fence.is_some() {
             1
         } else {
-            BULK_DELETE_BATCH_FILES
+            store
+                .capabilities()
+                .max_delete_batch
+                .map_or(1, |v| v.get().min(BULK_DELETE_BATCH_FILES))
         };
         let mut sub_batches = Vec::with_capacity(bulk.len().div_ceil(batch_size));
         let mut current = Vec::with_capacity(batch_size);
@@ -1228,130 +1231,72 @@ impl<'a> CleanupTask<'a> {
             Error::invalid_input(format!("cleanup delete semaphore closed: {error}"))
         })?;
 
-        let mut pending: HashMap<Path, CleanupFile> = files
-            .into_iter()
-            .map(|file| (file.path.clone(), file))
-            .collect();
-        let paths = pending.keys().cloned().collect::<Vec<_>>();
-        if execution.fence.is_some() {
-            if let Some(limiter) = &execution.limiter {
+        let paths = files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        if let Some(limiter) = &execution.limiter {
+            for _ in &paths {
                 limiter.lock().await.tick().await;
             }
-            execution.check().await?;
         }
+        execution.check().await?;
         telemetry::record_delete_request(paths.len());
-
-        // The bulk API consumes a `'static` stream. Feed it owned paths and apply the
-        // path-rate limit as the store pulls them, so a batch cannot admit more paths
-        // than the configured rate.
-        let limiter_execution = Arc::clone(&execution);
-        let locations = stream::iter(paths)
-            .then(move |path| {
-                let execution = Arc::clone(&limiter_execution);
-                async move {
-                    if execution.fence.is_none()
-                        && let Some(limiter) = &execution.limiter
-                    {
-                        let mut ticker = limiter.lock().await;
-                        ticker.tick().await;
-                    }
-                    Ok::<Path, lance_io::storage::Error>(path)
-                }
-            })
-            .boxed();
-
-        let mut results = store.delete_stream(locations);
-        let mut errors_without_path = 0u64;
-        let mut isolated_failures = 0u64;
-        let mut first_error: Option<lance_io::storage::Error> = None;
-        while let Some(outcome) = results.next().await {
-            if payload_limit.is_some() {
-                // Only a typed denial from a single-key operation proves isolation.
-                // HTTP status errors (including 408/504) and opaque request failures
-                // have no reliable per-key attribution, even for a one-key request.
-                let (path, failed) = match &outcome {
-                    Ok(path) => (path.clone(), false),
-                    // S3 maps a request-level DeleteObjects 404 to NotFound with
-                    // the joined keys as its path. A wrapped Lance NotFound loses
-                    // that source, so even an exact path match is ambiguous.
-                    Err(lance_io::storage::Error::NotFound { path, source })
-                        if source.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                            e.kind() == std::io::ErrorKind::NotFound && e.get_ref().is_none()
-                        }) =>
-                    {
-                        (Path::parse(path)?, false)
-                    }
-                    Err(lance_io::storage::Error::PermissionDenied { path, source })
-                        if source.is::<lance_io::storage::DeletePermissionDenied>()
-                            || source.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                                e.kind() == std::io::ErrorKind::PermissionDenied
-                                    && e.get_ref().is_none()
-                            }) =>
-                    {
-                        (Path::parse(path)?, true)
-                    }
-                    Err(error) => {
+        let mut failed = 0;
+        let mut first_error = None;
+        match store.delete_batch(&paths).await {
+            Err(error) if payload_limit.is_some() => {
+                return Err(Error::Cleanup {
+                    message: format!("payload batch delete failed: {error}"),
+                });
+            }
+            Err(error) => {
+                failed = files.len() as u64;
+                first_error = Some(error);
+            }
+            Ok(report) => {
+                if let Some(error) = report.request_error {
+                    if payload_limit.is_some() {
                         return Err(Error::Cleanup {
                             message: format!("payload batch delete failed: {error}"),
                         });
                     }
-                };
-                let file = pending.remove(&path).ok_or_else(|| Error::Cleanup {
-                    message: format!("unexpected payload delete result for {path}"),
-                })?;
-                if failed {
-                    isolated_failures += 1;
-                    first_error = first_error.or_else(|| outcome.err());
-                } else {
-                    cleanup_result.lock().unwrap().record_file(
-                        &file,
-                        candidate_file_limit,
-                        track_removed_manifests,
-                    );
+                    first_error = Some(error);
                 }
-                continue;
-            }
-            match outcome {
-                Ok(path) => {
-                    if let Some(file) = pending.remove(&path) {
-                        cleanup_result.lock().unwrap().record_file(
-                            &file,
-                            candidate_file_limit,
-                            track_removed_manifests,
-                        );
-                    }
-                }
-                Err(error) => {
-                    // A path that is already gone is the outcome we wanted.
-                    if let lance_io::storage::Error::NotFound { path, .. } = &error {
-                        if let Ok(path) = Path::parse(path.as_str())
-                            && let Some(file) = pending.remove(&path)
-                        {
+                for (file, outcome) in files.iter().zip(report.outcomes) {
+                    match outcome {
+                        Ok(()) | Err(lance_io::storage::Error::NotFound { .. }) => {
                             cleanup_result.lock().unwrap().record_file(
-                                &file,
+                                file,
                                 candidate_file_limit,
                                 track_removed_manifests,
                             );
                         }
-                        continue;
-                    }
-                    errors_without_path += 1;
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                        Err(error) => {
+                            if payload_limit.is_some()
+                                && !matches!(
+                                    error,
+                                    lance_io::storage::Error::PermissionDenied { .. }
+                                )
+                            {
+                                return Err(Error::Cleanup {
+                                    message: format!("payload batch delete failed: {error}"),
+                                });
+                            }
+                            failed += 1;
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
             }
         }
-
-        // A whole-request failure comes back as one error and leaves every path of the
-        // request unresolved. Some stores also report per-path failures without the
-        // path. Counting the unresolved candidates is conservative and never
-        // under-counts failures.
-        let failed = isolated_failures + (pending.len() as u64).max(errors_without_path);
         if failed > 0 {
             let mut result = cleanup_result.lock().unwrap();
             if let Some(limit) = payload_limit
-                && (!pending.is_empty() || result.stats.failed_deletes + failed > limit)
+                && (!matches!(
+                    first_error,
+                    Some(lance_io::storage::Error::PermissionDenied { .. })
+                ) || result.stats.failed_deletes + failed > limit)
             {
                 return Err(Error::Cleanup {
                     message: format!(

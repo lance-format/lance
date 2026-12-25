@@ -41,7 +41,7 @@ async fn reject_invalid_detached_version(
         store.copy(head, &target).await.unwrap();
     } else if scheme == "V2" {
         store
-            .rename_if_not_exists(head, &dir.join("1.manifest"))
+            .publish_staged_if_absent(head, &dir.join("1.manifest"))
             .await
             .unwrap();
     }

@@ -298,7 +298,6 @@ mod s3 {
                 Ok(config)
             } else {
                 let mut config = BackendConfig::new(memory, "s3");
-                config.list_is_lexically_ordered = true;
                 config.io_parallelism = 1;
 
                 Ok(config)
@@ -577,7 +576,7 @@ mod s3 {
         .await
         .unwrap();
         assert!(store.commit_handler_type().is_some());
-        assert!(store.list_is_lexically_ordered);
+        assert!(store.capabilities().ordered_list);
         let tailer = WalTailer::new(store.clone(), base, "", Uuid::new_v4());
         assert!(
             store

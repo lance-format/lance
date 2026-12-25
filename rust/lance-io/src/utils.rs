@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::traits::{ProtoStruct, Reader};
 use lance_core::{Error, Result};
 
+pub mod blob;
+pub mod tempfile;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
 pub mod tracking_store;
@@ -490,7 +492,7 @@ mod tests {
             .try_next()
             .await
             .unwrap_err();
-        assert!(matches!(error, crate::storage::Error::External { .. }));
+        assert!(matches!(error, crate::storage::Error::Io { .. }));
         assert!(error.to_string().contains("chunk_size=0"), "{error}");
     }
 

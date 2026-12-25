@@ -669,7 +669,7 @@ impl TableBuilder {
                 .resolve_version_location(&base_path, version, &storage)
                 .await?
         } else {
-            if storage.scheme() != "s3" || !storage.list_is_lexically_ordered {
+            if storage.scheme() != "s3" || !storage.capabilities().ordered_list {
                 return Err(Error::backpressure(
                     "admitted FTS latest snapshot discovery requires ordered S3 listing",
                 ));

@@ -3062,7 +3062,7 @@ mod tests {
             .unwrap();
         patched.extend_from_slice(crate::format::MAGIC);
 
-        let patched_path = lance_core::utils::tempfile::TempObjFile::default();
+        let patched_path = lance_io::utils::tempfile::TempObjFile::default();
         fs.storage.put(&patched_path, &patched).await.unwrap();
 
         let scan = ScanScheduler::new(

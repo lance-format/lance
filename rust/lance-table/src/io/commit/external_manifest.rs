@@ -16,7 +16,7 @@ use lance_core::utils::tracing::{
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::storage::Storage;
-use lance_io::storage::{Error as StorageError, ObjectMeta, Path};
+use lance_io::storage::{Error as StorageError, Metadata, Path};
 use log::warn;
 use tracing::info;
 
@@ -451,7 +451,7 @@ impl ExternalManifestCommitHandler {
 
     fn with_verified_metadata(
         location: ManifestLocation,
-        meta: ObjectMeta,
+        meta: Metadata,
     ) -> Result<ManifestLocation> {
         if let Some(expected) = location.size {
             Self::check_manifest_size(&location, expected, meta.size)?;
@@ -668,7 +668,7 @@ impl ExternalManifestCommitHandler {
             .map_err(|_| Error::not_found(format!("{}@{}", base_path, version)))?
             .path;
         match storage.stat(&path).await {
-            Ok(ObjectMeta { size, e_tag, .. }) => {
+            Ok(Metadata { size, e_tag, .. }) => {
                 if !is_detached_version(version) {
                     let res = self
                         .external_manifest_store
@@ -1418,7 +1418,7 @@ mod tests {
     use bytes::Bytes;
     use lance_core::datatypes::Schema;
     use lance_file::version::LanceFileVersion;
-    use lance_io::storage::PutPayload;
+    use lance_io::storage::WritePayload;
     use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use tokio::sync::Notify;
 
@@ -1642,7 +1642,7 @@ mod tests {
         };
         let err = resolve().await.unwrap_err();
         assert!(
-            matches!(&err, Error::CorruptFile { path, .. } if path == &registered),
+            matches!(&err, Error::CorruptFile { path, .. } if path == registered.as_ref()),
             "{err}"
         );
         assert!(err.to_string().contains("version 1"), "{err}");
@@ -1675,7 +1675,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
+            .put_payload(&final_path, WritePayload::from_static(b"manifest"))
             .await
             .unwrap();
         let final_meta = storage.stat(&final_path).await.unwrap();
@@ -1711,7 +1711,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
+            .put_payload(&final_path, WritePayload::from_static(b"manifest"))
             .await
             .unwrap();
         let final_meta = storage.stat(&final_path).await.unwrap();
@@ -1769,7 +1769,7 @@ mod tests {
         storage
             .put_payload(
                 &committed.path,
-                PutPayload::from(vec![0_u8; original.size as usize]),
+                WritePayload::from(vec![0_u8; original.size as usize]),
             )
             .await
             .unwrap();
@@ -1839,7 +1839,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
+            .put_payload(&final_path, WritePayload::from_static(b"manifest"))
             .await
             .unwrap();
         let final_meta = storage.stat(&final_path).await.unwrap();
@@ -1868,7 +1868,7 @@ mod tests {
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
 
         storage
-            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
+            .put_payload(&final_path, WritePayload::from_static(b"manifest"))
             .await
             .unwrap();
         let final_meta = storage.stat(&final_path).await.unwrap();

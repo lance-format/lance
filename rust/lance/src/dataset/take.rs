@@ -1357,7 +1357,6 @@ mod test {
     #[tokio::test(flavor = "current_thread")]
     async fn dataset_take_records_cloud_transport() {
         let mut config = BackendConfig::new(memory_backend(), "s3").with_block_size(64 * 1024);
-        config.list_is_lexically_ordered = true;
         config.io_parallelism = 8;
         config.is_local = false;
         config.is_remote = true;

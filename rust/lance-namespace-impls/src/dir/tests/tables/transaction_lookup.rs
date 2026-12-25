@@ -2,12 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use futures::stream::BoxStream;
 use lance_io::storage::StorageProvider;
 use lance_io::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult,
+    Metadata, ReadOptions, ReadResponse, Result as OSResult, StatOptions, StorageWriter,
+    WriteCondition, WritePayload,
 };
 use lance_namespace::models::DescribeTransactionRequest;
 
@@ -57,26 +55,27 @@ impl std::fmt::Display for ProbeStore {
 
 #[async_trait]
 impl StorageBackend for ProbeStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.inner.put_opts(path, payload, options).await
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> OSResult<Option<String>> {
+        self.inner.write(path, payload, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        options: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        options: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        self.inner.writer(path, options).await
     }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> OSResult<GetResult> {
-        if !options.head || path.extension() != Some("manifest") {
-            return self.inner.get_opts(path, options).await;
+    async fn stat(&self, path: &Path, options: StatOptions) -> OSResult<Metadata> {
+        if path.extension() != Some("manifest") {
+            return self.inner.stat(path, options).await;
         }
         self.probe.lookups.fetch_add(1, Ordering::SeqCst);
         let in_flight = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -85,61 +84,37 @@ impl StorageBackend for ProbeStore {
             .peak_in_flight
             .fetch_max(in_flight, Ordering::SeqCst);
         if self.probe.failing_manifest.lock().unwrap().as_deref() == path.filename() {
-            return Err(StorageError::Generic {
-                store: "ProbeStore",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: "injected lookup failure".into(),
             });
         }
         // Let every lookup in the window start before any of them finishes.
         tokio::task::yield_now().await;
-        self.inner.get_opts(path, options).await
+        self.inner.stat(path, options).await
     }
-
-    async fn get_ranges(
+    async fn read(&self, path: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
+        self.inner.read(path, options).await
+    }
+    async fn delete(
         &self,
-        path: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> OSResult<Vec<Bytes>> {
-        self.inner.get_ranges(path, ranges).await
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn delete_stream(
+    fn list(
         &self,
-        paths: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.inner.delete_stream(paths)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list(prefix)
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> OSResult<()> {
+        self.inner.copy(from, to, options).await
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        opts: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, opts).await
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> OSResult<()> {
+        self.inner.rename(from, to, options).await
     }
 }
 

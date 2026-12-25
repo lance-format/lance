@@ -6,19 +6,18 @@
 
 use super::*;
 use crate::dataset::transaction::UpdateMode;
-use futures::stream::BoxStream;
+
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_arrow::json::ARROW_JSON_EXT_NAME;
 use lance_core::ROW_ADDR;
-use lance_io::storage::backend::{MultipartUpload, StorageBackend};
+use lance_io::storage::backend::{StorageBackend, StorageWriter};
 use lance_io::storage::path::Path;
 use lance_io::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PaginatedListOptions,
-    PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    Result as StorageResult,
+    Metadata, ReadOptions, ReadResponse, Result as StorageResult, StatOptions, WriteCondition,
+    WritePayload,
 };
 use lance_io::utils::testing::TestBackendWrapper;
-use std::ops::Range;
+
 use std::sync::Mutex;
 
 const ROWS_PER_FRAGMENT: i64 = 200;
@@ -258,76 +257,52 @@ impl std::fmt::Display for TrackedReads {
 
 #[async_trait::async_trait]
 impl StorageBackend for TrackedReads {
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
         self.reads
-            .track(location, self.inner.get_opts(location, options))
+            .track(location, self.inner.stat(location, options))
             .await
     }
-
-    async fn get_ranges(
-        &self,
-        location: &Path,
-        ranges: &[Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
         self.reads
-            .track(location, self.inner.get_ranges(location, ranges))
+            .track(location, self.inner.read(location, options))
             .await
     }
-
-    async fn put_opts(
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, opts).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        self.inner.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.inner.copy(from, to, opts).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        opts: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, opts).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.inner.rename(from, to, opts).await
     }
 }
 

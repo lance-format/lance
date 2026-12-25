@@ -146,7 +146,25 @@ impl HttpService for MarkerService {
             && url
                 .query_pairs()
                 .any(|(key, value)| key == "list-type" && value == "2");
+        let delete_body = if request.method() == Method::POST && url.query() == Some("delete") {
+            Some(request.body().as_bytes().cloned().ok_or_else(|| {
+                http_error(std::io::Error::other(
+                    "expected a buffered DeleteObjects request",
+                ))
+            })?)
+        } else {
+            None
+        };
         let response = self.inner.execute(request).await?;
+        if let Some(request) = delete_body
+            && response.status().is_success()
+        {
+            let (parts, body) = response.into_parts();
+            let bytes = body.bytes().await?;
+            validate_delete_result(&request, &bytes)
+                .map_err(|error| HttpError::new_boxed(HttpErrorKind::Decode, error))?;
+            return Ok(HttpResponse::from_parts(parts, bytes.into()));
+        }
         if !is_listing || !response.status().is_success() {
             return Ok(response);
         }
@@ -157,6 +175,53 @@ impl HttpService for MarkerService {
         parts.headers.remove(http::header::CONTENT_LENGTH);
         Ok(HttpResponse::from_parts(parts, filtered.into()))
     }
+}
+
+// The SDK assumes any key without an error succeeded. Require an explicit
+// outcome for every key before passing the unmodified response to it.
+fn validate_delete_result(
+    request: &[u8],
+    body: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[derive(serde::Deserialize)]
+    struct Key {
+        #[serde(rename = "Key")]
+        key: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Delete {
+        #[serde(rename = "Object")]
+        objects: Vec<Key>,
+    }
+    #[derive(serde::Deserialize)]
+    enum Outcome {
+        Deleted(Key),
+        Error(Key),
+    }
+    #[derive(serde::Deserialize)]
+    struct DeleteResult {
+        #[serde(rename = "$value", default)]
+        outcomes: Vec<Outcome>,
+    }
+
+    let request: Delete = quick_xml::de::from_reader(request)?;
+    let response: DeleteResult = quick_xml::de::from_reader(body)?;
+    // Repeated keys are submitted in separate batches.
+    let mut remaining: std::collections::HashSet<_> = request
+        .objects
+        .into_iter()
+        .map(|object| object.key)
+        .collect();
+    for outcome in response.outcomes {
+        let (Outcome::Deleted(object) | Outcome::Error(object)) = outcome;
+        if !remaining.remove(&object.key) {
+            return Err(format!("unexpected DeleteObjects outcome for {}", object.key).into());
+        }
+    }
+    if let Some(key) = remaining.into_iter().next() {
+        return Err(format!("missing DeleteObjects outcome for {key}").into());
+    }
+    Ok(())
 }
 
 /// Remove marker entries before the upstream parser erases their trailing slash.
@@ -315,14 +380,6 @@ mod tests {
 
     impl BackendWrapper for DirectoryRemovalTracker {
         fn wrap(&self, _: &str, backend: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
-            backend
-        }
-
-        fn wrap_directory_removal(
-            &self,
-            _: &str,
-            backend: Arc<dyn StorageBackend>,
-        ) -> Arc<dyn StorageBackend> {
             Arc::new(IoTrackingBackend::new(backend, self.stats.clone()))
         }
     }
@@ -436,7 +493,10 @@ mod tests {
         );
         if wrapped {
             // Both the prefix rewrite and the directory-only tracking must run.
-            assert_eq!(directory_tracker.stats.lock().unwrap().write_iops, 5);
+            assert_eq!(
+                directory_tracker.stats.lock().unwrap().write_iops,
+                bucket.deleted.lock().unwrap().len() as u64
+            );
         }
         store.remove_dir_all("dataset").await.unwrap();
     }

@@ -451,7 +451,7 @@ impl<'a> CleanupTask<'a> {
     /// The commit `KeepOne` ages are measured from.
     pub(super) async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
         // Other readers can use a durable hint even when this process disables it.
-        let hinted_version = if !self.dataset.table_state.storage.list_is_lexically_ordered {
+        let hinted_version = if !self.dataset.table_state.storage.capabilities().ordered_list {
             read_version_hint(
                 &self.dataset.table_state.storage,
                 &self.dataset.table_state.base,

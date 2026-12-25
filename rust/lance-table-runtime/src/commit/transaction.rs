@@ -1685,6 +1685,16 @@ async fn commit_transaction_inner(
         // A replacement branch can reuse the same path and version number.
         // Only interpret the verification read for the original generation.
         ensure_branch_exists_after_publish(&original_dataset, target_version).await?;
+        let mut error = error;
+        if matches!(&error, CommitError::OtherError(err) if err.is_commit_status_unknown()) {
+            match &outcome {
+                CommitOutcome::Ours { .. } => {}
+                CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                    error = CommitError::CommitConflict;
+                }
+                _ => return Err(error.into()),
+            }
+        }
         match outcome {
             CommitOutcome::Ours {
                 manifest: committed_manifest,
@@ -1704,6 +1714,7 @@ async fn commit_transaction_inner(
                 .await?;
                 attempt.publication = ManifestPublication::Published(committed_manifest.version);
                 if let CommitError::OtherError(err) = error
+                    && !err.is_commit_status_unknown()
                     && commit_handler.propagate_commit_error_after_success()
                 {
                     return Err(err);

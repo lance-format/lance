@@ -4,34 +4,35 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
-use futures::{StreamExt, TryStreamExt, stream};
+use crate::storage::backend::collect_body;
+use bytes::Bytes;
+use futures::{StreamExt, stream};
 use lance_core::Error;
 
-use super::{ConditionalGetSupport, GetRequest};
-use crate::storage::hf_throttle::is_storage_huggingface_rate_limited;
+use super::GetRequest;
+
 use crate::storage::{
-    Error as StorageError, GetOptions, GetResult, GetResultPayload, ObjectMeta, Path,
-    Result as StorageResult, StorageBackend,
+    Error as StorageError, Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult,
+    StorageBackend,
 };
-use crate::storage::{SnapshotGet, strong_etag};
+use crate::storage::{ReadGuard, ReadSpan};
 use crate::traits::ByteStream;
 
 // One budget bounds the entire download, including requests to reopen a failed body.
-async fn request_with_retry(request: &GetRequest, retries: &mut usize) -> StorageResult<GetResult> {
+async fn request_with_retry(
+    request: &GetRequest,
+    retries: &mut usize,
+) -> StorageResult<ReadResponse> {
     loop {
         match request
             .storage
-            .get_opts(&request.path, request.options.clone())
+            .read(&request.path, request.options.clone())
             .await
         {
             Ok(result) => return Ok(result),
             Err(error) => {
                 // OpenDAL already owns retries for handled Hugging Face rate limits.
-                if *retries == 0
-                    || !matches!(error, StorageError::Generic { .. })
-                    || is_storage_huggingface_rate_limited(&error)
-                {
+                if *retries == 0 || !error.is_retryable_read() {
                     return Err(error);
                 }
                 *retries -= 1;
@@ -44,10 +45,10 @@ pub(super) async fn get_stream(
     mut request: GetRequest,
     retries: usize,
 ) -> StorageResult<ByteStream> {
-    let limit = match &request.options.range {
-        Some(range) if range.end.saturating_sub(range.start) > usize::MAX as u64 => {
+    let limit = match &request.options.span {
+        ReadSpan::Range(range) if range.end.saturating_sub(range.start) > usize::MAX as u64 => {
             let end = range.end;
-            request.options.range = Some(range.start..u64::MAX);
+            request.options.span = ReadSpan::Range(range.start..u64::MAX);
             Some(end)
         }
         _ => None,
@@ -63,8 +64,9 @@ pub(super) async fn get_stream(
                 return Ok(None);
             }
             let Some((mut bytes, download)) = download.next().await? else {
-                return Err(StorageError::Generic {
-                    store: "lance",
+                return Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: format!("byte stream ended with {remaining} bytes left to read").into(),
                 });
             };
@@ -76,38 +78,14 @@ pub(super) async fn get_stream(
     )
 }
 
-async fn collect_stream_bytes(
-    mut stream: ByteStream,
-    size_hint: Option<u64>,
-) -> StorageResult<Bytes> {
-    let first = stream.try_next().await?.unwrap_or_default();
-    match stream.try_next().await? {
-        None => Ok(first),
-        Some(second) => {
-            let mut buffer = BytesMut::with_capacity(
-                size_hint
-                    .and_then(|s| usize::try_from(s).ok())
-                    .unwrap_or_else(|| first.len() + second.len()),
-            );
-            buffer.extend_from_slice(&first);
-            buffer.extend_from_slice(&second);
-            drop((first, second));
-            while let Some(chunk) = stream.try_next().await? {
-                buffer.extend_from_slice(&chunk);
-            }
-            Ok(buffer.freeze())
-        }
-    }
-}
-
 pub async fn read_with_meta(
     storage: Arc<dyn StorageBackend>,
     path: &Path,
-    options: GetOptions,
+    options: ReadOptions,
     retries: usize,
-) -> StorageResult<(Bytes, ObjectMeta)> {
+) -> StorageResult<(Bytes, Metadata)> {
     let (meta, range, body) = read_stream_with_meta(storage, path, options, retries).await?;
-    let bytes = collect_stream_bytes(body, Some(range.end - range.start))
+    let bytes = collect_body(range, body)
         .await
         .map_err(|error| match error {
             StorageError::NotFound { path, source } => StorageError::Precondition { path, source },
@@ -119,9 +97,9 @@ pub async fn read_with_meta(
 pub async fn read_stream_with_meta(
     storage: Arc<dyn StorageBackend>,
     path: &Path,
-    options: GetOptions,
+    options: ReadOptions,
     retries: usize,
-) -> StorageResult<(ObjectMeta, Range<u64>, ByteStream)> {
+) -> StorageResult<(Metadata, Range<u64>, ByteStream)> {
     let request = GetRequest {
         storage,
         path: path.clone(),
@@ -135,120 +113,39 @@ pub async fn read_stream_with_meta(
     ))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-const LOCAL_STREAM_CHUNK_SIZE: usize = 4 * 1024 * 1024;
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn maybe_spawn_blocking_io<F, T>(f: F) -> StorageResult<T>
-where
-    F: FnOnce() -> StorageResult<T> + Send + 'static,
-    T: Send + 'static,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(f)
-            .await
-            .map_err(|err| StorageError::Generic {
-                store: "LocalFileSystem",
-                source: Box::new(err),
-            })?,
-        Err(_) => f(),
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn stream_local_file_range(file: std::fs::File, range: Range<u64>) -> ByteStream {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let remaining = range.end.saturating_sub(range.start);
-    let seek_to = Some(range.start);
-    stream::try_unfold(
-        (file, seek_to, remaining),
-        |(mut file, seek_to, remaining)| async move {
-            if remaining == 0 {
-                return Ok(None);
-            }
-            let to_read = remaining.min(LOCAL_STREAM_CHUNK_SIZE as u64);
-            let cap = usize::try_from(to_read).map_err(|err| StorageError::Generic {
-                store: "LocalFileSystem",
-                source: Box::new(err),
-            })?;
-            maybe_spawn_blocking_io(move || {
-                if let Some(offset) = seek_to {
-                    file.seek(SeekFrom::Start(offset))
-                        .map_err(|err| StorageError::Generic {
-                            store: "LocalFileSystem",
-                            source: Box::new(err),
-                        })?;
-                }
-                let mut buf = Vec::with_capacity(cap);
-                let read = (&mut file)
-                    .take(to_read)
-                    .read_to_end(&mut buf)
-                    .map_err(|err| StorageError::Generic {
-                        store: "LocalFileSystem",
-                        source: Box::new(err),
-                    })?;
-                if read == 0 {
-                    // End the inner stream on premature EOF so StreamingDownload::next
-                    // preserves its exact truncation error / retry semantics.
-                    return Ok(None);
-                }
-                Ok(Some((
-                    Bytes::from(buf),
-                    (file, None, remaining - read as u64),
-                )))
-            })
-            .await
-        },
-    )
-    .boxed()
-}
-
-fn get_result_into_stream(result: GetResult) -> ByteStream {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let GetResultPayload::File(file, _path) = result.payload {
-        return stream_local_file_range(file, result.range);
-    }
-    result.into_stream()
-}
-
 async fn open_download(
     request: GetRequest,
     mut retries: usize,
 ) -> StorageResult<StreamingDownload> {
     let result = request_with_retry(&request, &mut retries).await?;
-    if request.options.extensions.get::<SnapshotGet>().is_some()
-        && result.extensions.get::<SnapshotGet>().is_none()
-        && result
-            .meta
-            .e_tag
-            .as_deref()
-            .is_some_and(|etag| !strong_etag(etag))
+    if request.options.snapshot
+        && let Some(ReadGuard::IfMatch(etag)) = &result.resume
+        && (!crate::storage::strong_etag(etag)
+            || result
+                .meta
+                .e_tag
+                .as_deref()
+                .is_none_or(|v| !crate::storage::strong_etag(v)))
     {
-        // A native client can resume internally using a weak validator.
         return Err(StorageError::Precondition {
             path: request.path.to_string(),
-            source: "cannot verify a snapshot download with a weak ETag".into(),
+            source: "cannot resume snapshot with weak ETag".into(),
         });
     }
-    let expected_range = match (&request.options.range, request.options.suffix) {
-        (Some(range), _) => {
-            if range.start >= range.end || range.start >= result.meta.size {
-                return Err(Error::invalid_input(format!(
-                    "invalid range {range:?} for '{}' with {} bytes",
-                    request.path, result.meta.size
-                ))
-                .into());
-            }
-            range.start..range.end.min(result.meta.size)
-        }
-        (None, Some(suffix)) => result.meta.size.saturating_sub(suffix)..result.meta.size,
-        (None, None) => 0..result.meta.size,
-    };
+    let expected_range = request
+        .options
+        .span
+        .resolve(result.meta.size)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "invalid read span {:?} for '{}' with {} bytes",
+                request.options.span, request.path, result.meta.size
+            ))
+        })?;
     if result.range != expected_range {
-        return Err(StorageError::Generic {
-            store: "lance",
+        return Err(StorageError::Io {
+            status: None,
+            retryable: true,
             source: format!(
                 "object at '{}' returned range {:?}, expected {:?}",
                 request.path, result.range, expected_range
@@ -260,8 +157,8 @@ async fn open_download(
         request,
         remaining: expected_range,
         meta: result.meta.clone(),
-        conditions: result.extensions.get::<ConditionalGetSupport>().copied(),
-        body: get_result_into_stream(result),
+        resume: result.resume,
+        body: result.body,
         retries,
     })
 }
@@ -269,8 +166,8 @@ async fn open_download(
 struct StreamingDownload {
     request: GetRequest,
     remaining: Range<u64>,
-    meta: ObjectMeta,
-    conditions: Option<ConditionalGetSupport>,
+    meta: Metadata,
+    resume: Option<ReadGuard>,
     body: ByteStream,
     retries: usize,
 }
@@ -285,8 +182,9 @@ impl StreamingDownload {
             let error = match self.body.next().await {
                 Some(Ok(bytes)) => {
                     if bytes.len() as u64 > self.remaining.end - self.remaining.start {
-                        return Err(StorageError::Generic {
-                            store: "lance",
+                        return Err(StorageError::Io {
+                            status: None,
+                            retryable: false,
                             source: format!(
                                 "object body at '{}' exceeds remaining range {:?}: chunk length {}",
                                 self.request.path,
@@ -301,8 +199,9 @@ impl StreamingDownload {
                     return Ok(Some((bytes, self)));
                 }
                 None if self.remaining.is_empty() => return Ok(None),
-                None => StorageError::Generic {
-                    store: "lance",
+                None => StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: format!(
                         "object body at '{}' ended before remaining range {:?}",
                         self.request.path, self.remaining
@@ -311,41 +210,15 @@ impl StreamingDownload {
                 },
                 Some(Err(error)) => error,
             };
-            if self.remaining.is_empty()
-                || self.retries == 0
-                || !matches!(error, StorageError::Generic { .. })
-            {
+            if self.remaining.is_empty() || self.retries == 0 || !error.is_retryable_read() {
                 return Err(error);
             }
-            // Prefer one supported guard: some adapters return versions in metadata
-            // but cannot use them as request conditions (e.g. OpenDAL GCS).
-            self.request.options.if_match = self.meta.e_tag.clone().filter(|etag| {
-                self.conditions.is_none_or(|support| support.has_if_match)
-                    && (self
-                        .request
-                        .options
-                        .extensions
-                        .get::<SnapshotGet>()
-                        .is_none()
-                        || strong_etag(etag))
-            });
-            self.request.options.version = self.meta.version.clone().filter(|_| {
-                self.request.options.if_match.is_none()
-                    && self.conditions.is_none_or(|support| support.has_version)
-            });
-            if self.request.options.if_match.is_none() && self.request.options.version.is_none() {
-                // Preserve the body failure when no condition can prevent mixing objects.
+            let Some(guard) = self.resume.take() else {
                 return Err(error);
-            }
+            };
+            self.request.options.guard = Some(guard);
             self.retries -= 1;
-            self.request.options.suffix = None;
-            self.request.options.range = Some(
-                if self.remaining.end - self.remaining.start > usize::MAX as u64 {
-                    self.remaining.start..u64::MAX
-                } else {
-                    self.remaining.clone()
-                },
-            );
+            self.request.options.span = ReadSpan::Range(self.remaining.clone());
             // Release the failed response before opening another connection.
             self.body = stream::empty().boxed();
             let result = match request_with_retry(&self.request, &mut self.retries).await {
@@ -374,8 +247,9 @@ impl StreamingDownload {
                 });
             }
             if result.range != self.remaining {
-                return Err(StorageError::Generic {
-                    store: "lance",
+                return Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
                     source: format!(
                         "object at '{}' returned range {:?}, expected remaining range {:?}",
                         self.request.path, result.range, self.remaining
@@ -383,17 +257,19 @@ impl StreamingDownload {
                     .into(),
                 });
             }
-            self.body = get_result_into_stream(result);
+            self.resume = result.resume;
+            self.body = result.body;
         }
     }
 }
 
-#[cfg(all(test, feature = "gcp"))]
+#[cfg(all(test, any(feature = "aws", feature = "gcp")))]
 mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use crate::storage::Path;
+    #[cfg(any(feature = "gcp", feature = "huggingface"))]
     use rstest::rstest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -402,8 +278,11 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
+    #[cfg(feature = "gcp")]
+    use crate::storage::Storage;
+    use crate::storage::{StorageOptionsAccessor, StorageParams, StorageRegistry};
 
+    #[cfg(any(feature = "gcp", feature = "huggingface"))]
     const DATA: &str = "abcdefghijklmnop";
     const UNAVAILABLE: &str =
         "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -465,6 +344,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "gcp", feature = "huggingface"))]
     fn response(range: Range<usize>, is_partial: bool, etag: &str) -> String {
         let status = if range == (0..16) {
             "200 OK"
@@ -486,6 +366,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "gcp")]
     async fn gcs_store(
         server: &PartialBodyServer,
         client_retries: usize,
@@ -512,6 +393,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "gcp")]
     #[rstest]
     #[case::resume(1, false, false)]
     #[case::changed_object(1, true, false)]
@@ -548,8 +430,12 @@ mod tests {
         let store = gcs_store(&server, if snapshot { 3 } else { 0 }, retry_count).await;
         let path = Path::from("data.lance");
         let mut stream = if snapshot {
-            let options = GetOptions {
-                range: is_range.then_some(range.start as u64..range.end as u64),
+            let options = ReadOptions {
+                span: if is_range {
+                    crate::storage::ReadSpan::Range(range.start as u64..range.end as u64)
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             };
             store.read_snapshot_stream(&path, options).await.unwrap().2
@@ -581,7 +467,7 @@ mod tests {
             assert!(error.to_string().contains(message), "{error}");
         } else if retry_count == 2 {
             let error = next.unwrap_err();
-            assert!(matches!(error, StorageError::Generic { .. }));
+            assert!(error.is_retryable_read());
             assert!(error.to_string().contains("503"), "{error}");
         } else {
             assert_eq!(next.unwrap(), &DATA[range.start + 4..range.end]);
@@ -606,6 +492,74 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn weak_etag_snapshot_never_accepts_mixed_representations() {
+        let first = r#"{"a":1,"b":2}"#;
+        let second = r#"{"b":2,"a":1}"#;
+        let responses = [
+            ("200 OK", "13", "0-12", &first[..4]),
+            ("206 Partial Content", "9", "4-12", &second[4..]),
+        ]
+        .map(|(status, size, range, body)| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nContent-Range: bytes {range}/13\r\n\
+                 ETag: W/\"same\"\r\nLast-Modified: Wed, 01 Jul 2026 00:00:00 GMT\r\n\
+                 Connection: close\r\n\r\n{body}"
+            )
+        });
+        let server = PartialBodyServer::start(responses.into(), 0).await;
+        let options = HashMap::from([
+            ("use_opendal".into(), "false".into()),
+            ("aws_endpoint".into(), server.endpoint.clone()),
+            ("aws_region".into(), "us-east-1".into()),
+            ("aws_access_key_id".into(), "test".into()),
+            ("aws_secret_access_key".into(), "test".into()),
+            ("allow_http".into(), "true".into()),
+            ("client_max_retries".into(), "1".into()),
+            ("download_retry_count".into(), "0".into()),
+        ]);
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let store = StorageRegistry::default()
+            .new_store(Url::parse("s3://bucket").unwrap(), &params)
+            .await
+            .unwrap();
+        match store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await
+        {
+            Err(error) => {
+                assert!(
+                    matches!(error, StorageError::Precondition { .. }),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("weak ETag"), "{error}");
+                assert_eq!(server.requests.lock().unwrap().len(), 1);
+            }
+            Ok((_, _, mut body)) => {
+                let mut bytes = body.next().await.unwrap().unwrap().to_vec();
+                server.close_body.notify_one();
+                while let Some(chunk) = body.next().await {
+                    match chunk {
+                        Ok(chunk) => bytes.extend_from_slice(&chunk),
+                        Err(_) => return,
+                    }
+                }
+                assert!(
+                    bytes == first.as_bytes() || bytes == second.as_bytes(),
+                    "snapshot accepted mixed bytes: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "gcp")]
     #[tokio::test]
     async fn snapshot_resume_rejects_shifted_response_range() {
         let server = PartialBodyServer::start(
@@ -632,6 +586,7 @@ mod tests {
         assert!(requests[1].contains("range: bytes=4-15\r\n"));
     }
 
+    #[cfg(feature = "gcp")]
     #[tokio::test]
     async fn snapshot_full_get_rejects_partial_content_range() {
         let shifted =
@@ -648,6 +603,7 @@ mod tests {
         assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 
+    #[cfg(feature = "gcp")]
     #[tokio::test]
     async fn expected_generation_does_not_resume_inside_opendal() {
         let server = PartialBodyServer::start(
@@ -716,7 +672,7 @@ mod tests {
             .await;
         if retryable {
             let (_, _, body) = result.unwrap();
-            assert_eq!(collect_stream_bytes(body, Some(16)).await.unwrap(), DATA);
+            assert_eq!(collect_body(0..16, body).await.unwrap(), DATA);
         } else {
             let error = result.err().unwrap();
             assert!(error.to_string().contains("exceeds"), "{error}");
@@ -769,13 +725,7 @@ mod tests {
         );
         server.close_body.notify_one();
         let error = stream.next().await.unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            StorageError::Generic {
-                store: "IoError",
-                ..
-            }
-        ));
+        assert!(matches!(error, StorageError::Io { .. }));
         assert!(error.to_string().contains("body"), "{error}");
         assert!(stream.next().await.is_none());
         assert_eq!(server.requests.lock().unwrap().len(), 1);
@@ -794,7 +744,7 @@ mod local_tests {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("blob.bin");
         // > LOCAL_STREAM_CHUNK_SIZE (4 MiB) to exercise multi-chunk local streaming.
-        let total_len = LOCAL_STREAM_CHUNK_SIZE + 123_456;
+        let total_len = 4 * 1024 * 1024 + 123_456;
         let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
         std::fs::write(&file_path, &payload).unwrap();
 
@@ -809,8 +759,8 @@ mod local_tests {
         let (bytes, meta) = read_with_meta(
             store.clone(),
             &path,
-            GetOptions {
-                range: Some(range.start as u64..range.end as u64),
+            ReadOptions {
+                span: crate::storage::ReadSpan::Range(range.start as u64..range.end as u64),
                 ..Default::default()
             },
             0,
@@ -821,20 +771,10 @@ mod local_tests {
         assert_eq!(bytes.as_ref(), &payload[range]);
 
         // Full > 4 MiB file streams across multiple chunks cleanly.
-        let (full, _) = read_with_meta(store.clone(), &path, GetOptions::default(), 0)
+        let (full, _) = read_with_meta(store.clone(), &path, ReadOptions::default(), 0)
             .await
             .unwrap();
         assert_eq!(full.as_ref(), payload.as_slice());
-
-        // Premature EOF terminates the local file stream cleanly so
-        // StreamingDownload::next can surface its truncation error.
-        let file = std::fs::File::open(&file_path).unwrap();
-        let mut truncated = stream_local_file_range(file, 0..(total_len as u64 + 64));
-        let mut received = 0usize;
-        while let Some(chunk) = truncated.next().await {
-            received += chunk.unwrap().len();
-        }
-        assert_eq!(received, total_len);
     }
 
     #[test]

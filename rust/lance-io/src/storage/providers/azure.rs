@@ -7,8 +7,6 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use object_store::ObjectStore as OSObjectStore;
-use object_store::list::PaginatedListStore;
 use opendal::{Operator, services::Azblob, services::Azdls};
 
 use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
@@ -174,7 +172,7 @@ impl AzureBlobStoreProvider {
         transport: Transport,
         // Concrete rather than `dyn`, so the caller keeps the handle a paginated listing
         // needs: `PaginatedListStore` is a separate trait from `Storage`.
-    ) -> Result<Arc<MicrosoftAzure>> {
+    ) -> Result<(Arc<MicrosoftAzure>, Arc<MicrosoftAzure>)> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
         let retry_config = storage_options.client_retry_config()?;
@@ -200,9 +198,18 @@ impl AzureBlobStoreProvider {
             transport,
         ));
 
-        Ok(Arc::new(builder.build().map_err(
-            crate::storage::backend::object_store::from_error,
-        )?))
+        let store = builder
+            .clone()
+            .build()
+            .map_err(crate::storage::backend::object_store::from_error)?;
+        let conditional = builder
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .map_err(crate::storage::backend::object_store::from_error)?;
+        Ok((Arc::new(store), Arc::new(conditional)))
     }
 
     fn calculate_storage_prefix_with_env(
@@ -277,22 +284,21 @@ impl StorageProvider for AzureBlobStoreProvider {
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let (backend, directory_backend) = if use_opendal {
+        use crate::storage::{Cas, Pagination, backend::object_store::ObjectStoreBackend};
+        let backend = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
                 .build_opendal_azure_store(&base_path, &storage_options)
                 .await?;
-            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
-                store.clone(),
+            ObjectStoreBackend::bridge(Arc::new(store)).configured(
+                Cas::Unsupported,
+                true,
+                Pagination::Stream,
+                1,
+                params.use_constant_size_upload_parts,
             )
-                as Arc<dyn OSObjectStore>);
-            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
-                store.directory_view(),
-            )
-                as Arc<dyn OSObjectStore>);
-            (backend, Some(dir))
         } else {
-            let store = self
+            let (store, conditional) = self
                 .build_microsoft_azure_store(
                     &base_path,
                     &storage_options,
@@ -301,16 +307,16 @@ impl StorageProvider for AzureBlobStoreProvider {
                     Transport::new(params.http_client_wrapper.as_ref()),
                 )
                 .await?;
-            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
-                store.clone() as Arc<dyn OSObjectStore>,
-                store as Arc<dyn PaginatedListStore>,
-            );
-            (backend, None)
+            ObjectStoreBackend::paged(store)
+                .with_single_put(conditional)
+                .configured(
+                    Cas::GenerationETag,
+                    true,
+                    Pagination::Fixed,
+                    256,
+                    params.use_constant_size_upload_parts,
+                )
         };
-
-        let directory_backend = directory_backend.map(|dir| {
-            crate::storage::throttle::with_backend_throttling(throttle_state.clone(), false, dir)
-        });
         let backend = crate::storage::throttle::with_backend_throttling(
             throttle_state,
             !use_opendal,
@@ -318,16 +324,10 @@ impl StorageProvider for AzureBlobStoreProvider {
         );
 
         let mut backend_config = super::BackendConfig::new(backend, scheme);
-        backend_config.directory_backend = directory_backend;
         backend_config.store_prefix = Some(store_prefix);
         backend_config.block_size = block_size;
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
-        backend_config.list_is_lexically_ordered = true;
-        backend_config.mutation_backend = (!use_opendal && params.http_client_wrapper.is_none())
-            .then_some(crate::storage::MutationBackend::SinglePutGeneration {
-                use_version_id: false,
-            });
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Azure);
         Ok(backend_config)
@@ -748,17 +748,21 @@ mod tests {
             .new_store(url, &params)
             .await
             .unwrap();
-        let page = store
-            .inner
-            .list_paginated(
-                Some("data/"),
-                crate::storage::PaginatedListOptions {
-                    max_keys: Some(1),
+        let page = async {
+            use futures::TryStreamExt;
+            store
+                .inner
+                .list(crate::storage::ListRequest {
+                    prefix: Some("data/").map(|v| v.to_string()),
+                    limit: std::num::NonZeroU64::new(1),
                     ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+                })
+                .try_next()
+                .await
+                .map(|p| crate::storage::PaginatedListResult::from(p.unwrap_or_default()))
+        }
+        .await
+        .unwrap();
         assert_eq!(page.page_token.as_deref(), Some("next-tok"));
     }
 
@@ -824,6 +828,27 @@ mod tests {
         assert_eq!(path.as_ref(), "path/dataset.lance");
         assert!(!store.is_local());
         assert!(store.is_cloud());
+        if expected_backend == "azdls" {
+            use crate::storage::{Error, WriteCondition};
+            assert!(matches!(
+                store
+                    .inner
+                    .write(&path, "data".into(), WriteCondition::Overwrite)
+                    .await,
+                Err(Error::NotSupported { .. })
+            ));
+            assert!(matches!(
+                store.inner.writer(&path, WriteCondition::Overwrite).await,
+                Err(Error::NotSupported { .. })
+            ));
+            assert!(matches!(
+                store
+                    .inner
+                    .copy(&path, &path.clone().join("copy"), WriteCondition::Overwrite)
+                    .await,
+                Err(Error::NotSupported { .. })
+            ));
+        }
         let inner_desc = store.inner.to_string();
         assert!(
             inner_desc.contains("Opendal") && inner_desc.contains(expected_backend),
@@ -943,12 +968,9 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(path.as_ref(), expected_path);
-        assert!(
-            store
-                .read_for_generation_update(&path)
-                .await
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            store.capabilities().cas,
+            crate::storage::Cas::GenerationETag
         );
         assert!(!store.exists(&path).await.unwrap());
         assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
@@ -997,10 +1019,7 @@ mod tests {
     async fn test_azure_dataset_uri_rejects_bare_account_authority() {
         let uri = "az://container@account/dataset.lance";
         let error = Storage::from_uri(uri).await.unwrap_err();
-        assert!(
-            matches!(error, crate::storage::Error::Generic { .. }),
-            "{error}"
-        );
+        assert!(matches!(error, crate::storage::Error::Io { .. }), "{error}");
         let error = Error::from(error);
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(

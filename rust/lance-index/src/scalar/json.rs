@@ -2495,9 +2495,9 @@ mod tests {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, cast::AsArray, record_batch};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::cache::LanceCache;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use rstest::rstest;
     use std::ops::Bound;
     use std::sync::{
@@ -3802,9 +3802,8 @@ mod tests {
             .unwrap()
     }
 
-    fn local_json_index_store() -> (Arc<dyn IndexStore>, lance_core::utils::tempfile::TempObjDir) {
+    fn local_json_index_store() -> (Arc<dyn IndexStore>, TempObjDir) {
         use crate::scalar::lance_format::LanceIndexStore;
-        use lance_core::utils::tempfile::TempObjDir;
         use lance_io::storage::Storage;
 
         let tmpdir = TempObjDir::default();

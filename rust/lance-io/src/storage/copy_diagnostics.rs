@@ -9,12 +9,6 @@
 //! the read and write branches of a copy may share a task. Wakes are attributed to the waker
 //! registered at poll time. A later poll can register a different waker.
 //!
-//! HTTP events describe the Lance native connector boundary. One operation may dispatch several
-//! attempts. A response ID can be joined to service logs by the consumer. Client-side events
-//! alone cannot establish server receipt. Backoff and permit events cover Lance-owned waits.
-//! Credential lock events cover the AWS SDK credential adapter. External transports and
-//! credential providers can correlate their own observations with [`CopyOperationId::current`].
-
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
@@ -47,74 +41,9 @@ pub enum CopyOperation {
 pub struct CopyOperationId(u64);
 
 impl CopyOperationId {
-    /// The current operation while Lance polls an observed future. A transport or
-    /// credential provider spawning a task can capture this ID before spawning.
-    ///
-    /// ```
-    /// use lance_io::storage::copy_diagnostics::CopyOperationId;
-    /// let operation = CopyOperationId::current().map(CopyOperationId::get);
-    /// ```
-    pub fn current() -> Option<Self> {
-        CURRENT.try_with(|(operation, _)| operation.id).ok()
-    }
-
-    /// Numeric identifier for structured diagnostics.
     pub fn get(self) -> u64 {
         self.0
     }
-}
-
-tokio::task_local! { static CURRENT: (Operation, CopyOperationObserver); }
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-pub(crate) fn start_http_attempt() -> Option<u64> {
-    CURRENT
-        .try_with(|(operation, observer)| {
-            static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
-            let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
-            operation.report(
-                observer,
-                CopyOperationEvent::HttpDispatch { attempt },
-                tokio::task::try_id(),
-            );
-            attempt
-        })
-        .ok()
-}
-
-/// Captures the operation before suspension so dropping a guard on cancellation
-/// can report the resource release even outside the original task-local scope.
-#[cfg(feature = "aws")]
-pub(crate) fn credential_lock_acquired(cache: u64) -> impl Drop {
-    struct Ownership(Option<(Operation, CopyOperationObserver)>, u64);
-    impl Drop for Ownership {
-        fn drop(&mut self) {
-            if let Some((operation, observer)) = &self.0 {
-                operation.report(
-                    observer,
-                    CopyOperationEvent::CredentialLockReleasing { cache: self.1 },
-                    tokio::task::try_id(),
-                );
-            }
-        }
-    }
-    let scope = CURRENT
-        .try_with(|(operation, observer)| {
-            operation.report(
-                observer,
-                CopyOperationEvent::CredentialLockAcquired { cache },
-                tokio::task::try_id(),
-            );
-            (*operation, observer.clone())
-        })
-        .ok();
-    Ownership(scope, cache)
-}
-
-pub(crate) fn record_current(event: impl FnOnce() -> CopyOperationEvent) {
-    let _ = CURRENT.try_with(|(operation, observer)| {
-        operation.report(observer, event(), tokio::task::try_id());
-    });
 }
 
 /// Client-side future lifecycle. Polls and wakes indicate scheduling activity only.
@@ -128,52 +57,8 @@ pub enum CopyOperationEvent {
     Returned {
         success: bool,
     },
-    /// The writer reaped this part's result from its join set.
+    /// The caller collected the result of a streaming write.
     Collected,
-    /// An acquisition of a Lance AIMD token began or returned.
-    PermitWaiting,
-    PermitAcquired,
-    /// A Lance retry loop is about to sleep before its next attempt.
-    Backoff {
-        duration: std::time::Duration,
-    },
-    /// Lance handed one request to its configured native HTTP transport.
-    HttpDispatch {
-        attempt: u64,
-    },
-    /// The transport returned response headers. Only a provider request ID is retained.
-    HttpResponse {
-        attempt: u64,
-        status: u16,
-        request_id: Option<String>,
-    },
-    HttpError {
-        attempt: u64,
-    },
-    /// The native multipart retry layer finished collecting this response body.
-    HttpBodyReturned {
-        attempt: u64,
-        success: bool,
-    },
-    /// A mandatory refresh is acquiring the AWS adapter's serialization lock.
-    CredentialLockWaiting {
-        cache: u64,
-    },
-    CredentialLockAcquired {
-        cache: u64,
-    },
-    /// The owner is releasing this adapter's refresh lock, including on cancellation.
-    CredentialLockReleasing {
-        cache: u64,
-    },
-    CredentialRefreshStarted {
-        cache: u64,
-    },
-    /// The credential provider returned while the adapter owned the refresh lock.
-    CredentialRefreshReturned {
-        cache: u64,
-        success: bool,
-    },
 }
 
 /// A single event. `task` identifies the polling, submitting or collecting Tokio task
@@ -259,15 +144,6 @@ impl CopyDiagnostics {
         Some(operation)
     }
 
-    pub(crate) fn in_scope<T>(&self, operation: Option<Operation>, f: impl FnOnce() -> T) -> T {
-        match (&self.0, operation) {
-            (Some(observer), Some(operation)) => {
-                CURRENT.sync_scope((operation, observer.clone()), f)
-            }
-            _ => f(),
-        }
-    }
-
     pub(crate) fn collected(&self, operation: Option<Operation>) {
         if let (Some(observer), Some(operation)) = (&self.0, operation) {
             operation.report(
@@ -296,39 +172,36 @@ impl CopyDiagnostics {
         };
         let mut future = pin!(future);
         let mut registered: Option<Arc<OperationWaker>> = None;
-        CURRENT
-            .scope(
-                (operation, observer.clone()),
-                poll_fn(|cx| {
-                    let task = tokio::task::try_id();
-                    operation.report(observer, CopyOperationEvent::Poll, task);
-                    if registered.as_ref().is_some_and(|proxy| {
-                        proxy.task != task || !proxy.parent.will_wake(cx.waker())
-                    }) {
-                        registered = None;
-                    }
-                    let proxy = registered.get_or_insert_with(|| {
-                        Arc::new(OperationWaker {
-                            parent: cx.waker().clone(),
-                            task,
-                            operation,
-                            observer: observer.clone(),
-                        })
-                    });
-                    let waker = Waker::from(proxy.clone());
-                    let result = future.as_mut().poll(&mut Context::from_waker(&waker));
-                    if let std::task::Poll::Ready(value) = &result {
-                        operation.report(
-                            observer,
-                            CopyOperationEvent::Returned {
-                                success: value.is_ok(),
-                            },
-                            task,
-                        );
-                    }
-                    result
-                }),
-            )
-            .await
+        poll_fn(|cx| {
+            let task = tokio::task::try_id();
+            operation.report(observer, CopyOperationEvent::Poll, task);
+            if registered
+                .as_ref()
+                .is_some_and(|proxy| proxy.task != task || !proxy.parent.will_wake(cx.waker()))
+            {
+                registered = None;
+            }
+            let proxy = registered.get_or_insert_with(|| {
+                Arc::new(OperationWaker {
+                    parent: cx.waker().clone(),
+                    task,
+                    operation,
+                    observer: observer.clone(),
+                })
+            });
+            let waker = Waker::from(proxy.clone());
+            let result = future.as_mut().poll(&mut Context::from_waker(&waker));
+            if let std::task::Poll::Ready(value) = &result {
+                operation.report(
+                    observer,
+                    CopyOperationEvent::Returned {
+                        success: value.is_ok(),
+                    },
+                    task,
+                );
+            }
+            result
+        })
+        .await
     }
 }

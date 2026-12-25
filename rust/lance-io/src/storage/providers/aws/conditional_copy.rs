@@ -16,27 +16,206 @@ use http::{
 };
 use lance_derive::async_trait;
 use object_store::ClientOptions;
-use object_store::aws::{AmazonS3, AmazonS3Builder};
-use object_store::multipart::MultipartStore;
+use object_store::aws::{
+    AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer, AwsCredentialProvider,
+};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpRequestBody,
+    HttpResponse, HttpService,
+};
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
     CopyMode, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result,
 };
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 
-/// S3's whole-object copy and UploadPart size limit.
-const MAX_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
-/// Bound client memory while leaving room for S3's 10,000-part limit.
-const MIN_PART_SIZE: u64 = 8 * 1024 * 1024;
+/// Maximum size of an S3 CopyObject or UploadPartCopy request.
+pub(super) const MAX_COPY_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+
+// Match object_store's STRICT_PATH_ENCODE_SET, including literal '%' in keys.
+const S3_COMPONENT: percent_encoding::AsciiSet = NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+const S3_PATH: percent_encoding::AsciiSet = S3_COMPONENT.remove(b'/');
+
+#[derive(Debug)]
+struct SharedClient(HttpClient);
+
+impl HttpConnector for SharedClient {
+    fn connect(&self, _: &ClientOptions) -> Result<HttpClient> {
+        Ok(self.0.clone())
+    }
+}
+
+// object_store exposes UploadPart but keeps UploadPartCopy private. Adapt only
+// staged copy parts, sharing the upload client's endpoint, pool, retry policy
+// and PartId handling (including checksums) with ordinary multipart uploads.
+#[derive(Debug)]
+struct CopyPart {
+    client: HttpClient,
+    credentials: Option<AwsCredentialProvider>,
+    region: String,
+    sign_payload: bool,
+    request_payer: bool,
+}
+
+#[derive(Deserialize)]
+enum CopyResponse {
+    CopyPartResult {
+        #[serde(rename = "ETag")]
+        etag: String,
+        #[serde(rename = "ChecksumSHA256")]
+        sha256: Option<String>,
+        #[serde(rename = "ChecksumCRC64NVME")]
+        crc64nvme: Option<String>,
+    },
+    Error {
+        #[serde(rename = "Code")]
+        code: String,
+        #[serde(rename = "Message", default)]
+        message: String,
+    },
+}
+
+fn copy_error(error: impl std::error::Error + Send + Sync + 'static) -> HttpError {
+    HttpError::new(HttpErrorKind::Decode, error)
+}
+
+#[async_trait]
+impl HttpService for CopyPart {
+    async fn call(&self, mut request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        // UploadPart calculated these over an empty payload. S3 calculates the
+        // checksums over the actual copied bytes and returns them in the XML.
+        let headers = request.headers_mut();
+        headers.remove("x-amz-checksum-sha256");
+        headers.remove("x-amz-checksum-crc64nvme");
+        for suffix in ["algorithm", "key", "key-md5"] {
+            if let Some(value) = headers
+                .get(format!("x-amz-server-side-encryption-customer-{suffix}"))
+                .cloned()
+            {
+                let name = HeaderName::try_from(format!(
+                    "x-amz-copy-source-server-side-encryption-customer-{suffix}"
+                ))
+                .map_err(copy_error)?;
+                headers.insert(name, value);
+            }
+        }
+        // UploadPart supplies a streaming PutPayload, even for zero bytes.
+        // UploadPartCopy has no body and must not advertise SigV4 chunk signing.
+        *request.body_mut() = HttpRequestBody::empty();
+        // UploadPartCopy uses IAM credentials even for S3 Express.
+        if let Some(credentials) = &self.credentials {
+            let credential = credentials.get_credential().await.map_err(copy_error)?;
+            AwsAuthorizer::new(&credential, "s3", &self.region)
+                .with_request_payer(self.request_payer)
+                .with_sign_payload(self.sign_payload)
+                .try_authorize(&mut request, None)
+                .map_err(copy_error)?;
+        }
+        let response = self.client.execute(request).await?;
+        if !response.status().is_success() {
+            return Ok(response);
+        }
+        let (mut parts, body) = response.into_parts();
+        let body = body.bytes().await?;
+        let result: CopyResponse = quick_xml::de::from_reader(body.as_ref()).map_err(copy_error)?;
+        let (etag, sha256, crc64nvme) = match result {
+            CopyResponse::CopyPartResult {
+                etag,
+                sha256,
+                crc64nvme,
+            } if !etag.is_empty() => (etag, sha256, crc64nvme),
+            CopyResponse::CopyPartResult { .. } => {
+                return Err(copy_error(std::io::Error::other(
+                    "UploadPartCopy returned an empty ETag",
+                )));
+            }
+            CopyResponse::Error { code, message } => {
+                return Err(copy_error(std::io::Error::other(format!(
+                    "UploadPartCopy returned {code}: {message}"
+                ))));
+            }
+        };
+        for (name, value) in [
+            ("etag", Some(etag)),
+            ("x-amz-checksum-sha256", sha256),
+            ("x-amz-checksum-crc64nvme", crc64nvme),
+        ] {
+            if let Some(value) = value {
+                parts
+                    .headers
+                    .insert(name, HeaderValue::from_str(&value).map_err(copy_error)?);
+            }
+        }
+        Ok(HttpResponse::from_parts(parts, body.into()))
+    }
+}
 
 pub(super) struct ConditionalS3Store {
     inner: Arc<AmazonS3>,
     builder: AmazonS3Builder,
     client_options: ClientOptions,
     multipart_copy: bool,
+    bucket: String,
+    copy_part: HttpClient,
     copy_completion: tokio::sync::OnceCell<AmazonS3>,
-    single_update: tokio::sync::OnceCell<AmazonS3>,
+    publication: tokio::sync::OnceCell<AmazonS3>,
+}
+
+/// Use the ordinary client's retries for staging, but never replay completion.
+/// Each slot belongs to one part even if the upload futures finish out of order.
+#[derive(Debug)]
+struct S3Upload {
+    staging: Arc<AmazonS3>,
+    publication: AmazonS3,
+    path: Path,
+    id: String,
+    parts: Vec<tokio::sync::oneshot::Receiver<PartId>>,
+}
+
+#[async_trait]
+impl MultipartUpload for S3Upload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let index = self.parts.len();
+        self.parts.push(receiver);
+        let store = self.staging.clone();
+        let path = self.path.clone();
+        let id = self.id.clone();
+        Box::pin(async move {
+            let part = store.put_part(&path, &id, index, data).await?;
+            let _ = sender.send(part);
+            Ok(())
+        })
+    }
+
+    async fn complete(&mut self) -> Result<PutResult> {
+        let parts = self
+            .parts
+            .iter_mut()
+            .map(|part| {
+                part.try_recv()
+                    .map_err(|error| object_store::Error::Generic {
+                        store: "S3 multipart upload",
+                        source: Box::new(error),
+                    })
+            })
+            .collect::<Result<_>>()?;
+        self.publication
+            .complete_multipart(&self.path, &self.id, parts)
+            .await
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.staging.abort_multipart(&self.path, &self.id).await
+    }
 }
 
 impl fmt::Debug for ConditionalS3Store {
@@ -56,19 +235,65 @@ impl fmt::Display for ConditionalS3Store {
 
 impl ConditionalS3Store {
     pub(super) fn new(
-        inner: Arc<AmazonS3>,
         builder: AmazonS3Builder,
         client_options: ClientOptions,
-        multipart_copy: bool,
+        bucket: &str,
+        connector: impl HttpConnector,
     ) -> Result<Self> {
+        let client = connector.connect(&client_options)?;
+        let inner = Arc::new(
+            builder
+                .clone()
+                .with_http_connector(SharedClient(client.clone()))
+                .build()?,
+        );
+        let enabled = |key| {
+            builder
+                .get_config_value(&key)
+                .as_deref()
+                .is_some_and(super::str_is_truthy)
+        };
+        let copy_part = HttpClient::new(CopyPart {
+            client,
+            credentials: (!enabled(AmazonS3ConfigKey::SkipSignature))
+                .then(|| inner.credentials().clone()),
+            region: builder
+                .get_config_value(&AmazonS3ConfigKey::Region)
+                .unwrap_or_else(|| "us-east-1".into()),
+            sign_payload: !enabled(AmazonS3ConfigKey::UnsignedPayload),
+            request_payer: enabled(AmazonS3ConfigKey::RequestPayer)
+                || builder
+                    .get_config_value(&AmazonS3ConfigKey::RequestPayer)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("requester")),
+        });
+        let multipart_copy = builder
+            .get_config_value(&AmazonS3ConfigKey::CopyIfNotExists)
+            .is_some_and(|mode| mode.trim() == "multipart");
         Ok(Self {
             inner,
-            builder,
+            builder: builder.with_http_connector(connector),
             client_options,
             multipart_copy,
+            bucket: bucket.into(),
+            copy_part,
             copy_completion: Default::default(),
-            single_update: Default::default(),
+            publication: Default::default(),
         })
+    }
+
+    // A replay after a lost acknowledgement would look like a conflict.
+    async fn publication_client(&self) -> Result<&AmazonS3> {
+        self.publication
+            .get_or_try_init(|| async {
+                self.builder
+                    .clone()
+                    .with_retry(object_store::RetryConfig {
+                        max_retries: 0,
+                        ..Default::default()
+                    })
+                    .build()
+            })
+            .await
     }
 
     async fn copy_completion_client(&self) -> Result<&AmazonS3> {
@@ -92,48 +317,103 @@ impl ConditionalS3Store {
         self.builder
             .clone()
             .with_client_options(self.client_options.clone().with_default_headers(headers))
+            .with_retry(object_store::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
     }
 
-    async fn copy_large(
+    async fn copy_multipart(
         &self,
         completion: &AmazonS3,
-        from: &Path,
+        source: &ObjectMeta,
         to: &Path,
-        size: u64,
-        part_size: u64,
     ) -> Result<()> {
+        let size = source.size;
+        let part_count = size.div_ceil(MAX_COPY_PART_SIZE);
+        if part_count > 10_000 {
+            return Err(object_store::Error::NotSupported {
+                source: format!("S3 copy of {size} bytes requires {part_count} parts, exceeding the 10,000-part limit").into(),
+            });
+        }
+        let key = utf8_percent_encode(source.location.as_ref(), &S3_PATH);
+        let mut from = format!("{}/{key}", self.bucket);
+        if let Some(version) = &source.version {
+            from.push_str(&format!(
+                "?versionId={}",
+                utf8_percent_encode(version, &S3_COMPONENT)
+            ));
+        }
+        let mut headers = self
+            .client_options
+            .get_default_headers()
+            .cloned()
+            .unwrap_or_default();
+        let header = |value: &str| {
+            HeaderValue::from_str(value).map_err(|source| object_store::Error::Generic {
+                store: "S3 conditional copy source",
+                source: Box::new(source),
+            })
+        };
+        headers.insert("x-amz-copy-source", header(&from)?);
+        if let Some(etag) = &source.e_tag {
+            headers.insert("x-amz-copy-source-if-match", header(etag)?);
+        }
         let upload_id = self.inner.create_multipart(to).await?;
+        let pending = super::multipart_update::PendingUpload::new(
+            (self.inner.clone(), to.clone(), upload_id.clone()),
+            |(store, path, id)| {
+                Box::pin(async move {
+                    if let Err(error) = store.abort_multipart(&path, &id).await {
+                        log::warn!("Failed to abort conditional copy to {path}: {error}");
+                    }
+                })
+            },
+        );
         let result = async {
-            let mut parts = Vec::with_capacity(size.div_ceil(part_size) as usize);
-            for (index, start) in (0..size).step_by(part_size as usize).enumerate() {
-                let end = start.saturating_add(part_size).min(size);
-                let bytes = self.inner.get_range(from, start..end).await?;
-                if bytes.len() as u64 != end - start {
-                    return Err(object_store::Error::Generic {
-                        store: "S3 conditional copy",
-                        source: format!(
-                            "source {from} range {start}..{end} returned {} bytes",
-                            bytes.len()
-                        )
-                        .into(),
-                    });
+            let mut parts = Vec::with_capacity(part_count as usize);
+            for index in 0..part_count {
+                if part_count > 1 {
+                    let start = index * MAX_COPY_PART_SIZE;
+                    let end = (start + MAX_COPY_PART_SIZE).min(size) - 1;
+                    headers.insert(
+                        "x-amz-copy-source-range",
+                        header(&format!("bytes={start}-{end}"))?,
+                    );
                 }
-                parts.push(
-                    self.inner
-                        .put_part(to, &upload_id, index, bytes.into())
-                        .await?,
-                );
+                let staging = self
+                    .builder
+                    .clone()
+                    .with_http_connector(SharedClient(self.copy_part.clone()))
+                    // CopyPart signs after applying the copy-specific headers.
+                    .with_skip_signature(true)
+                    .with_client_options(
+                        self.client_options
+                            .clone()
+                            .with_default_headers(headers.clone()),
+                    )
+                    .build()?;
+                let part = staging
+                    .put_part(to, &upload_id, index as usize, PutPayload::default())
+                    .await
+                    .map_err(|error| match error {
+                        // A changed source is not a destination-create conflict.
+                        object_store::Error::Precondition { .. } => object_store::Error::Generic {
+                            store: "S3 conditional copy source",
+                            source: Box::new(error),
+                        },
+                        other => other,
+                    })?;
+                parts.push(part);
             }
-            completion.complete_multipart(to, &upload_id, parts).await?;
-            Ok(())
+            Ok::<_, object_store::Error>(parts)
         }
         .await;
-        if result.is_err()
-            && let Err(error) = self.inner.abort_multipart(to, &upload_id).await
-        {
-            log::warn!("Failed to abort conditional copy to {to}: {error}");
-        }
-        result
+        let parts = pending.staged(result).await?;
+        completion
+            .complete_multipart(to, &upload_id, parts)
+            .await
+            .map(|_| ())
     }
 
     async fn update_large(
@@ -152,13 +432,7 @@ impl ConditionalS3Store {
         // may return NoSuchUpload or a mismatch against our own published ETag.
         // The SDK accepts the signed header on a separate client. Large tag
         // updates pay for another pool and, on S3 Express, a session.
-        let completion = self
-            .completion_builder(IF_MATCH, header)
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()?;
+        let completion = self.completion_builder(IF_MATCH, header).build()?;
         let upload_id = self
             .inner
             .create_multipart_opts(
@@ -166,7 +440,7 @@ impl ConditionalS3Store {
                 PutMultipartOptions {
                     tags: options.tags.clone(),
                     attributes: options.attributes.clone(),
-                    extensions: options.extensions.clone(),
+                    ..Default::default()
                 },
             )
             .await?;
@@ -182,23 +456,31 @@ impl ConditionalS3Store {
         );
         let chunks =
             opendal::Buffer::chunks(&opendal::Buffer::from_iter(payload), update.part_size);
-        let result = async {
-            let parts = stream::iter(chunks.enumerate())
-                .map(|(index, chunk)| {
-                    self.inner
-                        .put_part(path, &upload_id, index, PutPayload::from_iter(chunk))
-                })
-                .buffered(update.concurrency)
-                .try_collect()
-                .await?;
-            completion.complete_multipart(path, &upload_id, parts).await
-        }
-        .await;
-        pending.finish(result).await
+        let parts = stream::iter(chunks.enumerate())
+            .map(|(index, chunk)| {
+                self.inner
+                    .put_part(path, &upload_id, index, PutPayload::from_iter(chunk))
+            })
+            .buffered(update.concurrency)
+            .try_collect()
+            .await;
+        let parts = pending.staged(parts).await?;
+        completion.complete_multipart(path, &upload_id, parts).await
     }
 }
 
 #[async_trait]
+impl object_store::list::PaginatedListStore for ConditionalS3Store {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: object_store::list::PaginatedListOptions,
+    ) -> Result<object_store::list::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+}
+
+#[lance_derive::async_trait]
 impl ObjectStore for ConditionalS3Store {
     async fn put_opts(
         &self,
@@ -206,27 +488,26 @@ impl ObjectStore for ConditionalS3Store {
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
-        use super::ConditionalUpdate;
-        if let Some(update) = options.extensions.get::<ConditionalUpdate>() {
-            let ConditionalUpdate::Multipart(update) = update else {
+        if matches!(options.mode, object_store::PutMode::Create) {
+            return self
+                .publication_client()
+                .await?
+                .put_opts(path, payload, options)
+                .await;
+        }
+        if let object_store::PutMode::Update(version) = &options.mode {
+            let Some(update) = super::MultipartUpdate::for_payload(
+                version.e_tag.as_deref(),
+                payload.content_length(),
+            )?
+            else {
                 // Share one client across small conditional updates. Generic puts
                 // keep the ordinary client's configured retry and encryption policy.
-                let client = self
-                    .single_update
-                    .get_or_try_init(|| async {
-                        self.builder
-                            .clone()
-                            .with_retry(object_store::RetryConfig {
-                                max_retries: 0,
-                                ..Default::default()
-                            })
-                            .build()
-                    })
-                    .await?;
+                let client = self.publication_client().await?;
                 return client.put_opts(path, payload, options).await;
             };
             return self
-                .update_large(path, payload, &options, update)
+                .update_large(path, payload, &options, &update)
                 .await
                 .map_err(|error| match error {
                     // The missing resource could be an upload ID, not the tag.
@@ -264,7 +545,15 @@ impl ObjectStore for ConditionalS3Store {
         path: &Path,
         options: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
+        let publication = self.publication_client().await?.clone();
+        let id = self.inner.create_multipart_opts(path, options).await?;
+        Ok(Box::new(S3Upload {
+            staging: self.inner.clone(),
+            publication,
+            path: path.clone(),
+            id,
+            parts: Vec::new(),
+        }))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
@@ -296,9 +585,11 @@ impl ObjectStore for ConditionalS3Store {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         if options.mode == CopyMode::Create && self.multipart_copy {
-            let size = self.inner.head(from).await?.size;
+            let source = self.inner.head(from).await?;
+            let size = source.size;
             if size == 0 {
-                self.inner
+                self.publication_client()
+                    .await?
                     .put_opts(
                         to,
                         PutPayload::default(),
@@ -310,13 +601,19 @@ impl ObjectStore for ConditionalS3Store {
                     .await?;
                 return Ok(());
             }
-            if size > MAX_COPY_SIZE {
-                let completion = self.copy_completion_client().await?;
-                let part_size = MIN_PART_SIZE.max(size.div_ceil(10_000));
-                return self.copy_large(completion, from, to, size, part_size).await;
-            }
+            // The SDK's multipart copy aborts even after an ambiguous completion.
+            // Own staging and disarm the abort guard before sending completion.
+            let completion = self.copy_completion_client().await?;
+            return self.copy_multipart(completion, &source, to).await;
         }
-        self.inner.copy_opts(from, to, options).await
+        if options.mode == CopyMode::Create {
+            self.publication_client()
+                .await?
+                .copy_opts(from, to, options)
+                .await
+        } else {
+            self.inner.copy_opts(from, to, options).await
+        }
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
@@ -335,9 +632,8 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        Error as StorageError, Path as StoragePath, PutMode as StoragePutMode,
-        PutOptions as StoragePutOptions, PutPayload as StoragePutPayload,
-        UpdateVersion as StorageUpdateVersion,
+        Error as StorageError, Path as StoragePath, WriteCondition,
+        WritePayload as StoragePutPayload,
     };
     use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 
@@ -373,6 +669,43 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    #[case::aborted(409, "OperationAborted")]
+    #[case::conflict(409, "ConditionalRequestConflict")]
+    #[case::ambiguous(503, "SlowDown")]
+    #[tokio::test]
+    async fn conditional_create_classifies_one_attempt(
+        #[values(false, true)] opendal: bool,
+        #[case] status: u16,
+        #[case] code: &str,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(header("if-none-match", "*"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(format!(
+                "<Error><Code>{code}</Code><Message>write failed</Message></Error>"
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = provider_store(&server, None, opendal).await;
+        let path = StoragePath::from("wal");
+        let error = store
+            .put_if_absent(&path, "entry".into())
+            .await
+            .unwrap_err();
+        match status {
+            409 => assert!(
+                matches!(&error,StorageError::RetryableContention{path,..} if path=="wal"),
+                "{error}"
+            ),
+            _ => assert!(
+                matches!(&error,StorageError::OutcomeUnknown{path,..} if path=="wal"),
+                "{error}"
+            ),
+        }
+    }
+
     async fn source_metadata(server: &MockServer, size: u64) {
         Mock::given(method("HEAD"))
             .and(path("/bucket/source"))
@@ -401,24 +734,8 @@ mod tests {
             "<CompleteMultipartUploadResult><ETag>\"destination\"</ETag></CompleteMultipartUploadResult>")
     }
 
-    fn multipart_fixture_options() -> StoragePutOptions {
-        let etag = "\"original\"";
-        let mut options: StoragePutOptions = StoragePutMode::Update(StorageUpdateVersion {
-            e_tag: Some(etag.into()),
-            version: None,
-        })
-        .into();
-        // Keep wire fixtures small regardless of the process upload threshold.
-        options
-            .extensions
-            .insert(super::super::ConditionalUpdate::Multipart(
-                super::super::MultipartUpdate {
-                    etag: etag.into(),
-                    part_size: 5 * 1024 * 1024,
-                    concurrency: 1,
-                },
-            ));
-        options
+    fn multipart_fixture_options() -> WriteCondition {
+        WriteCondition::IfMatch("\"original\"".into())
     }
 
     #[rstest]
@@ -474,7 +791,7 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(query_param("uploadId", "upload-1"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(u64::from(status != 200))
+            .expect(0)
             .mount(&server)
             .await;
         // A custom copy policy must not disable conditional update completion.
@@ -500,10 +817,22 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(
                 matches!(error, StorageError::Precondition { .. })
-                    || super::super::is_conditional_put_conflict(&error),
+                    || matches!(error, StorageError::RetryableContention { .. }),
                 conflict,
                 "{error}"
             );
+            if status == 503 {
+                assert!(
+                    matches!(error, StorageError::OutcomeUnknown { .. }),
+                    "{error}"
+                );
+            }
+            if code == "ConditionalRequestConflict" {
+                assert!(
+                    matches!(error, StorageError::RetryableContention { .. }),
+                    "{error}"
+                );
+            }
             assert!(!matches!(error, StorageError::NotFound { .. }), "{error}");
         }
         let requests = server.received_requests().await.unwrap();
@@ -560,7 +889,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(query_param("partNumber", "2"))
             .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"tail\""))
-            .expect(u64::from(retry))
+            .expect(if retry { 1..=1 } else { 0..=1 })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -639,7 +968,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn ordinary_large_conditional_put_remains_single_request(
+    async fn conditional_put_at_threshold_remains_single_request(
         #[values(false, true)] opendal: bool,
     ) {
         let server = MockServer::start().await;
@@ -652,20 +981,13 @@ mod tests {
             .await;
         let store = provider_store(&server, None, opendal).await;
         let path = StoragePath::from("destination");
-        let mode = StoragePutMode::Update(StorageUpdateVersion {
-            e_tag: Some("\"original\"".into()),
-            version: None,
-        });
-        let payload = StoragePutPayload::from(vec![0; 5 * 1024 * 1024 + 1]);
+        let mode = multipart_fixture_options();
+        let payload = StoragePutPayload::from(vec![0; crate::object_writer::initial_upload_size()]);
         store
-            .put_payload_opts(&path, payload.clone(), mode.clone().into())
+            .put_payload_opts(&path, payload.clone(), mode.clone())
             .await
             .unwrap();
-        store
-            .inner
-            .put_opts(&path, payload, mode.into())
-            .await
-            .unwrap();
+        store.inner.write(&path, payload, mode).await.unwrap();
         assert!(
             server
                 .received_requests()
@@ -676,29 +998,57 @@ mod tests {
         );
     }
 
+    fn copied_part(etag: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_string(format!(
+            "<CopyPartResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>&quot;{etag}&quot;</ETag><ChecksumSHA256>checksum-{etag}</ChecksumSHA256></CopyPartResult>"
+        ))
+    }
+
     #[rstest]
-    #[case::default(None)]
-    #[case::multipart(Some("multipart"))]
+    #[case::default(None, "ok", 3)]
+    #[case::multipart(Some("multipart"), "ok", 5 * 1024 * 1024 * 1024)]
+    #[case::unavailable(None, "503", 3)]
+    #[case::lost_response(None, "reset", 3)]
+    #[case::embedded(None, "embedded", 3)]
     #[tokio::test]
-    async fn default_s3_conditional_promotion(#[case] mode: Option<&str>) {
+    async fn default_s3_conditional_promotion(
+        #[case] mode: Option<&str>,
+        #[case] outcome: &str,
+        #[case] size: u64,
+    ) {
         let server = MockServer::start().await;
-        source_metadata(&server, 3).await;
+        source_metadata(&server, size).await;
         initiate(&server).await;
         Mock::given(method("PUT"))
+            .and(path("/bucket/destination"))
             .and(query_param("partNumber", "1"))
+            .and(query_param("uploadId", "upload-1"))
             .and(header("x-amz-copy-source", "bucket/source"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>"),
-            )
+            .and(header("x-amz-copy-source-if-match", "\"source\""))
+            .respond_with(copied_part("copied"))
             .expect(1)
             .mount(&server)
             .await;
-        Mock::given(method("POST"))
+        let complete = Mock::given(method("POST"))
             .and(query_param("uploadId", "upload-1"))
-            .and(header("if-none-match", "*"))
-            .respond_with(completed())
-            .expect(1)
+            .and(header("if-none-match", "*"));
+        match outcome {
+            "ok" => complete.respond_with(completed()),
+            "503" => complete.respond_with(ResponseTemplate::new(503)),
+            "reset" => complete.respond_with_err(|_: &wiremock::Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            }),
+            "embedded" => complete.respond_with(ResponseTemplate::new(200).set_body_string(
+                "<Error><Code>InternalError</Code><Message>failed</Message></Error>",
+            )),
+            _ => unreachable!(),
+        }
+        .expect(1)
+        .mount(&server)
+        .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
             .mount(&server)
             .await;
         let store = provider_store(&server, mode, false).await;
@@ -707,9 +1057,42 @@ mod tests {
                 &StoragePath::from("source"),
                 &StoragePath::from("destination"),
             )
-            .await
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.iter().any(|r| r.method == http::Method::GET));
+        let part = requests
+            .iter()
+            .find(|r| r.method == http::Method::PUT)
             .unwrap();
-        assert_eq!(result.size, 3);
+        assert!(part.body.is_empty());
+        assert_eq!(
+            part.headers["x-amz-content-sha256"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "UploadPartCopy must sign an empty body without streaming chunks"
+        );
+        assert!(!part.headers.contains_key("x-amz-copy-source-range"));
+        let signature = part.headers[http::header::AUTHORIZATION].to_str().unwrap();
+        assert!(
+            signature.contains("x-amz-copy-source;x-amz-copy-source-if-match"),
+            "{signature}"
+        );
+        let completions = requests
+            .iter()
+            .filter(|r| {
+                r.method == http::Method::POST && r.url.query_pairs().any(|(k, _)| k == "uploadId")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(completions.len(), 1);
+        let body = String::from_utf8_lossy(&completions[0].body);
+        assert!(body.contains(r#"<ETag>"copied"</ETag>"#), "{body}");
+        if outcome == "ok" {
+            assert_eq!(result.unwrap().size as u64, size);
+        } else {
+            assert!(
+                matches!(result, Err(StorageError::OutcomeUnknown { .. })),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -762,19 +1145,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default(None)]
-    #[case::multipart(Some("multipart"))]
+    #[case::denied(403, "AccessDenied")]
+    #[case::changed(412, "PreconditionFailed")]
+    #[case::embedded(200, "InternalError")]
     #[tokio::test]
-    async fn large_s3_conditional_promotion_uses_bounded_reads(#[case] mode: Option<&str>) {
+    async fn failed_copy_part_aborts_before_completion(#[case] status: u16, #[case] code: &str) {
         let server = MockServer::start().await;
-        source_metadata(&server, 6 * 1024 * 1024 * 1024).await;
+        source_metadata(&server, 3).await;
         initiate(&server).await;
-        // Stop after the first bounded GET: no multi-gigabyte fixture is needed
-        // to verify the public helper routes large copies through this path.
-        Mock::given(method("GET"))
-            .and(path("/bucket/source"))
-            .and(header("range", "bytes=0-8388607"))
-            .respond_with(ResponseTemplate::new(403))
+        Mock::given(method("PUT"))
+            .and(header("x-amz-copy-source", "bucket/source"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(format!(
+                "<Error><Code>{code}</Code><Message>copy failed</Message></Error>"
+            )))
             .expect(1)
             .mount(&server)
             .await;
@@ -784,7 +1168,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = provider_store(&server, mode, false)
+        let error = provider_store(&server, None, false)
             .await
             .copy_if_not_exists_or_same_size(
                 &StoragePath::from("source"),
@@ -792,15 +1176,105 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, StorageError::PermissionDenied { .. }));
-        assert!(error.to_string().contains("403"), "{error}");
-        assert!(
-            server
-                .received_requests()
+        if status == 403 {
+            assert!(
+                matches!(error, StorageError::PermissionDenied { .. }),
+                "{error}"
+            );
+        }
+        assert!(error.to_string().contains(code), "{error}");
+        assert_no_publication(&server).await;
+    }
+
+    async fn assert_no_publication(server: &MockServer) {
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.iter().any(|r| r.method == http::Method::GET
+            || (r.method == http::Method::POST
+                && r.url.query_pairs().any(|(k, _)| k == "uploadId"))));
+    }
+
+    #[tokio::test]
+    async fn cancelled_copy_part_aborts_before_completion() {
+        use std::time::Duration;
+        let server = MockServer::builder().start().await;
+        source_metadata(&server, 3).await;
+        initiate(&server).await;
+        let part = Mock::given(method("PUT"))
+            .and(header("x-amz-copy-source", "bucket/source"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(copied_part("part").set_delay(Duration::from_secs(30)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let abort = Mock::given(method("DELETE"))
+            .and(query_param("uploadId", "upload-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let store = provider_store(&server, None, false).await;
+        let copy = tokio::spawn(async move {
+            store
+                .copy_if_not_exists_or_same_size(
+                    &StoragePath::from("source"),
+                    &StoragePath::from("destination"),
+                )
                 .await
-                .unwrap()
-                .iter()
-                .all(|request| request.method.as_str() != "PUT")
+        });
+        tokio::time::timeout(Duration::from_secs(4), part.wait_until_satisfied())
+            .await
+            .unwrap();
+        copy.abort();
+        assert!(copy.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(4), abort.wait_until_satisfied())
+            .await
+            .unwrap();
+        assert_no_publication(&server).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_upload_retries_parts_but_never_replays_completion() {
+        let server = MockServer::start().await;
+        initiate(&server).await;
+        Mock::given(method("PUT"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"part\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param("uploadId", "upload-1"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let store = provider_store(&server, None, false).await;
+        let mut writer = store
+            .backend()
+            .writer(&StoragePath::from("destination"), WriteCondition::Overwrite)
+            .await
+            .unwrap();
+        writer
+            .write(bytes::Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        let error = writer.finish().await.unwrap_err();
+        assert!(
+            matches!(error, StorageError::OutcomeUnknown { .. }),
+            "{error}"
         );
     }
 
@@ -836,34 +1310,39 @@ mod tests {
     ) {
         let server = MockServer::start().await;
         initiate(&server).await;
-        // Scale part sizes down while exercising the same upload loop and real
-        // S3 client. The provider-level test above checks the 5 GiB dispatch.
-        for (range, content_range, body) in [
-            ("bytes=0-4", "bytes 0-4/8", b"first".as_slice()),
-            ("bytes=5-7", "bytes 5-7/8", b"end".as_slice()),
+        let source = Path::parse("dir/# %23 雪!*").unwrap();
+        Mock::given(method("HEAD"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-length", "5368709121")
+                    .insert_header("last-modified", "Tue, 27 Oct 2026 00:00:00 GMT")
+                    .insert_header("etag", "\"source\"")
+                    .insert_header("x-amz-version-id", "v+/="),
+            )
+            .mount(&server)
+            .await;
+        for (number, range) in [
+            ("1", "bytes=0-5368709119"),
+            ("2", "bytes=5368709120-5368709120"),
         ] {
-            Mock::given(method("GET"))
-                .and(path("/bucket/source"))
-                .and(header("range", range))
-                .respond_with(
-                    ResponseTemplate::new(206)
-                        .insert_header("content-range", content_range)
-                        .insert_header("last-modified", "Tue, 27 Oct 2026 00:00:00 GMT")
-                        .insert_header("etag", "\"source\"")
-                        .set_body_bytes(body),
-                )
+            Mock::given(method("PUT"))
+                .and(query_param("uploadId", "upload-1"))
+                .and(query_param("partNumber", number))
+                .and(header(
+                    "x-amz-copy-source",
+                    "bucket/dir/%23%20%2523%20%E9%9B%AA%21%2A?versionId=v%2B%2F%3D",
+                ))
+                .and(header("x-amz-copy-source-if-match", "\"source\""))
+                .and(header("x-amz-copy-source-range", range))
+                .respond_with(if outcome == 403 && number == "2" {
+                    ResponseTemplate::new(403)
+                } else {
+                    copied_part(number)
+                })
+                .expect(1)
                 .mount(&server)
                 .await;
         }
-        Mock::given(method("PUT"))
-            .and(query_param("uploadId", "upload-1"))
-            .respond_with(if outcome == 403 {
-                ResponseTemplate::new(403)
-            } else {
-                ResponseTemplate::new(200).insert_header("etag", "\"part\"")
-            })
-            .mount(&server)
-            .await;
         Mock::given(method("POST"))
             .and(query_param("uploadId", "upload-1"))
             .and(header("if-none-match", "*"))
@@ -880,11 +1359,7 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(query_param("uploadId", "upload-1"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(if outcome == 200 && !is_embedded_error {
-                0
-            } else {
-                1
-            })
+            .expect(u64::from(outcome == 403))
             .mount(&server)
             .await;
         let options = ClientOptions::new().with_allow_http(true);
@@ -893,6 +1368,9 @@ mod tests {
             .with_region("us-east-1")
             .with_access_key_id("test")
             .with_secret_access_key("test")
+            .with_token("session")
+            .with_request_payer(true)
+            .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
             .with_endpoint(server.uri())
             .with_client_options(options.clone())
             .with_copy_if_not_exists(S3CopyIfNotExists::Multipart)
@@ -901,27 +1379,20 @@ mod tests {
                 ..Default::default()
             });
         let store = ConditionalS3Store::new(
-            Arc::new(builder.clone().build().unwrap()),
             builder,
             options,
-            true,
+            "bucket",
+            object_store::client::ReqwestConnector::default(),
         )
         .unwrap();
         assert!(
             !store.copy_completion.initialized(),
             "copy_completion client should be built lazily"
         );
-        let completion = store.copy_completion_client().await.unwrap();
-        assert!(store.copy_completion.initialized());
         let result = store
-            .copy_large(
-                completion,
-                &Path::from("source"),
-                &Path::from("destination"),
-                8,
-                5,
-            )
+            .copy_if_not_exists(&source, &Path::from("destination"))
             .await;
+        assert!(store.copy_completion.initialized());
         if outcome == 200 && !is_embedded_error {
             result.unwrap();
         } else {
@@ -949,9 +1420,15 @@ mod tests {
             .iter()
             .filter(|request| request.method.as_str() == "PUT")
             .collect();
-        assert_eq!(parts[0].body, b"first");
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            assert!(part.body.is_empty());
+            assert_eq!(part.headers["x-amz-security-token"], "session");
+            assert_eq!(part.headers["x-amz-request-payer"], "requester");
+            assert!(!part.headers.contains_key("x-amz-checksum-sha256"));
+        }
+        assert!(!requests.iter().any(|r| r.method == http::Method::GET));
         if outcome != 403 {
-            assert_eq!(parts[1].body, b"end");
             let completion = requests
                 .iter()
                 .find(|request| {
@@ -960,8 +1437,20 @@ mod tests {
                 })
                 .unwrap();
             let body = String::from_utf8_lossy(&completion.body);
-            assert!(body.contains("<PartNumber>1</PartNumber>"), "{body}");
-            assert!(body.contains("<PartNumber>2</PartNumber>"), "{body}");
+            for number in [1, 2] {
+                assert!(
+                    body.contains(&format!(
+                        r#"<ETag>"{number}"</ETag><PartNumber>{number}</PartNumber>"#
+                    )),
+                    "{body}"
+                );
+                assert!(
+                    body.contains(&format!(
+                        "<ChecksumSHA256>checksum-{number}</ChecksumSHA256>"
+                    )),
+                    "{body}"
+                );
+            }
         }
     }
 }

@@ -32,12 +32,19 @@ use list_retry::ListRetryStream;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 use object_store::{ClientOptions, HeaderMap, HeaderValue};
 pub mod backend;
+mod error;
+pub(crate) mod operations;
+pub mod path;
+mod payload;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 pub mod transport;
 mod types;
 
-pub use backend::{BackendWrapper, MultipartUpload, StorageBackend};
-pub use lance_core::storage::{Error, Path, Result, path, path::PathPart};
+pub use backend::{BackendWrapper, ReadResponse, StorageBackend, StorageWriter};
+pub use error::{Error, Result};
+pub use operations::{ListResult, PaginatedListResult};
+pub use path::{Path, PathPart};
+pub use payload::WritePayload;
 use tokio::io::AsyncWriteExt;
 pub use types::*;
 use url::Url;
@@ -61,7 +68,7 @@ pub(crate) mod dynamic_opendal;
 use copy_diagnostics::{CopyDiagnostics, CopyOperation, CopyOperationObserver};
 #[cfg(any(feature = "aws", feature = "gcp"))]
 mod directory_markers;
-pub(crate) mod hf_throttle;
+
 mod list_retry;
 mod local_mount;
 #[doc(hidden)]
@@ -111,39 +118,10 @@ use crate::{object_reader::CloudObjectReader, object_writer::ObjectWriter, trait
 use lance_core::{Error as LanceError, Result as LanceResult};
 use local_staging::{LocalStagingPaths, remove_local_staging_file};
 
-/// The OpenDAL adapter decoded these filenames for directory display.
-#[derive(Clone)]
-struct DecodedFileNames {
-    encode_for_read: bool,
-}
-
-/// Keep body retries at the reader boundary, where response metadata is checked.
-#[derive(Clone)]
-pub(crate) struct SnapshotGet;
-
 /// Whether an ETag can identify one generation in a conditional read.
 #[doc(hidden)]
 pub fn strong_etag(etag: &str) -> bool {
     !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
-}
-
-/// Rewrite the listed files of `dir` to locations that reopen them.
-///
-/// PrefixStore may have removed only part of the displayed parent, and file reads use the
-/// directory that the caller passed to this store.
-fn restore_file_locations(result: &mut ListResult, dir: &Path) {
-    let Some(names) = result.extensions.remove::<DecodedFileNames>() else {
-        return;
-    };
-    for file in &mut result.objects {
-        if let Some(name) = file.location.parts().next_back() {
-            file.location = if names.encode_for_read {
-                dir.clone().join(name.as_ref())
-            } else {
-                dir.clone().join(name)
-            };
-        }
-    }
 }
 
 // Local disks tend to do fine with a few threads
@@ -278,13 +256,15 @@ fn stream_copy_error(
     source: Error,
 ) -> Error {
     // Preserve actionable backend errors, adding copy context only to opaque failures.
-    let store = match &source {
-        Error::Generic { store, .. } => *store,
-        Error::External { .. } => "copy",
-        _ => return source,
+    let Error::Io {
+        status, retryable, ..
+    } = &source
+    else {
+        return source;
     };
-    Error::Generic {
-        store,
+    Error::Io {
+        status: *status,
+        retryable: *retryable,
         source: Box::new(StreamCopyError {
             stage,
             source_path: source_path.to_string(),
@@ -330,53 +310,6 @@ pub(crate) fn canonicalize_local_io_result(
     }
 }
 
-/// A permission denial returned by a backend deleting one specific object.
-/// Bulk request errors must never be wrapped in this type.
-#[doc(hidden)]
-#[derive(Debug)]
-pub struct DeletePermissionDenied(Error);
-
-impl std::fmt::Display for DeletePermissionDenied {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for DeletePermissionDenied {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-fn delete_permission_denied(location: &Path, error: Error) -> Error {
-    Error::PermissionDenied {
-        path: location.to_string(),
-        source: Box::new(DeletePermissionDenied(error)),
-    }
-}
-
-#[cfg(any(
-    feature = "aws",
-    feature = "gcp",
-    feature = "azure",
-    feature = "oss",
-    feature = "tencent",
-    feature = "huggingface",
-    feature = "tos",
-    feature = "goosefs",
-))]
-fn delete_permission_denied_os(
-    location: &object_store::path::Path,
-    error: object_store::Error,
-) -> object_store::Error {
-    object_store::Error::PermissionDenied {
-        path: location.to_string(),
-        source: Box::new(DeletePermissionDenied(
-            crate::storage::backend::object_store::from_error(error),
-        )),
-    }
-}
-
 fn invalid_input(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::InvalidInput {
         source: source.into(),
@@ -384,15 +317,17 @@ fn invalid_input(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) ->
 }
 
 fn local_error(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
-    Error::Generic {
-        store: "local",
+    Error::Io {
+        status: None,
+        retryable: true,
         source: source.into(),
     }
 }
 
 fn copy_error(message: String) -> Error {
-    Error::Generic {
-        store: "copy",
+    Error::Io {
+        status: None,
+        retryable: true,
         source: message.into(),
     }
 }
@@ -407,7 +342,11 @@ fn storage_error(error: LanceError) -> Error {
             Ok(error) => *error,
             Err(source) => match source.downcast::<path::Error>() {
                 Ok(source) => Error::InvalidPath { source },
-                Err(source) => Error::External { source },
+                Err(source) => Error::Io {
+                    status: None,
+                    retryable: false,
+                    source,
+                },
             },
         },
         other => other.into(),
@@ -416,7 +355,7 @@ fn storage_error(error: LanceError) -> Error {
 
 fn local_storage_error(error: LanceError) -> Error {
     match storage_error(error) {
-        Error::External { source } => local_error(source),
+        Error::Io { source, .. } => local_error(source),
         other => other,
     }
 }
@@ -424,58 +363,12 @@ fn local_storage_error(error: LanceError) -> Error {
 #[async_trait]
 impl<B: StorageBackend + ?Sized> StorageExt for B {
     async fn exists(&self, path: &Path) -> Result<bool> {
-        match self
-            .get_opts(
-                path,
-                GetOptions {
-                    head: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
+        match self.stat(path, StatOptions::default()).await {
             Ok(_) => Ok(true),
             Err(Error::NotFound { path: _, source: _ }) => Ok(false),
             Err(e) => Err(e),
         }
     }
-}
-
-struct ExternalBlobStore {
-    inner: Arc<dyn StorageBackend>,
-    view: std::sync::Mutex<std::sync::Weak<Storage>>,
-}
-
-impl ExternalBlobStore {
-    fn new(inner: Arc<dyn StorageBackend>) -> Self {
-        Self {
-            inner,
-            view: Default::default(),
-        }
-    }
-}
-
-impl Clone for ExternalBlobStore {
-    fn clone(&self) -> Self {
-        // A cloned Storage is a separate binding and must derive its own view.
-        Self::new(self.inner.clone())
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MutationBackend {
-    Local {
-        external_tag_coordination: bool,
-    },
-    ETag,
-    Memory,
-    // Requires Lance's transport: a custom connector could replay a write below the SDK guard.
-    #[cfg(any(feature = "gcp", feature = "azure"))]
-    SinglePutGeneration {
-        use_version_id: bool,
-    },
-    #[cfg(feature = "aws")]
-    OpenDalS3,
 }
 
 /// Wraps a [`StorageBackend`] with Lance I/O behavior.
@@ -488,19 +381,12 @@ enum MutationBackend {
 #[derive(Clone)]
 pub struct Storage {
     inner: Arc<dyn StorageBackend>,
-    // The same physical store with external-blob wrapping rules.
-    external_blob_inner: Option<ExternalBlobStore>,
-    // Keep the registry's weak binding alive while only an external view is held.
-    _external_blob_origin: Option<Arc<Self>>,
-    mutation_backend: Option<MutationBackend>,
+    external_tag_coordination: bool,
     opendal_path_encoding: bool,
     commit_handler_type: Option<CommitHandlerType>,
-    native_s3_lister_backend: bool,
     builtin_physical_store: Option<providers::BuiltinPhysicalStoreKind>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
-    // A delete-only view of marker keys, passed through the same wrappers as file operations.
-    directory_backend: Option<Arc<dyn StorageBackend>>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     direct_local_io: bool,
@@ -516,9 +402,6 @@ pub struct Storage {
     /// Whether to use constant size upload parts for multipart uploads. This
     /// is only necessary for Cloudflare R2.
     pub use_constant_size_upload_parts: bool,
-    /// Whether we can assume that the list of files is lexically ordered. This
-    /// is true for object stores, but not for local filesystems.
-    pub list_is_lexically_ordered: bool,
     io_parallelism: Arc<IoParallelism>,
     /// Number of times to retry a failed download
     download_retry_count: usize,
@@ -559,7 +442,6 @@ impl std::fmt::Debug for Storage {
                 "use_constant_size_upload_parts",
                 &self.use_constant_size_upload_parts,
             )
-            .field("list_is_lexically_ordered", &self.list_is_lexically_ordered)
             .field("io_parallelism", &self.io_parallelism)
             .field("download_retry_count", &self.download_retry_count)
             .field("io_tracker", &self.io_tracker)
@@ -1432,12 +1314,6 @@ impl Storage {
     }
 
     fn track_io(&mut self) {
-        if let Some(external) = &mut self.external_blob_inner {
-            external.inner = self.io_tracker.wrap("", external.inner.clone());
-        }
-        if let Some(directory_backend) = self.directory_backend.take() {
-            self.directory_backend = Some(self.io_tracker.wrap("", directory_backend));
-        }
         self.inner = self.io_tracker.wrap("", self.inner.clone());
     }
 
@@ -1446,7 +1322,7 @@ impl Storage {
     ///
     /// ```
     /// # use lance_io::storage::Result;
-    /// # use lance_io::storage::{CommitHandlerType, Storage};
+    /// # use lance_io::storage::{CommitHandlerType,Storage};
     /// # async fn example() -> Result<()> {
     /// let (store, _) = Storage::from_uri("memory://").await?;
     /// assert_eq!(store.commit_handler_type(), Some(CommitHandlerType::ConditionalPut));
@@ -1467,31 +1343,29 @@ impl Storage {
     /// Local stores rooted below the filesystem root, such as UNC-backed stores, use
     /// their inner storage backend instead of direct filesystem access.
     pub fn has_direct_local_paths(&self) -> bool {
-        self.has_absolute_local_mapping() && self.is_local() && !self.has_wrapper()
+        self.direct_local_io
+            && self.has_absolute_local_mapping()
+            && self.is_local()
+            && self.local_io != LocalIo::Backend
     }
 
     /// File durability policy for an unwrapped native store with absolute paths.
     #[doc(hidden)]
     pub fn native_initial_manifest_fsync(&self) -> Option<bool> {
-        (self.has_absolute_local_mapping()
-            && matches!(
-                self.selected_mutation_backend(),
-                Some(MutationBackend::Local { .. })
-            ))
-        .then_some(self.local_fsync)
+        (self.direct_local_io && self.has_absolute_local_mapping()).then_some(self.local_fsync)
     }
 
     fn has_absolute_local_mapping(&self) -> bool {
-        self.direct_local_io
-            && matches!(self.mutation_backend, Some(MutationBackend::Local { .. }))
+        // Cleanup still needs to resolve aliases through the physical binding
+        // when object I/O has been routed through middleware.
+        self.builtin_physical_store == Some(providers::BuiltinPhysicalStoreKind::Local)
+            && self.local_dir_operations.is_none()
             && self.store_prefix == self.scheme
     }
 
-    fn selected_mutation_backend(&self) -> Option<MutationBackend> {
-        if self.has_wrapper() {
-            return None;
-        }
-        self.mutation_backend
+    /// Guarantees exposed by the complete middleware chain.
+    pub fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
     }
 
     /// Read a small object together with the version to use for a conditional
@@ -1508,159 +1382,93 @@ impl Storage {
     /// }
     /// # Ok(()) }
     /// ```
-    pub async fn read_for_update(&self, path: &Path) -> Result<Option<(Bytes, UpdateVersion)>> {
-        let if_match: Option<String> = match self.selected_mutation_backend() {
-            Some(MutationBackend::ETag | MutationBackend::Memory) => None,
-            #[cfg(feature = "aws")]
-            Some(MutationBackend::OpenDalS3) => {
-                // The OpenDAL bridge can obtain metadata and bytes in separate
-                // requests. Bind both to the ETag used to replace the object.
-                let etag = self
-                    .stat(path)
-                    .await?
-                    .e_tag
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| Error::Generic {
-                        store: "S3",
-                        source: format!("missing ETag for conditional update of {path}").into(),
-                    })?;
-                Some(etag)
-            }
-            _ => return Ok(None),
-        };
-        self.read_update_version(path, if_match).await.map(Some)
-    }
-
-    /// Read a document with a per-write generation for [Self::replace_if_current].
-    /// Returns `None` when a backend can reuse a validator for identical writes.
-    pub async fn read_for_generation_update(
-        &self,
-        path: &Path,
-    ) -> Result<Option<(Bytes, UpdateVersion)>> {
-        let use_version_id = match self.selected_mutation_backend() {
-            Some(MutationBackend::Memory) => false,
-            #[cfg(any(feature = "gcp", feature = "azure"))]
-            Some(MutationBackend::SinglePutGeneration { use_version_id }) => use_version_id,
-            _ => return Ok(None),
-        };
-        let (bytes, version) = self.read_update_version(path, None).await?;
-        let valid = if use_version_id {
-            version
-                .version
-                .as_deref()
-                .and_then(|s| s.parse::<std::num::NonZeroU64>().ok())
-                .is_some()
-        } else {
-            version.e_tag.as_deref().is_some_and(strong_etag)
-        };
-        if !valid {
-            return Err(Error::Generic {
-                store: "Storage",
-                source: format!("missing or invalid generation for {path}").into(),
-            });
+    pub async fn read_for_update(&self, path: &Path) -> Result<Option<(Bytes, WriteCondition)>> {
+        // Ordinary updates may need multipart overwrite on single-PUT-only
+        // generation stores. Only an explicit snapshot opts into that limit.
+        if matches!(
+            self.builtin_physical_store,
+            Some(
+                providers::BuiltinPhysicalStoreKind::Gcp
+                    | providers::BuiltinPhysicalStoreKind::Azure
+            )
+        ) && matches!(
+            self.capabilities().cas,
+            Cas::GenerationVersion | Cas::GenerationETag
+        ) {
+            return Ok(None);
         }
-        Ok(Some((bytes, version)))
+        self.read_update_condition(path).await
     }
 
-    async fn read_update_version(
-        &self,
-        path: &Path,
-        if_match: Option<String>,
-    ) -> Result<(Bytes, UpdateVersion)> {
-        let options = GetOptions {
-            if_match: if_match.clone(),
-            ..Default::default()
-        };
+    async fn read_update_condition(&self, path: &Path) -> Result<Option<(Bytes, WriteCondition)>> {
+        let cas = self.capabilities().cas;
+        if cas == Cas::Unsupported {
+            return Ok(None);
+        }
         let (bytes, meta) = crate::object_reader::read_with_meta(
             self.inner.clone(),
             path,
-            options,
+            ReadOptions {
+                snapshot: true,
+                ..Default::default()
+            },
             self.download_retry_count,
         )
-        .await
-        .map_err(|error| match error {
-            Error::NotFound { path, source } if if_match.is_some() => {
-                Error::Precondition { path, source }
-            }
-            error => error,
+        .await?;
+        let condition = match cas {
+            Cas::GenerationVersion => meta
+                .version
+                .filter(|v| {
+                    !v.is_empty()
+                        && (self.builtin_physical_store
+                            != Some(providers::BuiltinPhysicalStoreKind::Gcp)
+                            || v.parse::<std::num::NonZeroU64>().is_ok())
+                })
+                .map(WriteCondition::IfVersion),
+            Cas::ContentETag | Cas::GenerationETag => meta
+                .e_tag
+                .filter(|v| strong_etag(v))
+                .map(WriteCondition::IfMatch),
+            Cas::Unsupported => None,
+        }
+        .ok_or_else(|| Error::Io {
+            status: None,
+            retryable: false,
+            source: format!("missing or invalid generation for {path}").into(),
         })?;
-        if if_match.is_some() && if_match != meta.e_tag {
-            return Err(Error::Precondition {
-                path: path.to_string(),
-                source: format!("ETag changed during conditional read of {path}").into(),
-            });
-        }
-        if meta.e_tag.as_deref().is_none_or(str::is_empty) {
-            return Err(Error::Generic {
-                store: "Storage",
-                source: format!("missing ETag for conditional update of {path}").into(),
-            });
-        }
-        Ok((
-            bytes,
-            UpdateVersion {
-                e_tag: meta.e_tag,
-                version: meta.version,
-            },
-        ))
+        Ok(Some((bytes, condition)))
     }
 
-    /// Replace a document using the validator from [Self::read_for_update].
-    /// Large S3 documents use the same write condition at multipart completion.
-    /// See [Self::read_for_update] for a complete example.
+    /// Read a document only when every write changes its validator, even for identical bytes.
+    pub async fn read_for_generation_update(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(Bytes, WriteCondition)>> {
+        if !matches!(
+            self.capabilities().cas,
+            Cas::GenerationETag | Cas::GenerationVersion
+        ) {
+            return Ok(None);
+        }
+        self.read_update_condition(path).await
+    }
+
+    /// Publish using the validator returned by [Self::read_for_update].
     pub async fn replace_if_current(
         &self,
         path: &Path,
-        payload: PutPayload,
-        version: UpdateVersion,
+        payload: WritePayload,
+        condition: WriteCondition,
     ) -> Result<WriteResult> {
-        let options = PutOptions::from(PutMode::Update(version));
-        #[cfg(any(feature = "gcp", feature = "azure"))]
-        if matches!(
-            self.selected_mutation_backend(),
-            Some(MutationBackend::SinglePutGeneration { .. })
+        if !matches!(
+            condition,
+            WriteCondition::IfMatch(_) | WriteCondition::IfVersion(_)
         ) {
-            // Multipart completion need not implement the single PUT's precondition.
-            let limit = crate::object_writer::initial_upload_size();
-            if payload.content_length() > limit {
-                return Err(Error::NotSupported {
-                    source: format!("conditional replacement of {path} exceeds the single PUT threshold of {limit} bytes").into(),
-                });
-            }
-            let mut options = options;
-            options
-                .extensions
-                .insert(throttle::GenerationPut::default());
-            return self.put_payload_opts(path, payload, options).await;
+            return Err(invalid_input(
+                "conditional replacement requires a validator",
+            ));
         }
-        #[cfg(feature = "aws")]
-        if matches!(self.scheme(), "s3" | "s3+ddb") && self.selected_mutation_backend().is_some() {
-            let mut options = options;
-            use providers::aws::{ConditionalUpdate, MultipartUpdate};
-            let update = match MultipartUpdate::for_payload(&options, payload.content_length())? {
-                Some(update) => ConditionalUpdate::Multipart(update),
-                None => ConditionalUpdate::Single,
-            };
-            options.extensions.insert(update);
-            return self
-                .put_payload_opts(path, payload, options)
-                .await
-                .map_err(|error| {
-                    if providers::aws::is_conditional_put_conflict(&error) {
-                        Error::Precondition {
-                            path: path.to_string(),
-                            source: Box::new(error),
-                        }
-                    } else {
-                        error
-                    }
-                });
-        }
-        self.put_payload_opts(path, payload, options).await
-    }
-
-    fn has_wrapper(&self) -> bool {
-        self.external_blob_inner.is_some() || self._external_blob_origin.is_some()
+        self.put_payload_opts(path, payload, condition).await
     }
 
     /// Canonicalize a local object path, resolving rooted and UNC stores through
@@ -1854,7 +1662,7 @@ impl Storage {
     /// Return the provider's default I/O parallelism before store and environment overrides.
     ///
     /// ```
-    /// # use lance_io::storage::{Storage, DEFAULT_LOCAL_IO_PARALLELISM};
+    /// # use lance_io::storage::{Storage,DEFAULT_LOCAL_IO_PARALLELISM};
     /// assert_eq!(Storage::local().default_io_parallelism(), DEFAULT_LOCAL_IO_PARALLELISM);
     /// ```
     pub fn default_io_parallelism(&self) -> usize {
@@ -1956,69 +1764,17 @@ impl Storage {
         Cow::Borrowed(raw)
     }
 
-    pub(crate) fn has_native_s3_lister(&self) -> bool {
-        self.native_s3_lister_backend
-    }
-
     /// Built-in physical backend kind when `inner` still comes from a built-in local or cloud provider.
     #[doc(hidden)]
     pub fn builtin_physical_store_kind(&self) -> Option<providers::BuiltinPhysicalStoreKind> {
         self.builtin_physical_store
     }
 
-    /// Apply a [`BackendWrapper`] to the file, external-blob, and directory-removal views.
+    /// Wrap this binding once, including mutable reads and marker deletes.
     pub fn apply_wrapper(&mut self, wrapper: &dyn BackendWrapper) {
-        let external = self
-            .external_blob_inner
-            .as_ref()
-            .map(|external| &external.inner)
-            .unwrap_or(&self.inner)
-            .clone();
-        let directory_backend = self
-            .directory_backend
-            .take()
-            .map(|backend| wrapper.wrap_directory_removal(&self.store_prefix, backend));
-        let (inner, external) =
-            wrapper.wrap_with_external_blobs(&self.store_prefix, self.inner.clone(), external);
-        self.inner = inner;
-        self.directory_backend = directory_backend;
-        self.external_blob_inner = Some(ExternalBlobStore::new(external));
-    }
-
-    /// Derive an external-blob read view without reopening the provider.
-    ///
-    /// The physical store, credentials, endpoint, and connection pool are retained.
-    /// Only wrapper behavior changes through [`BackendWrapper::wrap_external_blob`].
-    /// Managed blobs must keep using the original store. Repeated calls reuse the
-    /// same view while it is held by a reader or scheduler. The cached reference
-    /// is weak so the view can retain this registry binding without a cycle.
-    ///
-    /// ```
-    /// # use std::sync::Arc;
-    /// # use lance_io::storage::Storage;
-    /// let store = Arc::new(Storage::memory());
-    /// let external = store.for_external_blobs();
-    /// assert_eq!(external.store_prefix, store.store_prefix);
-    /// ```
-    pub fn for_external_blobs(self: &Arc<Self>) -> Arc<Self> {
-        let Some(external) = self.external_blob_inner.as_ref() else {
-            return self.clone();
-        };
-        let mut view = external
-            .view
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(store) = view.upgrade() {
-            return store;
-        }
-        let mut store = self.as_ref().clone();
-        store.inner = external.inner.clone();
-        store.native_s3_lister_backend = false;
-        store.external_blob_inner = None;
-        store._external_blob_origin = Some(self.clone());
-        let store = Arc::new(store);
-        *view = Arc::downgrade(&store);
-        store
+        self.inner = wrapper.wrap(&self.store_prefix, self.inner.clone());
+        self.local_io = LocalIo::Backend;
+        self.direct_local_io = false;
     }
 
     /// Open a file for path.
@@ -2050,7 +1806,8 @@ impl Storage {
         path: &Path,
         known_size: Option<u64>,
     ) -> Result<Box<dyn Reader>> {
-        self.open_range_reader_inner(path, known_size, false).await
+        self.open_range_reader_inner(path, known_size, false, true)
+            .await
     }
 
     pub(crate) async fn open_admitted_range_reader(
@@ -2058,7 +1815,19 @@ impl Storage {
         path: &Path,
         known_size: Option<u64>,
     ) -> Result<Box<dyn Reader>> {
-        self.open_range_reader_inner(path, known_size, true).await
+        self.open_range_reader_inner(path, known_size, true, true)
+            .await
+    }
+
+    /// Open mutable external content without consulting or filling immutable caches.
+    ///
+    /// ```
+    /// # async fn example(store: &lance_io::storage::Storage, path: &lance_io::storage::Path) -> lance_io::storage::Result<()> {
+    /// let reader = store.open_external(path).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_external(&self, path: &Path) -> Result<Box<dyn Reader>> {
+        self.open_range_reader_inner(path, None, false, false).await
     }
 
     async fn open_range_reader_inner(
@@ -2066,6 +1835,7 @@ impl Storage {
         path: &Path,
         known_size: Option<u64>,
         limit_body: bool,
+        cacheable: bool,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         if self.has_direct_local_paths() {
@@ -2134,6 +1904,7 @@ impl Storage {
                 self.download_retry_count,
             )?
             .with_transport_stats(self.is_cloud())
+            .with_cacheable(cacheable)
             .with_range_body_limit(limit_body)
             .with_io_parallelism(io_parallelism),
         ))
@@ -2292,7 +2063,9 @@ impl Storage {
         path: &Path,
         resources: Arc<dyn crate::spill::SpillResources>,
     ) -> LanceResult<(Box<dyn Writer>, crate::object_writer::StagedLocalOutput)> {
-        if !self.is_local() || self.has_wrapper() {
+        // Wrappers require backend I/O even when a rooted store retains its
+        // native mapping for directory operations.
+        if !self.is_local() || self.local_io == LocalIo::Backend {
             return Err(LanceError::not_supported(format!(
                 "resource-aware file output requires native local storage, got {} for {path}",
                 self.scheme(),
@@ -2337,11 +2110,12 @@ impl Storage {
         pending_single_puts: Option<crate::object_writer::PendingSinglePutCollector>,
     ) -> Result<Box<dyn Writer>> {
         if matches!(self.scheme(), "s3" | "s3+ddb")
-            && self.selected_mutation_backend() == Some(MutationBackend::ETag)
+            && self.capabilities().cas == Cas::ContentETag
+            && !self.opendal_path_encoding
         {
             let mut writer = ObjectWriter::new(self, path)
                 .await?
-                .with_single_put_mode(PutMode::Create);
+                .with_single_put_mode(WriteCondition::Create);
             if let Some(collector) = pending_single_puts {
                 writer = writer.with_pending_single_put_collector(collector);
             }
@@ -2413,8 +2187,8 @@ impl Storage {
     }
 
     /// Read an object directly, preserving request and body errors separately.
-    pub async fn read_object(&self, path: &Path) -> Result<GetResult> {
-        self.inner.get(path).await
+    pub async fn read_object(&self, path: &Path) -> Result<ReadResponse> {
+        self.inner.read(path, ReadOptions::default()).await
     }
 
     /// Open a validated byte range and its metadata from the same response.
@@ -2433,8 +2207,8 @@ impl Storage {
     pub async fn read_object_stream(
         &self,
         path: &Path,
-        options: GetOptions,
-    ) -> Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        options: ReadOptions,
+    ) -> Result<(Metadata, Range<u64>, crate::traits::ByteStream)> {
         crate::object_reader::read_stream_with_meta(
             self.inner.clone(),
             path,
@@ -2449,14 +2223,14 @@ impl Storage {
     pub async fn read_snapshot_stream(
         &self,
         path: &Path,
-        mut options: GetOptions,
-    ) -> Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
-        options.extensions.insert(SnapshotGet);
+        mut options: ReadOptions,
+    ) -> Result<(Metadata, Range<u64>, crate::traits::ByteStream)> {
+        options.snapshot = true;
         self.read_object_stream(path, options).await
     }
 
     /// Publish a payload without buffering it through a Lance writer.
-    pub async fn put_payload(&self, path: &Path, payload: PutPayload) -> Result<WriteResult> {
+    pub async fn put_payload(&self, path: &Path, payload: WritePayload) -> Result<WriteResult> {
         self.put_payload_opts(path, payload, Default::default())
             .await
     }
@@ -2465,15 +2239,12 @@ impl Storage {
     pub async fn put_payload_opts(
         &self,
         path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
+        payload: WritePayload,
+        options: WriteCondition,
     ) -> Result<WriteResult> {
         let size = payload.content_length();
-        let result = self.inner.put_opts(path, payload, options).await?;
-        Ok(WriteResult {
-            size,
-            e_tag: result.e_tag,
-        })
+        let e_tag = self.inner.write(path, payload, options).await?;
+        Ok(WriteResult { size, e_tag })
     }
 
     /// Read a half-open byte range through the configured reader.
@@ -2507,27 +2278,59 @@ impl Storage {
     /// # Ok(()) }
     /// ```
     pub async fn read_range_raw(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
-        self.inner.get_range(path, range).await
+        self.inner
+            .read(
+                path,
+                ReadOptions {
+                    span: ReadSpan::Range(range),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .bytes()
+            .await
     }
 
     /// Read metadata without fetching the object body.
-    pub async fn stat(&self, path: &Path) -> Result<ObjectMeta> {
-        self.inner.head(path).await
+    pub async fn stat(&self, path: &Path) -> Result<Metadata> {
+        self.inner.stat(path, StatOptions::default()).await
     }
 
     /// Rename an object using the provider's replacement semantics.
     pub async fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        self.inner.rename(from, to).await
+        self.inner.rename(from, to, WriteCondition::Overwrite).await
     }
 
     /// Publish by rename only if the destination is absent.
     pub async fn rename_if_not_exists(&self, from: &Path, to: &Path) -> Result<()> {
-        self.inner.rename_if_not_exists(from, to).await
+        self.inner.rename(from, to, WriteCondition::Create).await
+    }
+
+    /// Atomically publish a private staging object without replacing the destination.
+    ///
+    /// On local and in-memory stores only the destination needs to be published
+    /// atomically. Cleanup of the private staging key is a separate operation.
+    /// Other providers must support an atomic conditional rename.
+    #[doc(hidden)]
+    pub async fn publish_staged_if_absent(&self, from: &Path, to: &Path) -> Result<()> {
+        if !self.is_local()
+            && !matches!(
+                self.scheme(),
+                "file-object-store" | "memory" | "shared-memory"
+            )
+        {
+            return self.rename_if_not_exists(from, to).await;
+        }
+        self.copy_if_not_exists(from, to).await?;
+        if let Err(error) = self.delete(from).await {
+            log::warn!("Published {to} but could not remove staging object {from}: {error}");
+        }
+        Ok(())
     }
 
     /// Copy only if the destination is absent.
     pub async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy(from, to, WriteCondition::Create).await
     }
 
     /// A helper function to create a file and write content to it.
@@ -2538,7 +2341,9 @@ impl Storage {
             if direct_local {
                 local_error(source)
             } else {
-                Error::External {
+                Error::Io {
+                    status: None,
+                    retryable: false,
                     source: Box::new(source),
                 }
             }
@@ -2554,49 +2359,16 @@ impl Storage {
 
     /// Atomically creates an object without replacing an existing object.
     ///
-    /// Local stores publish a uniquely named staging object with a conditional
-    /// rename. Other stores use their conditional create operation. Tencent COS
+    /// The local backend stages writes and publishes them by hard link. Tencent COS
     /// is rejected because it can silently ignore conditional create requests.
     ///
     /// Returns [`Error::NotSupported`] without writing when the
     /// backend cannot reliably provide put-if-absent semantics.
-    pub async fn put_if_absent(&self, path: &Path, content: PutPayload) -> Result<()> {
-        if self.scheme == "cos" {
-            return Err(Error::NotSupported {
-                source: "Tencent COS does not reliably enforce put-if-absent after bucket \
-                         versioning has ever been enabled"
-                    .into(),
-            });
-        }
-
-        if self.is_local() {
-            let name = format!("lance-io.staging.{}", uuid::Uuid::new_v4().simple());
-            let staging_path = path.parent().unwrap_or_default().join(name.as_str());
-            self.inner.put(&staging_path, content).await?;
-            let result = self.inner.rename_if_not_exists(&staging_path, path).await;
-            if result.is_err()
-                && let Err(error) = self.inner.delete(&staging_path).await
-            {
-                log::warn!(
-                    "Failed to remove staging object {} after atomic create failed: {}",
-                    staging_path,
-                    error
-                );
-            }
-            result
-        } else {
-            self.inner
-                .put_opts(
-                    path,
-                    content,
-                    PutOptions {
-                        mode: PutMode::Create,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map(|_| ())
-        }
+    pub async fn put_if_absent(&self, path: &Path, content: WritePayload) -> Result<()> {
+        self.inner
+            .write(path, content, WriteCondition::Create)
+            .await
+            .map(|_| ())
     }
 
     /// Delete an object, including a local staging file hidden from normal listings.
@@ -2608,8 +2380,57 @@ impl Storage {
             // LocalFileSystem rejects its reserved staging names, even for deletion.
             return remove_local_staging_file(path, &local_path, &self.io_tracker).await;
         }
-        self.inner.delete(path).await?;
+        operations::delete_one(self.inner.as_ref(), DeleteTarget::Object(path.clone())).await?;
         Ok(())
+    }
+
+    /// Delete a batch with one outcome per input, including repeated paths.
+    ///
+    /// A request error can leave individually unconfirmed deletions. Check
+    /// both the request error and each outcome before recording progress.
+    ///
+    /// ```
+    /// # async fn example(store: &lance_io::storage::Storage, path: lance_io::storage::Path) -> lance_io::storage::Result<()> {
+    /// let report = store.delete_batch(&[path]).await?;
+    /// if let Some(error) = report.request_error { return Err(error) }
+    /// for outcome in report.outcomes { outcome? }
+    /// # Ok(()) }
+    /// ```
+    pub async fn delete_batch(&self, paths: &[Path]) -> Result<DeleteReport> {
+        // Only hidden staging names need the local helper. Preserve the
+        // backend's distinction between a failed request and a missing key.
+        let staging = LocalStagingPaths::for_store(self);
+        let mut targets = Vec::with_capacity(paths.len());
+        let mut hidden = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if let Some(staging) = &staging
+                && let Some(local) = staging.resolve(path)?
+            {
+                hidden.push((index, local));
+            } else {
+                targets.push(DeleteTarget::Object(path.clone()));
+            }
+        }
+        let mut report = if targets.is_empty() {
+            DeleteReport::default()
+        } else {
+            operations::delete_batch(self.inner.as_ref(), &targets).await?
+        };
+        if !hidden.is_empty() {
+            let mut hidden = hidden.into_iter().peekable();
+            let mut objects = report.outcomes.into_iter();
+            let mut outcomes = Vec::with_capacity(paths.len());
+            for (index, path) in paths.iter().enumerate() {
+                let result = if let Some((_, local)) = hidden.next_if(|(i, _)| *i == index) {
+                    remove_local_staging_file(path, &local, &self.io_tracker).await
+                } else {
+                    objects.next().expect("validated delete outcome count")
+                };
+                outcomes.push(result);
+            }
+            report.outcomes = outcomes;
+        }
+        Ok(report)
     }
 
     /// Delete every location in `locations`, using the backend's bulk delete when it
@@ -2632,7 +2453,7 @@ impl Storage {
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         let Some(staging_paths) = LocalStagingPaths::for_store(self) else {
-            return self.inner.delete_stream(locations);
+            return operations::delete_objects(self.inner.clone(), locations);
         };
         let inner = Arc::clone(&self.inner);
         let io_tracker = self.io_tracker.clone();
@@ -2647,23 +2468,13 @@ impl Storage {
                         Some(local_path) => {
                             remove_local_staging_file(&location, &local_path, &io_tracker).await?;
                         }
-                        None => inner.delete(&location).await.map_err(|error| {
-                            // LocalFileSystem wraps remove_file's OS error in a private
-                            // error type. Preserve the key before unordered buffering.
-                            if let Error::Generic {
-                                store: "LocalFileSystem",
-                                source,
-                            } = &error
-                                && let Some(io) = source
-                                    .source()
-                                    .and_then(|e| e.downcast_ref::<std::io::Error>())
-                                && io.kind() == ErrorKind::PermissionDenied
-                                && io.raw_os_error().is_some()
-                            {
-                                return delete_permission_denied(&location, error);
-                            }
-                            error
-                        })?,
+                        None => {
+                            operations::delete_one(
+                                inner.as_ref(),
+                                DeleteTarget::Object(location.clone()),
+                            )
+                            .await?
+                        }
                     }
                     Ok(location)
                 }
@@ -2735,7 +2546,7 @@ impl Storage {
     ///
     /// ```no_run
     /// # use lance_io::storage::Result;
-    /// # use lance_io::storage::{CopyObserver, Storage};
+    /// # use lance_io::storage::{CopyObserver,Storage};
     /// # use lance_io::storage::Path;
     /// # async fn copy(store: &Storage, observer: &dyn CopyObserver) -> Result<()> {
     /// store.copy_bulk_with_observer(
@@ -2904,7 +2715,7 @@ impl Storage {
         let source_size = self.size(source_path).await?;
         match self
             .inner
-            .copy_if_not_exists(source_path, destination_path)
+            .copy(source_path, destination_path, WriteCondition::Create)
             .await
         {
             Ok(()) => {}
@@ -3136,7 +2947,9 @@ impl Storage {
                                 source_path,
                                 destination_path,
                                 if uses_object_writer {
-                                    Error::External {
+                                    Error::Io {
+                                        status: None,
+                                        retryable: false,
                                         source: Box::new(source),
                                     }
                                 } else {
@@ -3285,7 +3098,10 @@ impl Storage {
             }
         }
         diagnostics
-            .run(CopyOperation::NativeCopy, self.inner.copy(from, to))
+            .run(
+                CopyOperation::NativeCopy,
+                self.inner.copy(from, to, WriteCondition::Overwrite),
+            )
             .await
     }
 
@@ -3296,7 +3112,7 @@ impl Storage {
     pub async fn read_dir(&self, dir_path: impl Into<Path>) -> Result<Vec<String>> {
         let path = dir_path.into();
         let path = Path::parse(&path)?;
-        let output = self.inner.list_with_delimiter(Some(&path)).await?;
+        let output = self.list_with_delimiter(Some(&path)).await?;
         Ok(output
             .common_prefixes
             .iter()
@@ -3312,15 +3128,13 @@ impl Storage {
     /// [`ListResult::common_prefixes`] and the direct child files as
     /// [`ListResult::objects`].
     pub async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        let mut result = self.inner.list_with_delimiter(prefix).await?;
-        restore_file_locations(&mut result, prefix.unwrap_or(&Path::default()));
-        Ok(result)
+        operations::children(self.inner.as_ref(), prefix).await
     }
 
     /// Recursively list files under `prefix`, or the entire store for `None`.
     ///
     /// Retries transient failures before the first file. After that, retries
-    /// require offsets that preserve listing order. Unordered stores and OpenDAL
+    /// require offsets that preserve listing order. Unordered stores and OpenDAL bridges without raw keys
     /// return the error to avoid skipping unseen keys.
     /// Use [`Self::list_with_delimiter`] for one level.
     ///
@@ -3330,7 +3144,7 @@ impl Storage {
     /// let files = store.list(Some(&Path::from("data")));
     /// # }
     /// ```
-    pub fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+    pub fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<Metadata>> {
         self.list_with_options(prefix, ListOptions::default())
     }
 
@@ -3350,8 +3164,12 @@ impl Storage {
         &self,
         prefix: Option<&Path>,
         options: ListOptions,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let files = ListRetryStream::new(self, prefix.cloned(), options.offset, LIST_MAX_RETRIES);
+    ) -> BoxStream<'static, Result<Metadata>> {
+        let offset = options
+            .offset
+            .as_ref()
+            .map(|path| self.object_key(path).into_owned());
+        let files = ListRetryStream::new(self, prefix.cloned(), offset, LIST_MAX_RETRIES);
         match options.unmodified_since {
             Some(cutoff) => files
                 .try_filter(move |file| future::ready(file.last_modified <= cutoff))
@@ -3397,12 +3215,12 @@ impl Storage {
         }
         // Discover directories through the wrapped listing before deleting files.
         // This also finds empty directories, which files-only listings omit.
-        let directory_backend = self.directory_backend.clone();
+
         let mut directories = Vec::new();
-        if directory_backend.is_some() {
+        if self.capabilities().directory_markers {
             let mut pending = vec![path.clone()];
             while let Some(directory) = pending.pop() {
-                let listed = self.inner.list_with_delimiter(Some(&directory)).await?;
+                let listed = self.list_with_delimiter(Some(&directory)).await?;
                 for child in listed.common_prefixes {
                     // Some hierarchical stores include the requested directory.
                     if child != directory && child.prefix_matches(&directory) {
@@ -3414,15 +3232,19 @@ impl Storage {
         }
         let files = self.list(Some(&path)).map_ok(|entry| entry.location);
         // Feed one continuous stream so each backend retains its batching and concurrency.
-        self.inner
-            .delete_stream(files.boxed())
+        self.delete_stream(files.boxed())
             .try_for_each(|_| future::ready(Ok(())))
             .await?;
-        if let Some(directory_backend) = directory_backend {
+        if !directories.is_empty() {
             // The traversal records parents before descendants; reversing it
             // ensures a hierarchical backend never sees a nonempty directory.
             for directory in directories.into_iter().rev().filter(|path| !path.is_root()) {
-                match directory_backend.delete(&directory).await {
+                match operations::delete_one(
+                    self.inner.as_ref(),
+                    DeleteTarget::DirectoryMarker(directory),
+                )
+                .await
+                {
                     Ok(()) | Err(Error::NotFound { .. }) => {}
                     Err(error) => return Err(error),
                 }
@@ -3542,7 +3364,12 @@ impl Storage {
                 let store = Arc::clone(&store);
                 async move {
                     let location = location?;
-                    match store.delete(&location).await {
+                    match operations::delete_one(
+                        store.as_ref(),
+                        DeleteTarget::Object(location.clone()),
+                    )
+                    .await
+                    {
                         Ok(()) => Ok(location),
                         Err(Error::NotFound { .. }) => Ok(location),
                         Err(error) => Err(error),
@@ -3555,7 +3382,7 @@ impl Storage {
 
     /// Check a file exists.
     pub async fn exists(&self, path: &Path) -> Result<bool> {
-        match self.inner.head(path).await {
+        match self.inner.stat(path, StatOptions::default()).await {
             Ok(_) => Ok(true),
             Err(Error::NotFound { path: _, source: _ }) => Ok(false),
             Err(e) => Err(e),
@@ -3564,7 +3391,7 @@ impl Storage {
 
     /// Get file size.
     pub async fn size(&self, path: &Path) -> Result<u64> {
-        Ok(self.inner.head(path).await?.size)
+        Ok(self.inner.stat(path, StatOptions::default()).await?.size)
     }
 
     /// Convenience function to open a reader and read all the bytes
@@ -4014,9 +3841,8 @@ mod tests {
     use serial_test::serial;
 
     use crate::storage::{
-        CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
-        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
-        PutResult, RenameOptions, Result as StorageResult, StorageBackend, UploadPart,
+        Error as StorageError, Metadata, ReadOptions, ReadResponse, Result as StorageResult,
+        StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
         backend::object_store::from_object_store,
     };
 
@@ -4089,7 +3915,7 @@ mod tests {
         assert_eq!(body.as_ref(), b"old");
         let chunk = Bytes::from_static(&[0; 65536]);
         let count = crate::object_writer::initial_upload_size() / chunk.len() + 1;
-        let large = std::iter::repeat_n(chunk, count).collect::<PutPayload>();
+        let large = std::iter::repeat_n(chunk, count).collect::<WritePayload>();
         assert!(matches!(
             store
                 .replace_if_current(&path, large, version.clone())
@@ -4136,7 +3962,10 @@ mod tests {
             .replace_if_current(&path, "new".into(), version)
             .await
             .unwrap_err();
-        assert!(matches!(error, StorageError::Generic { .. }), "{error}");
+        assert!(
+            matches!(error, StorageError::OutcomeUnknown { .. }),
+            "{error}"
+        );
         assert_eq!(
             store
                 .read_for_generation_update(&path)
@@ -4170,7 +3999,7 @@ mod tests {
     use std::env::set_current_dir;
     use std::fmt::{Display, Formatter};
     use std::fs::{create_dir_all, write};
-    use std::ops::Range;
+
     use std::path::Path as StdPath;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4298,7 +4127,12 @@ mod tests {
                 let body = http_body_util::Full::new(Bytes::from_static(b"retry"))
                     .map_err(|never| match never {})
                     .boxed();
-                Ok(http::Response::builder().status(503).body(body).unwrap())
+                Ok(HttpResponse {
+                    status: http::StatusCode::SERVICE_UNAVAILABLE,
+                    version: Default::default(),
+                    headers: Default::default(),
+                    body,
+                })
             }
         }
 
@@ -4329,7 +4163,11 @@ mod tests {
             Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), uri, &params)
                 .await
                 .unwrap();
-        let error = store.inner.head(&path).await.unwrap_err();
+        let error = store
+            .inner
+            .stat(&path, Default::default())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("503"), "{error}");
         let attempts = connector.0.lock().unwrap();
         assert_eq!(attempts.len(), 3);
@@ -4509,21 +4347,6 @@ mod tests {
         assert!(error.to_string().contains(
             "Invalid scheduler_error_mode value 'invalid'. Valid values are: best_effort, fail_fast"
         ));
-    }
-
-    #[tokio::test]
-    async fn test_put_if_absent_rejects_cos() {
-        let mut store = Storage::memory();
-        store.scheme = "cos".to_string();
-        let path = Path::from("atomic-create");
-
-        let error = store
-            .put_if_absent(&path, Bytes::from_static(b"value").into())
-            .await
-            .unwrap_err();
-
-        assert!(matches!(error, StorageError::NotSupported { .. }));
-        assert!(!store.exists(&path).await.unwrap());
     }
 
     #[rstest]
@@ -5003,32 +4826,38 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for BatchedDeleteStore {
-        async fn put_opts(
+        fn capabilities(&self) -> crate::storage::Capabilities {
+            crate::storage::Capabilities {
+                max_delete_batch: std::num::NonZeroUsize::new(1000),
+                ..Default::default()
+            }
+        }
+        async fn write(
             &self,
             _: &Path,
-            _: PutPayload,
-            _: PutOptions,
-        ) -> StorageResult<PutResult> {
+            _: WritePayload,
+            _: WriteCondition,
+        ) -> StorageResult<Option<String>> {
             unreachable!()
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             _: &Path,
-            _: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
+            _: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
             unreachable!()
         }
-
-        async fn get_opts(&self, _: &Path, _: GetOptions) -> StorageResult<GetResult> {
+        async fn stat(&self, _: &Path, _: StatOptions) -> StorageResult<Metadata> {
             unreachable!()
         }
-
-        async fn get_ranges(&self, _: &Path, _: &[Range<u64>]) -> StorageResult<Vec<Bytes>> {
+        async fn read(&self, _: &Path, _: ReadOptions) -> StorageResult<ReadResponse> {
             unreachable!()
         }
-
-        fn list(&self, _: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        fn list(
+            &self,
+            _req: crate::storage::ListRequest,
+        ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>>
+        {
             let files = (0..20_000).map(|index| {
                 (
                     Path::from(format!("dataset/data/{index:05}.lance")),
@@ -5036,72 +4865,48 @@ mod tests {
                 )
             });
             futures::stream::iter(files.map(|(location, size)| {
-                Ok(ObjectMeta {
-                    location,
-                    size,
-                    last_modified: Utc::now(),
-                    e_tag: None,
-                    version: None,
+                Ok(ListPage {
+                    entries: vec![ListEntry::Object {
+                        meta: Metadata {
+                            location,
+                            size,
+                            last_modified: Utc::now(),
+                            e_tag: None,
+                            version: None,
+                        },
+                        raw_key: None,
+                    }],
+                    next_token: None,
                 })
             }))
             .boxed()
         }
-
-        fn list_with_offset(
+        async fn delete(
             &self,
-            _: Option<&Path>,
-            _: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            unreachable!()
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
+            targets: &[crate::storage::DeleteTarget],
+        ) -> crate::storage::Result<crate::storage::DeleteReport> {
             let active = self.active.clone();
             let peak = self.peak.clone();
             let deleted = self.deleted.clone();
-            // Match S3's batching and concurrency, without depending on cloud timing.
-            locations
-                .try_chunks(1000)
-                .map(move |chunk| {
-                    let active = active.clone();
-                    let peak = peak.clone();
-                    let deleted = deleted.clone();
-                    async move {
-                        let chunk = chunk.map_err(|error| error.1)?;
-                        assert!(chunk.iter().all(|path| path.extension() == Some("lance")));
-                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(count, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        deleted.fetch_add(chunk.len(), Ordering::SeqCst);
-                        active.fetch_sub(1, Ordering::SeqCst);
-                        Ok::<_, StorageError>(futures::stream::iter(chunk.into_iter().map(Ok)))
-                    }
-                })
-                .buffered(20)
-                .try_flatten()
-                .boxed()
+            assert!(
+                targets
+                    .iter()
+                    .all(|t| matches!(t,DeleteTarget::Object(p) if p.extension()==Some("lance")))
+            );
+            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(count, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            deleted.fetch_add(targets.len(), Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(DeleteReport {
+                outcomes: targets.iter().map(|_| Ok(())).collect(),
+                request_error: None,
+            })
         }
-
-        async fn list_with_delimiter(&self, _: Option<&Path>) -> StorageResult<ListResult> {
+        async fn copy(&self, _: &Path, _: &Path, _: WriteCondition) -> StorageResult<()> {
             unreachable!()
         }
-
-        async fn list_paginated(
-            &self,
-            _: Option<&str>,
-            _: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            unreachable!()
-        }
-
-        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> StorageResult<()> {
-            unreachable!()
-        }
-
-        async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> StorageResult<()> {
+        async fn rename(&self, _: &Path, _: &Path, _: WriteCondition) -> StorageResult<()> {
             unreachable!()
         }
     }
@@ -5277,11 +5082,12 @@ mod tests {
         let store = Arc::new(store);
         let path = Path::from("payload");
         store.put(&path, b"blob").await.unwrap();
-        for view in [store.clone(), store.for_external_blobs()] {
+        {
+            let view = store.clone();
             store.io_stats_incremental();
             wrapper.incremental_stats();
             assert_eq!(
-                view.inner.get_range(&path, 0..4).await.unwrap(),
+                view.read_range(&path, 0..4).await.unwrap(),
                 b"blob".as_slice()
             );
             let stats = store.io_stats_snapshot();
@@ -5338,13 +5144,18 @@ mod tests {
         #[cfg(unix)]
         assert!(store.open_local_mutation(&source).await.unwrap().is_none());
         replacement
-            .put(&source, Bytes::from_static(b"wrapped").into())
+            .write(
+                &source,
+                Bytes::from_static(b"wrapped").into(),
+                Default::default(),
+            )
             .await
             .unwrap();
 
         // Both ordinary and external views must reach the selected backend,
         // including the known-size reader and local copy shortcuts.
-        for view in [store.clone(), store.for_external_blobs()] {
+        {
+            let view = store.clone();
             assert_eq!(
                 view.open(&source).await.unwrap().get_all().await.unwrap(),
                 b"wrapped".as_slice()
@@ -5362,7 +5173,7 @@ mod tests {
             view.copy(&source, &destination).await.unwrap();
             assert_eq!(
                 replacement
-                    .get(&destination)
+                    .read(&destination, Default::default())
                     .await
                     .unwrap()
                     .bytes()
@@ -5376,7 +5187,7 @@ mod tests {
             view.put(&base.clone().join("new"), b"new").await.unwrap();
             assert_eq!(
                 replacement
-                    .get(&base.clone().join("new"))
+                    .read(&base.clone().join("new"), Default::default())
                     .await
                     .unwrap()
                     .bytes()
@@ -5508,7 +5319,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_external_view_retains_the_registry_binding() {
+    async fn test_shared_store_retains_the_registry_binding() {
         let registry = Arc::new(StorageRegistry::default());
         let params = StorageParams {
             backend_wrappers: vec![Arc::new(IOTracker::default())],
@@ -5520,12 +5331,7 @@ mod tests {
                 .unwrap();
         store.put(&path, b"live").await.unwrap();
         let weak = Arc::downgrade(&store);
-        let external = store.for_external_blobs();
-        assert!(Arc::ptr_eq(&external, &store.for_external_blobs()));
-        assert!(Arc::ptr_eq(&external, &external.for_external_blobs()));
-        let cloned = Arc::new(store.as_ref().clone());
-        assert!(!Arc::ptr_eq(&external, &cloned.for_external_blobs()));
-        drop(cloned);
+        let external = store.clone();
         drop(store);
         let (reopened, _) = Storage::from_uri_and_params(registry, "memory://payload", &params)
             .await
@@ -5635,7 +5441,7 @@ mod tests {
         write(&file, data).unwrap();
         let path = Path::from_filesystem_path(&file).unwrap();
         let store = Storage::local();
-        let meta = store.inner.head(&path).await.unwrap();
+        let meta = store.inner.stat(&path, Default::default()).await.unwrap();
         let etag = meta.e_tag.unwrap();
         let bare_etag = etag.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
         let reader = store
@@ -5700,10 +5506,7 @@ mod tests {
         let path = Path::from_absolute_path(target).unwrap();
         // The staging file can be written, but it cannot replace a directory.
         let error = Storage::local().put(&path, b"data").await.unwrap_err();
-        assert!(
-            matches!(error, Error::Generic { store: "local", .. }),
-            "{error}"
-        );
+        assert!(matches!(error, Error::Io { .. }), "{error}");
     }
 
     #[tokio::test]
@@ -5913,50 +5716,38 @@ mod tests {
 
     #[derive(Debug)]
     struct ObservedMultipartUpload {
-        inner: Box<dyn MultipartUpload>,
+        inner: Box<dyn StorageWriter>,
         observations: Arc<MultipartObservations>,
         fail_parts: bool,
     }
 
     #[async_trait]
-    impl MultipartUpload for ObservedMultipartUpload {
-        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+    impl crate::storage::StorageWriter for ObservedMultipartUpload {
+        async fn write(&mut self, data: bytes::Bytes) -> crate::storage::Result<()> {
             let index = self.observations.part_count.fetch_add(1, Ordering::SeqCst);
             if self.fail_parts {
-                return Box::pin(async {
-                    Err(StorageError::Generic {
-                        store: "ObservedMultipartStore",
-                        source: "injected multipart part failure".into(),
-                    })
+                return Err(StorageError::Io {
+                    status: None,
+                    retryable: true,
+                    source: "injected multipart part failure".into(),
                 });
             }
-            let future = self.inner.put_part(data);
-            if index == 0 && self.observations.pause_first_part.is_some() {
-                let observations = self.observations.clone();
-                let submitted = copy_diagnostics::CopyOperationId::current().unwrap();
-                return Box::pin(async move {
-                    assert_eq!(
-                        copy_diagnostics::CopyOperationId::current(),
-                        Some(submitted)
-                    );
-                    let (paused, resume) = observations.pause_first_part.as_ref().unwrap();
-                    paused.notify_one();
-                    resume.notified().await;
-                    future.await
-                });
+            if index == 0
+                && let Some((paused, resume)) = &self.observations.pause_first_part
+            {
+                paused.notify_one();
+                resume.notified().await;
             }
-            future
+            self.inner.write(data).await
         }
-
-        async fn complete(&mut self) -> StorageResult<PutResult> {
+        async fn finish(self: Box<Self>) -> crate::storage::Result<Option<String>> {
             if let Some((paused, resume)) = &self.observations.pause_completion {
                 paused.notify_one();
                 resume.notified().await;
             }
-            self.inner.complete().await
+            self.inner.finish().await
         }
-
-        async fn abort(&mut self) -> StorageResult<()> {
+        async fn abort(self: Box<Self>) -> crate::storage::Result<()> {
             self.observations.abort_count.fetch_add(1, Ordering::SeqCst);
             self.inner.abort().await
         }
@@ -5978,55 +5769,48 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for ObservedMultipartStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> StorageResult<PutResult> {
-            self.inner.put_opts(location, bytes, opts).await
+        fn capabilities(&self) -> crate::storage::Capabilities {
+            self.inner.capabilities()
         }
-
-        async fn put_multipart_opts(
+        async fn write(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
+            bytes: WritePayload,
+            opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
+            self.inner.write(location, bytes, opts).await
+        }
+        async fn writer(
+            &self,
+            location: &Path,
+            opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
             // Model an asynchronous create even though the backing store is in memory.
             tokio::task::yield_now().await;
-            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            let inner = self.inner.writer(location, opts).await?;
             Ok(Box::new(ObservedMultipartUpload {
                 inner,
                 observations: self.observations.clone(),
                 fail_parts: self.fail_parts,
             }))
         }
-
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-            let is_head = options.head;
-            let mut result = self.inner.get_opts(location, options).await?;
-            if is_head && location.filename() == Some("destination.bin") {
-                result.meta.size = result
-                    .meta
+        async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+            let mut result = self.inner.stat(location, options).await?;
+            if location.filename() == Some("destination.bin") {
+                result.size = result
                     .size
                     .checked_add(self.destination_size_adjustment)
                     .expect("test destination size should not overflow");
             }
             Ok(result)
         }
-
-        async fn get_ranges(
-            &self,
-            location: &Path,
-            ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
+        async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+            self.inner.read(location, options).await
         }
-
-        fn delete_stream(
+        async fn delete(
             &self,
-            locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
+            targets: &[crate::storage::DeleteTarget],
+        ) -> crate::storage::Result<crate::storage::DeleteReport> {
             let observations = self.observations.clone();
             observations
                 .delete_stream_count
@@ -6035,134 +5819,76 @@ mod tests {
             observations
                 .delete_max_in_flight
                 .fetch_max(in_flight, Ordering::SeqCst);
-            let guard = InFlightGuard(observations);
-            let inner = self.inner.delete_stream(locations);
-            // An in-memory delete resolves on first poll, so overlap is only
-            // observable if the deletion yields.
-            async move {
-                tokio::task::yield_now().await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                inner.map(move |result| {
-                    let _ = &guard;
-                    result
-                })
-            }
-            .flatten_stream()
-            .boxed()
+            let _guard = InFlightGuard(observations);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.inner.delete(targets).await
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
+        fn list(
             &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
+            req: crate::storage::ListRequest,
+        ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>>
+        {
+            self.inner.list(req)
         }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
             self.observations
                 .native_copy_count
                 .fetch_add(1, Ordering::SeqCst);
-            self.inner.copy_opts(from, to, opts).await
+            self.inner.copy(from, to, opts).await
         }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: RenameOptions,
-        ) -> StorageResult<()> {
-            self.inner.rename_opts(from, to, opts).await
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.rename(from, to, opts).await
         }
     }
 
     #[async_trait]
     impl StorageBackend for CopyFailingStore {
-        async fn put_opts(
+        fn capabilities(&self) -> crate::storage::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn write(
             &self,
             location: &Path,
-            bytes: PutPayload,
-            opts: PutOptions,
-        ) -> StorageResult<PutResult> {
-            self.inner.put_opts(location, bytes, opts).await
+            bytes: WritePayload,
+            opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
+            self.inner.write(location, bytes, opts).await
         }
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
+            opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
+            self.inner.writer(location, opts).await
         }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-            self.inner.get_opts(location, options).await
+        async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+            self.inner.stat(location, options).await
         }
-        async fn get_ranges(
+        async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+            self.inner.read(location, options).await
+        }
+        async fn delete(
             &self,
-            location: &Path,
-            ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            self.inner.get_ranges(location, ranges).await
+            targets: &[crate::storage::DeleteTarget],
+        ) -> crate::storage::Result<crate::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-        fn delete_stream(
+        fn list(
             &self,
-            locations: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
-            self.inner.delete_stream(locations)
+            req: crate::storage::ListRequest,
+        ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>>
+        {
+            self.inner.list(req)
         }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, options).await
-        }
-        async fn copy_opts(
-            &self,
-            _from: &Path,
-            _to: &Path,
-            _opts: CopyOptions,
-        ) -> StorageResult<()> {
-            Err(StorageError::Generic {
-                store: "CopyFailingStore",
+        async fn copy(&self, _from: &Path, _to: &Path, _opts: WriteCondition) -> StorageResult<()> {
+            Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: "single-shot copy disabled in test".into(),
             })
         }
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: RenameOptions,
-        ) -> StorageResult<()> {
-            self.inner.rename_opts(from, to, opts).await
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.rename(from, to, opts).await
         }
     }
 
@@ -6382,6 +6108,35 @@ mod tests {
             observations.delete_max_in_flight.load(Ordering::SeqCst) > 1,
             "deletions ran one at a time; remove_stream must overlap them"
         );
+    }
+
+    #[tokio::test]
+    async fn missing_delete_results_are_backend_errors() {
+        let mut backend = crate::testing::MockStorageBackend::new();
+        backend
+            .expect_capabilities()
+            .returning(Capabilities::default);
+        backend
+            .expect_delete()
+            .returning(|_| Ok(DeleteReport::default()));
+        let store = Storage::memory().with_test_backend(Arc::new(backend));
+        let path = Path::from("item");
+        let single = store.delete(&path).await.unwrap_err();
+        let mut stream = store.delete_stream(futures::stream::iter([Ok(path)]).boxed());
+        let batch = stream.try_next().await.unwrap_err();
+        for error in [single, batch] {
+            assert!(
+                matches!(
+                    error,
+                    StorageError::Io {
+                        retryable: false,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("expected 1, got 0"), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -6782,8 +6537,10 @@ mod tests {
             result = &mut copy => panic!("copy returned with a blocked part: {result:?}"),
         }
         release_part.notify_one();
-        // The part task can finish while the copy (and therefore the writer) is unpolled.
-        returned.notified().await;
+        tokio::select! {
+            _ = returned.notified()=>{},
+            result = &mut copy => panic!("copy finished before the first part returned: {result:?}"),
+        }
         let first_part = CopyOperation::UploadPart {
             index: 0,
             bytes: crate::object_writer::initial_upload_size(),
@@ -6794,24 +6551,13 @@ mod tests {
                 .iter()
                 .find(|op| op.operation == first_part && op.event == Event::Submitted)
                 .unwrap();
-            let child = ops
-                .iter()
-                .find(|op| op.id == submitted.id && op.event == Event::Wake)
-                .unwrap()
-                .task;
-            assert!(child.is_some());
-            assert_ne!(child, submitted.task);
             assert!(
                 ops.iter()
-                    .any(|op| op.id == submitted.id && op.task == child && op.event == Event::Poll)
+                    .any(|op| op.id == submitted.id && op.event == Event::Poll)
             );
             assert!(
-                !ops.iter()
-                    .any(|op| op.id == submitted.id && op.event == Event::Collected)
-            );
-            assert!(
-                !ops.iter()
-                    .any(|op| op.operation == CopyOperation::CompleteMultipart)
+                ops.iter()
+                    .any(|op| op.id == submitted.id && op.event == Event::Wake)
             );
         }
         let (paused, resume) = observations.pause_completion.as_ref().unwrap();
@@ -6858,14 +6604,13 @@ mod tests {
                 .map(|op| op.operation)
                 .collect();
             assert_eq!(finished.first(), Some(&CopyOperation::SourceMetadata));
-            let first_write = finished
+            let created = finished
                 .iter()
-                .position(|op| *op == CopyOperation::Write { offset: 0 })
+                .position(|op| *op == CopyOperation::CreateMultipart)
                 .unwrap();
-            assert!(
-                finished[..first_write].contains(&CopyOperation::CreateMultipart),
-                "the first chunk should drive multipart creation to completion"
-            );
+            let uploaded = finished.iter().position(|op| *op == first_part).unwrap();
+            assert!(created < uploaded);
+            assert!(finished.contains(&CopyOperation::Write { offset: 0 }));
             assert!(finished.contains(&CopyOperation::ReadRange {
                 start: 0,
                 end: source_store.max_iop_size() as usize

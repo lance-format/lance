@@ -752,7 +752,6 @@ mod tests {
                 config.is_remote = true;
                 config.block_size = 64 * 1024;
                 config.io_parallelism = 4;
-                config.list_is_lexically_ordered = true;
                 Ok(config)
             }
         }

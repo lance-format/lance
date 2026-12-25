@@ -23,9 +23,7 @@ use futures::{StreamExt, TryStreamExt};
 use super::{Error, Result, invalid_input};
 
 use super::{LIST_MAX_RETRIES, ListRetryStream, Storage};
-use crate::storage::{
-    ListResult, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, StorageBackend,
-};
+use crate::storage::{ListResult, Metadata, PaginatedListResult, Path, StorageBackend};
 
 /// The path delimiter that separates directory levels.
 const DELIMITER: &str = "/";
@@ -97,18 +95,24 @@ impl Storage {
             ));
         }
         let prefix = list_prefix(&dir);
+        let request = super::ListRequest {
+            prefix: prefix.clone(),
+            mode: super::ListMode::Children,
+            limit: options
+                .limit
+                .and_then(|n| std::num::NonZeroU64::new(n as u64)),
+            page_token: options.page_token.clone(),
+            ..Default::default()
+        };
+        if self.capabilities().pagination == super::Pagination::Stream {
+            return full_listing_page(self.inner.as_ref(), &dir, options).await;
+        }
         match self
             .inner
-            .list_paginated(
-                prefix.as_deref(),
-                PaginatedListOptions {
-                    delimiter: Some(DELIMITER.into()),
-                    max_keys: options.limit,
-                    page_token: options.page_token.clone(),
-                    ..Default::default()
-                },
-            )
+            .list(request)
+            .try_next()
             .await
+            .map(|p| PaginatedListResult::from(p.unwrap_or_default()))
         {
             Ok(mut page) => {
                 retain_children(&mut page.result, prefix.as_deref());
@@ -129,7 +133,7 @@ impl Storage {
         &self,
         dir: Path,
         limit: NonZeroUsize,
-    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+    ) -> Option<BoxStream<'static, Result<Metadata>>> {
         let pages = self.list_with_bounded_first_page(dir.clone(), limit)?;
         Some(
             ListRetryStream::with_initial_stream(self, Some(dir), None, LIST_MAX_RETRIES, pages)
@@ -141,68 +145,36 @@ impl Storage {
         &self,
         dir: Path,
         limit: NonZeroUsize,
-    ) -> Option<BoxStream<'static, crate::storage::Result<ObjectMeta>>> {
-        // S3 Standard supports ordered keys and continuing a listing with a
-        // different MaxKeys. The generic paginated API makes no such guarantees.
-        if self.scheme() != "s3"
-            || !self.list_is_lexically_ordered
-            || self.commit_handler_type().is_none()
-            || !self.has_native_s3_lister()
+    ) -> Option<super::operations::KeyedObjects> {
+        if !self.capabilities().ordered_list
+            || self.capabilities().pagination != super::Pagination::Resizable
         {
             return None;
         }
-        enum PageState {
-            First(PaginatedListOptions),
-            Next(PaginatedListOptions),
-            Done,
-        }
-        let inner = self.inner.clone();
-        let first = PaginatedListOptions {
-            max_keys: Some(limit.get()),
+        let store = self.inner.clone();
+        let req = super::ListRequest {
+            prefix: list_prefix(&dir),
+            limit: std::num::NonZeroU64::new(limit.get() as u64),
             ..Default::default()
         };
-        let pages = stream::try_unfold(
-            (inner, dir, PageState::First(first)),
-            |(inner, dir, state)| async move {
-                let prefix = list_prefix(&dir);
-                match state {
-                    PageState::First(options) => {
-                        match inner.list_paginated(prefix.as_deref(), options).await {
-                            Ok(page) => {
-                                let next = match page.page_token {
-                                    Some(token) => PageState::Next(PaginatedListOptions {
-                                        page_token: Some(token),
-                                        ..Default::default()
-                                    }),
-                                    None => PageState::Done,
-                                };
-                                let objects =
-                                    stream::iter(page.result.objects.into_iter().map(Ok)).boxed();
-                                Ok(Some((objects, (inner, dir, next))))
-                            }
-                            Err(Error::NotSupported { .. }) => {
-                                let fallback = inner.list(Some(&dir));
-                                Ok(Some((fallback, (inner, dir, PageState::Done))))
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                    PageState::Next(options) => {
-                        let page = inner.list_paginated(prefix.as_deref(), options).await?;
-                        let next = match page.page_token {
-                            Some(token) => PageState::Next(PaginatedListOptions {
-                                page_token: Some(token),
-                                ..Default::default()
-                            }),
-                            None => PageState::Done,
-                        };
-                        let objects = stream::iter(page.result.objects.into_iter().map(Ok)).boxed();
-                        Ok(Some((objects, (inner, dir, next))))
-                    }
-                    PageState::Done => Ok(None),
-                }
-            },
-        );
+        let pages = stream::try_unfold((store, Some(req)), |(store, req)| async move {
+            let Some(mut req) = req else {
+                return Ok::<_, Error>(None);
+            };
+            let Some(page) = store.list(req.clone()).try_next().await? else {
+                return Ok(None);
+            };
+            req.limit = None;
+            req.page_token = page.next_token;
+            let next = req.page_token.is_some().then_some(req);
+            Ok(Some((
+                stream::iter(page.entries.into_iter().filter_map(|entry| match entry {
+                    super::ListEntry::Object { meta, raw_key } => Some(Ok((meta, raw_key))),
+                    _ => None,
+                })),
+                (store, next),
+            )))
+        });
         Some(pages.try_flatten().boxed())
     }
 }
@@ -227,12 +199,24 @@ async fn full_listing_page(
     dir: &Path,
     options: ReadDirOptions,
 ) -> Result<PaginatedListResult> {
-    let mut listed = store.list_with_delimiter(Some(dir)).await?;
-    let extensions = std::mem::take(&mut listed.extensions);
-    let mut children = keyed_children(listed, list_prefix(dir).as_deref());
-    if let Some(resume) = &options.page_token {
-        children.retain(|child| child.key > *resume);
+    let mut pages = store.list(super::ListRequest {
+        prefix: Some(dir.to_string()),
+        mode: super::ListMode::Children,
+        ..Default::default()
+    });
+    let prefix = list_prefix(dir);
+    let mut children = Vec::new();
+    while let Some(page) = pages.try_next().await? {
+        children.extend(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| keyed_child(entry, prefix.as_deref())),
+        );
     }
+    if let Some(token) = options.page_token {
+        children.retain(|child| child.key > token);
+    }
+    children.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     let total = children.len();
     children.truncate(options.limit.unwrap_or(total).min(total));
     // The last key this page took, so a page that took nothing ends the listing rather than
@@ -245,7 +229,6 @@ async fn full_listing_page(
     let mut result = ListResult {
         common_prefixes: Vec::new(),
         objects: Vec::new(),
-        extensions,
     };
     for child in children {
         match child.child {
@@ -253,9 +236,7 @@ async fn full_listing_page(
             Child::File(meta) => result.objects.push(meta),
         }
     }
-    // Keys and tokens above come from the displayed names, so page order and resumption are
-    // unchanged; only the locations handed to the caller are made reopenable.
-    super::restore_file_locations(&mut result, dir);
+
     Ok(PaginatedListResult { result, page_token })
 }
 
@@ -283,7 +264,7 @@ struct KeyedChild {
 
 enum Child {
     Directory(Path),
-    File(ObjectMeta),
+    File(Metadata),
 }
 
 /// The children of `prefix` in `listed`, in key order, each with the key it was listed under.
@@ -291,33 +272,27 @@ enum Child {
 /// Stores report common prefixes and objects as two separate lists, so the two are put back
 /// into one order here — the order a full-listing token pages through. Anything that is not a
 /// child of this level is dropped, as in [`retain_children`].
-fn keyed_children(listed: ListResult, prefix: Option<&str>) -> Vec<KeyedChild> {
-    let ListResult {
-        common_prefixes,
-        objects,
-        ..
-    } = listed;
-    let directories = common_prefixes.into_iter().filter_map(|location| {
-        let key = format!("{}{DELIMITER}", relative_key(prefix, &location)?);
-        Some(KeyedChild {
-            key,
-            child: Child::Directory(location),
-        })
-    });
-    let files = objects.into_iter().filter_map(|meta| {
-        let key = relative_key(prefix, &meta.location)?.to_string();
-        Some(KeyedChild {
-            key,
-            child: Child::File(meta),
-        })
-    });
-    let mut children: Vec<KeyedChild> = directories.chain(files).collect();
-    children.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    children
+fn keyed_child(entry: super::ListEntry, prefix: Option<&str>) -> Option<KeyedChild> {
+    let (location, raw_key, directory) = match &entry {
+        super::ListEntry::Object { meta, raw_key } => (&meta.location, raw_key, false),
+        super::ListEntry::Prefix { location, raw_key } => (location, raw_key, true),
+    };
+    let name = relative_key(prefix, location)?;
+    let mut key = raw_key
+        .as_deref()
+        .and_then(|raw| raw.trim_end_matches('/').rsplit('/').next())
+        .unwrap_or(name)
+        .to_owned();
+    if directory {
+        key.push_str(DELIMITER);
+    }
+    let child = match entry {
+        super::ListEntry::Object { meta, .. } => Child::File(meta),
+        super::ListEntry::Prefix { location, .. } => Child::Directory(location),
+    };
+    Some(KeyedChild { key, child })
 }
 
-/// Where a listed location sits inside the directory being listed, which is the space
-/// full-listing tokens live in, or `None` if it is not a child of that directory at all.
 fn relative_key<'a>(prefix: Option<&str>, location: &'a Path) -> Option<&'a str> {
     let location = location.as_ref();
     let relative = match prefix {
@@ -335,19 +310,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::storage::StorageParams;
-    use crate::storage::{BackendConfig, PutPayload};
+    use crate::storage::{
+        BackendConfig, ListEntry, ListMode, ListPage, ListRequest, StorageParams,
+    };
     use crate::utils::testing::TestStorageProvider;
     use chrono::Utc;
-    use object_store::list::{
-        PaginatedListOptions as OSPaginatedListOptions,
-        PaginatedListResult as OSPaginatedListResult, PaginatedListStore,
-    };
     use object_store::memory::InMemory;
-    use object_store::{
-        ListResult as OSListResult, ObjectMeta as OSObjectMeta, ObjectStoreExt,
-        PutPayload as OSPutPayload, path::Path as OSPath,
-    };
+    use object_store::{ObjectStoreExt, PutPayload as OSPutPayload, path::Path as OSPath};
     use rstest::rstest;
 
     /// How the store under test resolves a listing.
@@ -360,13 +329,6 @@ mod tests {
     }
     use Backend::{FullListing, Pushdown};
 
-    /// One list request, as the backend saw it.
-    #[derive(Debug, Clone)]
-    struct ListRequest {
-        prefix: Option<String>,
-        opts: OSPaginatedListOptions,
-    }
-
     /// A stand-in for a store with a paginated list API.
     #[derive(Debug)]
     struct FakeListStore {
@@ -375,66 +337,52 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    #[lance_derive::async_trait]
-    impl PaginatedListStore for FakeListStore {
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            opts: OSPaginatedListOptions,
-        ) -> object_store::Result<OSPaginatedListResult> {
-            self.requests.lock().unwrap().push(ListRequest {
-                prefix: prefix.map(String::from),
-                opts: opts.clone(),
+    impl FakeListStore {
+        fn list(&self, request: ListRequest) -> ListPage {
+            assert_eq!(request.mode, ListMode::Children);
+            let prefix = request.prefix.as_deref().unwrap_or_default();
+            let budget = request.limit.map_or(self.page_bound, |limit| {
+                self.page_bound.min(limit.get() as usize)
             });
-            let prefix = prefix.unwrap_or("");
-            let budget = opts
-                .max_keys
-                .unwrap_or(self.page_bound)
-                .min(self.page_bound);
-            let mut result = OSListResult {
-                common_prefixes: Vec::new(),
-                objects: Vec::new(),
-                extensions: Default::default(),
-            };
-            let mut idx: usize = match &opts.page_token {
-                Some(token) => token.parse().expect("a token this store minted"),
-                None => 0,
-            };
-
+            let mut idx = request
+                .page_token
+                .as_deref()
+                .map_or(0, |token| token.parse().expect("a token this store minted"));
+            let mut page = ListPage::default();
             while idx < self.keys.len() {
-                if result.common_prefixes.len() + result.objects.len() >= budget {
-                    return Ok(OSPaginatedListResult {
-                        result,
-                        page_token: Some(idx.to_string()),
-                    });
+                if page.entries.len() == budget {
+                    page.next_token = Some(idx.to_string());
+                    break;
                 }
-                let key = self.keys[idx].clone();
+                let key = &self.keys[idx];
                 idx += 1;
                 let Some(rest) = key.strip_prefix(prefix) else {
                     continue;
                 };
-                match rest.find(DELIMITER) {
-                    Some(end) => {
-                        let child = format!("{prefix}{}", &rest[..=end]);
-                        result.common_prefixes.push(OSPath::parse(&child).unwrap());
-                        while idx < self.keys.len() && self.keys[idx].starts_with(&child) {
-                            idx += 1;
-                        }
+                if let Some(end) = rest.find(DELIMITER) {
+                    let child = &key[..prefix.len() + end + 1];
+                    page.entries.push(ListEntry::Prefix {
+                        location: Path::parse(child).unwrap(),
+                        raw_key: None,
+                    });
+                    while idx < self.keys.len() && self.keys[idx].starts_with(child) {
+                        idx += 1;
                     }
-                    None => result.objects.push(OSObjectMeta {
-                        location: OSPath::parse(&key).unwrap(),
-                        last_modified: Utc::now(),
-                        size: 1,
-                        e_tag: None,
-                        version: None,
-                    }),
+                } else {
+                    page.entries.push(ListEntry::Object {
+                        meta: Metadata {
+                            location: Path::parse(key).unwrap(),
+                            last_modified: Utc::now(),
+                            size: 1,
+                            e_tag: None,
+                            version: None,
+                        },
+                        raw_key: None,
+                    });
                 }
             }
-
-            Ok(OSPaginatedListResult {
-                result,
-                page_token: None,
-            })
+            self.requests.lock().unwrap().push(request);
+            page
         }
     }
 
@@ -493,36 +441,44 @@ mod tests {
     }
 
     async fn paged_test_store(backend: Backend, keys: &[&str], page_bound: usize) -> TestStore {
-        let inner = Arc::new(InMemory::new());
-        for key in keys {
-            inner
-                .put(
-                    &OSPath::parse(key).unwrap(),
-                    OSPutPayload::from_static(b"x"),
-                )
-                .await
-                .unwrap();
-        }
         let requests = Arc::new(Mutex::new(Vec::new()));
         let storage_backend = if backend == Pushdown {
-            crate::storage::backend::object_store::from_object_store_with_pagination(
-                inner,
-                Arc::new(FakeListStore {
-                    keys: keys.iter().map(|key| key.to_string()).collect(),
-                    page_bound,
-                    requests: requests.clone(),
-                }),
-            )
+            let lister = FakeListStore {
+                keys: keys.iter().map(|k| k.to_string()).collect(),
+                page_bound,
+                requests: requests.clone(),
+            };
+            let mut backend = crate::testing::MockStorageBackend::new();
+            backend
+                .expect_capabilities()
+                .returning(|| crate::storage::Capabilities {
+                    pagination: crate::storage::Pagination::Resizable,
+                    ..Default::default()
+                });
+            backend
+                .expect_list()
+                .returning(move |request| stream::iter([Ok(lister.list(request))]).boxed());
+            Arc::new(backend)
         } else {
+            let inner = Arc::new(InMemory::new());
+            for key in keys {
+                inner
+                    .put(
+                        &OSPath::parse(key).unwrap(),
+                        OSPutPayload::from_static(b"x"),
+                    )
+                    .await
+                    .unwrap();
+            }
             crate::storage::backend::object_store::from_object_store(inner)
         };
-        let mut config = BackendConfig::new(storage_backend, "memory");
-        config.list_is_lexically_ordered = false;
+        let config = BackendConfig::new(storage_backend, "memory");
+
         let store = TestStorageProvider(config).build(
             url::Url::parse("memory:///").unwrap(),
             &StorageParams::default(),
         );
-        let _ = PutPayload::from_static(b"");
+
         TestStore { store, requests }
     }
 
@@ -536,35 +492,11 @@ mod tests {
     ];
 
     #[tokio::test]
-    async fn test_full_listing_page_preserves_response_extensions() {
-        let mut store = crate::testing::MockStorageBackend::new();
-        store.expect_list_with_delimiter().once().returning(|_| {
-            let mut extensions = http::Extensions::new();
-            extensions.insert(String::from("listing-request-id"));
-            Ok(ListResult {
-                common_prefixes: vec![Path::from("db/b"), Path::from("db/a")],
-                objects: Vec::new(),
-                extensions,
-            })
-        });
-
-        let page = full_listing_page(
-            &store,
-            &Path::from("db"),
-            ReadDirOptions {
-                limit: Some(1),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
+    async fn full_listing_sorts_before_limiting() {
+        let store = test_store(FullListing, &["db/b/x", "db/a/x"]).await;
+        let page = store.first_page("db", Some(1)).await;
         assert_eq!(page.result.common_prefixes, vec![Path::from("db/a")]);
         assert_eq!(page.page_token.as_deref(), Some("a/"));
-        assert_eq!(
-            page.result.extensions.get::<String>().map(String::as_str),
-            Some("listing-request-id")
-        );
     }
 
     #[rstest]
@@ -617,9 +549,9 @@ mod tests {
         let requests = store.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].prefix.as_deref(), Some("db/"));
-        assert_eq!(requests[0].opts.max_keys, Some(1));
-        assert_eq!(requests[0].opts.delimiter.as_deref(), Some(DELIMITER));
-        assert_eq!(requests[0].opts.offset, None);
+        assert_eq!(requests[0].limit.map(|n| n.get()), Some(1));
+        assert_eq!(requests[0].mode, ListMode::Children);
+        assert_eq!(requests[0].offset, None);
     }
 
     #[tokio::test]

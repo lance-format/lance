@@ -7,8 +7,7 @@ use crate::storage::LocalDirOperations;
 use crate::storage::Path;
 use crate::storage::{
     CommitHandlerType, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM,
-    DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, MutationBackend, StorageOptions, StorageParams,
-    StorageProvider,
+    DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, StorageOptions, StorageParams, StorageProvider,
     providers::{BackendConfig, LocalIo},
 };
 use lance_core::Error;
@@ -24,7 +23,7 @@ pub struct FileStoreProvider;
 impl FileStoreProvider {
     pub(super) fn default_backend() -> BackendConfig {
         let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(Arc::new(
+            crate::storage::backend::object_store::ObjectStoreBackend::local(Arc::new(
                 LocalFileSystem::new(),
             )),
             "file",
@@ -32,16 +31,12 @@ impl FileStoreProvider {
         config.store_prefix = Some("file".to_owned());
         config.block_size = DEFAULT_LOCAL_BLOCK_SIZE;
         config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
-        config.list_is_lexically_ordered = false;
         config.direct_local_io = true;
         config.local_io = LocalIo::Direct;
         config.is_local = true;
         config.is_remote = false;
         config.prefers_lite_scheduler = false;
         config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
-        config.mutation_backend = Some(MutationBackend::Local {
-            external_tag_coordination: false,
-        });
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
         config
     }
@@ -116,7 +111,7 @@ pub fn rooted_local_backend_for_test(
     let local_file_system = LocalFileSystem::new_with_prefix(root)
         .map_err(crate::storage::backend::object_store::from_error)?;
     let mut config = BackendConfig::new(
-        crate::storage::backend::object_store::from_object_store(Arc::new(
+        crate::storage::backend::object_store::ObjectStoreBackend::local(Arc::new(
             local_file_system.clone(),
         )),
         "file",
@@ -127,9 +122,6 @@ pub fn rooted_local_backend_for_test(
     config.local_io = LocalIo::Backend;
     config.is_local = true;
     config.is_remote = false;
-    config.mutation_backend = Some(MutationBackend::Local {
-        external_tag_coordination: false,
-    });
     config.commit_handler_type = Some(CommitHandlerType::Rename);
     Ok(config)
 }
@@ -147,12 +139,10 @@ pub fn rooted_local_store_for_test(
     store.local_dir_operations = Some(Arc::new(FileSystemDirOperations {
         local_file_system: local_file_system.clone(),
     }));
-    store.inner =
-        crate::storage::backend::object_store::from_object_store(Arc::new(local_file_system));
+    store.inner = crate::storage::backend::object_store::ObjectStoreBackend::local(Arc::new(
+        local_file_system,
+    ));
     store.direct_local_io = false;
-    store.mutation_backend = Some(MutationBackend::Local {
-        external_tag_coordination: false,
-    });
     store.commit_handler_type = Some(CommitHandlerType::Rename);
     store.store_prefix = store_prefix;
     Ok(store)
@@ -263,7 +253,7 @@ impl StorageProvider for FileStoreProvider {
             *DEFAULT_MAX_IOP_SIZE
         };
         let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(Arc::new(inner)),
+            crate::storage::backend::object_store::ObjectStoreBackend::local(Arc::new(inner)),
             scheme.clone(),
         );
         config.store_prefix =
@@ -272,7 +262,6 @@ impl StorageProvider for FileStoreProvider {
         config.has_explicit_block_size = params.block_size.is_some();
         config.max_iop_size = max_iop_size;
         config.io_parallelism = DEFAULT_LOCAL_IO_PARALLELISM;
-        config.list_is_lexically_ordered = false;
         config.direct_local_io = local_dir_operations.is_none();
         config.local_dir_operations = local_dir_operations;
         config.local_fsync = local_fsync;
@@ -281,9 +270,7 @@ impl StorageProvider for FileStoreProvider {
         config.is_remote = scheme == "file-object-store";
         config.prefers_lite_scheduler = false;
         config.commit_handler_type = cfg!(windows).then_some(CommitHandlerType::Rename);
-        config.mutation_backend = Some(MutationBackend::Local {
-            external_tag_coordination,
-        });
+        config.external_tag_coordination = external_tag_coordination;
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
         Ok(config)
     }

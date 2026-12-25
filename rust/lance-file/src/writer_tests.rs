@@ -77,7 +77,6 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt};
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema as LanceSchema;
-    use lance_core::utils::tempfile::TempObjFile;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_encoding::compression_config::{CompressionFieldParams, CompressionParams};
     use lance_encoding::constants::{
@@ -97,6 +96,7 @@ mod tests {
     use lance_io::storage::Storage;
     use lance_io::traits::Writer;
     use lance_io::utils::CachedFileSize;
+    use lance_io::utils::tempfile::TempObjFile;
     use rstest::rstest;
 
     fn create_writer(
@@ -6748,7 +6748,7 @@ mod resource_tests {
         scheduler::{ScanScheduler, SchedulerConfig},
         spill::{LocalSpillStore, PreparedSpillIo, SpillResources, SpillStore},
         storage::{Path, providers::local::rooted_local_store_for_test},
-        utils::CachedFileSize,
+        utils::{CachedFileSize, tracking_store::IOTracker},
     };
     use rstest::rstest;
     use tokio::io::AsyncWriteExt;
@@ -7285,6 +7285,17 @@ mod resource_tests {
         assert_eq!(std::fs::read_dir(directory.as_ref()).unwrap().count(), 0);
 
         let valid = Path::parse("nested#1/index.lance").unwrap();
+        let mut wrapped = storage.as_ref().clone();
+        wrapped.apply_wrapper(&IOTracker::default());
+        let error = wrapped
+            .create_staged_with_resources(&valid, budget.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("requires native local storage"));
+        assert_eq!(budget.stage_creations.load(Ordering::SeqCst), 0);
+
         let mut writer = FileWriter::with_encoding_resources(
             &storage,
             &valid,

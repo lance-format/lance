@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use object_store::ObjectStore as OSObjectStore;
 use opendal::{Operator, services::Cos};
 use url::Url;
 
@@ -151,7 +150,7 @@ impl StorageProvider for TencentStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let base_options = Self::base_cos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
-        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
+        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let dynamic = DynamicOpenDalStore::new(
                     format!("cos:{base_path}"),
@@ -161,13 +160,10 @@ impl StorageProvider for TencentStoreProvider {
                     Self::build_cos_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                (
-                    Arc::new(dynamic.clone()),
-                    Arc::new(dynamic.with_directory_view()),
-                )
+                Arc::new(dynamic)
             } else {
                 let store = Self::build_cos_store(Self::normalize_cos_config(&base_options)?)?;
-                (Arc::new(store.clone()), Arc::new(store.directory_view()))
+                Arc::new(store)
             };
 
         let mut url = base_path;
@@ -176,18 +172,21 @@ impl StorageProvider for TencentStoreProvider {
         }
 
         let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(inner),
+            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
+                crate::storage::Cas::Unsupported,
+                params.list_is_lexically_ordered.unwrap_or(true),
+                crate::storage::Pagination::Stream,
+                1,
+                params.use_constant_size_upload_parts,
+            ),
             "cos",
         );
-        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
-            directory_store,
-        ));
+
         config.store_prefix = Some(self.calculate_storage_prefix(&url, params.storage_options())?);
         config.block_size = block_size;
         config.has_explicit_block_size = params.block_size.is_some();
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
-        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
         config.commit_handler_type = Some(CommitHandlerType::TencentCos);
         config.opendal_path_encoding = true;
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Tencent);
@@ -199,7 +198,10 @@ impl StorageProvider for TencentStoreProvider {
 mod tests {
     use super::*;
     use crate::storage::providers::StorageRegistry;
-    use crate::storage::{StorageOptionsAccessor, StorageOptionsProvider};
+    use crate::storage::{
+        Error as StorageError, Path, StorageOptionsAccessor, StorageOptionsProvider,
+        WriteCondition, WritePayload,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn vended_options() -> HashMap<String, String> {
@@ -308,6 +310,56 @@ mod tests {
         fn provider_id(&self) -> String {
             "rotating-cos-test".to_string()
         }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn cos_rejects_conditional_create_before_io(#[values(false, true)] dynamic: bool) {
+        let server = wiremock::MockServer::start().await;
+        let mut options = vended_options();
+        options.insert("cos_endpoint".into(), server.uri());
+        let accessor = if dynamic {
+            StorageOptionsAccessor::with_initial_and_provider(
+                options,
+                Arc::new(RotatingCosCredentials::default()),
+            )
+        } else {
+            StorageOptionsAccessor::with_static_options(options)
+        };
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(accessor)),
+            ..Default::default()
+        };
+        let store = StorageRegistry::default()
+            .new_store("cos://bucket-123456789/dataset".parse().unwrap(), &params)
+            .await
+            .unwrap();
+        let backend = store.backend();
+        let from = Path::from("source");
+        let to = Path::from("target");
+        let payload = || WritePayload::from_static(b"new");
+        let create = WriteCondition::Create;
+        for result in [
+            store.put_if_absent(&to, payload()).await,
+            store
+                .put_payload_opts(&to, payload(), create.clone())
+                .await
+                .map(drop),
+            store.copy_if_not_exists(&from, &to).await,
+            backend
+                .write(&to, payload(), create.clone())
+                .await
+                .map(drop),
+            backend.copy(&from, &to, create.clone()).await,
+            backend.writer(&to, create.clone()).await.map(drop),
+            backend.rename(&from, &to, create).await,
+        ] {
+            assert!(
+                matches!(result, Err(StorageError::NotSupported { .. })),
+                "{result:?}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

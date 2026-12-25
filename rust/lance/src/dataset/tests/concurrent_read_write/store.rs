@@ -3,11 +3,10 @@
 
 use std::sync::Arc;
 
-use futures::{StreamExt, stream::BoxStream};
+use futures::StreamExt;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    BackendWrapper, Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult,
+    StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use tokio::sync::{Notify, watch};
 
@@ -73,28 +72,33 @@ impl std::fmt::Display for GatedStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for GatedStore {
-    async fn get_opts(&self, path: &Path, opts: GetOptions) -> StorageResult<GetResult> {
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn stat(&self, path: &Path, opts: StatOptions) -> StorageResult<Metadata> {
         // File gates wait on content. Discovery may legitimately use a HEAD request.
-        if self.gate.matches(path) && (!opts.head || matches!(self.gate.request, Request::Versions))
-        {
+        if self.gate.matches(path) && matches!(self.gate.request, Request::Versions) {
             self.gate.wait().await;
         }
-        self.inner.get_opts(path, opts).await
+        self.inner.stat(path, opts).await
     }
-
-    async fn get_ranges(
-        &self,
-        path: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
+    async fn read(&self, path: &Path, opts: ReadOptions) -> StorageResult<ReadResponse> {
         if self.gate.matches(path) {
             self.gate.wait().await;
         }
-        self.inner.get_ranges(path, ranges).await
+        self.inner.read(path, opts).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        let entries = self.inner.list(prefix);
+    fn list(
+        &self,
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let prefix = req
+            .prefix
+            .as_deref()
+            .and_then(|p| lance_io::storage::Path::parse(p).ok());
+        let prefix = prefix.as_ref();
+        let entries = self.inner.list(req);
         if matches!(self.gate.request, Request::Versions)
             && prefix.is_some_and(|p| self.gate.matches(p))
         {
@@ -108,78 +112,31 @@ impl StorageBackend for GatedStore {
         }
         entries
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        let entries = self.inner.list_with_offset(prefix, offset);
-        if matches!(self.gate.request, Request::Versions)
-            && prefix.is_some_and(|p| self.gate.matches(p))
-        {
-            let gate = self.gate.clone();
-            return futures::stream::once(async move {
-                gate.wait().await;
-                entries
-            })
-            .flatten()
-            .boxed();
-        }
-        entries
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        if matches!(self.gate.request, Request::Versions)
-            && prefix.is_some_and(|p| self.gate.matches(p))
-        {
-            self.gate.wait().await;
-        }
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        if matches!(self.gate.request, Request::Versions)
-            && prefix.is_some_and(|p| p.contains("_versions"))
-        {
-            self.gate.wait().await;
-        }
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn put_opts(
+    async fn write(
         &self,
         path: &Path,
-        data: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.inner.put_opts(path, data, opts).await
+        data: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(path, data, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         path: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, opts).await
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(path, opts).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        paths: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        self.inner.delete_stream(paths)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-        self.inner.copy_opts(from, to, opts).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.inner.copy(from, to, opts).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+        self.inner.rename(from, to, opts).await
     }
 }

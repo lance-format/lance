@@ -31,8 +31,8 @@ use crate::dataset::files::arrow::{TRACKED_FILES_SCHEMA, TrackedFileBatch};
 use crate::dataset::files::file_types::FileType;
 use crate::dataset::files::scan::{ManifestScan, scan_manifests};
 use crate::dataset::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
-use lance_core::utils::blob::blob_path;
 use lance_core::{Error, Result};
+use lance_io::utils::blob::blob_path;
 use lance_table::io::deletion::relative_deletion_file_path;
 
 mod arrow;
@@ -198,7 +198,7 @@ async fn get_index_files(
     uuids: impl IntoIterator<Item = Uuid>,
     base: &Path,
     storage: &lance_io::storage::Storage,
-    cache: &mut HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>>,
+    cache: &mut HashMap<Uuid, Vec<lance_io::storage::Metadata>>,
 ) -> Result<Vec<Path>> {
     let uuids: Vec<Uuid> = uuids.into_iter().collect();
 
@@ -213,14 +213,14 @@ async fn get_index_files(
         // Clone for use in async move closures (Storage is Arc-backed).
         let base_owned = base.clone();
         let os = storage.clone();
-        let new_entries: Vec<(Uuid, Vec<lance_io::storage::ObjectMeta>)> =
+        let new_entries: Vec<(Uuid, Vec<lance_io::storage::Metadata>)> =
             futures::stream::iter(uncached)
                 .map(|uuid| {
                     let base = base_owned.clone();
                     let os = os.clone();
                     async move {
                         let prefix = base.join(INDICES_DIR).join(uuid.to_string());
-                        let files: Vec<lance_io::storage::ObjectMeta> =
+                        let files: Vec<lance_io::storage::Metadata> =
                             os.list(Some(&prefix)).try_collect().await?;
                         lance_core::Result::Ok((uuid, files))
                     }
@@ -732,7 +732,7 @@ impl Dataset {
         let os_idx = storage.clone();
         let base_idx = base;
         lance_core::utils::tokio::spawn(async move {
-            let mut uuid_cache: HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>> = HashMap::new();
+            let mut uuid_cache: HashMap<Uuid, Vec<lance_io::storage::Metadata>> = HashMap::new();
             while let Some((version, indexes)) = rx_indexes.recv().await {
                 let uuids: Vec<Uuid> = indexes.iter().map(|idx| idx.uuid).collect();
                 match get_index_files(uuids, &base_idx, &os_idx, &mut uuid_cache).await {
@@ -849,7 +849,7 @@ impl Dataset {
 }
 
 fn build_all_files_batch(
-    chunk: &[lance_io::storage::ObjectMeta],
+    chunk: &[lance_io::storage::Metadata],
     base: &Path,
     uri: &str,
 ) -> Result<RecordBatch> {
@@ -2132,106 +2132,69 @@ mod tests {
 
     #[lance_derive::async_trait]
     impl lance_io::storage::StorageBackend for BlockingFileStore {
-        async fn put_opts(
-            &self,
-            location: &lance_io::storage::Path,
-            payload: lance_io::storage::PutPayload,
-            opts: lance_io::storage::PutOptions,
-        ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
-            self.inner.put_opts(location, payload, opts).await
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.inner.capabilities()
         }
-
-        async fn put_multipart_opts(
+        async fn write(
             &self,
             location: &lance_io::storage::Path,
-            opts: lance_io::storage::PutMultipartOptions,
-        ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
+            payload: lance_io::storage::WritePayload,
+            opts: lance_io::storage::WriteCondition,
+        ) -> lance_io::storage::Result<Option<String>> {
+            self.inner.write(location, payload, opts).await
         }
-
-        async fn get_opts(
+        async fn writer(
             &self,
             location: &lance_io::storage::Path,
-            options: lance_io::storage::GetOptions,
-        ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
-            if !options.head {
-                self.state.on_read(location).await;
-            }
-            self.inner.get_opts(location, options).await
+            opts: lance_io::storage::WriteCondition,
+        ) -> lance_io::storage::Result<Box<dyn lance_io::storage::StorageWriter>> {
+            self.inner.writer(location, opts).await
         }
-
-        async fn get_ranges(
+        async fn stat(
             &self,
             location: &lance_io::storage::Path,
-            ranges: &[std::ops::Range<u64>],
-        ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+            options: lance_io::storage::StatOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::Metadata> {
+            self.inner.stat(location, options).await
+        }
+        async fn read(
+            &self,
+            location: &lance_io::storage::Path,
+            options: lance_io::storage::ReadOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::ReadResponse> {
             self.state.on_read(location).await;
-            self.inner.get_ranges(location, ranges).await
+            self.inner.read(location, options).await
         }
-
-        fn delete_stream(
+        async fn delete(
             &self,
-            locations: futures::stream::BoxStream<
-                'static,
-                lance_io::storage::Result<lance_io::storage::Path>,
-            >,
-        ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
-        {
-            self.inner.delete_stream(locations)
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
         fn list(
             &self,
-            prefix: Option<&lance_io::storage::Path>,
+            req: lance_io::storage::ListRequest,
         ) -> futures::stream::BoxStream<
             'static,
-            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
         > {
-            self.inner.list(prefix)
+            self.inner.list(req)
         }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&lance_io::storage::Path>,
-            offset: &lance_io::storage::Path,
-        ) -> futures::stream::BoxStream<
-            'static,
-            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
-        > {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&lance_io::storage::Path>,
-        ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            options: lance_io::storage::PaginatedListOptions,
-        ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
-            self.inner.list_paginated(prefix, options).await
-        }
-
-        async fn copy_opts(
+        async fn copy(
             &self,
             from: &lance_io::storage::Path,
             to: &lance_io::storage::Path,
-            opts: lance_io::storage::CopyOptions,
+            opts: lance_io::storage::WriteCondition,
         ) -> lance_io::storage::Result<()> {
-            self.inner.copy_opts(from, to, opts).await
+            self.inner.copy(from, to, opts).await
         }
-
-        async fn rename_opts(
+        async fn rename(
             &self,
             from: &lance_io::storage::Path,
             to: &lance_io::storage::Path,
-            opts: lance_io::storage::RenameOptions,
+            opts: lance_io::storage::WriteCondition,
         ) -> lance_io::storage::Result<()> {
-            self.inner.rename_opts(from, to, opts).await
+            self.inner.rename(from, to, opts).await
         }
     }
 

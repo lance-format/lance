@@ -42,13 +42,10 @@ use lance_arrow::{
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
     BLOB_V2_EXT_NAME, DataTypeExt,
 };
+use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind};
 use lance_core::{
     Error, ROW_ID, Result,
     utils::tempfile::{TempDir, TempStrDir},
-};
-use lance_core::{
-    datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind},
-    utils::blob::blob_path,
 };
 use lance_datagen::{BatchCount, RowCount, array};
 use lance_encoding::constants::PACKED_STRUCT_META_KEY;
@@ -59,6 +56,7 @@ use lance_file::{
     versions,
     writer::FileWriterOptions,
 };
+use lance_io::utils::blob::blob_path;
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},
@@ -5344,117 +5342,83 @@ impl std::fmt::Display for HeadProbeStore {
 
 #[lance_derive::async_trait]
 impl lance_io::storage::StorageBackend for HeadProbeStore {
-    async fn put_opts(
-        &self,
-        location: &lance_io::storage::Path,
-        payload: lance_io::storage::PutPayload,
-        opts: lance_io::storage::PutOptions,
-    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
-        self.target.put_opts(location, payload, opts).await
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.target.capabilities()
     }
-
-    async fn put_multipart_opts(
+    async fn write(
         &self,
         location: &lance_io::storage::Path,
-        opts: lance_io::storage::PutMultipartOptions,
-    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
-        self.target.put_multipart_opts(location, opts).await
+        payload: lance_io::storage::WritePayload,
+        opts: lance_io::storage::WriteCondition,
+    ) -> lance_io::storage::Result<Option<String>> {
+        self.target.write(location, payload, opts).await
     }
-
-    async fn get_opts(
+    async fn writer(
         &self,
         location: &lance_io::storage::Path,
-        options: lance_io::storage::GetOptions,
-    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
+        opts: lance_io::storage::WriteCondition,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::StorageWriter>> {
+        self.target.writer(location, opts).await
+    }
+    async fn stat(
+        &self,
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::StatOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::Metadata> {
         if location.extension() == Some("blob") {
-            let requests = if options.head {
-                &self.probe.blob_heads
-            } else {
-                &self.probe.blob_reads
-            };
+            let requests = &self.probe.blob_heads;
             requests.fetch_add(1, Ordering::SeqCst);
         }
-        if !options.head {
-            return self.target.get_opts(location, options).await;
-        }
+
         self.probe.heads.fetch_add(1, Ordering::SeqCst);
         let in_flight = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.probe
             .peak_in_flight
             .fetch_max(in_flight, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let result = self.target.get_opts(location, options).await;
+        let result = self.target.stat(location, options).await;
         self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
         result
     }
-
-    async fn get_ranges(
+    async fn read(
         &self,
         location: &lance_io::storage::Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
-        self.target.get_ranges(location, ranges).await
+        options: lance_io::storage::ReadOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::ReadResponse> {
+        if location.extension() == Some("blob") {
+            let requests = &self.probe.blob_reads;
+            requests.fetch_add(1, Ordering::SeqCst);
+        }
+        self.target.read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: futures::stream::BoxStream<
-            'static,
-            lance_io::storage::Result<lance_io::storage::Path>,
-        >,
-    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
-    {
-        self.target.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.target.delete(targets).await
     }
-
     fn list(
         &self,
-        prefix: Option<&lance_io::storage::Path>,
-    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
     {
-        self.target.list(prefix)
+        self.target.list(req)
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&lance_io::storage::Path>,
-        offset: &lance_io::storage::Path,
-    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
-    {
-        self.target.list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&lance_io::storage::Path>,
-    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
-        self.target.list_with_delimiter(prefix).await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: lance_io::storage::PaginatedListOptions,
-    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
-        self.target.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(
+    async fn copy(
         &self,
         from: &lance_io::storage::Path,
         to: &lance_io::storage::Path,
-        opts: lance_io::storage::CopyOptions,
+        opts: lance_io::storage::WriteCondition,
     ) -> lance_io::storage::Result<()> {
-        self.target.copy_opts(from, to, opts).await
+        self.target.copy(from, to, opts).await
     }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         from: &lance_io::storage::Path,
         to: &lance_io::storage::Path,
-        opts: lance_io::storage::RenameOptions,
+        opts: lance_io::storage::WriteCondition,
     ) -> lance_io::storage::Result<()> {
-        self.target.rename_opts(from, to, opts).await
+        self.target.rename(from, to, opts).await
     }
 }
 
@@ -7255,14 +7219,7 @@ use crate::index::DatasetIndexExt;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_io::storage::providers::{local::FileStoreProvider, memory::MemoryStoreProvider};
 use lance_io::storage::{
-    CopyOptions as StorageCopyOptions, GetOptions as StorageGetOptions,
-    GetResult as StorageGetResult, ListResult as StorageListResult,
-    MultipartUpload as StorageMultipartUpload, ObjectMeta as StorageObjectMeta,
-    PaginatedListOptions as StoragePaginatedListOptions,
-    PaginatedListResult as StoragePaginatedListResult, Path as OsPath,
-    PutMultipartOptions as StoragePutMultipartOptions, PutOptions as StoragePutOptions,
-    PutPayload as StoragePutPayload, PutResult as StoragePutResult,
-    RenameOptions as StorageRenameOptions, Result as StorageResult, StorageBackend as DynOs,
+    self as backend, Path as OsPath, Result as StorageResult, StorageBackend as DynOs,
 };
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
@@ -7298,157 +7255,102 @@ impl std::fmt::Display for PrefixStore {
 
 #[async_trait::async_trait]
 impl DynOs for PrefixStore {
-    async fn put_opts(
-        &self,
-        location: &OsPath,
-        payload: StoragePutPayload,
-        opts: StoragePutOptions,
-    ) -> StorageResult<StoragePutResult> {
-        self.inner
-            .put_opts(&self.full(location), payload, opts)
-            .await
+    fn capabilities(&self) -> backend::Capabilities {
+        self.inner.capabilities()
     }
-
-    async fn put_multipart_opts(
+    async fn write(
         &self,
-        location: &OsPath,
-        opts: StoragePutMultipartOptions,
-    ) -> StorageResult<Box<dyn StorageMultipartUpload>> {
-        self.inner
-            .put_multipart_opts(&self.full(location), opts)
-            .await
+        path: &OsPath,
+        data: backend::WritePayload,
+        condition: backend::WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(&self.full(path), data, condition).await
     }
-
-    async fn get_opts(
+    async fn writer(
         &self,
-        location: &OsPath,
-        options: StorageGetOptions,
-    ) -> StorageResult<StorageGetResult> {
-        let mut res = self.inner.get_opts(&self.full(location), options).await?;
-        res.meta.location = self.strip(&res.meta.location);
-        Ok(res)
+        path: &OsPath,
+        condition: backend::WriteCondition,
+    ) -> StorageResult<Box<dyn backend::StorageWriter>> {
+        self.inner.writer(&self.full(path), condition).await
     }
-
-    async fn get_ranges(
+    async fn stat(
         &self,
-        location: &OsPath,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(&self.full(location), ranges).await
+        path: &OsPath,
+        opts: backend::StatOptions,
+    ) -> StorageResult<backend::Metadata> {
+        let mut meta = self.inner.stat(&self.full(path), opts).await?;
+        meta.location = self.strip(&meta.location);
+        Ok(meta)
     }
-
-    fn delete_stream(
+    async fn read(
         &self,
-        locations: futures::stream::BoxStream<'static, StorageResult<OsPath>>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<OsPath>> {
-        use futures::StreamExt;
-        let prefix = self.prefix.clone();
-        let mapped = locations
-            .map(move |r| r.map(|p| OsPath::from_iter(prefix.parts().chain(p.parts()))))
-            .boxed();
-        let prefix = self.prefix.clone();
-        self.inner
-            .delete_stream(mapped)
-            .map(move |r| r.map(|p| p.prefix_match(&prefix).map(OsPath::from_iter).unwrap_or(p)))
-            .boxed()
+        path: &OsPath,
+        opts: backend::ReadOptions,
+    ) -> StorageResult<backend::ReadResponse> {
+        let mut response = self.inner.read(&self.full(path), opts).await?;
+        response.meta.location = self.strip(&response.meta.location);
+        Ok(response)
     }
-
+    async fn delete(
+        &self,
+        targets: &[backend::DeleteTarget],
+    ) -> StorageResult<backend::DeleteReport> {
+        use backend::DeleteTarget::*;
+        let targets = targets
+            .iter()
+            .map(|t| match t {
+                Object(p) => Object(self.full(p)),
+                DirectoryMarker(p) => DirectoryMarker(self.full(p)),
+            })
+            .collect::<Vec<_>>();
+        self.inner.delete(&targets).await
+    }
     fn list(
         &self,
-        prefix: Option<&OsPath>,
-    ) -> futures::stream::BoxStream<'static, StorageResult<StorageObjectMeta>> {
-        use futures::StreamExt;
-        let full = prefix
-            .map(|p| self.full(p))
-            .unwrap_or_else(|| self.prefix.clone());
-        let strip_prefix = self.prefix.clone();
+        mut req: backend::ListRequest,
+    ) -> futures::stream::BoxStream<'static, StorageResult<backend::ListPage>> {
+        use futures::{StreamExt, TryStreamExt};
+        let prefix = self.prefix.clone();
+        req.prefix = Some(
+            req.prefix
+                .map_or_else(|| prefix.to_string(), |p| format!("{prefix}/{p}")),
+        );
+        req.offset = req.offset.map(|p| format!("{prefix}/{p}"));
         self.inner
-            .list(Some(&full))
-            .map(move |r| {
-                r.map(|mut m| {
-                    m.location = m
-                        .location
-                        .prefix_match(&strip_prefix)
-                        .map(OsPath::from_iter)
-                        .unwrap_or(m.location);
-                    m
-                })
+            .list(req)
+            .map_ok(move |mut page| {
+                for entry in &mut page.entries {
+                    let path = match entry {
+                        backend::ListEntry::Object { meta, .. } => &mut meta.location,
+                        backend::ListEntry::Prefix { location, .. } => location,
+                    };
+                    let relative = path.prefix_match(&prefix).map(OsPath::from_iter);
+                    if let Some(relative) = relative {
+                        *path = relative;
+                    }
+                }
+                page
             })
             .boxed()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&OsPath>,
-        offset: &OsPath,
-    ) -> futures::stream::BoxStream<'static, StorageResult<StorageObjectMeta>> {
-        use futures::StreamExt;
-        let full = prefix
-            .map(|p| self.full(p))
-            .unwrap_or_else(|| self.prefix.clone());
-        let full_offset = self.full(offset);
-        let strip_prefix = self.prefix.clone();
-        self.inner
-            .list_with_offset(Some(&full), &full_offset)
-            .map(move |r| {
-                r.map(|mut m| {
-                    m.location = m
-                        .location
-                        .prefix_match(&strip_prefix)
-                        .map(OsPath::from_iter)
-                        .unwrap_or(m.location);
-                    m
-                })
-            })
-            .boxed()
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&OsPath>,
-    ) -> StorageResult<StorageListResult> {
-        let full = prefix
-            .map(|p| self.full(p))
-            .unwrap_or_else(|| self.prefix.clone());
-        let mut res = self.inner.list_with_delimiter(Some(&full)).await?;
-        for obj in &mut res.objects {
-            obj.location = self.strip(&obj.location);
-        }
-        for cp in &mut res.common_prefixes {
-            *cp = self.strip(cp);
-        }
-        Ok(res)
-    }
-
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _options: StoragePaginatedListOptions,
-    ) -> StorageResult<StoragePaginatedListResult> {
-        Err(lance_io::storage::Error::NotSupported {
-            source: "PrefixStore list_paginated not supported".into(),
-        })
-    }
-
-    async fn copy_opts(
+    async fn copy(
         &self,
         from: &OsPath,
         to: &OsPath,
-        opts: StorageCopyOptions,
+        condition: backend::WriteCondition,
     ) -> StorageResult<()> {
         self.inner
-            .copy_opts(&self.full(from), &self.full(to), opts)
+            .copy(&self.full(from), &self.full(to), condition)
             .await
     }
-
-    async fn rename_opts(
+    async fn rename(
         &self,
         from: &OsPath,
         to: &OsPath,
-        opts: StorageRenameOptions,
+        condition: backend::WriteCondition,
     ) -> StorageResult<()> {
         self.inner
-            .rename_opts(&self.full(from), &self.full(to), opts)
+            .rename(&self.full(from), &self.full(to), condition)
             .await
     }
 }

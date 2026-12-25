@@ -92,6 +92,36 @@ impl fmt::Display for FieldNotFoundError {
 
 impl std::error::Error for FieldNotFoundError {}
 
+/// A missing object reported by a lower layer inside another error.
+#[repr(transparent)]
+#[derive(Debug, Snafu, ref_cast::RefCast)]
+#[snafu(display("{source}"))]
+pub struct MissingObject {
+    source: BoxedError,
+}
+
+impl MissingObject {
+    /// Expose the classification in an error chain without replacing the underlying cause.
+    pub fn from_source(source: &BoxedError) -> &Self {
+        <Self as ref_cast::RefCast>::ref_cast(source)
+    }
+}
+
+/// A mutation may have taken effect even if its cause reports a missing object.
+#[repr(transparent)]
+#[derive(Debug, Snafu, ref_cast::RefCast)]
+#[snafu(display("{source}"))]
+pub struct OutcomeUnknown {
+    source: BoxedError,
+}
+
+impl OutcomeUnknown {
+    /// Expose the classification in an error chain without replacing the underlying cause.
+    pub fn from_source(source: &BoxedError) -> &Self {
+        <Self as ref_cast::RefCast>::ref_cast(source)
+    }
+}
+
 /// A manifest commit returned an error and its final outcome could not be
 /// determined safely.
 ///
@@ -199,7 +229,7 @@ pub enum Error {
     },
     #[snafu(display("Encountered corrupt file {path}: {source}, {location}"))]
     CorruptFile {
-        path: crate::storage::Path,
+        path: String,
         source: BoxedError,
         #[snafu(implicit)]
         location: Location,
@@ -511,9 +541,15 @@ impl Error {
         None
     }
 
+    /// Report corruption using the file path as supplied by the caller.
+    ///
+    /// ```
+    /// let error = lance_core::Error::corrupt_file("data/part.lance", "invalid footer");
+    /// assert!(matches!(error, lance_core::Error::CorruptFile { path, .. } if path == "data/part.lance"));
+    /// ```
     #[track_caller]
-    pub fn corrupt_file(path: crate::storage::Path, message: impl Into<String>) -> Self {
-        CorruptFileSnafu { path }.into_error(message.into().into())
+    pub fn corrupt_file(path: impl Into<String>, message: impl Into<String>) -> Self {
+        CorruptFileSnafu { path: path.into() }.into_error(message.into().into())
     }
 
     /// Reports a corrupt file when the caller only has a logical/section name
@@ -525,7 +561,7 @@ impl Error {
     /// use [`Self::corrupt_file`] instead.
     #[track_caller]
     pub fn corrupt_file_named(name: &str, message: impl Into<String>) -> Self {
-        Self::corrupt_file(crate::storage::Path::from(name), message)
+        Self::corrupt_file(name, message)
     }
 
     #[track_caller]
@@ -822,6 +858,15 @@ impl Error {
         Self::wrapped(box_error(CommitStatusUnknownError { version, source }))
     }
 
+    /// Whether a storage mutation may have taken effect despite the error.
+    ///
+    /// A missing object on a subsequent read cannot rule out late publication.
+    /// Only the immediate I/O failure can describe the attempted mutation.
+    pub fn is_storage_outcome_unknown(&self) -> bool {
+        matches!(self.find_root(), Self::IO { source, .. }
+            if source.source().is_some_and(|cause| cause.is::<OutcomeUnknown>()))
+    }
+
     /// Return whether this error represents a commit whose final outcome could
     /// not be determined safely.
     pub fn is_commit_status_unknown(&self) -> bool {
@@ -896,9 +941,11 @@ fn error_source_is_not_found(source: &(dyn std::error::Error + 'static)) -> bool
     if let Some(error) = source.downcast_ref::<Error>() {
         return error.is_not_found();
     }
-    if let Some(error) = source.downcast_ref::<crate::storage::Error>() {
-        return matches!(error, crate::storage::Error::NotFound { .. })
-            || std::error::Error::source(error).is_some_and(error_source_is_not_found);
+    if source.is::<OutcomeUnknown>() {
+        return false;
+    }
+    if source.is::<MissingObject>() {
+        return true;
     }
     source.source().is_some_and(error_source_is_not_found)
 }
@@ -963,23 +1010,6 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// Preserves [`Error::NotFound`], [`Error::InvalidInput`] and [`Error::NotSupported`].
-/// All other storage errors, including invalid keys returned by the backend,
-/// become [`Error::IO`] with the storage error as their source.
-impl From<crate::storage::Error> for Error {
-    #[track_caller]
-    fn from(error: crate::storage::Error) -> Self {
-        match error {
-            crate::storage::Error::NotFound { path, .. } => Self::not_found(path),
-            crate::storage::Error::InvalidInput { source } => Self::invalid_input_source(source),
-            crate::storage::Error::NotSupported { source } => Self::not_supported_source(source),
-            // External can carry a shared reader failure. Keep it as I/O so a missing
-            // backing file is not mistaken for a missing dataset.
-            other => Self::io_source(Box::new(other)),
-        }
-    }
-}
-
 impl From<prost::DecodeError> for Error {
     #[track_caller]
     fn from(e: prost::DecodeError) -> Self {
@@ -1005,13 +1035,6 @@ impl From<tokio::task::JoinError> for Error {
     #[track_caller]
     fn from(e: tokio::task::JoinError) -> Self {
         Self::io_source(box_error(e))
-    }
-}
-
-impl From<crate::storage::path::Error> for Error {
-    #[track_caller]
-    fn from(e: crate::storage::path::Error) -> Self {
-        Self::io_source(Box::new(e))
     }
 }
 
@@ -1372,12 +1395,8 @@ mod test {
 
         // Taken by value while other clones live, a clone becomes `Error::Shared`;
         // is_not_found must still propagate through a downstream error chain.
-        let downstream_error = Error::wrapped(Box::new(Error::io_source(Box::new(
-            crate::storage::Error::Generic {
-                store: "N/A",
-                source: Box::new(cloned.into_inner()),
-            },
-        ))));
+        let downstream_error =
+            Error::wrapped(Box::new(Error::io_source(Box::new(cloned.into_inner()))));
         assert!(downstream_error.is_not_found());
 
         let original = CloneableError::new(Error::timeout("metadata read timed out"));
@@ -1389,71 +1408,6 @@ mod test {
         let cloned = original.clone();
         assert!(matches!(original.inner(), Error::IO { .. }));
         assert!(matches!(cloned.inner(), Error::IO { .. }));
-    }
-
-    #[test]
-    fn test_caller_location_capture() {
-        let current_fn = get_caller_location();
-        // make sure ? captures the correct location
-        // .into() WILL NOT capture the correct location
-        let f: Box<dyn Fn() -> Result<()>> = Box::new(|| {
-            Err(crate::storage::Error::Generic {
-                store: "",
-                source: "".into(),
-            })?;
-            Ok(())
-        });
-        match f().unwrap_err() {
-            Error::IO { location, .. } => {
-                // +4 is the beginning of crate::storage::Error::Generic...
-                assert_eq!(location.line(), current_fn.line() + 4, "{}", location)
-            }
-            #[allow(unreachable_patterns)]
-            _ => panic!("expected Storage error"),
-        }
-    }
-
-    #[test]
-    fn test_caller_location_capture_not_found() {
-        let current_fn = get_caller_location();
-        let f: Box<dyn Fn() -> Result<()>> = Box::new(|| {
-            Err(crate::storage::Error::NotFound {
-                path: "some/path".to_string(),
-                source: "not found".into(),
-            })?;
-            Ok(())
-        });
-        match f().unwrap_err() {
-            Error::NotFound { location, .. } => {
-                // +2 is the beginning of crate::storage::Error::NotFound...
-                assert_eq!(location.line(), current_fn.line() + 2, "{}", location)
-            }
-            #[allow(unreachable_patterns)]
-            other => panic!("expected NotFound, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_invalid_backend_path_is_io() {
-        let source = crate::storage::Path::parse("prefix//key").unwrap_err();
-        let error = crate::storage::Error::from(source);
-        assert!(matches!(error, crate::storage::Error::InvalidPath { .. }));
-        assert!(matches!(Error::from(error), Error::IO { .. }));
-    }
-
-    #[test]
-    fn test_storage_not_found_converts_to_not_found() {
-        let os_err = crate::storage::Error::NotFound {
-            path: "test/path".to_string(),
-            source: "no such file".into(),
-        };
-        let lance_err: Error = os_err.into();
-        match lance_err {
-            Error::NotFound { uri, .. } => {
-                assert_eq!(uri, "test/path");
-            }
-            other => panic!("Expected NotFound, got {:?}", other),
-        }
     }
 
     #[derive(Debug)]

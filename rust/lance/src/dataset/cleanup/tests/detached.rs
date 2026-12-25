@@ -86,6 +86,59 @@ async fn test_version_as_of_skips_detached_external_versions() {
     );
 }
 
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn cleanup_keeps_detached_data_under_escaped_opendal_prefix() {
+    let session = Arc::new(Session::default());
+    session.store_registry().insert(
+        "memory",
+        Arc::new(lance_io::utils::testing::TestStorageProvider(
+            Storage::opendal_memory_backend_for_test(),
+        )),
+    );
+    let batch = id_batch(0);
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory:///db%2523x",
+            Some(WriteParams {
+                session: Some(session),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        dataset
+            .table_state
+            .storage
+            .object_key(&dataset.table_state.base),
+        "db#x"
+    );
+    assert_eq!(dataset.table_state.base.as_ref(), "db%23x");
+    let detached = commit_detached_delete(&dataset, "id < 10").await;
+    let latest = InsertBuilder::new(dataset.clone())
+        .with_params(&WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        })
+        .execute(vec![id_batch(100)])
+        .await
+        .unwrap();
+    let removed = cleanup_old_versions(
+        &latest,
+        CleanupPolicyBuilder::default()
+            .before_timestamp(chrono::Utc::now())
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed.old_versions, 1);
+    assert_eq!(scanned_rows(&latest, detached).await, 90);
+}
+
 #[rstest]
 #[tokio::test]
 async fn cleanup_keeps_files_of_detached_versions(
@@ -734,7 +787,7 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
         .unwrap()
         .set_obj_meta_policy(
             "removed_detached_manifest",
-            Arc::new(move |_, mut meta: ObjectMeta| {
+            Arc::new(move |_, mut meta: lance_io::storage::Metadata| {
                 if meta.location == placeholder {
                     meta.location = removed.clone();
                 }

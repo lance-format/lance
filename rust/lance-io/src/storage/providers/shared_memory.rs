@@ -79,7 +79,7 @@ impl StorageProvider for SharedMemoryStoreProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{BackendWrapper, PutPayload, StorageBackend};
+    use crate::storage::{BackendWrapper, StorageBackend, WritePayload};
     use crate::storage::{Storage, StorageRegistry};
     use bytes::Bytes;
 
@@ -95,7 +95,7 @@ mod tests {
     async fn same_authority_shares_bytes_across_registries() {
         let (writer, _) = store_for("shared-memory://bucket-a/").await;
         writer
-            .put_payload(&Path::from("file"), PutPayload::from_static(b"hello"))
+            .put_payload(&Path::from("file"), WritePayload::from_static(b"hello"))
             .await
             .unwrap();
 
@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_wrapper_does_not_inherit_shared_memory_etag_support() {
+    async fn identity_wrapper_preserves_shared_memory_etag_support() {
         #[derive(Debug)]
         struct IdentityWrapper;
         impl BackendWrapper for IdentityWrapper {
@@ -131,14 +131,20 @@ mod tests {
         .unwrap();
         let path = Path::from("tag");
         store.put(&path, b"original").await.unwrap();
-        assert!(store.read_for_update(&path).await.unwrap().is_none());
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test]
     async fn different_authorities_are_isolated() {
         let (a, _) = store_for("shared-memory://iso-a/").await;
         let (b, _) = store_for("shared-memory://iso-b/").await;
-        a.put_payload(&Path::from("k"), PutPayload::from_static(b"in-a"))
+        a.put_payload(&Path::from("k"), WritePayload::from_static(b"in-a"))
             .await
             .unwrap();
         assert!(b.read_object(&Path::from("k")).await.is_err());
@@ -156,7 +162,7 @@ mod tests {
         let (store, path) = store_for("shared-memory://path-test/sub/dir/obj").await;
         assert_eq!(path, Path::from("sub/dir/obj"));
         store
-            .put_payload(&path, PutPayload::from_static(b"payload"))
+            .put_payload(&path, WritePayload::from_static(b"payload"))
             .await
             .unwrap();
 
@@ -191,12 +197,16 @@ mod tests {
         let key = crate::storage::Path::from("obj");
         writer
             .backend
-            .put(&key, crate::storage::PutPayload::from_static(b"shared"))
+            .write(
+                &key,
+                crate::storage::WritePayload::from_static(b"shared"),
+                Default::default(),
+            )
             .await
             .unwrap();
         let bytes = reader
             .backend
-            .get(&key)
+            .read(&key, Default::default())
             .await
             .unwrap()
             .bytes()

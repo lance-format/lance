@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_io::storage::Storage;
-use lance_io::storage::{Error as StorageError, Path, PutMode, PutOptions};
+use lance_io::storage::{Error as StorageError, Path, WriteCondition};
 
 /// Error from [`put_marker_file_atomic`].
 #[derive(Debug)]
@@ -26,18 +26,18 @@ impl std::fmt::Display for MarkerFileError {
 
 /// Atomically create a marker file (e.g. `.lance-reserved`) with Create semantics.
 ///
-/// S3 uses `PutMode::Create` directly: some S3-compatible stores enforce
+/// S3 uses `WriteCondition::Create` directly: some S3-compatible stores enforce
 /// create-only PUTs but ignore destination conditions on multipart copy
 /// completion, making conditional rename/copy unsafe for claiming markers.
 /// A failed S3 PUT is returned without falling back to rename/copy.
 ///
-/// Other stores may implement `PutMode::Create` via temp+rename that reuses the
+/// Other stores may implement `WriteCondition::Create` via temp+rename that reuses the
 /// final basename. Dotfile targets such as `.lance-reserved` therefore produce
 /// temp names containing `..`, which these stores reject. Stage under a non-dot
 /// sibling, then claim the final path with `rename_if_not_exists`.
 ///
 /// When `rename_if_not_exists` is unavailable, fall back to
-/// `copy_if_not_exists(staging → target)`, then `PutMode::Create` on the target.
+/// `copy_if_not_exists(staging → target)`, then `WriteCondition::Create` on the target.
 ///
 /// Some object stores also fail to flush empty objects, so the conditional rename
 /// can fail with NotFound. Use a tiny non-empty payload.
@@ -56,10 +56,7 @@ pub async fn put_marker_file_atomic(
             .put_payload_opts(
                 path,
                 bytes::Bytes::from_static(b"reserved").into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
+                WriteCondition::Create,
             )
             .await
             .map(|_| ())
@@ -94,10 +91,7 @@ pub async fn put_marker_file_atomic(
                         .put_payload_opts(
                             path,
                             bytes::Bytes::from_static(b"reserved").into(),
-                            PutOptions {
-                                mode: PutMode::Create,
-                                ..Default::default()
-                            },
+                            WriteCondition::Create,
                         )
                         .await
                         .map(|_| ()),
@@ -163,13 +157,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use futures::{TryStreamExt, stream::BoxStream};
+    use futures::TryStreamExt;
     use lance_derive::async_trait;
     use lance_io::storage::providers::memory::MemoryStoreProvider;
     use lance_io::storage::{
-        BackendConfig, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
-        RenameOptions, Result as OSResult, StorageBackend,
+        BackendConfig, Metadata, ReadOptions, ReadResponse, Result as OSResult, StatOptions,
+        StorageBackend, StorageWriter, WriteCondition, WritePayload,
     };
     use lance_io::storage::{StorageParams, StorageProvider};
     use lance_io::utils::testing::TestStorageProvider;
@@ -211,14 +204,17 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for MarkerStore {
-        async fn put_opts(
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn write(
             &self,
             location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> OSResult<PutResult> {
+            payload: WritePayload,
+            opts: WriteCondition,
+        ) -> OSResult<Option<String>> {
             if matches!(self.behavior, StoreBehavior::RequiresStaging)
-                && opts.mode == PutMode::Create
+                && opts == WriteCondition::Create
                 && location
                     .filename()
                     .is_some_and(|name| name.starts_with('.'))
@@ -229,71 +225,46 @@ mod tests {
             }
             // Let concurrent publishers reach the store before either mutation.
             tokio::task::yield_now().await;
-            self.inner.put_opts(location, payload, opts).await
+            self.inner.write(location, payload, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             location: &Path,
-            opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
+            opts: WriteCondition,
+        ) -> OSResult<Box<dyn StorageWriter>> {
+            self.inner.writer(location, opts).await
         }
-
-        async fn get_opts(&self, location: &Path, opts: GetOptions) -> OSResult<GetResult> {
-            self.inner.get_opts(location, opts).await
+        async fn stat(&self, location: &Path, opts: StatOptions) -> OSResult<Metadata> {
+            self.inner.stat(location, opts).await
         }
-
-        async fn get_ranges(
+        async fn read(&self, location: &Path, opts: ReadOptions) -> OSResult<ReadResponse> {
+            self.inner.read(location, opts).await
+        }
+        async fn delete(
             &self,
-            location: &Path,
-            ranges: &[std::ops::Range<u64>],
-        ) -> OSResult<Vec<bytes::Bytes>> {
-            self.inner.get_ranges(location, ranges).await
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
-        fn delete_stream(
+        fn list(
             &self,
-            locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
-            self.inner.delete_stream(locations)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.inner.list(req)
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            opts: PaginatedListOptions,
-        ) -> OSResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, opts).await
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
             self.copy_calls.fetch_add(1, Ordering::SeqCst);
             // Model an S3-compatible endpoint that silently ignores conditional copy.
             let opts = match self.behavior {
-                StoreBehavior::IgnoresCopyCondition => CopyOptions::default(),
+                StoreBehavior::IgnoresCopyCondition => WriteCondition::default(),
                 StoreBehavior::RequiresStaging => opts,
             };
-            self.inner.copy_opts(from, to, opts).await
+            self.inner.copy(from, to, opts).await
         }
-
-        async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> OSResult<()> {
+        async fn rename(&self, _: &Path, _: &Path, _: WriteCondition) -> OSResult<()> {
             // Exercise the conditional-copy fallback on stores without atomic rename.
             Err(StorageError::NotSupported {
                 source: "atomic rename is unavailable".into(),
@@ -343,7 +314,7 @@ mod tests {
         assert!(matches!(err, MarkerFileError::AlreadyExists { .. }));
         assert_eq!(err.to_string(), "table marker already exists");
         assert_eq!(store.read_one_all(&path).await.unwrap(), "reserved");
-        let objects: Vec<_> = inner.list(None).try_collect().await.unwrap();
+        let objects: Vec<_> = store.list(None).try_collect().await.unwrap();
         assert_eq!(objects.len(), 1, "staging objects must be cleaned up");
         assert_eq!(objects[0].location, path);
         match behavior {
@@ -368,7 +339,7 @@ mod tests {
         assert!(err.to_string().contains("NotSupported"));
         assert_eq!(inner.copy_calls.load(Ordering::SeqCst), 0);
         assert!(
-            inner
+            store
                 .list(None)
                 .try_collect::<Vec<_>>()
                 .await

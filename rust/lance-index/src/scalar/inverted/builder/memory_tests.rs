@@ -16,6 +16,7 @@ use lance_core::utils::tempfile::TempDir;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempDirExt;
 use roaring::RoaringBitmap;
 
 use super::*;

@@ -53,8 +53,7 @@ use arrow_array::{
 };
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
-use bytes::Bytes;
-use futures::stream::BoxStream;
+
 use lance_arrow::bfloat16::{self, BFLOAT16_EXT_NAME};
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
 use lance_core::utils::tempfile::{TempStdDir, TempStrDir};
@@ -75,10 +74,8 @@ use futures::{StreamExt, TryStreamExt};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::storage::{
-    BackendConfig, BackendWrapper, CopyOptions, Error as OSError, GetOptions, GetResult,
-    ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    StorageBackend,
+    BackendConfig, BackendWrapper, Error as OSError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as OSResult, StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{
     Storage, StorageOptionsAccessor, StorageOptionsProvider, StorageParams, StorageProvider,
@@ -3519,12 +3516,12 @@ async fn test_shallow_clone_cross_store(
         }
     }
     let source_before = source_store
-        .list(None)
+        .list(Default::default())
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
     let target_before = target_store
-        .list(None)
+        .list(Default::default())
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -3538,7 +3535,7 @@ async fn test_shallow_clone_cross_store(
 
     assert_eq!(
         source_store
-            .list(None)
+            .list(Default::default())
             .try_collect::<Vec<_>>()
             .await
             .unwrap(),
@@ -3551,7 +3548,7 @@ async fn test_shallow_clone_cross_store(
         assert!(error.to_string().contains(target_uri));
         assert_eq!(
             target_store
-                .list(None)
+                .list(Default::default())
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap(),
@@ -3565,7 +3562,10 @@ async fn test_shallow_clone_cross_store(
     assert_eq!(cloned.uri(), target_uri);
     assert_eq!(cloned.version().version, 1);
     target_store
-        .head(&cloned.table_state.manifest_location.path)
+        .stat(
+            &cloned.table_state.manifest_location.path,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(cloned.read_transaction().await.unwrap().is_some());
@@ -3857,7 +3857,6 @@ impl StorageProvider for CredentialCheckingProvider {
         if let Some(block_size) = params.block_size {
             config = config.with_block_size(block_size);
         }
-        config.list_is_lexically_ordered = true;
         config.io_parallelism = 64;
         config.is_local = false;
         config.is_remote = true;
@@ -3877,8 +3876,9 @@ impl CredentialCheckingStore {
         if !self.expired.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let failure = |message: String| OSError::Generic {
-            store: "credential-test",
+        let failure = |message: String| OSError::Io {
+            status: None,
+            retryable: true,
             source: Box::new(std::io::Error::other(message)),
         };
         let Some(accessor) = self.accessor.as_ref() else {
@@ -3887,8 +3887,9 @@ impl CredentialCheckingStore {
         let options = accessor
             .get_storage_options()
             .await
-            .map_err(|source| OSError::Generic {
-                store: "credential-test",
+            .map_err(|source| OSError::Io {
+                status: None,
+                retryable: true,
                 source: Box::new(source),
             })?;
         match options.get(TEST_CREDENTIAL_KEY).map(String::as_str) {
@@ -3908,74 +3909,54 @@ impl std::fmt::Display for CredentialCheckingStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for CredentialCheckingStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.backend.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
         self.require_fresh_credentials().await?;
-        self.backend.put_opts(location, payload, opts).await
+        self.backend.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
         self.require_fresh_credentials().await?;
-        self.backend.put_multipart_opts(location, opts).await
+        self.backend.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
         self.require_fresh_credentials().await?;
-        self.backend.get_opts(location, options).await
+        self.backend.stat(location, options).await
     }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
         self.require_fresh_credentials().await?;
-        self.backend.get_ranges(location, ranges).await
+        self.backend.read(location, options).await
     }
-
-    fn delete_stream(
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.backend.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.backend.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.backend.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.backend.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.backend.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.backend.list_with_delimiter(prefix).await
-    }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.backend.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
         self.require_fresh_credentials().await?;
-        self.backend.copy_opts(from, to, opts).await
+        self.backend.copy(from, to, opts).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
         self.require_fresh_credentials().await?;
-        self.backend.rename_opts(from, to, opts).await
+        self.backend.rename(from, to, opts).await
     }
 }
 

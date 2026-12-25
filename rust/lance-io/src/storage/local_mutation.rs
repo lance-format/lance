@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::storage::path::Path as ObjectPath;
-use crate::storage::{GetOptions, GetResultPayload};
+
 use tempfile::TempPath;
 
-use super::{MutationBackend, Storage, local_mount};
+use super::{Storage, local_mount};
 use crate::object_writer::close_file;
 use crate::utils::tracking_store::IOTracker;
 
@@ -47,36 +47,34 @@ impl Storage {
         &self,
         location: &ObjectPath,
     ) -> super::Result<Option<LocalFileMutation>> {
-        if !self.has_absolute_local_mapping()
-            || !matches!(
-                self.selected_mutation_backend(),
-                Some(MutationBackend::Local {
-                    external_tag_coordination: false
-                })
-            )
+        if !self.direct_local_io
+            || !self.has_absolute_local_mapping()
+            || self.external_tag_coordination
         {
             return Ok(None);
         }
-        let response = self
-            .inner
-            .get_opts(
-                location,
-                GetOptions {
-                    head: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let GetResultPayload::File(file, path) = response.payload else {
-            return Err(super::local_error(
-                "native filesystem HEAD returned no file",
-            ));
-        };
+        let path = crate::local::path_to_filesystem(location).map_err(super::local_error)?;
+        let (file, path, size) = blocking(move || {
+            let file = File::open(&path)?;
+            let size = file.metadata()?.len();
+            Ok((file, path, size))
+        })
+        .await
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                super::Error::NotFound {
+                    path: location.to_string(),
+                    source: Box::new(e),
+                }
+            } else {
+                super::local_error(e)
+            }
+        })?;
         let mutation = LocalFileMutation {
             original: Arc::new(file),
             path,
             location: location.clone(),
-            size: response.meta.size,
+            size,
             tracker: self.io_tracker.clone(),
             fsync: self.local_fsync,
         };

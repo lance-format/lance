@@ -24,6 +24,7 @@ use lance_index::frag_reuse::row_map::{RowMapReader, RowMapWriter, SourceRows};
 use lance_index::scalar::IndexStore;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempDirExt;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use roaring::RoaringBitmap;

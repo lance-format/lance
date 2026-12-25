@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use object_store::ObjectStore as OSObjectStore;
 use opendal::{Operator, services::Oss};
 use url::Url;
 
@@ -123,7 +122,7 @@ impl StorageProvider for OssStoreProvider {
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
+        let inner: Arc<dyn crate::storage::backend::object_store::Bridge> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let dynamic = DynamicOpenDalStore::new(
                     format!("oss:{}", base_path),
@@ -133,13 +132,10 @@ impl StorageProvider for OssStoreProvider {
                     Self::build_oss_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                (
-                    Arc::new(dynamic.clone()),
-                    Arc::new(dynamic.with_directory_view()),
-                )
+                Arc::new(dynamic)
             } else {
                 let store = Self::build_oss_store(Self::normalize_oss_config(&base_options)?)?;
-                (Arc::new(store.clone()), Arc::new(store.directory_view()))
+                Arc::new(store)
             };
 
         let mut url = base_path;
@@ -148,18 +144,21 @@ impl StorageProvider for OssStoreProvider {
         }
 
         let mut config = super::BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(inner),
+            crate::storage::backend::object_store::ObjectStoreBackend::bridge(inner).configured(
+                crate::storage::Cas::Unsupported,
+                params.list_is_lexically_ordered.unwrap_or(true),
+                crate::storage::Pagination::Stream,
+                1,
+                params.use_constant_size_upload_parts,
+            ),
             "oss",
         );
-        config.directory_backend = Some(crate::storage::backend::object_store::from_object_store(
-            directory_store,
-        ));
+
         config.store_prefix = Some(self.calculate_storage_prefix(&url, params.storage_options())?);
         config.block_size = block_size;
         config.has_explicit_block_size = params.block_size.is_some();
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
-        config.list_is_lexically_ordered = params.list_is_lexically_ordered.unwrap_or(true);
         config.opendal_path_encoding = true;
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Oss);
         Ok(config)

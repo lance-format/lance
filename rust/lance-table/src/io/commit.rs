@@ -43,8 +43,8 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use lance_io::storage::{
-    Error as StorageError, GetOptions, ListOptions, ObjectMeta, Path, PutMode, PutOptions,
-    Result as StorageResult,
+    Error as StorageError, ListOptions, Metadata, Path, ReadOptions, Result as StorageResult,
+    WriteCondition,
 };
 use tracing::{debug, info};
 use url::Url;
@@ -225,7 +225,15 @@ pub async fn migrate_scheme_to_v2(storage: &Storage, dataset_base: &Path) -> Res
             let filename = meta.location.filename().unwrap();
             let version = ManifestNamingScheme::V1.parse_version(filename).unwrap();
             let path = ManifestNamingScheme::V2.manifest_path(dataset_base, version);
-            storage.rename(&meta.location, &path).await?;
+            match storage.rename(&meta.location, &path).await {
+                // Migration has exclusive access and can be restarted after
+                // either step. No atomic move is required across these keys.
+                Err(StorageError::NotSupported { .. }) => {
+                    storage.copy(&meta.location, &path).await?;
+                    storage.delete(&meta.location).await?;
+                }
+                result => result?,
+            }
             Ok(())
         })
         .await?;
@@ -316,7 +324,7 @@ pub struct ManifestLocation {
     /// moves this and leaves the commit time alone. Callers that need the commit time
     /// must read the manifest.
     ///
-    /// Populated by listings that see `ObjectMeta`; `None` when the location was
+    /// Populated by listings that see `Metadata`; `None` when the location was
     /// resolved by another route, such as probing a known version.
     pub last_modified: Option<DateTime<Utc>>,
 }
@@ -345,12 +353,12 @@ impl ManifestLocation {
     }
 }
 
-impl TryFrom<ObjectMeta> for ManifestLocation {
+impl TryFrom<Metadata> for ManifestLocation {
     type Error = Error;
 
-    fn try_from(meta: ObjectMeta) -> Result<Self> {
+    fn try_from(meta: Metadata) -> Result<Self> {
         let filename = meta.location.filename().ok_or_else(|| {
-            Error::internal("ObjectMeta location does not have a filename".to_string())
+            Error::internal("Metadata location does not have a filename".to_string())
         })?;
         let scheme = ManifestNamingScheme::detect_scheme(filename)
             .ok_or_else(|| Error::internal(format!("Invalid manifest filename: '{}'", filename)))?;
@@ -424,7 +432,7 @@ fn version_hint_globally_enabled() -> bool {
 /// S3 Express and the local filesystem. Can be force-disabled with the
 /// `LANCE_USE_VERSION_HINT=0` environment variable.
 pub fn uses_version_hint(storage: &Storage) -> bool {
-    version_hint_globally_enabled() && !storage.list_is_lexically_ordered
+    version_hint_globally_enabled() && !storage.capabilities().ordered_list
 }
 
 /// Path to the JSON version hint file for a dataset.
@@ -539,7 +547,7 @@ async fn probe_versions_upward(
     storage: &Storage,
     base: &Path,
     from_version: u64,
-) -> Result<Option<(u64, ManifestNamingScheme, Vec<(u64, ObjectMeta)>)>> {
+) -> Result<Option<(u64, ManifestNamingScheme, Vec<(u64, Metadata)>)>> {
     // Newer datasets use V2; fall back to V1 if the V2 path is not found.
     let mut scheme = ManifestNamingScheme::V2;
     let meta = match storage
@@ -677,7 +685,7 @@ async fn resolve_version_from_listing(storage: &Storage, base: &Path) -> Result<
 
     // The first attached V2 key on a lexically ordered store is the newest.
     // V1 names and unordered listings require comparing numeric versions.
-    if latest.naming_scheme != ManifestNamingScheme::V2 || !storage.list_is_lexically_ordered {
+    if latest.naming_scheme != ManifestNamingScheme::V2 || !storage.capabilities().ordered_list {
         while let Some(location) = manifests.try_next().await? {
             if location.naming_scheme != latest.naming_scheme {
                 return Err(Error::internal(format!(
@@ -775,7 +783,7 @@ fn list_manifests<'a>(
 }
 
 fn attached_manifest_locations(
-    objects: BoxStream<'_, StorageResult<ObjectMeta>>,
+    objects: BoxStream<'_, StorageResult<Metadata>>,
 ) -> BoxStream<'_, Result<ManifestLocation>> {
     objects
         .map_err(Error::from)
@@ -784,8 +792,8 @@ fn attached_manifest_locations(
 }
 
 fn list_manifests_with_v2_probe<'a>(
-    probe: Option<BoxStream<'a, StorageResult<ObjectMeta>>>,
-    list: impl FnOnce() -> BoxStream<'a, StorageResult<ObjectMeta>> + Send + 'a,
+    probe: Option<BoxStream<'a, StorageResult<Metadata>>>,
+    list: impl FnOnce() -> BoxStream<'a, StorageResult<Metadata>> + Send + 'a,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     let Some(probe) = probe else {
         return attached_manifest_locations(list());
@@ -809,7 +817,7 @@ fn list_manifests_with_v2_probe<'a>(
 }
 
 /// Convert object metadata to ManifestLocation for detached manifests.
-fn detached_manifest_location_from_meta(meta: ObjectMeta) -> Option<ManifestLocation> {
+fn detached_manifest_location_from_meta(meta: Metadata) -> Option<ManifestLocation> {
     let filename = meta.location.filename()?;
     let version = ManifestNamingScheme::parse_detached_version(filename)?;
     Some(ManifestLocation {
@@ -864,7 +872,7 @@ pub(crate) fn default_list_manifest_locations<'a>(
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     let locations = list_manifests(base_path, storage);
     if sorted_descending {
-        latest_first(locations, storage.list_is_lexically_ordered)
+        latest_first(locations, storage.capabilities().ordered_list)
     } else {
         locations
     }
@@ -890,7 +898,7 @@ pub fn list_canonical_manifests<'a>(
             )
         })
         .boxed();
-    latest_first(locations, storage.list_is_lexically_ordered)
+    latest_first(locations, storage.capabilities().ordered_list)
 }
 
 fn latest_first(
@@ -957,7 +965,7 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
             .try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_CATCH_UP_PAGE_LIMIT);
         let manifests =
             list_manifests_with_v2_probe(probe, move || storage.list(Some(&versions_dir)));
-        return latest_first(manifests, storage.list_is_lexically_ordered)
+        return latest_first(manifests, storage.capabilities().ordered_list)
             .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
             .boxed();
     }
@@ -1685,7 +1693,7 @@ pub struct PrefetchedManifestTail {
 #[doc(hidden)]
 pub enum ManifestSuffixRead {
     Ok {
-        meta: ObjectMeta,
+        meta: Metadata,
         bytes: Bytes,
     },
     NotFound {
@@ -1714,11 +1722,11 @@ async fn collect_byte_stream(mut stream: lance_io::traits::ByteStream) -> Storag
 #[doc(hidden)]
 pub async fn read_manifest_suffix(storage: &Storage, path: &Path) -> Result<ManifestSuffixRead> {
     let suffix_len = storage.block_size().max(20) as u64;
-    let options = GetOptions {
-        suffix: Some(suffix_len),
+    let options = ReadOptions {
+        span: lance_io::storage::ReadSpan::Suffix(suffix_len),
         ..Default::default()
     };
-    match storage.read_object_stream(path, options).await {
+    match storage.read_snapshot_stream(path, options).await {
         Ok((meta, range, stream)) => {
             let bytes = collect_byte_stream(stream).await?;
             let expected_len = range.end.saturating_sub(range.start);
@@ -1730,13 +1738,7 @@ pub async fn read_manifest_suffix(storage: &Storage, path: &Path) -> Result<Mani
         Err(StorageError::NotFound { path, source }) => {
             Ok(ManifestSuffixRead::NotFound { path, source })
         }
-        Err(StorageError::NotSupported { .. }) => Ok(ManifestSuffixRead::Fallback),
-        Err(StorageError::Generic { ref source, .. })
-            if {
-                let msg = source.to_string();
-                msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
-            } =>
-        {
+        Err(StorageError::NotSupported { .. } | StorageError::InvalidRange { .. }) => {
             Ok(ManifestSuffixRead::Fallback)
         }
         Err(e) => Err(e.into()),
@@ -2316,7 +2318,7 @@ fn is_unsupported_rename_error(err: &StorageError) -> bool {
 
 /// A commit implementation that uses a temporary path and renames the object.
 ///
-/// This only works for object stores that support atomic rename if not exist.
+/// The destination must support atomic create from a private stage or atomic conditional rename.
 pub struct RenameCommitHandler;
 
 impl RenameCommitHandler {
@@ -2326,7 +2328,10 @@ impl RenameCommitHandler {
         size: usize,
     ) -> std::result::Result<ManifestLocation, CommitError> {
         let storage = target.storage;
-        match storage.rename_if_not_exists(tmp_path, &target.path).await {
+        match storage
+            .publish_staged_if_absent(tmp_path, &target.path)
+            .await
+        {
             Ok(_) => {
                 let mut location = target.finish(size, None).await;
                 // Without an atomic rename the store publishes by copying, so the
@@ -2346,8 +2351,9 @@ impl RenameCommitHandler {
                 Err(CommitError::CommitConflict)
             }
             Err(e) => {
-                // Clean up the staging object on any failed publication.
-                if let Err(cleanup_err) = storage.delete(tmp_path).await
+                // An outstanding copy may still need its staging object.
+                if !matches!(e, StorageError::OutcomeUnknown { .. })
+                    && let Err(cleanup_err) = storage.delete(tmp_path).await
                     && !matches!(cleanup_err, StorageError::NotFound { .. })
                 {
                     debug!(
@@ -2422,7 +2428,7 @@ impl CommitHandler for RenameCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        // Create a temporary object, then use `rename_if_not_exists` to commit.
+        // Publish the private stage only if the final manifest is absent.
         // If failed, clean up the temporary object.
 
         let target = ManifestTarget::new(storage, base_path, manifest.version, naming_scheme);
@@ -2548,14 +2554,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
             .map_err(Error::from)?;
         let size = dummy_data.len();
         let res = storage
-            .put_payload_opts(
-                &target.path,
-                dummy_data.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
+            .put_payload_opts(&target.path, dummy_data.into(), WriteCondition::Create)
             .await
             .map_err(|err| match err {
                 StorageError::AlreadyExists { .. } | StorageError::Precondition { .. } => {
@@ -2662,20 +2661,18 @@ impl Default for CommitConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
+
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use bytes::Bytes;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
     use lance_io::storage::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PaginatedListOptions,
-        PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        StorageBackend,
+        Metadata, ReadOptions, ReadResponse, StatOptions, StorageBackend, StorageWriter,
+        WriteCondition, WritePayload,
     };
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_io::utils::testing::{
         CountingBackend, ProxyBackend, ProxyBackendPolicy, TestBackendWrapper,
     };
@@ -2698,90 +2695,64 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for FailingManifestListStore {
-        async fn put_opts(
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn write(
             &self,
             path: &Path,
-            data: PutPayload,
-            opts: PutOptions,
-        ) -> StorageResult<PutResult> {
-            self.inner.put_opts(path, data, opts).await
+            data: WritePayload,
+            opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
+            self.inner.write(path, data, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             path: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(path, opts).await
+            opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
+            self.inner.writer(path, opts).await
         }
-
-        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StorageResult<GetResult> {
-            self.inner.get_opts(path, opts).await
+        async fn stat(&self, path: &Path, opts: StatOptions) -> StorageResult<Metadata> {
+            self.inner.stat(path, opts).await
         }
-
-        async fn get_ranges(
+        async fn read(&self, path: &Path, opts: ReadOptions) -> StorageResult<ReadResponse> {
+            self.inner.read(path, opts).await
+        }
+        async fn delete(
             &self,
-            path: &Path,
-            ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            self.inner.get_ranges(path, ranges).await
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
-        fn delete_stream(
+        fn list(
             &self,
-            paths: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
-            self.inner.delete_stream(paths)
-        }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
             let first_path = self.first_path.clone();
             self.inner
-                .list(prefix)
+                .list(req)
                 .filter(move |item| {
-                    future::ready(item.as_ref().is_ok_and(|meta| meta.location == first_path))
+                    future::ready(item.as_ref().is_ok_and(|page|page.entries.iter().any(|e|matches!(e,lance_io::storage::ListEntry::Object{meta,..} if meta.location==first_path))))
                 })
                 .take(1)
                 .chain(futures::stream::once(async {
-                    Err(StorageError::Generic {
-                        store: "test",
+                    Err(StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: "listing failed before the newest manifest".into(),
                     })
                 }))
                 .boxed()
         }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.copy(from, to, opts).await
         }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            opts: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, opts).await
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-            self.inner.copy_opts(from, to, opts).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            opts: RenameOptions,
-        ) -> StorageResult<()> {
-            self.inner.rename_opts(from, to, opts).await
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.rename(from, to, opts).await
         }
     }
 
@@ -2876,7 +2847,7 @@ mod tests {
             tempdir = TempObjDir::default();
             let path = tempdir.clone().join("base");
             let store = Box::new(Storage::local());
-            assert!(!store.list_is_lexically_ordered);
+            assert!(!store.capabilities().ordered_list);
             (store, path)
         };
 
@@ -2900,7 +2871,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_manifest_locations_reports_last_modified() {
-        // The listing already sees ObjectMeta, so the manifest write time is free.
+        // The listing already sees Metadata, so the manifest write time is free.
         // Dropping it forces callers that only need a version's age to read the whole
         // manifest, which is the cost `expire_versions` exists to avoid.
         let storage = Storage::memory();
@@ -2934,9 +2905,10 @@ mod tests {
         naming_scheme: ManifestNamingScheme,
     ) {
         // Use memory store for both cases to avoid local FS special codepath.
-        // Modify list_is_lexically_ordered to simulate different object stores.
         let mut storage = Storage::memory();
-        storage.list_is_lexically_ordered = lexical_list_store;
+        if !lexical_list_store {
+            lance_io::utils::testing::disable_ordered_listing(&mut storage);
+        }
         let storage = Box::new(storage);
         let base = Path::from("base");
 
@@ -2957,7 +2929,7 @@ mod tests {
     /// S3 Express, so the version-hint paths are exercised.
     fn non_lexical_memory_store() -> Box<Storage> {
         let mut storage = Storage::memory();
-        storage.list_is_lexically_ordered = false;
+        lance_io::utils::testing::disable_ordered_listing(&mut storage);
         Box::new(storage)
     }
 
@@ -3712,7 +3684,6 @@ mod tests {
         #[case] expected_entries_listed: usize,
     ) {
         let mut storage = Storage::memory();
-        storage.list_is_lexically_ordered = true;
 
         let base = Path::from("base");
         for version in 0..10u64 {
@@ -3734,7 +3705,7 @@ mod tests {
             "count_listed_entries",
             Arc::new({
                 let entries_listed = entries_listed.clone();
-                move |op: &str, meta: ObjectMeta| {
+                move |op: &str, meta: Metadata| {
                     if op == "list" {
                         entries_listed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -3888,117 +3859,124 @@ mod tests {
         assert_eq!(location.path, v1_path);
     }
 
-    struct FailingRenameStore {
+    struct FailingPublicationStore {
         inner: Arc<dyn StorageBackend>,
         publish_before_error: bool,
         error_factory: Arc<dyn Fn() -> StorageError + Send + Sync>,
     }
 
-    impl std::fmt::Debug for FailingRenameStore {
+    impl std::fmt::Debug for FailingPublicationStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("FailingRenameStore").finish_non_exhaustive()
+            f.debug_struct("FailingPublicationStore")
+                .finish_non_exhaustive()
         }
     }
 
-    impl std::fmt::Display for FailingRenameStore {
+    impl std::fmt::Display for FailingPublicationStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "FailingRenameStore")
+            write!(f, "FailingPublicationStore")
         }
     }
 
     #[async_trait]
-    impl StorageBackend for FailingRenameStore {
-        async fn put_opts(
+    impl StorageBackend for FailingPublicationStore {
+        fn capabilities(&self) -> lance_io::storage::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn write(
             &self,
             path: &Path,
-            data: PutPayload,
-            opts: PutOptions,
-        ) -> StorageResult<PutResult> {
-            self.inner.put_opts(path, data, opts).await
+            data: WritePayload,
+            opts: WriteCondition,
+        ) -> StorageResult<Option<String>> {
+            self.inner.write(path, data, opts).await
         }
-
-        async fn put_multipart_opts(
+        async fn writer(
             &self,
             path: &Path,
-            opts: PutMultipartOptions,
-        ) -> StorageResult<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(path, opts).await
+            opts: WriteCondition,
+        ) -> StorageResult<Box<dyn StorageWriter>> {
+            self.inner.writer(path, opts).await
         }
-
-        async fn get_opts(&self, path: &Path, opts: GetOptions) -> StorageResult<GetResult> {
-            self.inner.get_opts(path, opts).await
+        async fn stat(&self, path: &Path, opts: StatOptions) -> StorageResult<Metadata> {
+            self.inner.stat(path, opts).await
         }
-
-        async fn get_ranges(
+        async fn read(&self, path: &Path, opts: ReadOptions) -> StorageResult<ReadResponse> {
+            self.inner.read(path, opts).await
+        }
+        async fn delete(
             &self,
-            path: &Path,
-            ranges: &[Range<u64>],
-        ) -> StorageResult<Vec<Bytes>> {
-            self.inner.get_ranges(path, ranges).await
+            targets: &[lance_io::storage::DeleteTarget],
+        ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+            self.inner.delete(targets).await
         }
-
-        fn delete_stream(
+        fn list(
             &self,
-            paths: BoxStream<'static, StorageResult<Path>>,
-        ) -> BoxStream<'static, StorageResult<Path>> {
-            self.inner.delete_stream(paths)
+            req: lance_io::storage::ListRequest,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ListPage>,
+        > {
+            self.inner.list(req)
         }
-
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list(prefix)
+        async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            self.inner.rename(from, to, opts).await
         }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            opts: PaginatedListOptions,
-        ) -> StorageResult<PaginatedListResult> {
-            self.inner.list_paginated(prefix, opts).await
-        }
-
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
-            self.inner.copy_opts(from, to, opts).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            _opts: RenameOptions,
-        ) -> StorageResult<()> {
+        async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
+            assert_eq!(opts, WriteCondition::Create);
             if self.publish_before_error {
-                self.inner.copy_if_not_exists(from, to).await?;
+                self.inner
+                    .copy(from, to, lance_io::storage::WriteCondition::Create)
+                    .await?;
             }
             Err((self.error_factory)())
         }
     }
 
-    fn store_with_rename_error(
+    fn store_with_publication_error(
         publish_before_error: bool,
         error_factory: impl Fn() -> StorageError + Send + Sync + 'static,
     ) -> Storage {
         let mut storage = Storage::memory();
         let error_factory = Arc::new(error_factory);
         storage.apply_wrapper(&TestBackendWrapper::new(move |backend| {
-            Arc::new(FailingRenameStore {
+            Arc::new(FailingPublicationStore {
                 inner: backend,
                 publish_before_error,
                 error_factory: error_factory.clone(),
             })
         }));
         storage
+    }
+
+    #[tokio::test]
+    async fn uncertain_copy_keeps_the_staging_manifest() {
+        let storage = store_with_publication_error(false, || StorageError::OutcomeUnknown {
+            path: "target".into(),
+            source: "lost response".into(),
+        });
+        let base = Path::from("base");
+        let mut manifest = test_manifest();
+        let err = RenameCommitHandler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &storage,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(Error::from(err).is_storage_outcome_unknown());
+        let staging = storage
+            .list(Some(&base.join(VERSIONS_DIR)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(staging.len(), 1);
+        assert!(staging[0].location.as_ref().contains(".manifest-"));
     }
 
     #[rstest::rstest]
@@ -4008,8 +3986,9 @@ mod tests {
     async fn test_rename_commit_handler_cleans_up_staging_file_on_error(
         #[case] with_barrier: bool,
     ) {
-        let storage = store_with_rename_error(false, || StorageError::Generic {
-            store: "test",
+        let storage = store_with_publication_error(false, || StorageError::Io {
+            status: None,
+            retryable: true,
             source: io::Error::other("transient rename failure").into(),
         });
         let base = Path::from("base");
@@ -4081,25 +4060,28 @@ mod tests {
         #[case] with_barrier: bool,
     ) {
         let kind_owned = kind.to_string();
-        let storage = store_with_rename_error(false, move || match kind_owned.as_str() {
+        let storage = store_with_publication_error(false, move || match kind_owned.as_str() {
             "not_supported" => StorageError::NotSupported {
                 source: "rename_if_not_exists unsupported".into(),
             },
-            "nested_not_supported" => StorageError::Generic {
-                store: "wrapper",
+            "nested_not_supported" => StorageError::Io {
+                status: None,
+                retryable: true,
                 source: Box::new(StorageError::NotSupported {
                     source: "nested rename_if_not_exists unsupported".into(),
                 }),
             },
-            "io_wrapped_not_supported" => StorageError::Generic {
-                store: "wrapper",
+            "io_wrapped_not_supported" => StorageError::Io {
+                status: None,
+                retryable: true,
                 source: io::Error::other(StorageError::NotSupported {
                     source: "wrapped rename_if_not_exists unsupported".into(),
                 })
                 .into(),
             },
-            "io_unsupported" => StorageError::Generic {
-                store: "LocalFileSystem",
+            "io_unsupported" => StorageError::Io {
+                status: None,
+                retryable: true,
                 source: io::Error::new(io::ErrorKind::Unsupported, "Function not implemented")
                     .into(),
             },
@@ -4180,9 +4162,10 @@ mod tests {
         #[case] expected_msg: &str,
     ) {
         let kind_owned = kind.to_string();
-        let storage = store_with_rename_error(true, move || match kind_owned.as_str() {
-            "io_unsupported" => StorageError::Generic {
-                store: "LocalFileSystem",
+        let storage = store_with_publication_error(true, move || match kind_owned.as_str() {
+            "io_unsupported" => StorageError::Io {
+                status: None,
+                retryable: true,
                 source: io::Error::new(io::ErrorKind::Unsupported, "post-publish sync unsupported")
                     .into(),
             },

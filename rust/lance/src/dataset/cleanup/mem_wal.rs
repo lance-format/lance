@@ -22,7 +22,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::storage::Storage;
-use lance_io::storage::{GetOptions, Path};
+use lance_io::storage::{Path, ReadOptions};
 use lance_table::io::manifest::ManifestIndex;
 use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
 use tracing::warn;
@@ -454,8 +454,8 @@ async fn probe_wal(
     let mut missing_in_a_row = 0;
     for position in (start..).take(MAX_WAL_PROBE_POSITIONS as usize) {
         let wal_path = wal_dir.clone().join(wal_entry_filename(position));
-        let header = GetOptions {
-            range: Some(0..WAL_HEADER_PROBE_BYTES),
+        let header = ReadOptions {
+            span: lance_io::storage::ReadSpan::Range(0..WAL_HEADER_PROBE_BYTES),
             ..Default::default()
         };
         let mut body = match store.read_object_stream(&wal_path, header).await {

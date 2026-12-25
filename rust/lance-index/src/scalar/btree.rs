@@ -4321,12 +4321,12 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_core::deepsize::DeepSizeOf;
     use lance_core::utils::address::RowAddress;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_core::utils::tracing::TRACE_IO_EVENTS;
     use lance_datafusion_exec::{chunker::break_stream, datagen::DatafusionDatagenExt};
     use lance_datagen::{ArrayGeneratorExt, BatchCount, RowCount, array, gen_batch};
     use lance_io::storage::Path;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_select::{RowAddrTreeMap, RowSetOps};
     use roaring::RoaringTreemap;
     use tracing::subscriber::NoSubscriber;

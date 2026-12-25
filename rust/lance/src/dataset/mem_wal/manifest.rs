@@ -340,8 +340,7 @@ impl ShardManifestStore {
         let bytes = pb_manifest.encode_to_vec();
 
         let started = Instant::now();
-        self.storage
-            .put_if_absent(&path, Bytes::from(bytes).into())
+        super::wal::create_at_position(&self.storage, &path, Bytes::from(bytes))
             .await
             .inspect_err(|_| self.invalidate())
             .map_err(|error| {
@@ -1405,8 +1404,9 @@ mod tests {
             method,
             Arc::new(move |called: &str, path: &Path| {
                 if called == method && fails(path) {
-                    return Err(lance_io::storage::Error::Generic {
-                        store: "test",
+                    return Err(lance_io::storage::Error::Io {
+                        status: None,
+                        retryable: true,
                         source: format!("{method} refused").into(),
                     }
                     .into());
@@ -1625,8 +1625,9 @@ mod tests {
             "503",
             Arc::new(move |method: &str, path: &Path| {
                 if method == "get_opts" && path.as_ref().ends_with(v3_file.as_str()) {
-                    return Err(lance_io::storage::Error::Generic {
-                        store: "test",
+                    return Err(lance_io::storage::Error::Io {
+                        status: None,
+                        retryable: true,
                         source: "503 slow down".into(),
                     }
                     .into());

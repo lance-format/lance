@@ -2404,9 +2404,10 @@ mod tests {
     use futures::{StreamExt, stream};
     use lance_core::deepsize::DeepSizeOf;
     use lance_core::utils::address::RowAddress;
-    use lance_core::{Error, ROW_ADDR, cache::LanceCache, utils::tempfile::TempObjDir};
+    use lance_core::{Error, ROW_ADDR, cache::LanceCache};
     use lance_index_core::remapping::BatchRowIdRemapper;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_select::RowAddrTreeMap;
     use rstest::rstest;
 

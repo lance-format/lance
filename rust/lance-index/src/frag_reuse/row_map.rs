@@ -333,6 +333,7 @@ mod tests {
     use lance_core::cache::WeakLanceCache;
     use lance_core::utils::tempfile::TempDir;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempDirExt;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::collections::HashMap;

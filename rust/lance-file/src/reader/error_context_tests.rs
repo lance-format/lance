@@ -30,7 +30,7 @@ fn check_corruption(error: &Error, file: &Path, section: &str) {
     let Error::CorruptFile { path, source, .. } = error else {
         panic!("expected CorruptFile, got {error}");
     };
-    assert_eq!(path.as_ref(), section);
+    assert_eq!(path, section);
     let message = error.to_string();
     assert_eq!(message.matches(file.as_ref()).count(), 1, "{error}");
     let cause = source.source().expect("missing original decoder error");

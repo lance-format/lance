@@ -7,7 +7,7 @@
 //! Registered under a URL scheme in a `StorageRegistry`, it serves Lance exactly like a
 //! built-in store: block size, I/O parallelism, retries, tracing, metrics and wrappers are all
 //! applied on this side. Interface version 1 is read-only, so writes fail with
-//! `object_store::Error::NotSupported`.
+//! `storage::Error::NotSupported`.
 //!
 //! External stores serve keys relative to the URL authority: `example://bucket/a/b` reads
 //! `a/b`. This adapter uses the default provider path and prefix rules; it does not translate
@@ -25,20 +25,15 @@ use std::task::{Context, Poll, ready};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::DateTime;
+use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::storage::BackendConfig;
-use lance_io::storage::backend::object_store::{
-    from_object_store, from_object_store_with_pagination,
-};
-use lance_io::storage::{DEFAULT_CLOUD_IO_PARALLELISM, StorageParams, StorageProvider};
-use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult,
+use lance_io::storage::{
+    self, Capabilities, DEFAULT_CLOUD_IO_PARALLELISM, DeleteReport, DeleteTarget, ListEntry,
+    ListMode, ListPage, ListRequest, Metadata, Pagination, Path, ReadGuard, ReadOptions,
+    ReadResponse, ReadSpan, StatOptions, StorageBackend, StorageParams, StorageProvider,
+    StorageWriter, WriteCondition, WritePayload,
 };
 use tokio::sync::oneshot;
 use url::Url;
@@ -47,17 +42,14 @@ use crate::abi::{
     ErrorKind, FfiBuffer, FfiByteStream, FfiChunkCompletion, FfiError, FfiGetCompletion, FfiGetFn,
     FfiGetOptions, FfiGetResult, FfiHeader, FfiKeyValue, FfiListCompletion, FfiListFn, FfiListPage,
     FfiListRequest, FfiObjectMeta, FfiOpenStoreCompletion, FfiOpenStoreFn, FfiOpenStoreRequest,
-    FfiOperation, FfiOptionalTimestamp, FfiProvider, FfiRange, FfiReleaseFn, FfiStore, FfiStr,
-    RangeKind, STORE_LEXICALLY_ORDERED_LIST, STORE_PAGINATED_LIST, read_versioned,
+    FfiOperation, FfiProvider, FfiRange, FfiReleaseFn, FfiStore, FfiStr, RangeKind,
+    STORE_LEXICALLY_ORDERED_LIST, STORE_PAGINATED_LIST, read_versioned,
 };
 use crate::contain_panic;
 
 /// Keys per list page when the store lists in lexical order, so a reader that stops early (such
 /// as the search for the newest manifest) reads one page. Matches common object store limits.
 const LIST_PAGE_SIZE: u64 = 1000;
-
-/// The `store` label of the `object_store` errors this side creates.
-const STORE_NAME: &str = "ForeignStore";
 
 /// A provider received through the C interface, usable as a lance-io [`StorageProvider`].
 ///
@@ -226,27 +218,14 @@ impl StorageProvider for ForeignProvider {
             .ok()
             .filter(|parallelism| *parallelism > 0)
             .unwrap_or(DEFAULT_CLOUD_IO_PARALLELISM);
-        let is_list_lexically_ordered = store.is_list_lexically_ordered();
-        let paginated_lister = (store.ffi.capabilities & STORE_PAGINATED_LIST != 0
-            && store.list.is_some())
-        .then(|| {
-            Arc::new(ForeignLister {
-                store: store.clone(),
-            }) as Arc<dyn PaginatedListStore>
-        });
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
-        let inner: Arc<dyn OSObjectStore> = Arc::new(ForeignStore { store });
-        let backend = match paginated_lister {
-            Some(lister) => from_object_store_with_pagination(inner, lister),
-            None => from_object_store(inner),
-        };
+        let backend = Arc::new(ForeignBackend { store });
         let mut config = BackendConfig::new(backend, base_path.scheme());
         config.store_prefix = Some(store_prefix);
         if let Some(block_size) = block_size {
             config = config.with_block_size(block_size);
         }
         config.io_parallelism = io_parallelism;
-        config.list_is_lexically_ordered = is_list_lexically_ordered;
         Ok(config)
     }
 }
@@ -289,8 +268,8 @@ impl StoreHandle {
         self.ffi.capabilities & STORE_LEXICALLY_ORDERED_LIST != 0
     }
 
-    fn read_only(&self, operation: &str, path: &Path) -> object_store::Error {
-        object_store::Error::NotSupported {
+    fn read_only(&self, operation: &str, path: &Path) -> storage::Error {
+        storage::Error::NotSupported {
             source: format!(
                 "object store provider '{}' is read-only: interface version 1 cannot {operation} '{path}'",
                 self.provider
@@ -344,28 +323,24 @@ impl ForeignError {
         }
     }
 
-    fn into_storage(self, path: &str, provider: &str) -> object_store::Error {
-        use object_store::Error as OSError;
+    fn into_storage(self, path: &str, provider: &str) -> storage::Error {
+        use storage::Error as OSError;
         let path = path.to_string();
         let source = format!("object store provider '{provider}': {}", self.message).into();
         match self.kind {
             ErrorKind::NotFound => OSError::NotFound { path, source },
             ErrorKind::AlreadyExists => OSError::AlreadyExists { path, source },
             ErrorKind::Precondition => OSError::Precondition { path, source },
-            ErrorKind::NotModified => OSError::NotModified { path, source },
+            ErrorKind::NotModified => OSError::Precondition { path, source },
             ErrorKind::PermissionDenied => OSError::PermissionDenied { path, source },
             ErrorKind::Unauthenticated => OSError::Unauthenticated { path, source },
             ErrorKind::NotSupported => OSError::NotSupported { source },
-            ErrorKind::NotImplemented => OSError::NotImplemented {
-                operation: self.message,
-                implementer: provider.to_string(),
-            },
-            ErrorKind::Generic
-            | ErrorKind::InvalidPath
-            | ErrorKind::Cancelled
-            | ErrorKind::Panicked
-            | ErrorKind::InvalidArgument => OSError::Generic {
-                store: STORE_NAME,
+            ErrorKind::NotImplemented => OSError::NotSupported { source },
+            ErrorKind::InvalidArgument => OSError::InvalidInput { source },
+            ErrorKind::InvalidPath => OSError::InvalidPath { source },
+            ErrorKind::Generic | ErrorKind::Cancelled | ErrorKind::Panicked => OSError::Io {
+                status: None,
+                retryable: false,
                 source,
             },
         }
@@ -653,7 +628,7 @@ fn parse_path(value: &str, what: &str) -> Outcome<Path> {
 /// # Safety
 ///
 /// The strings of `meta` are valid for the duration of the call.
-unsafe fn meta_from_ffi(meta: &FfiObjectMeta) -> Outcome<ObjectMeta> {
+unsafe fn meta_from_ffi(meta: &FfiObjectMeta) -> Outcome<Metadata> {
     let location = read_str(meta.location, "location")?
         .ok_or_else(|| ForeignError::protocol("object metadata without a location"))?;
     let last_modified =
@@ -665,7 +640,7 @@ unsafe fn meta_from_ffi(meta: &FfiObjectMeta) -> Outcome<ObjectMeta> {
                 ))
             },
         )?;
-    Ok(ObjectMeta {
+    Ok(Metadata {
         location: parse_path(location, "location")?,
         last_modified,
         size: meta.size,
@@ -690,7 +665,7 @@ unsafe fn read_array<'a, T>(ptr: *const T, len: usize, what: &str) -> Outcome<&'
 }
 
 struct ForeignGetResult {
-    meta: ObjectMeta,
+    meta: Metadata,
     range: Range<u64>,
     chunks: Vec<OwnedBuffer>,
     rest: Option<OwnedByteStream>,
@@ -722,7 +697,7 @@ unsafe fn adopt_get_result(result: *mut FfiGetResult) -> Outcome<ForeignGetResul
 }
 
 struct ForeignListPage {
-    objects: Vec<ObjectMeta>,
+    objects: Vec<Metadata>,
     common_prefixes: Vec<Path>,
     next_page_token: Option<String>,
 }
@@ -767,53 +742,40 @@ unsafe fn convert_list_page(page: &FfiListPage) -> Outcome<ForeignListPage> {
     })
 }
 
-fn optional_timestamp(value: Option<DateTime<chrono::Utc>>) -> FfiOptionalTimestamp {
-    value.map_or_else(FfiOptionalTimestamp::default, |value| {
-        FfiOptionalTimestamp {
-            seconds: value.timestamp(),
-            nanos: value.timestamp_subsec_nanos(),
-            is_set: 1,
-        }
-    })
-}
-
-/// The interface options for `options`, borrowing its strings.
-fn get_options_to_ffi(options: &GetOptions) -> FfiGetOptions {
-    let range = match &options.range {
-        None => FfiRange::default(),
-        Some(GetRange::Bounded(range)) => FfiRange {
-            kind: RangeKind::Bounded as u32,
-            start: range.start,
-            end: range.end,
-        },
-        Some(GetRange::Offset(start)) => FfiRange {
+fn get_options_to_ffi(options: &ReadOptions, head: bool) -> FfiGetOptions {
+    let range = match &options.span {
+        ReadSpan::Full => FfiRange::default(),
+        ReadSpan::Range(r) if r.end == u64::MAX => FfiRange {
             kind: RangeKind::Offset as u32,
-            start: *start,
+            start: r.start,
             end: 0,
         },
-        Some(GetRange::Suffix(length)) => FfiRange {
+        ReadSpan::Range(r) => FfiRange {
+            kind: RangeKind::Bounded as u32,
+            start: r.start,
+            end: r.end,
+        },
+        ReadSpan::Suffix(n) => FfiRange {
             kind: RangeKind::Suffix as u32,
-            start: *length,
+            start: *n,
             end: 0,
         },
+    };
+    let (etag, version) = match &options.guard {
+        Some(ReadGuard::IfMatch(value)) => (Some(value.as_str()), None),
+        Some(ReadGuard::Version(value)) => (None, Some(value.as_str())),
+        None => (None, None),
     };
     FfiGetOptions {
         header: FfiHeader::of::<FfiGetOptions>(),
         range,
-        if_match: FfiStr::from_option(options.if_match.as_deref()),
-        if_none_match: FfiStr::from_option(options.if_none_match.as_deref()),
-        if_modified_since: optional_timestamp(options.if_modified_since),
-        if_unmodified_since: optional_timestamp(options.if_unmodified_since),
-        version: FfiStr::from_option(options.version.as_deref()),
-        head: u8::from(options.head),
+        if_match: FfiStr::from_option(etag),
+        version: FfiStr::from_option(version),
+        if_none_match: FfiStr::from_option(None),
+        if_modified_since: Default::default(),
+        if_unmodified_since: Default::default(),
+        head: u8::from(head),
     }
-}
-
-/// The objects under `dir`, as the raw key prefix `dir/`, or every key for the root.
-fn directory_prefix(dir: Option<&Path>) -> Option<String> {
-    dir.map(|dir| dir.as_ref())
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| format!("{dir}/"))
 }
 
 struct ListPageRequest {
@@ -827,9 +789,9 @@ struct ListPageRequest {
 async fn list_page(
     store: &StoreHandle,
     request: &ListPageRequest,
-) -> object_store::Result<ForeignListPage> {
+) -> storage::Result<ForeignListPage> {
     let Some(list) = store.list else {
-        return Err(object_store::Error::NotSupported {
+        return Err(storage::Error::NotSupported {
             source: format!(
                 "object store provider '{}' does not support listing",
                 store.provider
@@ -863,49 +825,12 @@ async fn list_page(
     })
 }
 
-/// Objects under `prefix`, listed page by page as the stream is read.
-fn list_objects(
-    store: Arc<StoreHandle>,
-    prefix: Option<String>,
-    offset: Option<String>,
-) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-    // An unordered store has to be read in full anyway, so let it pick the page size.
-    let max_keys = if store.is_list_lexically_ordered() {
-        LIST_PAGE_SIZE
-    } else {
-        0
-    };
-    // The state is the token of the next page to read: `Some(None)` for the first page, `None`
-    // once the last page has been read.
-    stream::try_unfold(Some(None), move |page_token: Option<Option<String>>| {
-        let store = store.clone();
-        let request = page_token.map(|page_token| ListPageRequest {
-            prefix: prefix.clone(),
-            offset: offset.clone(),
-            page_token,
-            max_keys,
-            has_delimiter: false,
-        });
-        async move {
-            let Some(request) = request else {
-                return Ok::<_, object_store::Error>(None);
-            };
-            let page = list_page(&store, &request).await?;
-            let next = page.next_page_token.map(Some);
-            let objects = page.objects.into_iter().map(Ok::<_, object_store::Error>);
-            Ok(Some((stream::iter(objects), next)))
-        }
-    })
-    .try_flatten()
-    .boxed()
-}
-
 fn body_stream(
     chunks: Vec<OwnedBuffer>,
     rest: Option<OwnedByteStream>,
     store: Arc<StoreHandle>,
     location: Path,
-) -> BoxStream<'static, object_store::Result<Bytes>> {
+) -> BoxStream<'static, storage::Result<Bytes>> {
     let leading = stream::iter(chunks.into_iter().map(|chunk| Ok(chunk.into_bytes())));
     let Some(rest) = rest else {
         return leading.boxed();
@@ -919,52 +844,33 @@ fn body_stream(
                 .next_chunk()
                 .await
                 .map_err(|error| error.into_storage(location.as_ref(), &store.provider))?;
-            Ok::<_, object_store::Error>(chunk.map(|chunk| (chunk.into_bytes(), rest)))
+            Ok::<_, storage::Error>(chunk.map(|chunk| (chunk.into_bytes(), rest)))
         }
     });
     leading.chain(rest).boxed()
 }
 
-/// The host's view of a foreign store, as an `object_store` store.
 #[derive(Debug)]
-struct ForeignStore {
+struct ForeignBackend {
     store: Arc<StoreHandle>,
 }
 
-impl fmt::Display for ForeignStore {
+impl fmt::Display for ForeignBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ForeignStore({})", self.store.provider)
+        write!(f, "ForeignBackend({})", self.store.provider)
     }
 }
 
-#[async_trait]
-impl OSObjectStore for ForeignStore {
-    async fn put_opts(
+impl ForeignBackend {
+    async fn get(
         &self,
         location: &Path,
-        _payload: PutPayload,
-        _opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        Err(self.store.read_only("put", location))
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        _opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Err(self.store.read_only("upload", location))
-    }
-
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        let is_head = options.head;
+        options: ReadOptions,
+        is_head: bool,
+    ) -> storage::Result<ReadResponse> {
         let path = location.as_ref();
         let pending = {
-            let ffi_options = get_options_to_ffi(&options);
+            let ffi_options = get_options_to_ffi(&options, is_head);
             let (ctx, receiver) = completion_context::<ForeignGetResult>();
             let done = FfiGetCompletion {
                 ctx,
@@ -989,129 +895,193 @@ impl OSObjectStore for ForeignStore {
                 location.clone(),
             )
         };
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(payload),
-            meta: result.meta,
-            range: result.range,
-            attributes: Default::default(),
-            extensions: Default::default(),
-        })
-    }
 
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        let store = self.store.clone();
-        locations
-            .map(move |location| Err(store.read_only("delete", &location?)))
-            .boxed()
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        list_objects(self.store.clone(), directory_prefix(prefix), None)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        list_objects(
-            self.store.clone(),
-            directory_prefix(prefix),
-            Some(offset.as_ref().to_string()),
-        )
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let mut request = ListPageRequest {
-            prefix: directory_prefix(prefix),
-            offset: None,
-            page_token: None,
-            max_keys: 0,
-            has_delimiter: true,
-        };
-        let mut objects = Vec::new();
-        let mut common_prefixes = Vec::new();
-        loop {
-            let page = list_page(&self.store, &request).await?;
-            objects.extend(page.objects);
-            common_prefixes.extend(page.common_prefixes);
-            match page.next_page_token {
-                Some(token) => request.page_token = Some(token),
-                None => break,
-            }
-        }
-        Ok(ListResult {
-            common_prefixes,
-            objects,
-            extensions: Default::default(),
-        })
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        _to: &Path,
-        _options: CopyOptions,
-    ) -> object_store::Result<()> {
-        Err(self.store.read_only("copy", from))
-    }
-}
-
-/// Directory paging pushed down to a store with native list pages.
-struct ForeignLister {
-    store: Arc<StoreHandle>,
-}
-
-#[async_trait]
-impl PaginatedListStore for ForeignLister {
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> object_store::Result<PaginatedListResult> {
-        let has_delimiter = match options.delimiter.as_deref() {
-            None => false,
-            Some("/") => true,
-            Some(other) => {
-                return Err(object_store::Error::NotSupported {
+        let meta = result.meta;
+        if !is_head {
+            let expected =
+                options
+                    .span
+                    .resolve(meta.size)
+                    .ok_or_else(|| storage::Error::InvalidRange {
+                        path: location.to_string(),
+                        source: format!(
+                            "invalid read span {:?} for {} bytes",
+                            options.span, meta.size
+                        )
+                        .into(),
+                    })?;
+            if result.range != expected {
+                return Err(storage::Error::Io {
+                    status: None,
+                    retryable: false,
                     source: format!(
-                        "object store provider '{}' lists with the delimiter '/' only, not '{other}'",
-                        self.store.provider
+                        "foreign read of {location} returned {:?}, expected {expected:?}",
+                        result.range
                     )
                     .into(),
                 });
             }
+        }
+        let valid = match &options.guard {
+            Some(ReadGuard::IfMatch(etag)) => etag == "*" || meta.e_tag.as_ref() == Some(etag),
+            Some(ReadGuard::Version(version)) => meta.version.as_ref() == Some(version),
+            None => true,
+        };
+        if !valid || (options.snapshot && meta.location != *location) {
+            return Err(storage::Error::Precondition {
+                path: location.to_string(),
+                source: "foreign response does not match read guard".into(),
+            });
+        }
+        let resume = match options.guard {
+            Some(ReadGuard::Version(id)) if !id.is_empty() => Some(ReadGuard::Version(id)),
+            _ => meta
+                .e_tag
+                .as_ref()
+                .filter(|v| storage::strong_etag(v))
+                .cloned()
+                .map(ReadGuard::IfMatch)
+                .or_else(|| {
+                    meta.version
+                        .clone()
+                        .filter(|v| !v.is_empty())
+                        .map(ReadGuard::Version)
+                }),
+        };
+        Ok(ReadResponse {
+            meta,
+            range: result.range,
+            body: payload,
+            resume,
+        })
+    }
+}
+
+#[async_trait]
+impl StorageBackend for ForeignBackend {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            ordered_list: self.store.is_list_lexically_ordered(),
+            pagination: if self.store.ffi.capabilities & STORE_PAGINATED_LIST != 0
+                && self.store.list.is_some()
+            {
+                Pagination::Fixed
+            } else {
+                Pagination::Stream
+            },
+            ..Default::default()
+        }
+    }
+    async fn read(&self, path: &Path, options: ReadOptions) -> storage::Result<ReadResponse> {
+        self.get(path, options, false).await
+    }
+    async fn stat(&self, path: &Path, options: StatOptions) -> storage::Result<Metadata> {
+        Ok(self
+            .get(
+                path,
+                ReadOptions {
+                    guard: options.guard,
+                    cacheable: options.cacheable,
+                    ..Default::default()
+                },
+                true,
+            )
+            .await?
+            .meta)
+    }
+    async fn write(
+        &self,
+        path: &Path,
+        _: WritePayload,
+        _: WriteCondition,
+    ) -> storage::Result<Option<String>> {
+        Err(self.store.read_only("put", path))
+    }
+    async fn writer(
+        &self,
+        path: &Path,
+        _: WriteCondition,
+    ) -> storage::Result<Box<dyn StorageWriter>> {
+        Err(self.store.read_only("upload", path))
+    }
+    async fn copy(&self, _: &Path, path: &Path, _: WriteCondition) -> storage::Result<()> {
+        Err(self.store.read_only("copy", path))
+    }
+    async fn rename(&self, _: &Path, path: &Path, _: WriteCondition) -> storage::Result<()> {
+        Err(self.store.read_only("rename", path))
+    }
+    async fn delete(&self, _: &[DeleteTarget]) -> storage::Result<DeleteReport> {
+        Err(self.store.read_only("delete", &Path::default()))
+    }
+    fn list(&self, req: ListRequest) -> BoxStream<'static, storage::Result<ListPage>> {
+        let store = self.store.clone();
+        let paged = req.limit.is_some() || req.page_token.is_some();
+        let prefix = if paged {
+            req.prefix
+        } else {
+            req.prefix
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{}/", s.trim_end_matches('/')))
         };
         let request = ListPageRequest {
-            prefix: prefix.map(str::to_string),
-            offset: options.offset,
-            page_token: options.page_token,
-            max_keys: options.max_keys.map_or(0, |max_keys| max_keys as u64),
-            has_delimiter,
+            prefix,
+            offset: req.offset,
+            page_token: req.page_token,
+            has_delimiter: req.mode == ListMode::Children,
+            max_keys: req.limit.map_or_else(
+                || {
+                    if store.is_list_lexically_ordered() {
+                        LIST_PAGE_SIZE
+                    } else {
+                        0
+                    }
+                },
+                |v| v.get(),
+            ),
         };
-        let page = list_page(&self.store, &request).await?;
-        Ok(PaginatedListResult {
-            result: ListResult {
-                common_prefixes: page.common_prefixes,
-                objects: page.objects,
-                extensions: Default::default(),
-            },
-            page_token: page.next_page_token,
+        stream::try_unfold(Some(request), move |request| {
+            let store = store.clone();
+            async move {
+                let Some(mut request) = request else {
+                    return Ok(None);
+                };
+                let page = list_page(&store, &request).await?;
+                let entries = page
+                    .objects
+                    .into_iter()
+                    .map(|meta| ListEntry::Object {
+                        meta,
+                        raw_key: None,
+                    })
+                    .chain(
+                        page.common_prefixes
+                            .into_iter()
+                            .map(|location| ListEntry::Prefix {
+                                location,
+                                raw_key: None,
+                            }),
+                    )
+                    .collect();
+                request.page_token = page.next_page_token.clone();
+                let next = (!paged && request.page_token.is_some()).then_some(request);
+                Ok(Some((
+                    ListPage {
+                        entries,
+                        next_token: page.next_page_token,
+                    },
+                    next,
+                )))
+            }
         })
+        .boxed()
     }
 }
 
 #[cfg(all(test, feature = "export"))]
 mod tests {
-    use object_store::integration::{
-        get_nonexistent_object, get_opts, list_paginated, list_uses_directories_correctly,
-        list_with_delimiter, list_with_offset_exclusivity, put_get_delete_list, stream_get,
-    };
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
-    use object_store::{ObjectStoreExt, RenameOptions};
     use rstest::rstest;
 
     use super::*;
@@ -1133,96 +1103,7 @@ mod tests {
         }
     }
 
-    /// Writes go straight to memory while reads cross the interface: the conformance suite
-    /// needs both, and the interface only reads.
-    #[derive(Debug)]
-    struct SplitStore {
-        writes: Arc<InMemory>,
-        reads: ForeignStore,
-    }
-
-    impl fmt::Display for SplitStore {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "SplitStore({})", self.reads)
-        }
-    }
-
-    #[async_trait]
-    impl OSObjectStore for SplitStore {
-        async fn put_opts(
-            &self,
-            location: &Path,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            self.writes.put_opts(location, payload, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &Path,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.writes.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
-            self.reads.get_opts(location, options).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.writes.delete_stream(locations)
-        }
-
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.reads.list(prefix)
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&Path>,
-            offset: &Path,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.reads.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
-            self.reads.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> object_store::Result<()> {
-            self.writes.copy_opts(from, to, options).await
-        }
-
-        async fn rename_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: RenameOptions,
-        ) -> object_store::Result<()> {
-            self.writes.rename_opts(from, to, options).await
-        }
-    }
-
-    async fn split_store(is_ordered: bool) -> (SplitStore, ForeignLister) {
+    async fn split_store(is_ordered: bool) -> (Arc<InMemory>, ForeignBackend) {
         let backend = Arc::new(InMemory::new());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1239,15 +1120,7 @@ mod tests {
             .open_store("memory://bucket", &HashMap::new())
             .await
             .unwrap();
-        let lister = ForeignLister {
-            store: store.clone(),
-        };
-        let reads = ForeignStore { store };
-        let store = SplitStore {
-            writes: backend,
-            reads,
-        };
-        (store, lister)
+        (backend, ForeignBackend { store })
     }
 
     /// The host side of a store that lists in lexical order reads list pages lazily; the other
@@ -1259,17 +1132,46 @@ mod tests {
     #[tokio::test]
     async fn test_reads_conform_to_storage(#[case] is_ordered: bool) {
         let (store, lister) = split_store(is_ordered).await;
-        put_get_delete_list(&store).await;
-        get_opts(&store).await;
-        list_uses_directories_correctly(&store).await;
-        list_with_delimiter(&store).await;
-        list_with_offset_exclusivity(&store).await;
-        list_paginated(&store, &lister).await;
-        let error = get_nonexistent_object(&store, None).await.unwrap_err();
-        assert!(
-            matches!(error, object_store::Error::NotFound { .. }),
-            "{error}"
-        );
+        let path = Path::from("root/child");
+        assert!(matches!(
+            lister.stat(&path, Default::default()).await,
+            Err(storage::Error::NotFound { .. })
+        ));
+        store
+            .put(
+                &object_store::path::Path::from("root/child"),
+                "value".into(),
+            )
+            .await
+            .unwrap();
+        let bytes = lister
+            .read(
+                &path,
+                ReadOptions {
+                    span: ReadSpan::Range(1..4),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"alu");
+        let suffix = lister
+            .read(
+                &path,
+                ReadOptions {
+                    span: ReadSpan::Suffix(2),
+                    snapshot: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix.range, 3..5);
+        assert_eq!(suffix.bytes().await.unwrap().as_ref(), &b"value"[3..]);
+        assert_eq!(lister.capabilities().ordered_list, is_ordered);
     }
 
     #[rstest]
@@ -1286,25 +1188,33 @@ mod tests {
     ) {
         let (store, lister) = split_store(true).await;
         for key in ["a", "a-", "a/b", "a0"] {
-            store.put(&Path::from(key), "value".into()).await.unwrap();
+            store
+                .put(&object_store::path::Path::from(key), "value".into())
+                .await
+                .unwrap();
         }
         let mut objects = Vec::new();
         let mut prefixes = Vec::new();
         let mut page_token = None;
         for _ in 0..4 {
-            let page = lister
-                .list_paginated(
-                    prefix,
-                    PaginatedListOptions {
-                        delimiter: Some("/".into()),
-                        max_keys: Some(max_keys),
+            let page = storage::PaginatedListResult::from(
+                lister
+                    .list(ListRequest {
+                        prefix: prefix.map(str::to_owned),
+                        mode: ListMode::Children,
+                        limit: std::num::NonZeroU64::new(if max_keys == 0 {
+                            1000
+                        } else {
+                            max_keys as u64
+                        }),
                         offset: offset.map(str::to_string),
                         page_token,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
+                    })
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
             assert!(
                 max_keys == 0
                     || page.result.objects.len() + page.result.common_prefixes.len() <= max_keys
@@ -1347,11 +1257,18 @@ mod tests {
         ];
         for (key, contents) in fixtures {
             store
-                .put(&Path::parse(key).unwrap(), contents.into())
+                .put(
+                    &object_store::path::Path::parse(key).unwrap(),
+                    contents.into(),
+                )
                 .await
                 .unwrap();
         }
-        let mut listed: Vec<ObjectMeta> = store.list(None).try_collect().await.unwrap();
+        let mut listed = Vec::new();
+        let mut pages = lister.list(ListRequest::default());
+        while let Some(page) = pages.try_next().await.unwrap() {
+            listed.extend(storage::PaginatedListResult::from(page).result.objects)
+        }
         listed.sort_by(|left, right| left.location.cmp(&right.location));
         assert_eq!(
             listed
@@ -1361,15 +1278,34 @@ mod tests {
             vec!["a b", "a%20b", "dir name/item", "dir%20name/item"]
         );
         for (meta, (key, contents)) in listed.into_iter().zip(fixtures) {
-            let result = store.get(&meta.location).await.unwrap();
+            let result = lister
+                .read(&meta.location, Default::default())
+                .await
+                .unwrap();
             assert_eq!(result.meta.location.as_ref(), key);
             assert_eq!(result.bytes().await.unwrap().as_ref(), contents.as_bytes());
             assert_eq!(
-                store.head(&meta.location).await.unwrap().location.as_ref(),
+                lister
+                    .stat(&meta.location, Default::default())
+                    .await
+                    .unwrap()
+                    .location
+                    .as_ref(),
                 key
             );
         }
-        let mut directory = store.list_with_delimiter(None).await.unwrap();
+        let mut directory = storage::PaginatedListResult::from(
+            lister
+                .list(ListRequest {
+                    mode: ListMode::Children,
+                    ..Default::default()
+                })
+                .try_next()
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .result;
         directory.common_prefixes.sort();
         assert_eq!(
             directory
@@ -1381,21 +1317,29 @@ mod tests {
         );
         let mut page_token = None;
         for (key, contents) in &fixtures[..2] {
-            let page = lister
-                .list_paginated(
-                    Some("a"),
-                    PaginatedListOptions {
-                        max_keys: Some(1),
+            let page = storage::PaginatedListResult::from(
+                lister
+                    .list(ListRequest {
+                        prefix: Some("a".into()),
+                        limit: std::num::NonZeroU64::new(1),
                         page_token,
                         ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
+                    })
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
             assert_eq!(page.result.objects.len(), 1);
             let location = &page.result.objects[0].location;
             assert_eq!(location.as_ref(), *key);
-            let bytes = store.get(location).await.unwrap().bytes().await.unwrap();
+            let bytes = lister
+                .read(location, Default::default())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
             assert_eq!(bytes.as_ref(), contents.as_bytes());
             page_token = page.page_token;
         }
@@ -1404,23 +1348,41 @@ mod tests {
 
     #[tokio::test]
     async fn test_large_bodies_stream_in_chunks() {
-        let (store, _) = split_store(true).await;
-        stream_get(&store).await;
+        let (store, reads) = split_store(true).await;
+        let bytes = Bytes::from(vec![42; 5 * 1024 * 1024]);
+        store
+            .put(
+                &object_store::path::Path::from("large"),
+                bytes.clone().into(),
+            )
+            .await
+            .unwrap();
+        let response = reads
+            .read(&Path::from("large"), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(response.bytes().await.unwrap(), bytes);
     }
 
     #[tokio::test]
     async fn test_writes_are_not_supported() {
-        let (store, _) = split_store(true).await;
+        let (_, store) = split_store(true).await;
         let path = Path::from("a");
-        let error = store.reads.put(&path, "x".into()).await.unwrap_err();
+        let error = store
+            .write(&path, "x".into(), WriteCondition::Overwrite)
+            .await
+            .unwrap_err();
         assert!(
-            matches!(error, object_store::Error::NotSupported { .. }),
+            matches!(error, storage::Error::NotSupported { .. }),
             "{error}"
         );
         assert!(error.to_string().contains("read-only"), "{error}");
-        let error = store.reads.delete(&path).await.unwrap_err();
+        let error = store
+            .delete(&[DeleteTarget::Object(path)])
+            .await
+            .unwrap_err();
         assert!(
-            matches!(error, object_store::Error::NotSupported { .. }),
+            matches!(error, storage::Error::NotSupported { .. }),
             "{error}"
         );
     }

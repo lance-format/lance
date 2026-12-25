@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use futures::stream::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_io::storage::Storage;
-use lance_io::storage::{Error as StorageError, Path, PathPart, UpdateVersion};
+use lance_io::storage::{Error as StorageError, Path, PathPart, WriteCondition};
 use lance_table::format::is_detached_version;
 use lance_table::io::commit::{CommitHandler, VERSIONS_DIR};
 use lance_table::io::deletion::DELETIONS_DIR;
@@ -309,11 +309,11 @@ async fn put_ref_if_absent(
         .put_if_absent(path, contents.into())
         .await
         .map_err(|error| match error {
-            StorageError::AlreadyExists { .. } | StorageError::Precondition { .. } => {
-                Error::RefConflict {
-                    message: conflict_message,
-                }
-            }
+            StorageError::AlreadyExists { .. }
+            | StorageError::Precondition { .. }
+            | StorageError::RetryableContention { .. } => Error::RefConflict {
+                message: conflict_message,
+            },
             error => error.into(),
         })
 }
@@ -511,7 +511,9 @@ impl Tags<'_> {
         }
         .map_err(|error| match error {
             StorageError::NotFound { .. } => tag_not_found(tag),
-            StorageError::Precondition { .. } => tag_conflict(tag),
+            StorageError::Precondition { .. } | StorageError::RetryableContention { .. } => {
+                tag_conflict(tag)
+            }
             error => error.into(),
         })?;
         if let Some((bytes, version)) = snapshot {
@@ -666,7 +668,7 @@ enum TagUpdate {
     Local(lance_io::storage::LocalFileMutation),
     Conditional {
         path: Path,
-        version: UpdateVersion,
+        version: WriteCondition,
     },
     Overwrite(Path),
 }
@@ -693,9 +695,9 @@ impl TagUpdate {
                 .await
                 .map(|_| ())
                 .map_err(|error| match error {
-                    StorageError::Precondition { .. } | StorageError::NotFound { .. } => {
-                        tag_conflict(tag)
-                    }
+                    StorageError::Precondition { .. }
+                    | StorageError::RetryableContention { .. }
+                    | StorageError::NotFound { .. } => tag_conflict(tag),
                     error => error.into(),
                 }),
             Self::Overwrite(path) => store
@@ -714,7 +716,7 @@ enum BranchUpdate {
     Local(lance_io::storage::LocalFileMutation),
     Conditional {
         path: Path,
-        version: UpdateVersion,
+        version: WriteCondition,
     },
     Overwrite(Path),
 }
@@ -738,9 +740,9 @@ impl BranchUpdate {
                 .await
                 .map(|_| ())
                 .map_err(|error| match error {
-                    StorageError::Precondition { .. } | StorageError::NotFound { .. } => {
-                        branch_conflict(branch)
-                    }
+                    StorageError::Precondition { .. }
+                    | StorageError::RetryableContention { .. }
+                    | StorageError::NotFound { .. } => branch_conflict(branch),
                     error => error.into(),
                 }),
             Self::Overwrite(path) => store
@@ -1065,7 +1067,9 @@ impl Branches<'_> {
         }
         let map_read_error = |error| match error {
             StorageError::NotFound { .. } => branch_not_found(branch),
-            StorageError::Precondition { .. } => branch_conflict(branch),
+            StorageError::Precondition { .. } | StorageError::RetryableContention { .. } => {
+                branch_conflict(branch)
+            }
             error => error.into(),
         };
         let snapshot = match store.read_for_update(&path).await.map_err(map_read_error)? {
@@ -2800,10 +2804,16 @@ mod tests {
             refs.commit_handler.clone(),
             refs.root().unwrap(),
         );
-        assert!(matches!(
-            wrapped_refs.tags().observe("release").await,
-            Err(Error::NotSupported { .. })
-        ));
+        assert_eq!(
+            wrapped_refs
+                .tags()
+                .observe("release")
+                .await
+                .unwrap()
+                .contents()
+                .branch,
+            None
+        );
         assert_eq!(wrapped_refs.tags().get_version("release").await.unwrap(), 1);
     }
 

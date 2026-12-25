@@ -55,6 +55,7 @@ use lance_derive::async_trait;
 use lance_io::scheduler::SchedulerConfig;
 use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
+use lance_io::utils::tempfile::TempDirExt;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_tokenizer::{
     AlphaNumOnlyFilter, AsciiFoldingFilter, LowerCaser, NgramTokenizer, RawTokenizer, TextAnalyzer,
@@ -2503,6 +2504,7 @@ mod tests {
     use lance_io::stream::{
         RecordBatchStream, RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter,
     };
+    use lance_io::utils::tempfile::TempDirExt;
     use lance_select::RowAddrTreeMap;
     use lance_tokenizer::TextAnalyzer;
     use roaring::{RoaringBitmap, RoaringTreemap};

@@ -1,509 +1,502 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! One-way adapters for native object_store providers, pagination, and uploads.
-//! This is the only conversion boundary; Lance's runtime accepts StorageBackend.
-use super::*;
-use crate::storage::Error;
+//! Adapter for object_store SDK clients.
 mod conversions;
-use ::object_store::ObjectStore as OSObjectStore;
+mod deletion;
+mod listing;
+#[cfg(test)]
+mod tests;
+mod writer;
+
+use super::{ReadResponse, StorageBackend, StorageWriter};
+use crate::storage::{
+    Capabilities, Cas, DeleteReport, DeleteTarget, Error, ListPage, ListRequest, Metadata,
+    Pagination, Path, ReadGuard, ReadOptions, ReadSpan, Result, StatOptions, WriteCondition,
+    WritePayload, strong_etag,
+};
+use ::object_store::{self as sdk, ObjectStore, list::PaginatedListStore};
+use async_trait::async_trait;
 pub use conversions::from_error;
-use conversions::to_error;
-#[allow(dead_code)]
-pub(crate) use conversions::to_path;
-use std::sync::Arc;
+use conversions::{at_path, metadata, publication};
+pub(crate) use conversions::{payload, to_path};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use std::{
+    fmt::{Debug, Display},
+    sync::Arc,
+};
+use writer::ObjectStoreWriter;
 
-struct NativeObjectStore {
-    store: Arc<dyn OSObjectStore>,
-    pagination: Option<Arc<dyn ::object_store::list::PaginatedListStore>>,
-}
-impl Debug for NativeObjectStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("NativeObjectStore")
-            .field(&self.store)
-            .finish()
-    }
-}
-impl Display for NativeObjectStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(&self.store, f)
-    }
+trait Paged: ObjectStore + PaginatedListStore {}
+impl<T: ObjectStore + PaginatedListStore> Paged for T {}
+
+enum Client {
+    Plain(Arc<dyn ObjectStore>),
+    Local(Arc<sdk::local::LocalFileSystem>),
+    Paged(Arc<dyn Paged>),
+    #[cfg(any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "huggingface",
+        feature = "oss",
+        feature = "goosefs",
+        feature = "tos",
+        feature = "tencent"
+    ))]
+    Bridge(Arc<dyn Bridge>),
 }
 
+#[cfg(any(
+    feature = "aws",
+    feature = "azure",
+    feature = "gcp",
+    feature = "huggingface",
+    feature = "oss",
+    feature = "goosefs",
+    feature = "tos",
+    feature = "tencent"
+))]
 #[async_trait]
-impl StorageBackend for NativeObjectStore {
-    async fn list_paginated(
+pub(crate) trait Bridge: ObjectStore {
+    async fn delete_marker(&self, path: &sdk::path::Path) -> sdk::Result<()>;
+    async fn read_bound(
         &self,
-        prefix: Option<&str>,
-        options: crate::storage::PaginatedListOptions,
-    ) -> Result<crate::storage::PaginatedListResult> {
-        let lister = self
-            .pagination
-            .as_ref()
-            .ok_or_else(|| Error::NotSupported {
-                source: "native pagination is unavailable".into(),
-            })?;
-        let page = lister
-            .list_paginated(prefix, options.into())
-            .await
-            .map_err(from_error)?;
-        Ok(crate::storage::PaginatedListResult {
-            result: page.result.try_into()?,
-            page_token: page.page_token,
+        path: &sdk::path::Path,
+        options: sdk::GetOptions,
+        snapshot: bool,
+    ) -> sdk::Result<(sdk::GetResult, bool, bool)>;
+}
+
+pub(crate) struct ObjectStoreBackend {
+    client: Client,
+    caps: Capabilities,
+    marker_client: Option<Arc<dyn ObjectStore>>,
+    conditional_client: Option<Arc<dyn ObjectStore>>,
+    constant_parts: bool,
+}
+
+impl ObjectStoreBackend {
+    pub(crate) fn new(store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            client: Client::Plain(store),
+            caps: Capabilities::default(),
+            marker_client: None,
+            conditional_client: None,
+            constant_parts: false,
+        }
+    }
+
+    pub(crate) fn paged<T: ObjectStore + PaginatedListStore + 'static>(store: Arc<T>) -> Self {
+        Self {
+            client: Client::Paged(store),
+            caps: Capabilities {
+                pagination: Pagination::Fixed,
+                ..Default::default()
+            },
+            marker_client: None,
+            conditional_client: None,
+            constant_parts: false,
+        }
+    }
+
+    #[cfg(any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "huggingface",
+        feature = "oss",
+        feature = "goosefs",
+        feature = "tos",
+        feature = "tencent"
+    ))]
+    pub(crate) fn bridge(store: Arc<dyn Bridge>) -> Self {
+        Self {
+            client: Client::Bridge(store),
+            caps: Capabilities {
+                directory_markers: true,
+                ..Default::default()
+            },
+            marker_client: None,
+            conditional_client: None,
+            constant_parts: false,
+        }
+    }
+
+    #[cfg(any(feature = "azure", feature = "gcp"))]
+    pub(crate) fn with_single_put(mut self, client: Arc<dyn ObjectStore>) -> Self {
+        self.conditional_client = Some(client);
+        self
+    }
+
+    pub(crate) fn local(store: Arc<sdk::local::LocalFileSystem>) -> Arc<dyn StorageBackend> {
+        Arc::new(Self {
+            client: Client::Local(store),
+            caps: Capabilities::default(),
+            marker_client: None,
+            conditional_client: None,
+            constant_parts: false,
         })
     }
 
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> Result<PutResult> {
-        OSObjectStore::put_opts(
-            self.store.as_ref(),
-            &to_path(location)?,
-            payload.into(),
-            opts.into(),
-        )
-        .await
-        .map(Into::into)
-        .map_err(from_error)
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> Result<Box<dyn MultipartUpload>> {
-        OSObjectStore::put_multipart_opts(self.store.as_ref(), &to_path(location)?, opts.into())
-            .await
-            .map(from_multipart)
-            .map_err(from_error)
-    }
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        OSObjectStore::get_opts(self.store.as_ref(), &to_path(location)?, options.into())
-            .await
-            .map_err(from_error)?
-            .try_into()
-    }
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        OSObjectStore::get_ranges(self.store.as_ref(), &to_path(location)?, ranges)
-            .await
-            .map_err(from_error)
-    }
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, Result<Path>>,
-    ) -> BoxStream<'static, Result<Path>> {
-        OSObjectStore::delete_stream(
-            self.store.as_ref(),
-            locations
-                .map(|item| item.and_then(|path| to_path(&path)).map_err(to_error))
-                .boxed(),
-        )
-        .map(|item| {
-            item.map_err(from_error)
-                .and_then(|path| Path::parse(path.as_ref()).map_err(Error::from))
+    pub(crate) fn memory(store: Arc<dyn ObjectStore>) -> Arc<dyn StorageBackend> {
+        Arc::new(Self {
+            caps: Capabilities {
+                cas: Cas::GenerationETag,
+                ordered_list: true,
+                ..Default::default()
+            },
+            ..Self::new(store)
         })
-        .boxed()
     }
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        let prefix = match prefix.map(to_path).transpose() {
-            Ok(prefix) => prefix,
-            Err(error) => return futures::stream::once(async move { Err(error) }).boxed(),
+
+    #[cfg(any(feature = "aws", feature = "gcp"))]
+    pub(crate) fn with_markers(mut self, client: Option<Arc<dyn ObjectStore>>) -> Self {
+        self.caps.directory_markers = client.is_some();
+        self.marker_client = client;
+        self
+    }
+
+    #[cfg(any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "huggingface",
+        feature = "oss",
+        feature = "goosefs",
+        feature = "tos",
+        feature = "tencent"
+    ))]
+    pub(crate) fn configured(
+        mut self,
+        cas: Cas,
+        ordered_list: bool,
+        pagination: Pagination,
+        batch: usize,
+        constant_parts: bool,
+    ) -> Arc<dyn StorageBackend> {
+        self.caps = Capabilities {
+            cas,
+            ordered_list,
+            pagination,
+            max_delete_batch: std::num::NonZeroUsize::new(batch),
+            directory_markers: self.caps.directory_markers,
         };
-        OSObjectStore::list(self.store.as_ref(), prefix.as_ref())
-            .map(|item| item.map_err(from_error).and_then(TryInto::try_into))
-            .boxed()
+        self.constant_parts = constant_parts;
+        Arc::new(self)
     }
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
-        let paths = prefix
-            .map(to_path)
-            .transpose()
-            .and_then(|prefix| to_path(offset).map(|offset| (prefix, offset)));
-        let (prefix, offset) = match paths {
-            Ok(paths) => paths,
-            Err(error) => return futures::stream::once(async move { Err(error) }).boxed(),
-        };
-        OSObjectStore::list_with_offset(self.store.as_ref(), prefix.as_ref(), &offset)
-            .map(|item| item.map_err(from_error).and_then(TryInto::try_into))
-            .boxed()
+
+    fn store(&self) -> &dyn ObjectStore {
+        match &self.client {
+            Client::Plain(s) => s.as_ref(),
+            Client::Local(s) => s.as_ref(),
+            Client::Paged(s) => s.as_ref(),
+            #[cfg(any(
+                feature = "aws",
+                feature = "azure",
+                feature = "gcp",
+                feature = "huggingface",
+                feature = "oss",
+                feature = "goosefs",
+                feature = "tos",
+                feature = "tencent"
+            ))]
+            Client::Bridge(s) => s.as_ref(),
+        }
     }
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        OSObjectStore::list_with_delimiter(
-            self.store.as_ref(),
-            prefix.map(to_path).transpose()?.as_ref(),
-        )
-        .await
-        .map_err(from_error)?
-        .try_into()
+}
+impl Debug for ObjectStoreBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStoreBackend")
+            .field("store", &self.store())
+            .field("caps", &self.caps)
+            .finish_non_exhaustive()
     }
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
-        OSObjectStore::copy_opts(
-            self.store.as_ref(),
-            &to_path(from)?,
-            &to_path(to)?,
-            opts.into(),
-        )
-        .await
-        .map_err(from_error)
-    }
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> Result<()> {
-        OSObjectStore::rename_opts(
-            self.store.as_ref(),
-            &to_path(from)?,
-            &to_path(to)?,
-            opts.into(),
-        )
-        .await
-        .map_err(from_error)
+}
+impl Display for ObjectStoreBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.store(), f)
     }
 }
 
-/// Adapt a type-erased native provider without rebuilding its credentials.
+/// Adapt a client with conservative capabilities.
 ///
 /// ```
 /// # use std::sync::Arc;
-/// # use lance_io::storage::backend::object_store::from_object_store;
+/// # use lance_io::storage::{backend::object_store::from_object_store, WriteCondition};
 /// # async fn example() -> lance_io::storage::Result<()> {
 /// let backend = from_object_store(Arc::new(::object_store::memory::InMemory::new()));
-/// backend.put(&"data".into(), bytes::Bytes::from_static(b"payload").into()).await?;
-/// assert_eq!(backend.head(&"data".into()).await?.size, 7);
-/// # Ok(())
-/// # }
+/// backend.write(&"data".into(), "payload".into(), WriteCondition::Create).await?;
+/// assert_eq!(backend.stat(&"data".into(), Default::default()).await?.size, 7);
+/// # Ok(()) }
 /// ```
-pub fn from_object_store(store: Arc<dyn OSObjectStore>) -> Arc<dyn StorageBackend> {
-    Arc::new(NativeObjectStore {
-        store,
-        pagination: None,
-    })
+pub fn from_object_store(store: Arc<dyn ObjectStore>) -> Arc<dyn StorageBackend> {
+    Arc::new(ObjectStoreBackend::new(store))
 }
 
-/// Adapt a native provider and its paginated interface as one Lance backend.
-/// Both handles must refer to the same physical store and authorization scope.
-pub fn from_object_store_with_pagination(
-    store: Arc<dyn OSObjectStore>,
-    pagination: Arc<dyn ::object_store::list::PaginatedListStore>,
+/// Use the same authenticated client for object operations and paginated lists.
+pub fn from_object_store_with_pagination<T: ObjectStore + PaginatedListStore + 'static>(
+    store: Arc<T>,
 ) -> Arc<dyn StorageBackend> {
-    Arc::new(NativeObjectStore {
-        store,
-        pagination: Some(pagination),
-    })
+    Arc::new(ObjectStoreBackend::paged(store))
 }
 
-#[derive(Debug)]
-struct NativeUpload(Box<dyn ::object_store::MultipartUpload>);
-#[async_trait]
-impl MultipartUpload for NativeUpload {
-    fn put_part(&mut self, data: PutPayload) -> crate::storage::UploadPart {
-        {
-            let future = self.0.put_part(data.into());
-            Box::pin(async move { future.await.map_err(from_error) })
+fn unsupported(operation: &str) -> Error {
+    Error::NotSupported {
+        source: format!("unsupported {operation}").into(),
+    }
+}
+
+fn guarded(guard: &Option<ReadGuard>) -> sdk::GetOptions {
+    let mut options = sdk::GetOptions::default();
+    match guard {
+        Some(ReadGuard::IfMatch(tag)) => options.if_match = Some(tag.clone()),
+        Some(ReadGuard::Version(version)) => options.version = Some(version.clone()),
+        None => {}
+    }
+    options
+}
+
+fn verify_guard(meta: &Metadata, guard: &Option<ReadGuard>) -> Result<()> {
+    let matches = match guard {
+        Some(ReadGuard::IfMatch(tag)) => {
+            tag == "*"
+                || meta
+                    .e_tag
+                    .as_ref()
+                    .is_some_and(|v| unquote(v) == unquote(tag))
         }
-    }
-    async fn complete(&mut self) -> Result<PutResult> {
-        self.0.complete().await.map(Into::into).map_err(from_error)
-    }
-    async fn abort(&mut self) -> Result<()> {
-        self.0.abort().await.map_err(from_error)
-    }
-}
-
-/// Adapt an upload opened by a provider-specific native client.
-#[allow(dead_code)]
-pub(crate) fn from_multipart(
-    upload: Box<dyn ::object_store::MultipartUpload>,
-) -> Box<dyn MultipartUpload> {
-    Box::new(NativeUpload(upload))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn native_errors_keep_storage_categories() {
-        assert!(matches!(
-            super::from_error(::object_store::Error::NotImplemented {
-                operation: "list_paginated".into(),
-                implementer: "test".into()
-            }),
-            crate::storage::Error::NotSupported { .. }
-        ));
-        let error = super::from_error(::object_store::Error::UnknownConfigurationKey {
-            store: "test",
-            key: "unknown".into(),
-        });
-        assert!(matches!(error, crate::storage::Error::InvalidInput { .. }));
-        let error = lance_core::Error::from(error);
-        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("unknown"), "{error}");
-    }
-
-    use super::*;
-    use crate::storage::{Attribute, Attributes, Error};
-    use std::error::Error as _;
-
-    #[tokio::test]
-    async fn adapter_preserves_encoded_keys_conditions_and_stream_errors() {
-        let backend = from_object_store(Arc::new(::object_store::memory::InMemory::new()));
-        let path = Path::parse("data/literal%2Fkey").unwrap();
-        let attributes = Attributes::from_iter([(Attribute::ContentType, "text/plain".into())]);
-        let result = backend
-            .put_opts(
-                &path,
-                [Bytes::from_static(b"ab"), Bytes::from_static(b"cd")]
-                    .into_iter()
-                    .collect(),
-                PutOptions {
-                    mode: crate::storage::PutMode::Create,
-                    attributes,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let response = backend
-            .get_opts(
-                &path,
-                GetOptions {
-                    if_match: result.e_tag.clone(),
-                    range: Some(1..3),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.meta.location, path);
-        assert_eq!(response.range, 1..3);
-        assert_eq!(
-            response
-                .attributes
-                .get(&Attribute::ContentType)
-                .unwrap()
-                .as_ref(),
-            "text/plain"
-        );
-        assert_eq!(response.bytes().await.unwrap().as_ref(), b"bc");
-        assert!(matches!(
-            backend.get(&Path::from("data/literal/key")).await,
-            Err(Error::NotFound { .. })
-        ));
-        assert!(matches!(
-            backend
-                .put_opts(
-                    &path,
-                    Bytes::new().into(),
-                    crate::storage::PutMode::Create.into()
-                )
-                .await,
-            Err(Error::AlreadyExists { .. })
-        ));
-        assert!(matches!(
-            backend
-                .get_opts(
-                    &path,
-                    GetOptions {
-                        if_match: Some("wrong".into()),
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(Error::Precondition { .. })
-        ));
-        assert!(matches!(
-            backend
-                .get_opts(
-                    &path,
-                    GetOptions {
-                        if_none_match: result.e_tag,
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(Error::NotModified { .. })
-        ));
-
-        assert!(matches!(
-            backend
-                .put_opts(
-                    &path,
-                    Bytes::from_static(b"new").into(),
-                    crate::storage::PutMode::Update(crate::storage::UpdateVersion {
-                        e_tag: Some("wrong".into()),
-                        version: None
-                    })
-                    .into()
-                )
-                .await,
-            Err(Error::Precondition { .. })
-        ));
-        let current = backend.head(&path).await.unwrap();
-        backend
-            .put_opts(
-                &path,
-                Bytes::from_static(b"new").into(),
-                crate::storage::PutMode::Update(crate::storage::UpdateVersion {
-                    e_tag: current.e_tag,
-                    version: current.version,
-                })
-                .into(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            backend
-                .get(&path)
-                .await
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap()
-                .as_ref(),
-            b"new"
-        );
-
-        let input = futures::stream::once(async {
-            Err(Error::Unauthenticated {
-                path: "forbidden".into(),
-                source: "request credentials expired".into(),
-            })
+        Some(ReadGuard::Version(version)) => meta.version.as_ref() == Some(version),
+        None => true,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(Error::Precondition {
+            path: meta.location.to_string(),
+            source: "object changed: response does not match the requested generation".into(),
         })
-        .boxed();
-        let error = backend.delete_stream(input).try_next().await.unwrap_err();
-        assert!(matches!(error, Error::Unauthenticated { .. }));
-        assert_eq!(
-            error.source().unwrap().to_string(),
-            "request credentials expired"
-        );
+    }
+}
 
-        let native = ::object_store::GetResult {
-            payload: ::object_store::GetResultPayload::Stream(
-                futures::stream::once(async {
-                    Err(::object_store::Error::PermissionDenied {
-                        path: "data/literal%2Fkey".into(),
-                        source: "denied while streaming".into(),
-                    })
-                })
-                .boxed(),
-            ),
-            meta: ::object_store::ObjectMeta {
-                location: ::object_store::path::Path::parse(path.as_ref()).unwrap(),
-                last_modified: chrono::Utc::now(),
-                size: 4,
-                e_tag: Some("opaque-etag".into()),
-                version: Some("opaque-generation".into()),
-            },
-            range: 0..4,
-            attributes: Default::default(),
-            extensions: Default::default(),
+pub(crate) fn unquote(tag: &str) -> &str {
+    tag.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(tag)
+}
+
+#[async_trait]
+impl StorageBackend for ObjectStoreBackend {
+    fn capabilities(&self) -> Capabilities {
+        self.caps
+    }
+    async fn stat(&self, path: &Path, opts: StatOptions) -> Result<Metadata> {
+        let mut options = guarded(&opts.guard);
+        options.head = true;
+        let response = self
+            .store()
+            .get_opts(&to_path(path)?, options)
+            .await
+            .map_err(|e| at_path(e, path.as_ref()))?;
+        let meta = metadata(response.meta)?;
+        verify_guard(&meta, &opts.guard)?;
+        Ok(meta)
+    }
+
+    async fn read(&self, path: &Path, opts: ReadOptions) -> Result<ReadResponse> {
+        let mut options = guarded(&opts.guard);
+        let invalid = || Error::InvalidRange {
+            path: path.to_string(),
+            source: format!("invalid read span {:?}", opts.span).into(),
         };
-        let response = GetResult::try_from(native).unwrap();
-        assert_eq!(response.meta.e_tag.as_deref(), Some("opaque-etag"));
-        assert_eq!(response.meta.version.as_deref(), Some("opaque-generation"));
-        let error = response.bytes().await.unwrap_err();
-        assert!(matches!(error, Error::PermissionDenied { .. }));
-        assert_eq!(
-            error.source().unwrap().to_string(),
-            "denied while streaming"
-        );
-    }
-
-    #[tokio::test]
-    async fn pagination_preserves_opaque_tokens_paths_and_extensions() {
-        #[derive(Clone, Debug, PartialEq)]
-        struct Context(u64);
-        struct Page;
-        #[async_trait]
-        impl ::object_store::list::PaginatedListStore for Page {
-            async fn list_paginated(
-                &self,
-                prefix: Option<&str>,
-                options: ::object_store::list::PaginatedListOptions,
-            ) -> ::object_store::Result<::object_store::list::PaginatedListResult> {
-                assert_eq!(prefix, Some("keys/%2F"));
-                assert_eq!(options.page_token.as_deref(), Some("opaque+/=%2F"));
-                assert_eq!(options.offset.as_deref(), Some("keys/%2Fa"));
-                assert_eq!(options.delimiter.as_deref(), Some("/"));
-                assert_eq!(options.max_keys, Some(7));
-                assert_eq!(options.extensions.get::<Context>(), Some(&Context(42)));
-                Ok(::object_store::list::PaginatedListResult {
-                    page_token: Some("next+/=%2F".into()),
-                    result: ::object_store::ListResult {
-                        common_prefixes: vec![
-                            ::object_store::path::Path::parse("keys/%2Fb").unwrap(),
-                        ],
-                        objects: vec![],
-                        extensions: options.extensions,
-                    },
-                })
-            }
+        options.range = match &opts.span {
+            ReadSpan::Full => None,
+            ReadSpan::Range(r) if r.is_empty() => return Err(invalid()),
+            ReadSpan::Range(r) if r.end == u64::MAX => Some(sdk::GetRange::Offset(r.start)),
+            ReadSpan::Range(r) => Some(sdk::GetRange::Bounded(r.clone())),
+            ReadSpan::Suffix(0) => return Err(invalid()),
+            ReadSpan::Suffix(n) => Some(sdk::GetRange::Suffix(*n)),
+        };
+        let key = to_path(path)?;
+        let (response, etag, version) = match &self.client {
+            #[cfg(any(
+                feature = "aws",
+                feature = "azure",
+                feature = "gcp",
+                feature = "huggingface",
+                feature = "oss",
+                feature = "goosefs",
+                feature = "tos",
+                feature = "tencent"
+            ))]
+            Client::Bridge(store) => store.read_bound(&key, options, opts.snapshot).await,
+            _ => self
+                .store()
+                .get_opts(&key, options)
+                .await
+                .map(|r| (r, true, true)),
         }
-        let mut extensions = http::Extensions::new();
-        extensions.insert(Context(42));
-        let result = from_object_store_with_pagination(
-            Arc::new(::object_store::memory::InMemory::new()),
-            Arc::new(Page),
-        )
-        .list_paginated(
-            Some("keys/%2F"),
-            crate::storage::PaginatedListOptions {
-                page_token: Some("opaque+/=%2F".into()),
-                offset: Some("keys/%2Fa".into()),
-                delimiter: Some("/".into()),
-                max_keys: Some(7),
-                extensions,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.page_token.as_deref(), Some("next+/=%2F"));
-        assert_eq!(
-            result.result.common_prefixes,
-            [Path::parse("keys/%2Fb").unwrap()]
-        );
-        assert_eq!(
-            result.result.extensions.get::<Context>(),
-            Some(&Context(42))
-        );
+        .map_err(|e| at_path(e, path.as_ref()))?;
+        let range = response.range.clone();
+        let meta = metadata(response.meta.clone())?;
+        verify_guard(&meta, &opts.guard)?;
+        // object_store can retry the body internally on ETag equality, even
+        // when Lance never reopens it. Only a version on the original request
+        // pins those retries; a version discovered in the response cannot.
+        if opts.snapshot
+            && meta.e_tag.as_deref().is_some_and(|tag| !strong_etag(tag))
+            && !matches!(&opts.guard, Some(ReadGuard::Version(id)) if version && !id.is_empty())
+        {
+            return Err(Error::Precondition {
+                path: path.to_string(),
+                source: "cannot verify a snapshot download with a weak ETag".into(),
+            });
+        }
+        let expected = opts.span.resolve(meta.size).ok_or_else(invalid)?;
+        if range != expected || (opts.snapshot && meta.location != *path) {
+            return Err(Error::Io {
+                status: None,
+                retryable: false,
+                source: format!(
+                    "unexpected response for {path}: {} {range:?}, expected {expected:?}",
+                    meta.location
+                )
+                .into(),
+            });
+        }
+        let resume = meta
+            .e_tag
+            .as_ref()
+            .filter(|t| etag && strong_etag(t))
+            .cloned()
+            .map(ReadGuard::IfMatch)
+            .or_else(|| {
+                meta.version
+                    .as_ref()
+                    .filter(|v| version && !v.is_empty())
+                    .cloned()
+                    .map(ReadGuard::Version)
+            });
+        // Preserve an explicit version even when the response also carries
+        // a content ETag that can recur across versions.
+        let resume = match opts.guard {
+            Some(ReadGuard::Version(id)) if version && !id.is_empty() => {
+                Some(ReadGuard::Version(id))
+            }
+            _ => resume,
+        };
+        let body = response.into_stream().map_err(from_error).boxed();
+        Ok(ReadResponse {
+            meta,
+            range,
+            body,
+            resume,
+        })
     }
 
-    #[rstest::rstest]
-    #[case::bounded(2, 7, Some(b"23456".as_slice()))]
-    #[case::short_read(8, 20, Some(b"89".as_slice()))]
-    #[case::empty(2, 2, None)]
-    #[case::reversed(7, 2, None)]
-    #[case::past_eof(10, 12, None)]
-    #[tokio::test]
-    async fn adapter_keeps_local_file_payload_and_requested_range(
-        #[case] start: u64,
-        #[case] end: u64,
-        #[case] expected: Option<&[u8]>,
-    ) {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("file"), b"0123456789").unwrap();
-        let backend = from_object_store(Arc::new(
-            ::object_store::local::LocalFileSystem::new_with_prefix(directory.path()).unwrap(),
-        ));
-        let response = backend
-            .get_opts(
-                &"file".into(),
-                GetOptions {
-                    range: Some(start..end),
+    async fn write(
+        &self,
+        path: &Path,
+        data: WritePayload,
+        condition: WriteCondition,
+    ) -> Result<Option<String>> {
+        let store = if let Some(client) = &self.conditional_client
+            && condition != WriteCondition::Overwrite
+        {
+            if condition != WriteCondition::Create
+                && data.content_length() > crate::object_writer::initial_upload_size()
+            {
+                return Err(unsupported(
+                    "conditional replacement exceeds the single PUT threshold",
+                ));
+            }
+            client.as_ref()
+        } else {
+            self.store()
+        };
+        let mode = match condition {
+            WriteCondition::Overwrite => sdk::PutMode::Overwrite,
+            WriteCondition::Create => sdk::PutMode::Create,
+            WriteCondition::IfMatch(tag) => sdk::PutMode::Update(sdk::UpdateVersion {
+                e_tag: Some(tag),
+                version: None,
+            }),
+            WriteCondition::IfVersion(version) => sdk::PutMode::Update(sdk::UpdateVersion {
+                e_tag: None,
+                version: Some(version),
+            }),
+        };
+        store
+            .put_opts(&to_path(path)?, payload(data), mode.into())
+            .await
+            .map(|r| r.e_tag)
+            .map_err(|e| publication(e, path))
+    }
+
+    async fn writer(
+        &self,
+        path: &Path,
+        condition: WriteCondition,
+    ) -> Result<Box<dyn StorageWriter>> {
+        if condition != WriteCondition::Overwrite {
+            return Err(unsupported("conditional streaming write"));
+        }
+        let parallelism = ObjectStoreWriter::parallelism()?;
+        let upload = self
+            .store()
+            .put_multipart_opts(&to_path(path)?, Default::default())
+            .await
+            .map_err(|e| at_path(e, path.as_ref()))?;
+        Ok(Box::new(ObjectStoreWriter::new(
+            path.clone(),
+            upload,
+            self.constant_parts,
+            parallelism,
+        )))
+    }
+
+    async fn copy(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()> {
+        let mode = match condition {
+            WriteCondition::Overwrite => sdk::CopyMode::Overwrite,
+            WriteCondition::Create => sdk::CopyMode::Create,
+            _ => return Err(unsupported("conditional copy")),
+        };
+        self.store()
+            .copy_opts(
+                &to_path(from)?,
+                &to_path(to)?,
+                sdk::CopyOptions {
+                    mode,
                     ..Default::default()
                 },
             )
-            .await;
-        let Some(expected) = expected else {
-            assert!(response.is_err());
-            return;
-        };
-        let response = response.unwrap();
-        assert!(matches!(
-            response.payload,
-            crate::storage::GetResultPayload::File(..)
-        ));
-        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
+            .await
+            .map_err(|e| publication(e, to))
+    }
+
+    async fn rename(&self, from: &Path, to: &Path, condition: WriteCondition) -> Result<()> {
+        // LocalFileSystem implements Create by linking and then unlinking.
+        // Only the overwrite path is a single atomic rename.
+        if !matches!(self.client, Client::Local(_)) || condition != WriteCondition::Overwrite {
+            return Err(unsupported("atomic rename with the requested condition"));
+        }
+        self.store()
+            .rename_opts(
+                &to_path(from)?,
+                &to_path(to)?,
+                sdk::RenameOptions {
+                    target_mode: sdk::RenameTargetMode::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| publication(e, to))
+    }
+
+    fn list(&self, req: ListRequest) -> BoxStream<'static, Result<ListPage>> {
+        self.pages(req)
+    }
+    async fn delete(&self, targets: &[DeleteTarget]) -> Result<DeleteReport> {
+        self.remove(targets).await
     }
 }

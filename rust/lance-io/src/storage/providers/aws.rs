@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::copy_diagnostics::{
-    CopyOperationEvent, credential_lock_acquired, record_current,
-};
 use std::error::Error as _;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 #[cfg(test)]
@@ -17,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::storage::directory_markers::MarkerConnector;
 use object_store::ObjectStore as OSObjectStore;
-use object_store::list::PaginatedListStore;
 use opendal::{Operator, services::S3};
 
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
@@ -32,7 +27,7 @@ use aws_smithy_runtime_api::client::result::ConnectorError;
 use object_store::{
     ClientOptions, CredentialProvider, Result as ObjectStoreResult, StaticCredentialProvider,
     aws::{
-        AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential as ObjectStoreAwsCredential,
+        AmazonS3Builder, AmazonS3ConfigKey, AwsCredential as ObjectStoreAwsCredential,
         AwsCredentialProvider, S3CopyIfNotExists,
     },
 };
@@ -42,8 +37,8 @@ use url::Url;
 use crate::storage::storage_options::find_option;
 use crate::storage::transport::Transport;
 use crate::storage::{
-    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, MutationBackend, StorageOptions,
-    StorageOptionsAccessor, StorageParams, StorageProvider,
+    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, StorageOptions, StorageOptionsAccessor,
+    StorageParams, StorageProvider,
     dynamic_credentials::{NamespaceCredentialsProvider, build_dynamic_credential_provider},
     throttle::{
         AimdThrottleConfig, AimdThrottleState, ThrottleDefaults, cloud_http_connector,
@@ -57,42 +52,12 @@ mod conditional_copy;
 mod multipart_update;
 
 use conditional_copy::ConditionalS3Store;
-pub(in crate::storage) use multipart_update::{
-    ConditionalUpdate, MultipartUpdate, conditional_operator,
-};
+pub(in crate::storage) use multipart_update::{MultipartUpdate, conditional_operator};
 
 use super::opendal::{configure_opendal_transport, finish_opendal_store};
 
 #[derive(Default, Debug)]
 pub struct AwsStoreProvider;
-
-/// object_store converts every HTTP 409 into AlreadyExists, including S3
-/// bucket-lock policy errors. Only a conditional-write conflict is retryable
-/// by a tag writer which rereads the current tag.
-pub(in crate::storage) fn is_conditional_put_conflict(error: &crate::storage::Error) -> bool {
-    match error {
-        crate::storage::Error::AlreadyExists { source, .. } => {
-            // The native client's typed HTTP response error is private.
-            let Some(response) = source.source() else {
-                return false;
-            };
-            let message = response.to_string();
-            let Some(body) =
-                message.strip_prefix("Server returned non-2xx status code: 409 Conflict: ")
-            else {
-                return false;
-            };
-            matches!(
-                crate::storage::throttle::error_document_code(body).as_deref(),
-                Some("ConditionalRequestConflict" | "OperationAborted")
-            )
-        }
-        crate::storage::Error::Generic { source, .. } => source
-            .downcast_ref::<opendal::Error>()
-            .is_some_and(|e| e.kind() == opendal::ErrorKind::Conflict),
-        _ => false,
-    }
-}
 
 struct ResolvedS3StorageOptions {
     options: HashMap<AmazonS3ConfigKey, String>,
@@ -189,12 +154,7 @@ impl AwsStoreProvider {
         mut resolved_s3_options: ResolvedS3StorageOptions,
         is_s3_express: bool,
         throttle_state: Option<&AimdThrottleState>,
-        // Keep the concrete client for paginated listing alongside the copy adapter.
-    ) -> Result<(
-        Arc<dyn OSObjectStore>,
-        Arc<AmazonS3>,
-        Option<Arc<dyn OSObjectStore>>,
-    )> {
+    ) -> Result<(Arc<ConditionalS3Store>, Option<Arc<dyn OSObjectStore>>)> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
         let retry_config = storage_options.client_retry_config()?;
@@ -242,7 +202,7 @@ impl AwsStoreProvider {
                 client_options = client_options.with_config(*key, value);
             }
         }
-        let conditional_updates = resolved_s3_options.conditional_updates;
+
         let mut builder = AmazonS3Builder::new()
             .with_client_options(client_options.clone())
             .with_copy_if_not_exists(S3CopyIfNotExists::Multipart);
@@ -275,30 +235,17 @@ impl AwsStoreProvider {
                     .map_err(crate::storage::backend::object_store::from_error)?,
             ) as Arc<dyn OSObjectStore>)
         };
-        builder = builder.with_http_connector(MarkerConnector::files(cloud_http_connector(
+        let connector = MarkerConnector::files(cloud_http_connector(
             throttle_state,
             metrics_base,
             Transport::new(params.http_client_wrapper.as_ref()),
-        )));
-
-        let use_multipart_copy = builder
-            .get_config_value(&AmazonS3ConfigKey::CopyIfNotExists)
-            .is_some_and(|mode| mode.trim() == "multipart");
-        let store = Arc::new(
-            builder
-                .clone()
-                .build()
-                .map_err(crate::storage::backend::object_store::from_error)?,
-        );
-        let inner: Arc<dyn OSObjectStore> = if use_multipart_copy || conditional_updates {
-            Arc::new(
-                ConditionalS3Store::new(store.clone(), builder, client_options, use_multipart_copy)
-                    .map_err(crate::storage::backend::object_store::from_error)?,
-            )
-        } else {
-            store.clone()
-        };
-        Ok((inner, store, directory_store))
+        ));
+        let bucket = base_path
+            .host_str()
+            .ok_or_else(|| Error::invalid_input("S3 URL must contain bucket name"))?;
+        let client = ConditionalS3Store::new(builder, client_options, bucket, connector)
+            .map_err(crate::storage::backend::object_store::from_error)?;
+        Ok((Arc::new(client), directory_store))
     }
 
     async fn build_opendal_s3_store(
@@ -401,22 +348,25 @@ impl StorageProvider for AwsStoreProvider {
         let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
         let update_conditions = resolved_s3_options.conditional_updates;
 
-        let (backend, directory_backend) = if use_opendal {
+        use crate::storage::{Cas, Pagination, backend::object_store::ObjectStoreBackend};
+        let backend = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
                 .build_opendal_s3_store(&base_path, &storage_options)
                 .await?;
-            let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
-                store.clone(),
+            ObjectStoreBackend::bridge(Arc::new(store)).configured(
+                if update_conditions {
+                    Cas::ContentETag
+                } else {
+                    Cas::Unsupported
+                },
+                !is_s3_express,
+                Pagination::Stream,
+                1,
+                use_constant_size_upload_parts,
             )
-                as Arc<dyn OSObjectStore>);
-            let dir = crate::storage::backend::object_store::from_object_store(Arc::new(
-                store.directory_view(),
-            )
-                as Arc<dyn OSObjectStore>);
-            (backend, Some(dir))
         } else {
-            let (inner, store, directory_store) = self
+            let (store, directory_store) = self
                 .build_amazon_s3_store(
                     &mut base_path,
                     params,
@@ -426,21 +376,24 @@ impl StorageProvider for AwsStoreProvider {
                     throttle_state.as_ref(),
                 )
                 .await?;
-            let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
-                inner,
-                store as Arc<dyn PaginatedListStore>,
-            );
-            let dir = directory_store.map(crate::storage::backend::object_store::from_object_store);
-            (backend, dir)
+            ObjectStoreBackend::paged(store)
+                .with_markers(directory_store)
+                .configured(
+                    if update_conditions {
+                        Cas::ContentETag
+                    } else {
+                        Cas::Unsupported
+                    },
+                    !is_s3_express,
+                    if is_s3_express {
+                        Pagination::Fixed
+                    } else {
+                        Pagination::Resizable
+                    },
+                    1000,
+                    use_constant_size_upload_parts,
+                )
         };
-
-        let directory_backend = directory_backend.map(|dir| {
-            crate::storage::throttle::with_backend_throttling(
-                throttle_state.clone(),
-                !use_opendal,
-                dir,
-            )
-        });
         let backend = crate::storage::throttle::with_backend_throttling(
             throttle_state,
             !use_opendal,
@@ -449,21 +402,13 @@ impl StorageProvider for AwsStoreProvider {
 
         let mut backend_config =
             super::BackendConfig::new(backend, String::from(base_path.scheme()));
-        backend_config.directory_backend = directory_backend;
         backend_config.store_prefix =
             Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
         backend_config.block_size = block_size;
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         backend_config.use_constant_size_upload_parts = use_constant_size_upload_parts;
-        backend_config.list_is_lexically_ordered = !is_s3_express;
-        backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
-        backend_config.native_s3_lister_backend = !use_opendal && !is_s3_express;
-        backend_config.mutation_backend = update_conditions.then_some(if use_opendal {
-            MutationBackend::OpenDalS3
-        } else {
-            MutationBackend::ETag
-        });
+        backend_config.max_single_copy_size = Some(conditional_copy::MAX_COPY_PART_SIZE);
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Aws);
         Ok(backend_config)
@@ -821,7 +766,6 @@ pub struct AwsCredentialAdapter {
     credentials: RwLock<Option<Arc<aws_credential_types::Credentials>>>,
 
     // Process-local identity shared by all operations using this cache.
-    cache_id: u64,
 
     // Serialize refreshes without holding the cache lock during network requests.
     refresh_lock: Mutex<()>,
@@ -837,10 +781,6 @@ impl AwsCredentialAdapter {
     ) -> Self {
         Self {
             inner: provider,
-            cache_id: {
-                static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
-                NEXT_CACHE.fetch_add(1, Ordering::Relaxed)
-            },
             credentials: RwLock::new(None),
             refresh_lock: Mutex::new(()),
             credentials_refresh_offset,
@@ -903,11 +843,8 @@ impl AwsCredentialAdapter {
 
     /// Wait for an in-flight refresh, or fetch credentials ourselves.
     async fn must_refresh(&self) -> ObjectStoreResult<Arc<aws_credential_types::Credentials>> {
-        record_current(|| CopyOperationEvent::CredentialLockWaiting {
-            cache: self.cache_id,
-        });
         let _lock = self.refresh_lock.lock().await;
-        let _owner = credential_lock_acquired(self.cache_id);
+
         if let Some(credentials) = self.credentials.read().await.clone()
             && !self.check_staleness(&credentials).0
         {
@@ -924,7 +861,7 @@ impl AwsCredentialAdapter {
         let Ok(_lock) = self.refresh_lock.try_lock() else {
             return Ok(old_credentials);
         };
-        let _owner = credential_lock_acquired(self.cache_id);
+
         if let Some(credentials) = self.credentials.read().await.clone()
             && !Arc::ptr_eq(&credentials, &old_credentials)
             && !self.check_staleness(&credentials).0
@@ -940,14 +877,7 @@ impl AwsCredentialAdapter {
     }
 
     async fn do_refresh(&self) -> ObjectStoreResult<Arc<aws_credential_types::Credentials>> {
-        record_current(|| CopyOperationEvent::CredentialRefreshStarted {
-            cache: self.cache_id,
-        });
         let result = self.inner.provide_credentials().await;
-        record_current(|| CopyOperationEvent::CredentialRefreshReturned {
-            cache: self.cache_id,
-            success: result.is_ok(),
-        });
         let credentials = Arc::new(result.map_err(|error| {
             let message = format!("Failed to get AWS credentials: {error:?}");
             // Keep the connector timeout typed so callers can use their own retry policy.
@@ -1175,15 +1105,7 @@ mod tests {
             .insert_header("etag", old_etag)
             .insert_header("last-modified", "Tue, 15 Nov 1994 12:45:26 GMT")
             .set_body_string("old");
-        let mut get = Mock::given(method("GET"));
-        if use_opendal {
-            Mock::given(method("HEAD"))
-                .respond_with(object.clone())
-                .expect(1)
-                .mount(&server)
-                .await;
-            get = get.and(header("if-match", old_etag));
-        }
+        let get = Mock::given(method("GET"));
         get.respond_with(object).expect(1).mount(&server).await;
         Mock::given(method("PUT"))
             .and(header("if-match", old_etag))
@@ -1227,13 +1149,20 @@ mod tests {
         );
         let (bytes, version) = store.read_for_update(&path).await.unwrap().unwrap();
         assert_eq!(bytes.as_ref(), b"old");
-        assert_eq!(version.e_tag.as_deref(), Some(old_etag));
+        assert_eq!(
+            version,
+            crate::storage::WriteCondition::IfMatch(old_etag.to_string())
+        );
         let error = store
             .replace_if_current(&path, "new".into(), version)
             .await
             .unwrap_err();
         assert_eq!(
-            matches!(error, crate::storage::Error::Precondition { .. }),
+            matches!(
+                error,
+                crate::storage::Error::Precondition { .. }
+                    | crate::storage::Error::RetryableContention { .. }
+            ),
             conflict,
             "{error}"
         );
@@ -1480,42 +1409,7 @@ mod tests {
         let inner = Arc::new(RefreshingAwsCredentialsProvider::default());
         let provider = AwsCredentialAdapter::new(inner.clone(), Duration::from_secs(60));
 
-        use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation};
-        let (owner, owner_events) = CopyDiagnostics::recording();
-        let (waiter, waiter_events) = CopyDiagnostics::recording();
-        let first = owner.run(CopyOperation::SourceMetadata, provider.get_credential());
-        let second = waiter.run(
-            CopyOperation::DestinationMetadata,
-            provider.get_credential(),
-        );
-        tokio::pin!(first, second);
-        assert!(futures::poll!(&mut first).is_pending());
-        assert!(futures::poll!(&mut second).is_pending());
-        {
-            let owner = owner_events.lock().unwrap();
-            let waiter = waiter_events.lock().unwrap();
-            let cache = provider.cache_id;
-            assert_ne!(owner[0].id, waiter[0].id);
-            assert!(
-                owner
-                    .iter()
-                    .any(|e| e.event == (CopyOperationEvent::CredentialRefreshStarted { cache }))
-            );
-            assert_eq!(
-                waiter.last().unwrap().event,
-                CopyOperationEvent::CredentialLockWaiting { cache }
-            );
-        }
-        let (first, second) = tokio::join!(first, second);
-        assert!(owner_events.lock().unwrap().iter().any(|e| e.event
-            == (CopyOperationEvent::CredentialRefreshReturned {
-                cache: provider.cache_id,
-                success: true
-            })));
-        assert!(waiter_events.lock().unwrap().iter().any(|e| e.event
-            == (CopyOperationEvent::CredentialLockAcquired {
-                cache: provider.cache_id
-            })));
+        let (first, second) = tokio::join!(provider.get_credential(), provider.get_credential());
         assert_eq!(first.unwrap().key_id, "key-0");
         assert_eq!(second.unwrap().key_id, "key-0");
         assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
@@ -1799,7 +1693,10 @@ mod tests {
     }
 
     async fn probe_store(store: &Storage) {
-        let result = store.inner.get(&Path::from("probe")).await;
+        let result = store
+            .inner
+            .read(&Path::from("probe"), Default::default())
+            .await;
         assert!(
             matches!(result, Err(crate::storage::Error::NotFound { .. })),
             "{result:?}"
@@ -2061,17 +1958,21 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!store.list_is_lexically_ordered);
-        let result = store
-            .inner
-            .list_paginated(
-                Some("path/"),
-                crate::storage::PaginatedListOptions {
-                    max_keys: Some(1),
+        assert!(!store.capabilities().ordered_list);
+        let result = async {
+            use futures::TryStreamExt;
+            store
+                .inner
+                .list(crate::storage::ListRequest {
+                    prefix: Some("path/").map(|v| v.to_string()),
+                    limit: std::num::NonZeroU64::new(1),
                     ..Default::default()
-                },
-            )
-            .await;
+                })
+                .try_next()
+                .await
+                .map(|p| crate::storage::PaginatedListResult::from(p.unwrap_or_default()))
+        }
+        .await;
         if paginated {
             assert_eq!(result.unwrap().page_token.as_deref(), Some("tok-1"));
         } else {

@@ -16,10 +16,7 @@ use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
 use lance_core::{
     Error,
     datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind},
-    utils::{
-        blob::blob_path,
-        tempfile::{TempDir, TempStrDir},
-    },
+    utils::tempfile::{TempDir, TempStrDir},
 };
 use lance_file::concat::EncodedFileInput;
 use lance_file::reader::FileReaderOptions;
@@ -28,7 +25,7 @@ use lance_file::writer::FileWriterOptions;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
-use lance_io::utils::CachedFileSize;
+use lance_io::utils::{CachedFileSize, blob::blob_path};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use mock_instant::thread_local::MockClock;

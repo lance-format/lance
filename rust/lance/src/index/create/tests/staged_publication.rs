@@ -78,9 +78,10 @@ async fn test_fts_rejects_staging_only_segment() {
             file.path = format!("part_0_{METADATA_FILE}");
         }
         store
-            .rename(&src, &staging.clone().join(file.path.as_str()))
+            .copy(&src, &staging.clone().join(file.path.as_str()))
             .await
             .unwrap();
+        store.delete(&src).await.unwrap();
         file.path = format!("staging/{}", file.path);
     }
 

@@ -5,7 +5,7 @@ use std::{io::ErrorKind, path::PathBuf, sync::Arc};
 
 use super::{Error, Result, local_error};
 use crate::storage::{
-    ObjectMeta,
+    Metadata,
     path::{Path, PathPart},
 };
 use futures::{StreamExt, stream, stream::BoxStream};
@@ -96,7 +96,7 @@ impl Storage {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn read_local_staging_files(&self, root: &Path) -> BoxStream<'_, Result<ObjectMeta>> {
+    pub fn read_local_staging_files(&self, root: &Path) -> BoxStream<'_, Result<Metadata>> {
         let local_root = if let Some(operations) = &self.local_dir_operations {
             operations.directory_to_filesystem(root)
         } else if self.has_absolute_local_mapping() {
@@ -194,7 +194,7 @@ impl Storage {
                     if !metadata.is_file() {
                         continue;
                     }
-                    let meta = ObjectMeta {
+                    let meta = Metadata {
                         location,
                         last_modified: metadata.modified().map_err(|error| local_error(format!(
                             "Failed to read local staging file modification time {}: {error}", entry.path().display()
@@ -281,9 +281,7 @@ mod tests {
     #[case::storage("file-object-store")]
     #[tokio::test]
     async fn delete_stream_removes_hidden_staging_files(#[case] scheme: &str) {
-        // Cleanup hands a whole batch to `delete_stream` once it has enough
-        // candidates, so crossing that bound must not lose staging files to
-        // LocalFileSystem's rejection of their names.
+        // LocalFileSystem rejects staging names, including in a mixed batch.
         let staging_count = 120;
         let directory = tempfile::tempdir().unwrap();
         let local_root = directory.path().join("dataset");
@@ -326,6 +324,33 @@ mod tests {
             let name = format!("data/part-{index:03}#{index}");
             assert!(!local_root.join(&name).exists(), "{name} survived");
         }
+        assert!(!store.exists(&regular).await.unwrap());
+
+        // Missing regular and hidden keys must retain their input positions,
+        // even when a key is repeated after a successful deletion.
+        store.put(&regular, b"regular").await.unwrap();
+        std::fs::write(local_root.join("data/part-001#1"), b"staging").unwrap();
+        let report = store
+            .delete_batch(&[
+                missing.clone(),
+                regular.clone(),
+                paths[1].clone(),
+                regular.clone(),
+                missing.clone(),
+            ])
+            .await
+            .unwrap();
+        assert!(report.request_error.is_none());
+        assert!(matches!(
+            report.outcomes.as_slice(),
+            [
+                Err(Error::NotFound { .. }),
+                Ok(()),
+                Ok(()),
+                Err(Error::NotFound { path, .. }),
+                Err(Error::NotFound { .. })
+            ] if path == regular.as_ref()
+        ));
         assert!(!store.exists(&regular).await.unwrap());
         // The listing must not find them either, so the deletion is not merely
         // unreported.

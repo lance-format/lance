@@ -38,6 +38,7 @@ http-body-util = { version = "0.1", optional = true }
 log.workspace = true
 metrics = { workspace = true, optional = true }
 moka.workspace = true
+percent-encoding.workspace = true
 pin-project.workspace = true
 prost.workspace = true
 quick-xml = { workspace = true, features = ["serialize"], optional = true }

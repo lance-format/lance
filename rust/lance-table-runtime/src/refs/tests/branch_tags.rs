@@ -116,7 +116,7 @@ async fn inspection_checks_tags_even_when_a_child_blocks_deletion() {
     table.refs.storage.put(&path, &[0xff]).await.unwrap();
 
     let err = branches.deletion_blockers("dev").await.unwrap_err();
-    assert!(matches!(err, Error::CorruptFile { path: p, .. } if p == path));
+    assert!(matches!(err, Error::CorruptFile { path: p, .. } if p == path.as_ref()));
     let err = branches.delete("dev", false).await.unwrap_err();
     assert!(matches!(err, Error::RefConflict { .. }));
     assert!(err.to_string().contains("child"));

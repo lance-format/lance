@@ -792,7 +792,9 @@ async fn unlisted_attached_staging_manifest_keeps_older_data(
     )
     .await?;
     if local_hint {
-        Arc::make_mut(&mut ds.table_state.storage).list_is_lexically_ordered = false;
+        lance_io::utils::testing::disable_ordered_listing(Arc::make_mut(
+            &mut ds.table_state.storage,
+        ));
         ds.table_state
             .storage
             .put(
@@ -1425,8 +1427,10 @@ async fn retention_must_not_finalize_a_staged_commit(
     let mut ds = Dataset::write(some_batch(), &f.dataset_path, Some(params())).await?;
 
     // Model an unordered store with a durable hint, even with hint writes disabled.
-    Arc::make_mut(&mut stale.table_state.storage).list_is_lexically_ordered = false;
-    Arc::make_mut(&mut ds.table_state.storage).list_is_lexically_ordered = false;
+    lance_io::utils::testing::disable_ordered_listing(Arc::make_mut(
+        &mut stale.table_state.storage,
+    ));
+    lance_io::utils::testing::disable_ordered_listing(Arc::make_mut(&mut ds.table_state.storage));
     ds.table_state
         .storage
         .put(

@@ -6,18 +6,14 @@
 //! asserting which opens actually resolved through a given `StorageParams`).
 
 use std::fmt::{Debug, Display, Formatter};
-use std::ops::Range;
+
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
-    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-    StorageBackend,
+    BackendWrapper, Error as StorageError, Metadata, Path, ReadOptions, ReadResponse,
+    Result as OSResult, StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use tokio::sync::{Notify, oneshot};
@@ -50,19 +46,20 @@ pub struct FailControls {
     block_sstable_puts: AtomicBool,
     sstable_put_release: Notify,
     sstable_put_attempts: AtomicUsize,
-    /// Remaining WAL-entry `put_opts` calls to fail; saturates at 0. Set high to
+    /// Remaining WAL-entry writes to fail; saturates at 0. Set high to
     /// "always fail", set to 0 to "recover".
     wal_put_failures: AtomicUsize,
     /// When failing, write to the inner store anyway before reporting the error,
     /// simulating a lost acknowledgement (the PUT actually landed).
     simulate_lost_ack: AtomicBool,
-    /// WAL-entry `put_opts` attempts observed, for assertions.
+    pub(super) contend_once: AtomicBool,
+    /// WAL-entry write attempts observed, for assertions.
     wal_put_attempts: AtomicUsize,
-    /// Remaining Blob sidecar `put_opts` calls to fail.
+    /// Remaining Blob sidecar writes to fail.
     blob_put_failures: AtomicUsize,
     /// Block Blob sidecar PUTs forever so cancellation can drop the caller.
     block_blob_puts: AtomicBool,
-    /// Blob sidecar `put_opts` attempts observed, for assertions.
+    /// Blob sidecar write attempts observed, for assertions.
     blob_put_attempts: AtomicUsize,
     /// Every location written through this store.
     put_paths: StdMutex<Vec<String>>,
@@ -127,8 +124,9 @@ impl FailControls {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return Err(StorageError::Generic {
-                store: "failing-test-store",
+            return Err(StorageError::Io {
+                status: None,
+                retryable: true,
                 source: "injected SSTable write failure".into(),
             });
         }
@@ -268,8 +266,9 @@ impl FailingStorage {
     }
 
     fn injected_error() -> StorageError {
-        StorageError::Generic {
-            store: "failing-test-store",
+        StorageError::Io {
+            status: None,
+            retryable: true,
             source: "injected transient WAL put failure".to_string().into(),
         }
     }
@@ -283,12 +282,15 @@ impl Display for FailingStorage {
 
 #[lance_derive::async_trait]
 impl StorageBackend for FailingStorage {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
+        payload: WritePayload,
+        opts: WriteCondition,
+    ) -> OSResult<Option<String>> {
         let held = {
             let mut held = self.controls.held_put.lock().unwrap();
             if held.as_ref().is_some_and(|hold| hold.path == *location) {
@@ -333,26 +335,35 @@ impl StorageBackend for FailingStorage {
             self.controls
                 .wal_put_attempts
                 .fetch_add(1, Ordering::SeqCst);
+            if self.controls.contend_once.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::RetryableContention {
+                    path: location.to_string(),
+                    source: "conditional request conflict".into(),
+                });
+            }
             if self.controls.wal_put_failures.load(Ordering::SeqCst) > 0 {
                 self.controls
                     .wal_put_failures
                     .fetch_sub(1, Ordering::SeqCst);
                 if self.controls.simulate_lost_ack.load(Ordering::SeqCst) {
                     // The write lands but we still report failure (lost ack).
-                    let _ = self.inner.put_opts(location, payload, opts).await;
+                    self.inner.write(location, payload, opts).await?;
+                    return Err(StorageError::OutcomeUnknown {
+                        path: location.to_string(),
+                        source: "lost acknowledgement".into(),
+                    });
                 }
                 return Err(Self::injected_error());
             }
         }
-        self.inner.put_opts(location, payload, opts).await
+        self.inner.write(location, payload, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        // Data files (`*.lance`) are written multipart, not via `put_opts`.
+        opts: WriteCondition,
+    ) -> OSResult<Box<dyn StorageWriter>> {
+        // Data files can use streaming uploads.
         self.controls
             .put_paths
             .lock()
@@ -362,90 +373,70 @@ impl StorageBackend for FailingStorage {
         if self.controls.fails_write(location) {
             return Err(Self::injected_error());
         }
-        self.inner.put_multipart_opts(location, opts).await
+        self.inner.writer(location, opts).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+    async fn stat(&self, location: &Path, options: StatOptions) -> OSResult<Metadata> {
         self.controls
             .get_paths
             .lock()
             .unwrap()
             .push(location.to_string());
-        if options.head {
-            let barrier = self.controls.next_head.lock().unwrap().take();
-            if let Some(barrier) = barrier {
-                let _ = barrier.started.send(());
-                let _ = barrier.resume.await;
-            }
+        let barrier = self.controls.next_head.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            let _ = barrier.started.send(());
+            let _ = barrier.resume.await;
         }
-        if !options.head {
-            let barrier = {
-                let mut barriers = self.controls.get_barriers.lock().unwrap();
-                barriers
-                    .iter()
-                    .position(|barrier| match (&barrier.request, &options.range) {
-                        (HeldGet::RangeStart(start), Some(range)) => *start == range.start,
-                        (HeldGet::FullObject(path), None) => path == location,
-                        _ => false,
-                    })
-                    .map(|position| barriers.swap_remove(position))
-            };
-            if let Some(barrier) = barrier {
-                let _ = barrier.started.send(());
-                if barrier.resume.await.unwrap_or(false) {
-                    return Err(Self::injected_error());
-                }
-            }
-        }
-        self.inner.get_opts(location, options).await
-    }
 
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        self.inner.stat(location, options).await
+    }
+    async fn read(&self, location: &Path, options: ReadOptions) -> OSResult<ReadResponse> {
         self.controls
             .get_paths
             .lock()
             .unwrap()
             .push(location.to_string());
-        self.inner.get_ranges(location, ranges).await
-    }
 
-    fn delete_stream(
+        let barrier = {
+            let mut barriers = self.controls.get_barriers.lock().unwrap();
+            barriers
+                .iter()
+                .position(|barrier| match (&barrier.request, &options.span) {
+                    (HeldGet::RangeStart(start), lance_io::storage::ReadSpan::Range(range)) => {
+                        *start == range.start
+                    }
+                    (HeldGet::FullObject(path), lance_io::storage::ReadSpan::Full) => {
+                        path == location
+                    }
+                    _ => false,
+                })
+                .map(|position| barriers.swap_remove(position))
+        };
+        if let Some(barrier) = barrier {
+            let _ = barrier.started.send(());
+            if barrier.resume.await.unwrap_or(false) {
+                return Err(Self::injected_error());
+            }
+        }
+        self.inner.read(location, options).await
+    }
+    async fn delete(
         &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.inner.delete_stream(locations)
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    fn list_with_offset(
+    fn list(
         &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        self.inner.list(req)
     }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.inner.copy(from, to, opts).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> OSResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, options).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-        self.inner.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> OSResult<()> {
+        self.inner.rename(from, to, opts).await
     }
 }
 

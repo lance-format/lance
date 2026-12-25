@@ -455,6 +455,8 @@ mod tests {
     use crate::metrics::NoOpMetricsCollector;
     use crate::prefilter::NoFilter;
     use lance_io::scheduler::IoStats;
+    use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use rstest::rstest;
 
     /// `title` is a `List<String>` where row 0 holds ten `"alpha"` elements, row 1
@@ -842,10 +844,7 @@ mod tests {
     async fn build_multi_partition_v3_segment(
         partition_rows: &[Vec<(u64, Vec<&str>)>],
         store_wrapper: Option<StoreWrapper>,
-    ) -> (
-        Arc<super::super::super::index::InvertedIndex>,
-        lance_core::utils::tempfile::TempObjDir,
-    ) {
+    ) -> (Arc<super::super::super::index::InvertedIndex>, TempObjDir) {
         use super::super::super::builder::{InnerBuilder, PositionRecorder};
         use super::super::super::index::{
             FTS_FORMAT_VERSION_KEY, InvertedIndex, METADATA_FILE, POSTING_BLOCK_SIZE_KEY,
@@ -856,8 +855,6 @@ mod tests {
         use crate::scalar::IndexStore;
         use crate::scalar::lance_format::LanceIndexStore;
         use lance_core::cache::LanceCache;
-        use lance_core::utils::tempfile::TempObjDir;
-        use lance_io::storage::Storage;
         use std::collections::HashMap;
 
         let tmpdir = TempObjDir::default();

@@ -5,8 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::storage::Path;
 use crate::storage::{
-    DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_LOCAL_BLOCK_SIZE, MutationBackend, StorageParams,
-    StorageProvider,
+    DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_LOCAL_BLOCK_SIZE, StorageParams, StorageProvider,
     providers::{BackendConfig, LocalIo},
 };
 use lance_core::error::Result;
@@ -20,18 +19,18 @@ pub struct MemoryStoreProvider;
 impl MemoryStoreProvider {
     pub(super) fn default_backend() -> BackendConfig {
         let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(Arc::new(InMemory::new())),
+            crate::storage::backend::object_store::ObjectStoreBackend::memory(Arc::new(
+                InMemory::new(),
+            )),
             "memory",
         );
         config.store_prefix = Some("memory".to_owned());
         config.block_size = DEFAULT_LOCAL_BLOCK_SIZE;
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
-        config.list_is_lexically_ordered = true;
         config.local_io = LocalIo::Backend;
         config.is_local = false;
         config.is_remote = false;
         config.prefers_lite_scheduler = true;
-        config.mutation_backend = Some(MutationBackend::Memory);
         config
     }
 
@@ -43,7 +42,7 @@ impl MemoryStoreProvider {
     ) -> Result<BackendConfig> {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let mut config = BackendConfig::new(
-            crate::storage::backend::object_store::from_object_store(backend),
+            crate::storage::backend::object_store::ObjectStoreBackend::memory(backend),
             "memory",
         );
         config.store_prefix =
@@ -51,12 +50,10 @@ impl MemoryStoreProvider {
         config.block_size = block_size;
         config.has_explicit_block_size = params.block_size.is_some();
         config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
-        config.list_is_lexically_ordered = true;
         config.local_io = LocalIo::Backend;
         config.is_local = false;
         config.is_remote = false;
         config.prefers_lite_scheduler = true;
-        config.mutation_backend = Some(MutationBackend::Memory);
         Ok(config)
     }
 }
@@ -127,16 +124,20 @@ mod tests {
         assert!(!config.is_local);
         assert!(!config.is_remote);
         assert!(config.prefers_lite_scheduler);
-        assert!(config.list_is_lexically_ordered);
+        assert!(config.backend.capabilities().ordered_list);
         let path = crate::storage::Path::from("k");
         config
             .backend
-            .put(&path, crate::storage::PutPayload::from_static(b"v"))
+            .write(
+                &path,
+                crate::storage::WritePayload::from_static(b"v"),
+                Default::default(),
+            )
             .await
             .unwrap();
         let bytes = config
             .backend
-            .get(&path)
+            .read(&path, Default::default())
             .await
             .unwrap()
             .bytes()

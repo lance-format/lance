@@ -20,9 +20,8 @@ use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::Storage;
 use lance_io::storage::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+    Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult, StatOptions,
+    StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 use lance_io::utils::testing::{DelayConfig, DelayedBackend, TestBackendWrapper};
 use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
@@ -216,6 +215,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
 enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
+    AfterUnknownPut,
     MissingTableUuid,
     AfterWriteWithoutVerification,
     /// Report a write error and hide the manifest from verification to model
@@ -324,6 +324,13 @@ impl CommitHandler for ConflictHandler {
             return match self.conflict {
                 // The write landed, but the caller saw a transport-style
                 // failure whose outcome must be verified.
+                InjectedConflict::AfterUnknownPut => Err(CommitError::OtherError(
+                    lance_io::storage::Error::OutcomeUnknown {
+                        path: location.path.to_string(),
+                        source: "lost response after publication".into(),
+                    }
+                    .into(),
+                )),
                 InjectedConflict::AfterWriteErrorHidden => Err(CommitError::OtherError(Error::io(
                     "injected manifest write failure",
                 ))),
@@ -478,7 +485,7 @@ fn manifest_commit_logs_in_isolated_process() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("test result: ok. 6 passed;"), "{stdout}");
+    assert!(stdout.contains("test result: ok. 7 passed;"), "{stdout}");
 }
 
 thread_local! {
@@ -567,47 +574,50 @@ impl Display for PagedManifestStore {
 
 #[lance_derive::async_trait]
 impl StorageBackend for PagedManifestStore {
-    async fn put_opts(
+    fn capabilities(&self) -> lance_io::storage::Capabilities {
+        self.inner.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> StorageResult<PutResult> {
-        self.inner.put_opts(location, payload, options).await
+        payload: WritePayload,
+        options: WriteCondition,
+    ) -> StorageResult<Option<String>> {
+        self.inner.write(location, payload, options).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        options: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
+        options: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
+        self.inner.writer(location, options).await
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
-        self.inner.get_opts(location, options).await
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
+        self.inner.stat(location, options).await
     }
-
-    async fn get_ranges(
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
+        self.inner.read(location, options).await
+    }
+    async fn delete(
         &self,
-        location: &Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> StorageResult<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(location, ranges).await
+        targets: &[lance_io::storage::DeleteTarget],
+    ) -> lance_io::storage::Result<lance_io::storage::DeleteReport> {
+        self.inner.delete(targets).await
     }
-
-    fn delete_stream(
+    fn list(
         &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        req: lance_io::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ListPage>>
+    {
+        let prefix = req
+            .prefix
+            .as_deref()
+            .and_then(|p| lance_io::storage::Path::parse(p).ok());
+        let prefix = prefix.as_ref();
         let pages = self.pages.clone();
         let is_manifest_listing = prefix.is_some_and(|path| path.filename() == Some("_versions"));
         self.inner
-            .list(prefix)
+            .list(req)
             .chunks(2)
             .flat_map(move |page| {
                 if is_manifest_listing {
@@ -617,38 +627,11 @@ impl StorageBackend for PagedManifestStore {
             })
             .boxed()
     }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+    async fn copy(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.inner.copy(from, to, options).await
     }
-
-    async fn list_paginated(
-        &self,
-        prefix: Option<&str>,
-        opts: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        self.inner.list_paginated(prefix, opts).await
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-
-    async fn rename_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: RenameOptions,
-    ) -> StorageResult<()> {
-        self.inner.rename_opts(from, to, options).await
+    async fn rename(&self, from: &Path, to: &Path, options: WriteCondition) -> StorageResult<()> {
+        self.inner.rename(from, to, options).await
     }
 }
 
@@ -658,7 +641,7 @@ async fn v1_manifest_history() -> Table {
     table
         .state
         .storage
-        .rename_if_not_exists(&table.state.manifest_location.path, &v1_path)
+        .publish_staged_if_absent(&table.state.manifest_location.path, &v1_path)
         .await
         .unwrap();
     table.state.manifest_location = table
@@ -1280,6 +1263,7 @@ async fn detached_zero_retries_makes_a_single_attempt() {
 #[rstest::rstest]
 #[case::uncontended(InjectedConflict::BeforeWrite, 0)]
 #[case::verified(InjectedConflict::AfterWrite, 1)]
+#[case::verified_after_unknown_put(InjectedConflict::AfterUnknownPut, 1)]
 #[case::unverifiable(InjectedConflict::AfterWriteWithoutVerification, 1)]
 #[tokio::test]
 async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decision(

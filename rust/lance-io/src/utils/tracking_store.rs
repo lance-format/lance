@@ -18,17 +18,11 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 
-use bytes::Bytes;
-use futures::StreamExt;
-use futures::TryStreamExt;
-use futures::stream::BoxStream;
-
 #[cfg(feature = "metrics")]
 use crate::storage::metrics::{InFlightGuard, record_outcome};
 use crate::storage::{
-    BackendWrapper, CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions,
-    PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend, UploadPart,
+    BackendWrapper, Metadata, Path, ReadOptions, ReadResponse, Result as StorageResult,
+    StatOptions, StorageBackend, StorageWriter, WriteCondition, WritePayload,
 };
 
 #[cfg(not(feature = "test-util"))]
@@ -586,25 +580,27 @@ impl IoTrackingBackend {
 #[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl StorageBackend for IoTrackingBackend {
-    async fn put_opts(
+    fn capabilities(&self) -> crate::storage::Capabilities {
+        self.target.capabilities()
+    }
+    async fn write(
         &self,
         location: &Path,
-        bytes: PutPayload,
-        opts: PutOptions,
-    ) -> StorageResult<PutResult> {
+        bytes: WritePayload,
+        opts: WriteCondition,
+    ) -> StorageResult<Option<String>> {
         let _guard = self.stage_guard();
         self.stats
             .record_write("put_opts", location, bytes.content_length() as u64);
-        self.target.put_opts(location, bytes, opts).await
+        self.target.write(location, bytes, opts).await
     }
-
-    async fn put_multipart_opts(
+    async fn writer(
         &self,
         location: &Path,
-        opts: PutMultipartOptions,
-    ) -> StorageResult<Box<dyn MultipartUpload>> {
+        opts: WriteCondition,
+    ) -> StorageResult<Box<dyn StorageWriter>> {
         let _guard = self.stage_guard();
-        let target = self.target.put_multipart_opts(location, opts).await?;
+        let target = self.target.writer(location, opts).await?;
         Ok(Box::new(IoTrackingBackendMultipartUpload {
             target,
             stats: self.stats.clone(),
@@ -614,123 +610,71 @@ impl StorageBackend for IoTrackingBackend {
             _guard,
         }))
     }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+    async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
         let _guard = self.stage_guard();
-        let is_head = options.head;
-        let result = self.target.get_opts(location, options).await;
-        if let Ok(result) = &result {
-            let num_bytes = if is_head {
-                0
-            } else {
-                result.range.end - result.range.start
-            };
-            self.stats.record_read(
-                if is_head { "head" } else { "get_opts" },
-                location,
-                num_bytes,
-                (!is_head).then(|| result.range.clone()),
-            );
-        }
-        result
+        let result = self.target.stat(location, options).await?;
+        self.stats.record_read("head", location, 0, None);
+        Ok(result)
     }
-
-    async fn get_ranges(
-        &self,
-        location: &Path,
-        ranges: &[Range<u64>],
-    ) -> StorageResult<Vec<Bytes>> {
+    async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
         let _guard = self.stage_guard();
-        let result = self.target.get_ranges(location, ranges).await;
-        if let Ok(result) = &result {
-            self.stats.record_read(
-                "get_ranges",
-                location,
-                result.iter().map(|b| b.len() as u64).sum(),
-                None,
-            );
-        }
-        result
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, StorageResult<Path>>,
-    ) -> BoxStream<'static, StorageResult<Path>> {
-        let stats = self.stats.clone();
-        let tracked = locations
-            .map_ok(move |path| {
-                stats.record_write("delete", &path, 0);
-                path
-            })
-            .boxed();
-        self.target.delete_stream(tracked)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        let _guard = self.stage_guard();
-        let default_path = Path::default();
-        self.stats
-            .record_read("list", prefix.unwrap_or(&default_path), 0, None);
-        self.target.list(prefix)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
-        let _guard = self.stage_guard();
-        let default_path = Path::default();
-        self.stats
-            .record_read("list_with_offset", prefix.unwrap_or(&default_path), 0, None);
-        self.target.list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
-        let _guard = self.stage_guard();
-        let default_path = Path::default();
+        let result = self.target.read(location, options).await?;
         self.stats.record_read(
-            "list_with_delimiter",
-            prefix.unwrap_or(&default_path),
-            0,
-            None,
+            "get_opts",
+            location,
+            result.range.end - result.range.start,
+            Some(result.range.clone()),
         );
-        self.target.list_with_delimiter(prefix).await
+        Ok(result)
     }
-
-    async fn list_paginated(
+    async fn delete(
         &self,
-        prefix: Option<&str>,
-        options: PaginatedListOptions,
-    ) -> StorageResult<PaginatedListResult> {
-        let _guard = self.stage_guard();
-        let result = self.target.list_paginated(prefix, options).await;
-        if !matches!(&result, Err(Error::NotSupported { .. })) {
-            let path = prefix
-                .and_then(|p| Path::parse(p).ok())
-                .unwrap_or_else(|| Path::from(prefix.unwrap_or_default()));
-            self.stats.record_read("list_paginated", &path, 0, None);
+        targets: &[crate::storage::DeleteTarget],
+    ) -> crate::storage::Result<crate::storage::DeleteReport> {
+        for target in targets {
+            let (crate::storage::DeleteTarget::Object(path)
+            | crate::storage::DeleteTarget::DirectoryMarker(path)) = target;
+            self.stats.record_write("delete", path, 0);
         }
-        result
+        self.target.delete(targets).await
     }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
+    fn list(
+        &self,
+        req: crate::storage::ListRequest,
+    ) -> futures::stream::BoxStream<'static, crate::storage::Result<crate::storage::ListPage>> {
+        let _guard = self.stage_guard();
+        let path = req
+            .prefix
+            .as_deref()
+            .and_then(|p| Path::parse(p).ok())
+            .unwrap_or_default();
+        let op = if req.limit.is_some() || req.page_token.is_some() {
+            "list_paginated"
+        } else if req.mode == crate::storage::ListMode::Children {
+            "list_with_delimiter"
+        } else if req.offset.is_some() {
+            "list_with_offset"
+        } else {
+            "list"
+        };
+        self.stats.record_read(op, &path, 0, None);
+        self.target.list(req)
+    }
+    async fn copy(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
         let _guard = self.stage_guard();
         self.stats.record_write("copy", from, 0);
-        self.target.copy_opts(from, to, opts).await
+        self.target.copy(from, to, opts).await
     }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+    async fn rename(&self, from: &Path, to: &Path, opts: WriteCondition) -> StorageResult<()> {
         let _guard = self.stage_guard();
         self.stats.record_write("rename", from, 0);
-        self.target.rename_opts(from, to, opts).await
+        self.target.rename(from, to, opts).await
     }
 }
 
 #[derive(Debug)]
 struct IoTrackingBackendMultipartUpload {
-    target: Box<dyn MultipartUpload>,
+    target: Box<dyn StorageWriter>,
     #[cfg(feature = "test-util")]
     path: Path,
     stats: StatsSink,
@@ -739,26 +683,21 @@ struct IoTrackingBackendMultipartUpload {
 }
 
 #[lance_derive::async_trait]
-impl MultipartUpload for IoTrackingBackendMultipartUpload {
-    async fn abort(&mut self) -> StorageResult<()> {
-        self.target.abort().await
-    }
-
-    async fn complete(&mut self) -> StorageResult<PutResult> {
-        self.target.complete().await
-    }
-
-    fn put_part(&mut self, payload: PutPayload) -> UploadPart {
+impl crate::storage::StorageWriter for IoTrackingBackendMultipartUpload {
+    async fn write(&mut self, payload: bytes::Bytes) -> crate::storage::Result<()> {
         #[cfg(feature = "test-util")]
         self.stats
-            .record_write("put_part", &self.path, payload.content_length() as u64);
+            .record_write("put_part", &self.path, payload.len() as u64);
         #[cfg(not(feature = "test-util"))]
-        self.stats.record_write(
-            "put_part",
-            &Path::default(),
-            payload.content_length() as u64,
-        );
-        self.target.put_part(payload)
+        self.stats
+            .record_write("put_part", &Path::default(), payload.len() as u64);
+        self.target.write(payload).await
+    }
+    async fn finish(self: Box<Self>) -> crate::storage::Result<Option<String>> {
+        self.target.finish().await
+    }
+    async fn abort(self: Box<Self>) -> crate::storage::Result<()> {
+        self.target.abort().await
     }
 }
 
@@ -804,7 +743,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::{IoStats, IoTrackingBackend};
-    use crate::storage::{Path, StorageBackend};
+    use crate::storage::StorageBackend;
 
     #[tokio::test]
     async fn test_list_with_offset_records_stage() {
@@ -814,7 +753,11 @@ mod tests {
             stats.clone(),
         );
 
-        let stream = store.list_with_offset(None, &Path::from("offset"));
+        let stream = store.list(crate::storage::ListRequest {
+            prefix: None,
+            offset: Some("offset".into()),
+            ..Default::default()
+        });
         drop(stream);
 
         assert_eq!(stats.lock().unwrap().num_stages, 1);
@@ -826,8 +769,12 @@ mod sharded_counter_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use futures::TryStreamExt;
+
     use super::IOTracker;
-    use crate::storage::{BackendWrapper, PaginatedListOptions, Path, PutPayload};
+    use crate::storage::{
+        BackendWrapper, ListRequest, Path, ReadOptions, WriteCondition, WritePayload,
+    };
 
     #[test]
     fn test_concurrent_incremental_stats_never_tears_iops_and_bytes() {
@@ -919,7 +866,7 @@ mod sharded_counter_tests {
     }
 
     #[tokio::test]
-    async fn test_io_tracking_backend_counts_rw_and_skips_unsupported_pagination() {
+    async fn test_io_tracking_backend_counts_rw_and_unsupported_pagination() {
         let tracker = IOTracker::default();
         let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
             object_store::memory::InMemory::new(),
@@ -928,21 +875,31 @@ mod sharded_counter_tests {
         let path = Path::from("tracked/file.bin");
 
         wrapped
-            .put(&path, PutPayload::from_static(b"12345"))
+            .write(
+                &path,
+                WritePayload::from_static(b"12345"),
+                WriteCondition::Overwrite,
+            )
             .await
             .unwrap();
-        let bytes = wrapped.get(&path).await.unwrap().bytes().await.unwrap();
-        assert_eq!(bytes.as_ref(), b"12345");
+        let response = wrapped.read(&path, ReadOptions::default()).await.unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"12345");
         let err = wrapped
-            .list_paginated(Some("tracked"), PaginatedListOptions::default())
+            .list(ListRequest {
+                prefix: Some("tracked".into()),
+                limit: std::num::NonZeroU64::new(1),
+                ..Default::default()
+            })
+            .try_next()
             .await
             .unwrap_err();
         assert!(matches!(err, crate::storage::Error::NotSupported { .. }));
+        assert!(err.to_string().contains("pagination"), "{err}");
 
         let stats = tracker.stats();
         assert_eq!(stats.write_iops, 1);
         assert_eq!(stats.written_bytes, 5);
-        assert_eq!(stats.read_iops, 1);
+        assert_eq!(stats.read_iops, 2);
         assert_eq!(stats.read_bytes, 5);
     }
 }

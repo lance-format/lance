@@ -1522,7 +1522,7 @@ const MAX_SHARDS_WITH_READ_AHEAD: usize = 4;
 
 fn supports_non_transformed_read_ahead(store: &lance_io::storage::Storage) -> bool {
     store.scheme() == "s3"
-        && store.list_is_lexically_ordered
+        && store.capabilities().ordered_list
         && !store.use_constant_size_upload_parts
 }
 

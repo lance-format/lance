@@ -7,8 +7,7 @@ use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use lance_core::Result;
 use lance_core::utils::parse::str_is_truthy;
 use lance_io::storage::{
-    Error as StorageError, ListOptions, ObjectMeta, Path, PutMode, PutOptions,
-    Result as StorageResult,
+    Error as StorageError, ListOptions, Metadata, Path, Result as StorageResult, WriteCondition,
 };
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -19,7 +18,7 @@ use lance_table::io::commit::{ManifestNamingScheme, VERSIONS_DIR};
 
 use super::DirectoryNamespace;
 
-fn table_version(version: u64, meta: ObjectMeta) -> TableVersion {
+fn table_version(version: u64, meta: Metadata) -> TableVersion {
     TableVersion {
         version: version as i64,
         manifest_path: meta.location.to_string(),
@@ -36,7 +35,7 @@ pub(super) struct ExistingTableVersionResolve<'a> {
     pub(super) final_path: &'a Path,
     pub(super) version: u64,
     pub(super) table_uri: &'a str,
-    pub(super) final_meta: &'a ObjectMeta,
+    pub(super) final_meta: &'a Metadata,
     pub(super) request_manifest_size: Option<i64>,
 }
 
@@ -63,7 +62,7 @@ impl DirectoryNamespace {
     pub(super) fn create_table_version_response(
         version: u64,
         final_path: &Path,
-        final_meta: &ObjectMeta,
+        final_meta: &Metadata,
     ) -> CreateTableVersionResponse {
         CreateTableVersionResponse {
             transaction_id: None,
@@ -90,7 +89,7 @@ impl DirectoryNamespace {
         &self,
         staging_path: &Path,
         final_path: &Path,
-        final_meta: &ObjectMeta,
+        final_meta: &Metadata,
         request_manifest_size: Option<i64>,
     ) -> Result<bool> {
         if let Some(size) = request_manifest_size
@@ -312,22 +311,16 @@ impl DirectoryNamespace {
                     .await?
                     .bytes()
                     .await
-                    .map_err(|e| StorageError::Generic {
-                        store: "DirectoryNamespace",
+                    .map_err(|e| StorageError::Io {
+                        status: None,
+                        retryable: true,
                         source: Box::new(std::io::Error::other(format!(
                             "Failed to read staging manifest bytes at '{}': {}",
                             staging_manifest_path, e
                         ))),
                     })?;
                 self.storage
-                    .put_payload_opts(
-                        final_path,
-                        manifest_data.into(),
-                        PutOptions {
-                            mode: PutMode::Create,
-                            ..Default::default()
-                        },
-                    )
+                    .put_payload_opts(final_path, manifest_data.into(), WriteCondition::Create)
                     .await
                     .map(|_| ())
             }
@@ -463,7 +456,7 @@ impl DirectoryNamespace {
         let versions_dir = table_path.clone().join(VERSIONS_DIR);
         // Only use seeks on ordered backends with native offset support. Some
         // stores implement list_with_offset by streaming from the beginning.
-        if self.storage.list_is_lexically_ordered
+        if self.storage.capabilities().ordered_list
             && matches!(self.storage.scheme(), "s3" | "s3+ddb")
             && let (Some(after), Some(limit)) = (after, limit)
             && let Some(high) = after.checked_add(limit as i64 + 1)
@@ -558,7 +551,7 @@ impl DirectoryNamespace {
         let table_path = self.storage_path_from_uri(table_uri)?;
         // Only use seeks on ordered backends with native offset support. Some
         // stores implement list_with_offset by streaming from the beginning.
-        if self.storage.list_is_lexically_ordered
+        if self.storage.capabilities().ordered_list
             && matches!(self.storage.scheme(), "s3" | "s3+ddb")
             && let (Some(before), Some(limit)) = (before, limit)
             && let Ok(limit_i64) = i64::try_from(limit)
@@ -670,7 +663,7 @@ impl DirectoryNamespace {
         // unpadded, so lexical order diverges from version order across
         // digit widths (`10.manifest` sorts before `2.manifest`); V1
         // listings are always collected and sorted numerically.
-        let list_is_ordered = self.storage.list_is_lexically_ordered;
+        let list_is_ordered = self.storage.capabilities().ordered_list;
         let stream_matches_request =
             list_is_ordered && scheme == ManifestNamingScheme::V2 && descending;
         //

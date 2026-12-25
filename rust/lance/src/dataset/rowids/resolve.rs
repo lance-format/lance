@@ -3432,7 +3432,6 @@ mod tests {
                     })?;
                 let mut config = lance_io::storage::BackendConfig::new(backend, "mockbucket");
                 config.store_prefix = Some(format!("mockbucket${host}"));
-                config.list_is_lexically_ordered = true;
                 Ok(config)
             }
 
