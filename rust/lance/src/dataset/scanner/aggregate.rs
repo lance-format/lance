@@ -24,7 +24,7 @@ use datafusion::functions_aggregate::{
     min_max::{Max, Min},
     sum::Sum,
 };
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, col, ident, lit};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
@@ -98,13 +98,10 @@ impl AggregateExpr {
     /// Parse into a unified Aggregate structure.
     ///
     /// For Substrait, this parses the bytes into DataFusion expressions.
-    /// For DataFusion, this just wraps the expressions.
+    /// For DataFusion, this resolves the column names and wraps the expressions.
     ///
-    /// The schema is used to resolve field references in Substrait expressions.
-    pub(super) fn parse(
-        self,
-        #[allow(unused_variables)] schema: Arc<ArrowSchema>,
-    ) -> Result<Aggregate> {
+    /// The schema is used to resolve field references and column names.
+    pub(super) fn parse(self, schema: Arc<ArrowSchema>) -> Result<Aggregate> {
         match self {
             #[cfg(feature = "substrait")]
             Self::Substrait(bytes) => {
@@ -119,12 +116,39 @@ impl AggregateExpr {
             Self::Datafusion {
                 group_by,
                 aggregates,
-            } => Ok(Aggregate::new(group_by, aggregates)),
+            } => {
+                let resolve = |exprs: Vec<Expr>| {
+                    exprs
+                        .into_iter()
+                        .map(|expr| resolve_columns(expr, &schema))
+                        .collect::<Result<Vec<_>>>()
+                };
+                Ok(Aggregate::new(resolve(group_by)?, resolve(aggregates)?))
+            }
         }
     }
 }
 
+/// Keep a column name that `schema` has. Read any other name as a SQL
+/// identifier: lowercase, unless it is in double quotes.
+fn resolve_columns(expr: Expr, schema: &ArrowSchema) -> Result<Expr> {
+    Ok(expr
+        .transform(|expr| match expr {
+            Expr::Column(column)
+                if column.relation.is_none() && schema.field_with_name(&column.name).is_err() =>
+            {
+                Ok(Transformed::yes(col(column.name)))
+            }
+            _ => Ok(Transformed::no(expr)),
+        })?
+        .data)
+}
+
 /// Builder for creating aggregate expressions without using DataFusion or Substrait directly.
+///
+/// Pass a column name exactly as the dataset has it, such as `UserId`. A name the
+/// dataset does not have is read as a SQL identifier: lowercase, unless it is in
+/// double quotes.
 ///
 /// The const generic `HAS_PENDING` tracks whether there's a pending aggregate that can be aliased.
 /// When `HAS_PENDING` is `true`, the last item in `aggregates` is the pending aggregate.
@@ -164,7 +188,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Multiple invocations will add to the list (not replace it).
     /// E.g. `.group_by("x").group_by("y")` will group by both `x` and `y`.
     pub fn group_by(mut self, column: impl Into<String>) -> AggregateExprBuilder<false> {
-        self.group_by.push(col(column.into()));
+        self.group_by.push(ident(column.into()));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -180,7 +204,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
         columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> AggregateExprBuilder<false> {
         for column in columns {
-            self.group_by.push(col(column.into()));
+            self.group_by.push(ident(column.into()));
         }
         AggregateExprBuilder {
             group_by: self.group_by,
@@ -204,7 +228,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// is not NULL.
     pub fn count(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::count::count(col(column.into())));
+            .push(functions_aggregate::count::count(ident(column.into())));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -214,7 +238,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add SUM(column) aggregate.
     pub fn sum(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::sum::sum(col(column.into())));
+            .push(functions_aggregate::sum::sum(ident(column.into())));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -224,7 +248,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add AVG(column) aggregate.
     pub fn avg(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::average::avg(col(column.into())));
+            .push(functions_aggregate::average::avg(ident(column.into())));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -234,7 +258,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add MIN(column) aggregate.
     pub fn min(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::min_max::min(col(column.into())));
+            .push(functions_aggregate::min_max::min(ident(column.into())));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -244,7 +268,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add MAX(column) aggregate.
     pub fn max(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::min_max::max(col(column.into())));
+            .push(functions_aggregate::min_max::max(ident(column.into())));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -309,7 +333,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
                 function,
                 columns
                     .into_iter()
-                    .map(|column| col(column.into()))
+                    .map(|column| ident(column.into()))
                     .collect(),
                 true,
                 None,
