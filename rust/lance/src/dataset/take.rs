@@ -514,8 +514,8 @@ async fn execute_rows_take(
     let selection = match rows {
         TakeRowsRef::Ids([]) => TakeSelection::RowAddresses(&[]),
         TakeRowsRef::Ids(ids) => {
-            if let Some(resolved) = crate::dataset::rowids::resolve_take_row_ids(
-                dataset,
+            if let Some(resolved) = lance_table_runtime::rowids::resolve::resolve_take_row_ids(
+                dataset.table_view(),
                 ids,
                 !options.ignore_deletions,
             )
