@@ -24,47 +24,49 @@ const STRICT: CastOptions<'static> = CastOptions {
     format_options: FormatOptions::new(),
 };
 
-/// Expands any cast targeting a descendant of a `Map` column to rewrite the
-/// outermost enclosing `Map` under fresh field IDs.
+/// Expands any cast targeting a descendant of a `Map` or packed struct to
+/// rewrite the outermost such container under fresh field IDs.
 ///
-/// A map's key and value subtrees must stay together in one data file, so
-/// casting any descendant rewrites the whole enclosing map.
-pub(super) fn expand_map_cast_fields(
+/// The children of a map or a packed struct must stay together in one data
+/// file, so casting any descendant rewrites the whole container.
+pub(super) fn expand_container_cast_fields(
     dataset_schema: &Schema,
     new_schema: &mut Schema,
     cast_fields: Vec<(Field, Field)>,
     next_field_id: &mut i64,
 ) -> Result<Vec<(Field, Field)>> {
-    let mut expanded_maps = HashSet::new();
+    let mut expanded = HashSet::new();
     let mut rewritten = Vec::with_capacity(cast_fields.len());
     for (old, new) in cast_fields {
-        let Some(map_old) =
-            outermost_map_ancestor(dataset_schema, old.id).filter(|map_old| map_old.id != old.id)
+        let Some(container_old) = outermost_single_file_container(dataset_schema, old.id)
+            .filter(|container| container.id != old.id)
         else {
             rewritten.push((old, new));
             continue;
         };
-        if !expanded_maps.insert(map_old.id) {
+        if !expanded.insert(container_old.id) {
             continue;
         }
-        let map_dest = new_schema.mut_field_by_id(map_old.id).ok_or_else(|| {
-            Error::internal(format!(
-                "Could not find enclosing map field id {} while casting",
-                map_old.id
-            ))
-        })?;
-        reset_field_ids(map_dest);
-        map_dest.try_set_id(map_old.parent_id, next_field_id)?;
-        rewritten.push((map_old.clone(), map_dest.clone()));
+        let container_dest = new_schema
+            .mut_field_by_id(container_old.id)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Could not find enclosing container field id {} while casting",
+                    container_old.id
+                ))
+            })?;
+        reset_field_ids(container_dest);
+        container_dest.try_set_id(container_old.parent_id, next_field_id)?;
+        rewritten.push((container_old.clone(), container_dest.clone()));
     }
     Ok(rewritten)
 }
 
-fn outermost_map_ancestor(schema: &Schema, field_id: i32) -> Option<&Field> {
+fn outermost_single_file_container(schema: &Schema, field_id: i32) -> Option<&Field> {
     schema
         .field_ancestry_by_id(field_id)?
         .into_iter()
-        .find(|field| field.logical_type.is_map())
+        .find(|field| field.logical_type.is_map() || field.is_packed_struct())
 }
 
 fn reset_field_ids(field: &mut Field) {

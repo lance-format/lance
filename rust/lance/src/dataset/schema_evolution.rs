@@ -1845,7 +1845,7 @@ pub(super) async fn alter_columns(
         }
 
         if !cast_fields.is_empty() {
-            cast_fields = cast::expand_map_cast_fields(
+            cast_fields = cast::expand_container_cast_fields(
                 dataset.schema(),
                 &mut new_schema,
                 cast_fields,

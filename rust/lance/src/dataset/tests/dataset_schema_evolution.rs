@@ -3043,6 +3043,61 @@ async fn test_alter_columns_map_packed_struct_rename_and_cast() -> crate::Result
     alter_and_check_map(build(false), 1, None, &alts, &build(true)).await
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_alter_columns_packed_struct_partial_cast(
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
+    #[values(None, Some("a2"))] rename: Option<&str>,
+) -> crate::Result<()> {
+    let build = |a: &str, wide: bool| {
+        let cols = [(a, int_col(&[1, 2], wide)), ("b", int_col(&[3, 4], false))];
+        let packed = struct_col(&cols, true);
+        let metadata = HashMap::from([("lance-encoding:packed".into(), "true".into())]);
+        let field = |name: &str| {
+            Field::new(name, packed.data_type().clone(), true).with_metadata(metadata.clone())
+        };
+        let outer = StructArray::from(vec![
+            (Arc::new(field("p")), packed.clone()),
+            (
+                Arc::new(Field::new("x", DataType::Int32, true)),
+                int_col(&[5, 6], false),
+            ),
+        ]);
+        let schema = ArrowSchema::new(vec![
+            field("s"),
+            Field::new("outer", outer.data_type().clone(), true),
+        ]);
+        RecordBatch::try_new(Arc::new(schema), vec![packed.clone(), Arc::new(outer)]).unwrap()
+    };
+    let before = build("a", false);
+    let expected = build(rename.unwrap_or("a"), true);
+    let alts = ["s.a", "outer.p.a"].map(|path| {
+        let alt = cast_alt(path, DataType::Int64);
+        match rename {
+            Some(name) => alt.rename(name.into()),
+            None => alt,
+        }
+    });
+
+    let dir = TempStrDir::default();
+    let params = WriteParams {
+        data_storage_version: Some(version),
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new([Ok(before.clone())], before.schema());
+    let mut ds = Box::pin(Dataset::write(reader, &dir, Some(params))).await?;
+    Box::pin(ds.alter_columns(&alts)).await?;
+
+    let mut ds = Box::pin(Dataset::open(&dir)).await?;
+    ds.validate().await?;
+    assert_eq!(ds.scan().try_into_batch().await?, expected);
+    Box::pin(compact_files(&mut ds, CompactionOptions::default(), None)).await?;
+    assert_eq!(ds.scan().try_into_batch().await?, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_alter_columns_map_rejects_lossy_cast() -> crate::Result<()> {
     let f64s: ArrayRef = Arc::new(Float64Array::from(vec![1.5, 1e100]));
