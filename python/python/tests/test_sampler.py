@@ -15,6 +15,7 @@ import pyarrow as pa
 import pytest
 from lance._dataset.scanner import serialize_row_addrs
 from lance.sampler import (
+    FullScanSampler,
     ShardedBatchSampler,
     ShardedFixedBatchSampler,
     ShardedFragmentSampler,
@@ -2103,3 +2104,47 @@ def test_dataset_sample_saved_search_and_deleted_rows(tmp_path, preserve_numpy_s
     everything = deleted.sample(20, columns=["id"])
     assert sorted(everything["id"].to_pylist()) == list(range(20))
     assert everything.column_names == ["id", "_rowid"]
+
+
+_SCANNER_SAMPLERS = ["full", "fragment", "fragment-window", "batch-filter"]
+
+
+def _scanner_sampler_case(tmp_path, kind, options, **call_kwargs):
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "v": range(10, 16)}), tmp_path, max_rows_per_file=2
+    )
+    ds.delete("id = 1")
+    opts = {**options, "limit": 4} if kind == "fragment-window" else options
+    view = lance.dataset(tmp_path, default_scan_options=opts)
+    filt = "id >= 0" if kind == "batch-filter" else None
+    if kind == "full":
+        samplers = [FullScanSampler()]
+    elif kind == "batch-filter":
+        samplers = [ShardedBatchSampler(rank, 2) for rank in range(2)]
+    else:
+        samplers = [ShardedFragmentSampler(rank, 2) for rank in range(2)]
+    batches = [b for s in samplers for b in s(view, filter=filt, **call_kwargs)]
+    actual = pa.Table.from_batches(batches).sort_by("id")
+    expected = view.to_table(filter=filt, **call_kwargs).sort_by("id")
+    return actual, expected
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+def test_samplers_preserve_saved_deleted_rows(tmp_path, kind):
+    opts = {"include_deleted_rows": True, "with_row_id": True}
+    actual, expected = _scanner_sampler_case(tmp_path, kind, opts)
+    assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+def test_samplers_keep_saved_row_id(tmp_path, kind):
+    opts = {"columns": ["id"], "with_row_id": True}
+    actual, expected = _scanner_sampler_case(tmp_path, kind, opts)
+    assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+def test_samplers_explicit_with_row_id_false_wins(tmp_path, kind):
+    opts = {"columns": ["id"], "with_row_id": True}
+    actual, expected = _scanner_sampler_case(tmp_path, kind, opts, with_row_id=False)
+    assert actual.equals(expected)
