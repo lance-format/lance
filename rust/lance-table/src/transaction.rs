@@ -55,7 +55,7 @@ mod proto_decode_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use builder::{Transaction, TransactionBuilder};
+pub use builder::{EXACT_SOURCE_CAS_PROPERTY, Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
 pub use manifest_seal::{check_fragment_ids, fix_schema, seal_manifest_after_migration};
 pub use operation::{

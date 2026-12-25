@@ -133,6 +133,48 @@ commit multiple compatible segments directly when their build path supports
 fragment-scoped segments, but cannot be merged into a larger physical segment
 until they add a merge implementation.
 
+### Distributed Segment Merge
+
+A coordinator can also drive the merge itself and hand independent work to
+workers. The plan pins the dataset version and the exact source segments, so a
+result built against that snapshot stays safe to publish later:
+
+```python
+plan = dataset.plan_index_segment_merge("vec_idx", segments_per_task=32)  # driver
+results = [dataset.execute_index_merge_task(plan, task_id)                # executors
+           for task_id in plan.task_ids]
+dataset.commit_index_merge_results(plan, results)                         # driver
+```
+
+The plan carries the read version, the exact source UUID frontier, each
+source's base-aware location and fragment coverage, and a fingerprint of the
+index model. Workers reopen at the pinned version and revalidate every source
+before writing. The commit compare-and-swaps the exact source set, so an
+indexed-field `Update` or in-place `Merge` between plan and commit fails with a
+re-plan request instead of republishing stale entries. The same check runs
+again during commit conflict resolution.
+
+Worker reports are untrusted. Before replacing readable sources, the commit
+checks that every reported file matches the store listing, opens the segment
+through the production vector index reader on a fresh session, fences its
+durable metric/compression/graph model to the sources, and proves the output
+holds exactly the `(row id, payload)` pairs of its claimed sources. Payload
+digests are computed per IVF partition after restoring packed RaBitQ and
+transposed PQ codes to row-major, so a look-alike segment built from other
+vectors is rejected even when its rows and model match.
+
+The winning bytes are then copied into a directory named by a UUID the
+coordinator mints at commit time. Each copy is re-hashed against the bytes
+admission validated, and the manifest references only that coordinator-owned
+copy, so a worker cannot replace the checked files before publication. Attempts
+carry ids, so retries reconcile deterministically to the lowest attempt id;
+partial rounds can land in a later call. Losing outputs are not deleted and are
+reclaimed by `cleanup_old_versions`.
+
+Only vector indexes can be planned. Merged outputs are themselves mergeable, so
+a second round reduces K outputs to one; that final round reads and writes the
+whole index and is not itself distributed.
+
 ### Vector Model Scope
 
 Distributed vector builds support two model scopes.

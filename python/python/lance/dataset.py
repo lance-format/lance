@@ -293,6 +293,84 @@ def _explicit_scan_options(**options: Optional[bytes]) -> dict[str, bytes]:
     return {key: value for key, value in options.items() if value is not None}
 
 
+class IndexMergePlan:
+    """A coordinator's plan for merging one logical index's segments.
+
+    Produced by :meth:`LanceDataset.plan_index_segment_merge`. The wire form
+    is JSON owned by the Rust core, so the plan pickles and ships to an
+    executor without a shared object graph.
+    """
+
+    def __init__(self, payload: str):
+        self._payload = payload
+        self._fields: Dict[str, Any] = json.loads(payload)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "IndexMergePlan":
+        return cls(payload)
+
+    def to_json(self) -> str:
+        return self._payload
+
+    @property
+    def index_name(self) -> str:
+        return self._fields["index_name"]
+
+    @property
+    def read_version(self) -> int:
+        return self._fields["read_version"]
+
+    @property
+    def tasks(self) -> List[Dict[str, Any]]:
+        return self._fields["tasks"]
+
+    @property
+    def task_ids(self) -> List[int]:
+        return [task["task_id"] for task in self._fields["tasks"]]
+
+    def __len__(self) -> int:
+        return len(self._fields["tasks"])
+
+    def __repr__(self) -> str:
+        return (
+            f"IndexMergePlan(index_name={self.index_name!r}, "
+            f"read_version={self.read_version}, tasks={len(self)})"
+        )
+
+
+class IndexMergeResult:
+    """One worker attempt's report for a merge task."""
+
+    def __init__(self, payload: str):
+        self._payload = payload
+        self._fields: Dict[str, Any] = json.loads(payload)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "IndexMergeResult":
+        return cls(payload)
+
+    def to_json(self) -> str:
+        return self._payload
+
+    @property
+    def task_id(self) -> int:
+        return self._fields["task_id"]
+
+    @property
+    def attempt_id(self) -> str:
+        return self._fields["attempt_id"]
+
+    @property
+    def output_id(self) -> str:
+        return self._fields["output"]["uuid"]
+
+    def __repr__(self) -> str:
+        return (
+            f"IndexMergeResult(task_id={self.task_id}, "
+            f"attempt_id={self.attempt_id!r}, output_id={self.output_id!r})"
+        )
+
+
 class LanceDataset(pa.dataset.Dataset):
     """A Lance Dataset in Lance format where the data is stored at the given uri."""
 
@@ -6659,6 +6737,41 @@ class LanceDataset(pa.dataset.Dataset):
             f"{index_type} distributed indexing no longer supports "
             f"merge_index_metadata. {migration}"
         )
+
+    def plan_index_segment_merge(
+        self,
+        index_name: str,
+        segments_per_task: int,
+        max_segments_to_merge: Optional[int] = None,
+    ) -> IndexMergePlan:
+        """Plan a distributed merge of ``index_name``'s segments.
+
+        Each task merges up to ``segments_per_task`` disjoint segments. Run
+        tasks with :meth:`execute_index_merge_task` and publish the results
+        with :meth:`commit_index_merge_results`.
+        """
+        return IndexMergePlan(
+            self._ds.plan_index_segment_merge(
+                index_name, segments_per_task, max_segments_to_merge
+            )
+        )
+
+    def execute_index_merge_task(
+        self, plan: IndexMergePlan, task_id: int
+    ) -> IndexMergeResult:
+        """Run one task of ``plan``, reopening at the plan's pinned version."""
+        return IndexMergeResult(
+            self._ds.execute_index_merge_task(plan.to_json(), task_id)
+        )
+
+    def commit_index_merge_results(
+        self, plan: IndexMergePlan, results: List[IndexMergeResult]
+    ) -> "LanceDataset":
+        """Publish the merged segments of one fan-out round atomically."""
+        self._ds.commit_index_merge_results(
+            plan.to_json(), [result.to_json() for result in results]
+        )
+        return self
 
     def merge_existing_index_segments(self, segments: List[Index]) -> Index:
         """
