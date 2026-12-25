@@ -3,19 +3,20 @@
 
 use std::fmt::{Display, Formatter};
 use std::future::Future;
+use std::ops::Range;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::execution::TaskContext;
 use futures::stream::BoxStream;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array};
+use lance_derive::async_trait;
 use lance_index::vector::ivf::IvfBuildParams;
-use lance_io::object_store::WrappingObjectStore;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StoreResult,
-    list::PaginatedListStore, path::Path,
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StoreResult, StorageBackend,
 };
 use rstest::rstest;
 use tokio::sync::{Semaphore, mpsc};
@@ -54,26 +55,18 @@ impl Drop for ActiveOpen<'_> {
 #[derive(Debug)]
 struct ColdOpenWrapper(Arc<ColdOpens>);
 
-impl WrappingObjectStore for ColdOpenWrapper {
-    fn wrap(&self, _: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ColdOpenWrapper {
+    fn wrap(&self, _: &str, target: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(ColdOpenStore {
             target,
             opens: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct ColdOpenStore {
-    target: Arc<dyn ObjectStore>,
+    target: Arc<dyn StorageBackend>,
     opens: Arc<ColdOpens>,
 }
 
@@ -85,16 +78,15 @@ impl Display for ColdOpenStore {
 
 // Unlike the shared fixed-delay/proxy utilities, this wrapper suspends a
 // selected segment's first read without blocking an executor thread.
-#[async_trait]
-impl ObjectStore for ColdOpenStore {
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+impl ColdOpenStore {
+    async fn before_read(&self, location: &Path) -> StoreResult<Option<ActiveOpen<'_>>> {
         let uuid = location
             .parts()
             .find_map(|part| Uuid::parse_str(part.as_ref()).ok());
         if let Some(uuid) = uuid
             && let Some(gate) = self.opens.gates.get(&uuid)
         {
-            let _active = if !gate.claimed.swap(true, Ordering::SeqCst) {
+            let active = if !gate.claimed.swap(true, Ordering::SeqCst) {
                 let active = self.opens.active.fetch_add(1, Ordering::SeqCst) + 1;
                 let active_open = ActiveOpen(&self.opens.active);
                 self.opens.peak.fetch_max(active, Ordering::SeqCst);
@@ -106,14 +98,27 @@ impl ObjectStore for ColdOpenStore {
             };
             // Fail retries too, until the test explicitly restores storage.
             if gate.fail.load(Ordering::SeqCst) {
-                return Err(object_store::Error::Generic {
+                return Err(lance_io::storage::Error::Generic {
                     store: "ColdOpenStore",
                     source: format!("injected open failure for {uuid}").into(),
                 });
             }
-            return self.target.get_opts(location, options).await;
+            return Ok(active);
         }
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl StorageBackend for ColdOpenStore {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        let _active = self.before_read(location).await?;
         self.target.get_opts(location, options).await
+    }
+
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> {
+        let _active = self.before_read(location).await?;
+        self.target.get_ranges(location, ranges).await
     }
 
     async fn put_opts(
@@ -142,6 +147,22 @@ impl ObjectStore for ColdOpenStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
         self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.target.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StoreResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
@@ -234,8 +255,8 @@ impl Fixture {
             peak: AtomicUsize::new(0),
         });
         let dataset =
-            Arc::new(dataset.with_object_store_wrappers([
-                Arc::new(ColdOpenWrapper(opens.clone())) as Arc<dyn WrappingObjectStore>,
+            Arc::new(dataset.with_backend_wrappers([
+                Arc::new(ColdOpenWrapper(opens.clone())) as Arc<dyn BackendWrapper>
             ]));
         Self {
             _dir: dir,
