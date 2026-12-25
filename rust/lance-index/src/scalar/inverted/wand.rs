@@ -173,9 +173,10 @@ static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(|| {
 // - `off`/`0`: single-parameter legacy narrow-window fallback; disables wide
 //   windows for all queries so callers can roll back without code changes.
 // - `on`/`1`: opens wide windows for every wide-eligible query while preserving
-//   every safety boundary (`2..=16` logical clauses, no `search_after`
-//   pagination, no memory reservation, no grouped terms, and compressed
-//   postings only). Ineligible queries stay on the legacy narrow path.
+//   every safety boundary (`2..=16` logical clauses with `>= 2` distinct
+//   physical postings, no `search_after` pagination, no memory reservation, no
+//   grouped terms, and compressed postings only). Ineligible queries stay on
+//   the legacy narrow path.
 //
 // Migration and cleanup plan (1-2 releases):
 // 1. Ship `LANCE_FTS_WIDE_WINDOW` with default `auto` while wide-window

@@ -1144,12 +1144,14 @@ fn wide_window_skips_the_last_lead_block_on_the_bound() {
 fn wide_window_decodes_lead_frequencies_only_for_windows_with_survivors() {
     let num_docs = 200_001usize;
     let docs = unit_length_docs(num_docs);
-    // Doc 0 fills the heap; the span cap splits [65536, 131071] off the lead's
-    // only block, and that span holds no lead document.
+    // Doc 0 fills the heap; follower blocks at 256..512 and 65536..65792 keep
+    // the narrow window below `WIDE_MAX_SPAN`, so the span cap opens a second
+    // wide window `[65536, 199999]` that holds no lead document.
     let lead = vec![(0u32, 9u32), (200_000, 1)];
-    let mut follower = (0..256u32)
+    let mut follower = (0..512u32)
         .map(|doc| (doc, if doc == 0 { 9 } else { 1 }))
         .collect::<Vec<_>>();
+    follower.extend((65_536..65_792u32).map(|doc| (doc, if doc == 65_536 { 9 } else { 1 })));
     follower.push((200_000, 1));
     let build = move || {
         vec![
@@ -1934,9 +1936,16 @@ fn wide_window_repeated_phrase_queries() {
             FtsSearchParams::default().with_phrase_slop(Some(slop)),
             wide_params(3).with_phrase_slop(Some(slop)),
         ] {
-            for build in topologies {
-                let run = assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &params);
-                assert!(run.windows > 0 && !run.rows.is_empty());
+            for (idx, build) in topologies.iter().enumerate() {
+                let run = assert_wide_paths_agree(build, &docs, &|| UnitScorer, &params);
+                assert!(!run.rows.is_empty());
+                if idx < 2 {
+                    assert!(run.windows > 0);
+                } else {
+                    // Single physical source (`num_phys == 1`) stays on the
+                    // zero-copy narrow path even under `WideOverride::Always`.
+                    assert_eq!(run.windows, 0);
+                }
             }
         }
     }
@@ -2472,5 +2481,43 @@ fn wide_window_p2_prefix_cutoff64_non_finite_and_u32_max_edges() {
     };
     let (tail_wide, tail_wins) = run_tail(BulkAndMode::On, WideWindowMode::On);
     assert_eq!(tail_wide, run_tail(BulkAndMode::Off, WideWindowMode::Off).0);
-    assert!(tail_wins > 0 && tail_wide.iter().any(|&(d, _)| d == u64::from(u32::MAX)));
+    // Single-block sparse postings spanning past `WIDE_MAX_SPAN` (`u32::MAX`)
+    // must not be chopped into 65536-doc micro-windows: `wide_end >= win_end`
+    // covers the whole block in one wide window.
+    assert_eq!(tail_wins, 1);
+    assert!(tail_wide.iter().any(|&(d, _)| d == u64::from(u32::MAX)));
+
+    // Single physical posting repeated across 2 logical clauses (`num_phys == 1`)
+    // must stay on narrow even under `WideWindowMode::On`.
+    let dup_list = generate_impact_posting_list_with_freqs_and_block_size(
+        vec![10u32, 20, 30, 40],
+        vec![1, 2, 3, 4],
+        vec![1; 4],
+        MAX_POSTING_BLOCK_SIZE,
+    );
+    let run_dup = |mode, wide| {
+        let mut w = Wand::new(
+            Operator::And,
+            vec![
+                shared_clause(0, 0, &dup_list, 4),
+                shared_clause(0, 1, &dup_list, 4),
+            ]
+            .into_iter(),
+            &MaxDocSource,
+            UnitScorer,
+        )
+        .with_bulk_and_mode(mode)
+        .with_wide_window_mode(wide);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(4), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        rows.sort_unstable();
+        (rows, w.and_window_stats.wide_windows)
+    };
+    let (dup_on, dup_wins) = run_dup(BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(dup_on, run_dup(BulkAndMode::Off, WideWindowMode::Off).0);
+    assert_eq!(dup_wins, 0);
 }

@@ -178,8 +178,9 @@ pub(super) struct WideState {
     seeks: Vec<Option<PackedDeltaSeek>>,
     // Per physical follower: the (block, position) where its next probe starts.
     fcur: SmallVec<[(usize, usize); 8]>,
-    // Per physical group `frequency_bound_lut` scaled by group multiplicity,
-    // built once a floor exists.
+    // Per physical group `0..(num_phys - 1)` `frequency_bound_lut` scaled by
+    // group multiplicity, built once a floor exists. The last physical group
+    // (`num_phys - 1`) is never queried as a prefix column `q < p`.
     lut: Vec<f64>,
     // Whether physical group 0's `lut` is non-decreasing across buckets,
     // enabling a single integer `min_freq` cutoff on the first follower.
@@ -189,15 +190,18 @@ pub(super) struct WideState {
 }
 
 impl WideState {
-    pub(super) fn new(num_phys: usize, num_lists: usize, phrase: bool) -> Self {
+    pub(super) fn new(num_phys: usize, phrase: bool) -> Self {
         let cap = MAX_POSTING_BLOCK_SIZE;
         let phrase_rows = if phrase { cap * num_phys } else { 0 };
         Self {
             docs: Vec::with_capacity(cap),
             freq: vec![0; cap * num_phys],
             pidx: vec![0; phrase_rows],
-            phint: vec![NO_POSITION_HINT; phrase_rows],
-            seeks: vec![None; if phrase { num_lists } else { 0 }],
+            // Allocated lazily on the first unpruned (`hints == true`) phrase
+            // window with `(num_phys - 1) * cap` entries (physical followers
+            // `1..num_phys` only; column 0 never stores a hint).
+            phint: Vec::new(),
+            seeks: Vec::new(),
             fcur: std::iter::repeat_n((usize::MAX, 0), num_phys).collect(),
             lut: Vec::new(),
             lead_lut_monotone: false,
@@ -228,6 +232,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     ) -> Result<(u64, bool)> {
         let num_lists = self.lead.len();
         let num_phys = reuse.map_or(num_lists, PostingReuse::physical_count);
+        debug_assert!(num_phys >= 2);
         let cap = MAX_POSTING_BLOCK_SIZE;
         let factor = score_sum_upper_bound_factor(num_lists);
         let mode = self.floor_mode;
@@ -326,9 +331,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             if score_sum_cannot_compete(0.0, suffix[0], floor, factor, mode) {
                 return Ok((wide_end + 1, wide_end >= u32::MAX as u64));
             }
-            if num_phys > 1 && st.lut.is_empty() {
-                st.lut.reserve(num_phys * FREQ_LUT_BUCKETS);
-                for p in 0..num_phys {
+            if st.lut.is_empty() {
+                let lut_cols = num_phys - 1;
+                st.lut.reserve(lut_cols * FREQ_LUT_BUCKETS);
+                for p in 0..lut_cols {
                     let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
                     let scale = f64::from(mult[p]);
                     st.lut.extend(
@@ -359,6 +365,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // every candidate that clears the followers gets that check; with one,
         // most fail on score first and the second decode stays rare.
         let hints = phrase && !prunable;
+        if hints && st.phint.is_empty() {
+            st.phint.resize(cap * (num_phys - 1), NO_POSITION_HINT);
+        }
         // Pure AND without a usable competitive floor intersects document ids
         // only. Earlier physical follower `freq` columns hold packed posting
         // indices until every follower has filtered. The last physical follower
@@ -366,7 +375,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // first hit. Phrase queries keep frequency, `pidx` and `phint` writes
         // on the hit path.
         let late_ids = !phrase && !prunable;
-        let last_late_follower = (late_ids && num_phys > 1).then_some(num_phys - 1);
+        let last_late_follower = late_ids.then_some(num_phys - 1);
 
         // (c) Filter the candidates by one physical follower at a time. A
         // follower block is decoded only when a candidate that can still
@@ -609,7 +618,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             if hints {
                                 for q in 1..p {
-                                    st.phint[q * cap + out] = st.phint[q * cap + x];
+                                    st.phint[(q - 1) * cap + out] = st.phint[(q - 1) * cap + x];
                                 }
                             }
                         }
@@ -629,7 +638,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     .map(|&freq| u64::from(freq))
                                     .sum::<u64>();
                                 delta_pos = fpos;
-                                st.phint[p * cap + out] = position_hint(delta_sum, block_deltas);
+                                st.phint[(p - 1) * cap + out] =
+                                    position_hint(delta_sum, block_deltas);
                             }
                         }
                         out += 1;
@@ -761,7 +771,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     }
                     // The position check needs every clause parked on this
                     // candidate.
-                    st.seeks.fill(None);
+                    if hints {
+                        if st.seeks.is_empty() {
+                            st.seeks.resize(num_lists, None);
+                        } else {
+                            st.seeks.fill(None);
+                        }
+                    }
                     for (c, posting) in self.lead.iter_mut().enumerate() {
                         let col = reuse.map_or(c, |reuse| reuse.physical_of(c));
                         let index = st.pidx[col * cap + i] as usize;
@@ -775,8 +791,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // Duplicate clauses keep their own compressed state:
                         // a copied seek lets PackedDelta skip a second decode,
                         // otherwise this iterator prepares its own block.
-                        if hints && col > 0 && st.phint[col * cap + i] != NO_POSITION_HINT {
-                            let hint = st.phint[col * cap + i];
+                        if let Some(hint) = (hints && col > 0)
+                            .then(|| st.phint[(col - 1) * cap + i])
+                            .filter(|&hint| hint != NO_POSITION_HINT)
+                        {
                             let start = (hint >> 32) as usize;
                             st.seeks[c] = Some(PackedDeltaSeek {
                                 delta_start: start,
@@ -787,10 +805,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             Self::prepare_logical_position_block(posting);
                         }
                     }
+                    let seeks = hints.then_some(st.seeks.as_slice());
                     let matched = if slop == 0 {
-                        self.check_exact_positions_bulk_with_seeks(Some(&st.seeks))?
+                        self.check_exact_positions_bulk_with_seeks(seeks)?
                     } else {
-                        self.check_positions_with_seeks(slop, Some(&st.seeks))?
+                        self.check_positions_with_seeks(slop, seeks)?
                     };
                     if !matched {
                         continue;

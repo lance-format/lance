@@ -120,7 +120,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if self.wide_window_mode == WideWindowMode::Off {
             return false;
         }
-        let wide_supported = self.lead.len() >= 2
+        let num_phys = reuse.map_or(self.lead.len(), PostingReuse::physical_count);
+        let wide_supported = num_phys >= 2
             && self.shared_and_admitted()
             && !self.has_grouped_terms
             && self
@@ -761,25 +762,42 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.candidate_memory,
         );
         let mut num_comparisons: usize = 0;
-        let mut wins: Vec<WindowList> = Vec::with_capacity(num_lists);
-        // Physical scratch is only needed when a proven shared source exists.
+        // Narrow-window scratch buffers. Pure-wide queries (`wide_enabled ==
+        // true`, which requires `self.memory.is_none()`) defer these heap
+        // allocations until the first narrow window so short wide queries avoid
+        // paying dual narrow + wide scratch setup.
+        let mut wins: Vec<WindowList> = Vec::new();
         let mut phys_wins: Vec<WindowList> = Vec::new();
         let mut phys_offs: Vec<u8> = Vec::new();
-        if reuse.is_some() {
-            phys_wins.reserve(merge_lists);
-            phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
-        }
         // Per-window candidate batch. The merge kernel only records matches;
         // scoring then runs in two passes so the doc-length gather issues
         // independent loads (their cache misses overlap) instead of
         // serializing behind per-candidate branching. A window spans at most
         // one block per clause, so a batch holds at most one block's worth.
-        let mut batch_docs: Vec<u32> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut batch_offs: Vec<u8> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE * num_lists);
-        let mut batch_lens: Vec<u32> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut batch_norms: Vec<u8> = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut cursor_scratch: Vec<usize> = Vec::with_capacity(num_lists);
+        let mut batch_docs: Vec<u32> = Vec::new();
+        let mut batch_offs: Vec<u8> = Vec::new();
+        let mut batch_lens: Vec<u32> = Vec::new();
+        let mut batch_norms: Vec<u8> = Vec::new();
+        let mut cursor_scratch: Vec<usize> = Vec::new();
         let mut intersection_scratch: Vec<u32> = Vec::new();
+        // Shared phrase queries copy PackedDelta seeks for one candidate.
+        // Ordinary phrases keep the original no-seek confirmation path.
+        let mut phrase_seeks: Vec<Option<PackedDeltaSeek>> = Vec::new();
+        if !wide_enabled {
+            wins.reserve(num_lists);
+            if reuse.is_some() {
+                phys_wins.reserve(merge_lists);
+                phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
+            }
+            batch_docs.reserve(MAX_POSTING_BLOCK_SIZE);
+            batch_offs.reserve(MAX_POSTING_BLOCK_SIZE * num_lists);
+            batch_lens.reserve(MAX_POSTING_BLOCK_SIZE);
+            batch_norms.reserve(MAX_POSTING_BLOCK_SIZE);
+            cursor_scratch.reserve(num_lists);
+            if phrase_slop.is_some() && reuse.is_some() {
+                phrase_seeks.resize(num_lists, None);
+            }
+        }
         // The frequency-bucket prune decisions only depend on the floor and
         // the followers' block maxes, which rarely change between windows.
         let mut freq_cannot_beat = [false; FREQ_LUT_BUCKETS];
@@ -792,12 +810,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // starts where the previous one ended instead of at a binary search.
         let mut slice_prev: SmallVec<[(usize, usize); 8]> =
             std::iter::repeat_n((usize::MAX, 0), num_lists).collect();
-        // Shared phrase queries copy PackedDelta seeks for one candidate.
-        // Ordinary phrases keep the original no-seek confirmation path.
-        let mut phrase_seeks: Vec<Option<PackedDeltaSeek>> = Vec::new();
-        if phrase_slop.is_some() && reuse.is_some() {
-            phrase_seeks.resize(num_lists, None);
-        }
         let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
             workspace_memory.as_ref(),
@@ -859,24 +871,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let window_started_with_floor = self.threshold > 0.0;
             let mut prepared = None;
             if window_started_with_floor {
-                if num_lists >= 2 && has_lead_frequencies && freq_bound_lut.is_none() {
-                    let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
-                    for (freq, slot) in lut.iter_mut().enumerate().take(FREQ_LUT_BUCKETS - 1) {
-                        *slot = self.lead[0].score(&self.scorer, freq as u32, 0);
-                    }
-                    lut[FREQ_LUT_BUCKETS - 1] =
-                        self.lead[0].frequency_clamp_upper_bound(&self.scorer);
-                    // Compute the exact minimum across positive buckets (1..64,
-                    // including the clamp bucket) without assuming scorer or
-                    // f32 monotonicity; NaN entries never prune so skip them.
-                    let mut min_pos_bound = f32::INFINITY;
-                    for &bound in &lut[1..] {
-                        if bound < min_pos_bound {
-                            min_pos_bound = bound;
-                        }
-                    }
-                    freq_bound_lut = Some((lut, min_pos_bound));
-                }
                 if !HAS_GROUP && self.up_to.is_none_or(|up_to| target > up_to) {
                     debug_assert!(target <= u32::MAX as u64);
                     prepared = self.prepare_bulk_narrow_window(target as u32);
@@ -927,16 +921,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         u64::from(u32::MAX)
                     }
                 };
-                let wide_end = lead_block_end.min(target.saturating_add(WIDE_MAX_SPAN - 1));
+                // Never shrink a wide window below the single-block narrow
+                // window end `win_end`: when sparse clauses already share one
+                // block beyond `WIDE_MAX_SPAN`, splitting it only multiplies
+                // window setup without reducing block decodes.
+                let wide_end =
+                    lead_block_end.min(win_end.max(target.saturating_add(WIDE_MAX_SPAN - 1)));
                 if wide_always || win_end < wide_end {
                     #[cfg(test)]
                     {
                         self.and_window_stats.wide_windows += 1;
                     }
                     self.up_to = None;
-                    let state = wide_state.get_or_insert_with(|| {
-                        WideState::new(merge_lists, num_lists, phrase_slop.is_some())
-                    });
+                    let state = wide_state
+                        .get_or_insert_with(|| WideState::new(merge_lists, phrase_slop.is_some()));
                     let (next_target, done) = self.run_wide_window(
                         state,
                         target,
@@ -960,6 +958,43 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 {
                     self.and_window_stats.wide_fit_windows += 1;
                 }
+            }
+
+            if wide_enabled && wins.capacity() == 0 {
+                wins.reserve(num_lists);
+                if reuse.is_some() {
+                    phys_wins.reserve(merge_lists);
+                    phys_offs.reserve(MAX_POSTING_BLOCK_SIZE * merge_lists);
+                }
+                batch_docs.reserve(MAX_POSTING_BLOCK_SIZE);
+                batch_offs.reserve(MAX_POSTING_BLOCK_SIZE * num_lists);
+                batch_lens.reserve(MAX_POSTING_BLOCK_SIZE);
+                batch_norms.reserve(MAX_POSTING_BLOCK_SIZE);
+                cursor_scratch.reserve(num_lists);
+                if phrase_slop.is_some() && reuse.is_some() {
+                    phrase_seeks.resize(num_lists, None);
+                }
+            }
+            if window_started_with_floor
+                && num_lists >= 2
+                && has_lead_frequencies
+                && freq_bound_lut.is_none()
+            {
+                let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
+                for (freq, slot) in lut.iter_mut().enumerate().take(FREQ_LUT_BUCKETS - 1) {
+                    *slot = self.lead[0].score(&self.scorer, freq as u32, 0);
+                }
+                lut[FREQ_LUT_BUCKETS - 1] = self.lead[0].frequency_clamp_upper_bound(&self.scorer);
+                // Compute the exact minimum across positive buckets (1..64,
+                // including the clamp bucket) without assuming scorer or
+                // f32 monotonicity; NaN entries never prune so skip them.
+                let mut min_pos_bound = f32::INFINITY;
+                for &bound in &lut[1..] {
+                    if bound < min_pos_bound {
+                        min_pos_bound = bound;
+                    }
+                }
+                freq_bound_lut = Some((lut, min_pos_bound));
             }
 
             // Decompress each clause's block and slice it to [target, win_end].
