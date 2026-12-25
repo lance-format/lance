@@ -1019,10 +1019,8 @@ impl<'a> TableView<'a> {
     /// Borrows directly from the loaded manifest without cloning; legacy
     /// manifests with out-of-order or duplicate fragment IDs follow
     /// [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragments(
-        &self,
-        ids: &[u64],
-    ) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
+    #[doc(hidden)]
+    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
