@@ -1074,7 +1074,7 @@ impl WorkingManifest {
         enable_features_already_in_use(
             &mut manifest,
             &indices,
-            &current_manifest,
+            current_manifest,
             &current_indices,
         )
         .map_err(ApplyError::Internal)?;
