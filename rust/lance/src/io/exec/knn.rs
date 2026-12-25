@@ -2197,7 +2197,7 @@ fn effective_query_parallelism(
 /// and so does a value changed after Lance built the session. A later change
 /// to the default value itself cannot be told apart; set
 /// `LanceExecutionOptions::target_partition` to limit a session reliably.
-fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
+pub(super) fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
     let target = config.target_partitions();
     let is_default = config
         .get_extension::<DefaultTargetPartitions>()
@@ -2211,7 +2211,10 @@ fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
 /// would undo a `LANCE_CPU_THREADS` set above the core count, which is how callers
 /// oversubscribe partition search: each probed partition is loaded from object
 /// storage, so an 8-CPU container would otherwise load at most 8 at a time.
-fn capped_cpu_pool_size(cpu_pool_size: usize, target_partitions: Option<usize>) -> usize {
+pub(super) fn capped_cpu_pool_size(
+    cpu_pool_size: usize,
+    target_partitions: Option<usize>,
+) -> usize {
     target_partitions
         .map_or(cpu_pool_size, |target| cpu_pool_size.min(target))
         .max(1)
