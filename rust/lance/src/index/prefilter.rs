@@ -39,6 +39,7 @@ use lookup::PreparedRowAddrMask as LookupMask;
 
 pub use lance_index::prefilter::{FilterLoader, PreFilter};
 
+pub(crate) mod candidates;
 pub(crate) mod lookup;
 /// Query-owned completion and a lock-free result for synchronous scoring.
 /// Neither the task nor its result retains the DatasetPreFilter owner.
@@ -295,6 +296,15 @@ impl DatasetPreFilter {
         }
     }
 
+    /// Create a prefilter whose only restriction is a deletion mask that the
+    /// caller already holds.
+    pub(crate) fn new_with_deletion_mask(mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            deleted_ids: Some(SharedPrerequisite::spawn(std::future::ready(Ok(mask)))),
+            ..Self::new_filter_only(None)
+        }
+    }
+
     /// `force_address_domain` lets the caller request a deletion mask keyed by
     /// physical row address even on a stable-row-id dataset, instead of the
     /// stable-row-id allow list this otherwise builds.
@@ -499,17 +509,11 @@ impl DatasetPreFilter {
                 .filter(|fragment| fragments.contains(fragment.id() as u32)),
         )
         .map(|fragment| async move {
-            let id = fragment.id() as u32;
             // Bound every fragment by its physical row count. Even undeleted
             // fragments can later intersect with a block filter or overlay;
             // Full - Partial would expand the entire u32 offset domain.
-            let num_rows = fragment.physical_rows().await?;
-            let mut live_rows = RoaringBitmap::new();
-            live_rows.insert_range(0..num_rows as u32);
-            if let Some(deletions) = fragment.get_deletion_vector().await? {
-                live_rows -= &RoaringBitmap::from(deletions.as_ref());
-            }
-            Ok::<_, crate::Error>((id, live_rows))
+            let live_rows = live_rows(&fragment).await?;
+            Ok::<_, crate::Error>((fragment.id() as u32, live_rows))
         })
         .buffer_unordered(dataset.table_state.storage.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
@@ -791,6 +795,17 @@ impl DatasetPreFilter {
                 .get_or_init(|| LookupMask::for_probe_rows(self.mask(), total))
         })
     }
+}
+
+/// The offsets of the rows of `fragment` that are not deleted.
+async fn live_rows(fragment: &FileFragment) -> Result<RoaringBitmap> {
+    let num_rows = fragment.physical_rows().await?;
+    let mut live_rows = RoaringBitmap::new();
+    live_rows.insert_range(0..num_rows as u32);
+    if let Some(deletions) = fragment.get_deletion_vector().await? {
+        live_rows -= &RoaringBitmap::from(deletions.as_ref());
+    }
+    Ok(live_rows)
 }
 
 /// Whether `mask` is known to pass no row: an empty allow list. Block lists
