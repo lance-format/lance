@@ -44,6 +44,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
+mod changed_columns;
+mod counts;
+pub use counts::DeltaChangeCounts;
+
 /// Rows per batch of [`DatasetDelta::get_deleted_row_ids`], taken from the
 /// scanner so it matches the sibling readers.
 fn deleted_row_id_batch_rows() -> usize {
@@ -750,6 +754,17 @@ impl DatasetDelta {
         options: &DeltaScanOptions,
     ) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
+        self.scan_rows_in_range(change, options, begin_version, end_version)
+            .await
+    }
+
+    async fn scan_rows_in_range(
+        &self,
+        change: RowChange,
+        options: &DeltaScanOptions,
+        begin_version: u64,
+        end_version: u64,
+    ) -> Result<DatasetRecordBatchStream> {
         // Version 0 is the empty snapshot and has no manifest to check out.
         let dataset = if end_version == 0 || end_version == self.base_dataset.version().version {
             self.base_dataset.clone()
@@ -1627,7 +1642,7 @@ mod tests {
         let take_read_data_files = |dataset: &Dataset| -> BTreeSet<String> {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .iter()
@@ -1637,7 +1652,7 @@ mod tests {
                 .collect()
         };
         dataset.session().file_metadata_cache().clear().await;
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let expected = scan_project_filter(&dataset, columns, Some(filter)).await;
         let full_scan_files = take_read_data_files(&dataset);
         assert_eq!(full_scan_files.len(), dataset.get_fragments().len());
@@ -1725,7 +1740,7 @@ mod tests {
         for _ in 0..2 {
             dataset.delete("false").await.unwrap();
         }
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let delta = dataset
             .delta()
             .with_begin_version(begin)
@@ -1758,7 +1773,7 @@ mod tests {
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .iter()
@@ -2884,7 +2899,7 @@ mod tests {
             let manifest = Arc::make_mut(&mut dataset.manifest);
             manifest.reader_feature_flags &= !FLAG_STABLE_ROW_IDS;
             write_manifest_file_to_path(
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
                 manifest,
                 None,
                 &dataset.table_state.manifest_location.path,
@@ -3566,6 +3581,145 @@ mod tests {
             after_delete.len(),
             20,
             "deletes on both sides of the compaction must be reported: {after_delete:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_updated_rows_with_changed_columns() {
+        let ds = create_test_dataset(10, 2, "original", true).await;
+        let ds = update_where(ds, "key < 3", "changed").await;
+        let ds = update_where(ds, "key = 0", "original").await;
+        let delta = ds.delta().compared_against_version(1).build().unwrap();
+        let options = DeltaScanOptions::default().with_columns(["key"]);
+        let rows = collect_stream(
+            delta
+                .get_updated_rows_with_changed_columns(&["value"], &options)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let keys: BTreeSet<_> = rows["key"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(keys, BTreeSet::from([1, 2]));
+        assert!(rows.column_by_name("value").is_none());
+        assert!(rows.column_by_name(ROW_ID).is_some());
+        let rows = collect_stream(
+            delta
+                .get_updated_rows_with_changed_columns(&["key"], &options)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(rows.num_rows(), 0);
+        let ordinary =
+            collect_stream(delta.get_updated_rows_with_options(&options).await.unwrap()).await;
+        assert_eq!(ordinary.num_rows(), 3);
+        for columns in [&["absent"][..], &["key", "key"][..], &[][..]] {
+            let result = delta
+                .get_updated_rows_with_changed_columns(columns, &options)
+                .await;
+            assert!(matches!(
+                result,
+                Err(lance_core::Error::InvalidInput { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_changed_columns_match_literal_names() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("a", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new("`a`", arrow_schema::DataType::Utf8, false),
+        ]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["x", "y"])),
+                Arc::new(arrow_array::StringArray::from(vec!["x", "y"])),
+            ],
+        )
+        .unwrap();
+        let ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+            .update_where("a = 'x'")
+            .unwrap()
+            .set("a", "'z'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let delta = updated
+            .new_dataset
+            .delta()
+            .compared_against_version(1)
+            .build()
+            .unwrap();
+        let options = DeltaScanOptions::default();
+        for (column, expected) in [("`a`", 0), ("a", 1)] {
+            let rows = collect_stream(
+                delta
+                    .get_updated_rows_with_changed_columns(&[column], &options)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(rows.num_rows(), expected, "{column}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_changed_columns_reject_legacy_blob() {
+        let blob = arrow_schema::Field::new("blob", arrow_schema::DataType::LargeBinary, true)
+            .with_metadata(std::collections::HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )]));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            blob,
+        ]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int32Array::from(vec![1])),
+                Arc::new(arrow_array::LargeBinaryArray::from(vec![Some(&b"x"[..])])),
+            ],
+        )
+        .unwrap();
+        let ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let delta = ds.delta().compared_against_version(1).build().unwrap();
+        let result = delta
+            .get_updated_rows_with_changed_columns(&["blob"], &DeltaScanOptions::default())
+            .await;
+        assert!(
+            matches!(result, Err(lance_core::Error::InvalidInput { .. })),
+            "{:?}",
+            result.err()
         );
     }
 

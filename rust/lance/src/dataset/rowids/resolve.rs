@@ -323,7 +323,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         }
         let mut live = None;
         let mut candidates = futures::stream::iter(lookups)
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
         while let Some(candidate) = candidates.try_next().await? {
             if let Some(address) = candidate
                 && live.replace(address).is_some()
@@ -416,7 +416,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
 
     let mut found = vec![None; unique_ids.len()];
     let mut loads = futures::stream::iter(lookups)
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.storage.io_parallelism());
     while let Some(matches) = loads.try_next().await? {
         for (u_idx, address) in matches {
             if let Some(address) = address
@@ -622,7 +622,7 @@ pub(super) async fn resolve_fragments(
             });
         }
         let mut range_loads = futures::stream::iter(range_queries)
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
         while let Some((range, addresses)) = range_loads.try_next().await? {
             record_matches(
                 &unique_ids[range.clone()],
@@ -644,7 +644,7 @@ pub(super) async fn resolve_fragments(
         });
     }
     let mut resident_loads = futures::stream::iter(resident_queries)
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.storage.io_parallelism());
     while let Some((range, addresses)) = resident_loads.try_next().await? {
         record_matches(
             &unique_ids[range.clone()],
@@ -713,7 +713,7 @@ fn preparation_parallelism(dataset: &Dataset, rows: impl Iterator<Item = Option<
         .max(1);
     (PREPARE_ROW_BUDGET / largest)
         .max(1)
-        .min(dataset.table_state.object_store.io_parallelism())
+        .min(dataset.table_state.storage.io_parallelism())
 }
 
 async fn prepare_shared(
@@ -1266,7 +1266,7 @@ mod tests {
         .await
         .unwrap();
         let charged_before = dataset.index_cache.size_bytes().await;
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &ids, true)
                 .await
@@ -1276,11 +1276,7 @@ mod tests {
                 .map(|offset| offset.map(|offset| RowAddress::new_from_parts(fragment_id, offset)))
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "one more deletion must not reread the source after a major rebuild"
         );
@@ -1313,7 +1309,7 @@ mod tests {
         let final_map = dataset.index_cache.get_with_key(&final_key).await.unwrap();
         assert!(!Arc::ptr_eq(&compacted, &final_map));
         assert_eq!(final_map.retained.as_ref().unwrap().len(), 128);
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&lightly_deleted, &[2053], true)
                 .await
@@ -1322,11 +1318,7 @@ mod tests {
             vec![Some(RowAddress::new_from_parts(fragment_id, 1))]
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "an older snapshot must reuse a compatible resident source mapping"
         );
@@ -1371,7 +1363,7 @@ mod tests {
                 .unwrap(),
             expected
         );
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         for _ in 0..3 {
             assert_eq!(
                 resolve_row_ids(&dataset, &ids, true)
@@ -1382,11 +1374,7 @@ mod tests {
             );
         }
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "a cold deleted fragment must retain its live lookup in the small cache"
         );
@@ -1462,7 +1450,7 @@ mod tests {
         let dataset = cold_dataset(shuffled_dataset(spilled, false).await, 1 << 20, 1 << 20);
         let expected_7 = scan_address(&dataset, 9).await;
         let expected_31 = scan_address(&dataset, 37).await;
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &[7], true)
                 .await
@@ -1470,7 +1458,7 @@ mod tests {
                 .unwrap(),
             vec![Some(expected_7)]
         );
-        let after = dataset.table_state.object_store.io_stats_snapshot();
+        let after = dataset.table_state.storage.io_stats_snapshot();
         if spilled {
             assert!(after.read_bytes > before.read_bytes);
         }
@@ -1494,11 +1482,7 @@ mod tests {
             &dataset.index_cache.get_with_key(&first_key).await.unwrap()
         ));
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             after.read_bytes
         );
         assert_eq!(
@@ -1597,7 +1581,7 @@ mod tests {
         );
         // Repeated batches reuse the prepared fragment working set.
         // Subsequent requests must reuse either that view or fragment state.
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &ids, true)
                 .await
@@ -1606,11 +1590,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes
         );
         let batch = dataset
@@ -1728,7 +1708,7 @@ mod tests {
                 expected
             );
         }
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &ids, true)
                 .await
@@ -1737,11 +1717,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "a complete view that cannot enter the cache must not cause repeated source reconstruction"
         );
@@ -1791,18 +1767,14 @@ mod tests {
                 .await
                 .is_none()
         );
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         let results =
             futures::future::join_all((0..4).map(|_| resolve_row_ids(&dataset, &ids, true))).await;
         for result in results {
             assert_eq!(result.unwrap().unwrap(), expected);
         }
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes
         );
     }
@@ -1845,7 +1817,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &[9, 4, 2], true)
                 .await
@@ -1854,11 +1826,7 @@ mod tests {
             vec![expected[3], expected[1], expected[5]]
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes
         );
     }
@@ -1900,16 +1868,12 @@ mod tests {
         // Measure the next fragment with no cached file footers, then retain
         // only bounds. Small spilled arrays can otherwise hide in footers.
         let uncached = cold_dataset(dataset.clone(), 0, 0);
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         read_row_id_sequence(&uncached, &dataset.manifest.fragments[3])
             .await
             .unwrap();
-        let source_bytes = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_bytes
-            - before.read_bytes;
+        let source_bytes =
+            dataset.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes;
         assert!(source_bytes > 0);
         dataset.table_state.metadata_cache.clear().await;
         for (key, span) in spans {
@@ -1921,7 +1885,7 @@ mod tests {
         }
         dataset.index_cache.clear().await;
         assert!(view.upgrade().is_none());
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         // ID31 is in another fragment; immutable bounds rule out fragment0
         // even after its prepared lookup has been reclaimed.
         let result = resolve_row_ids(&dataset, &[31, 34, 31], true)
@@ -1937,12 +1901,7 @@ mod tests {
         );
         assert!(dataset.index_cache.get_with_key(&key).await.is_none());
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes
-                - before.read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes,
             source_bytes
         );
     }
@@ -1990,20 +1949,16 @@ mod tests {
         let expected_31 = scan_address(&dataset, 33).await;
         // Measure the three source misses independently of the resolver. The
         // zero-capacity metadata cache keeps this the same physical read path.
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         for fragment in &dataset.manifest.fragments[..3] {
             read_row_id_sequence(&dataset, fragment).await.unwrap();
         }
-        let source_bytes = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_bytes
-            - before.read_bytes;
+        let source_bytes =
+            dataset.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes;
         assert!(source_bytes > 0);
         dataset.index_cache.insert_with_key(&key, prepared).await;
         assert!(dataset.index_cache.get_with_key(&key).await.is_some());
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &[31, 7, 31], true)
                 .await
@@ -2012,12 +1967,7 @@ mod tests {
             vec![Some(expected_31), Some(expected_7), Some(expected_31)]
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes
-                - before.read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes,
             source_bytes
         );
         assert!(dataset.index_cache.size_bytes().await <= capacity);
@@ -2135,7 +2085,7 @@ mod tests {
                 .unwrap(),
             vec![None, Some(expected_31), None, None]
         );
-        let before = current.table_state.object_store.io_stats_snapshot();
+        let before = current.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&current, &[31], true)
                 .await
@@ -2143,7 +2093,7 @@ mod tests {
                 .unwrap(),
             vec![Some(expected_31)]
         );
-        let after_distinct = current.table_state.object_store.io_stats_snapshot();
+        let after_distinct = current.table_state.storage.io_stats_snapshot();
         assert_eq!(after_distinct.read_bytes, before.read_bytes);
         assert_eq!(
             resolve_row_ids(&current, &[31], true)
@@ -2157,11 +2107,7 @@ mod tests {
             vec![Some(expected_7)]
         );
         assert_eq!(
-            current
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            current.table_state.storage.io_stats_snapshot().read_bytes,
             after_distinct.read_bytes
         );
         let batch = current
@@ -2182,17 +2128,13 @@ mod tests {
         let dataset = cold_dataset(shuffled_dataset(true, true).await, 1 << 20, 1 << 20);
         let expected_7 = scan_address(&dataset, 1).await;
         let expected_31 = scan_address(&dataset, 33).await;
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         for fragment in dataset.manifest.fragments.iter() {
             read_row_id_sequence(&dataset, fragment).await.unwrap();
         }
-        let source_bytes = dataset
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_bytes
-            - before.read_bytes;
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let source_bytes =
+            dataset.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes;
+        let before = dataset.table_state.storage.io_stats_snapshot();
         let (first, other) = tokio::join!(
             resolve_row_ids(&dataset, &[7], true),
             resolve_row_ids(&dataset, &[31], true)
@@ -2200,12 +2142,7 @@ mod tests {
         assert_eq!(first.unwrap().unwrap(), vec![Some(expected_7)]);
         assert_eq!(other.unwrap().unwrap(), vec![Some(expected_31)]);
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes
-                - before.read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes,
             source_bytes
         );
         let fragment = dataset
@@ -2268,7 +2205,7 @@ mod tests {
             result = &mut pending => panic!("cold query unexpectedly completed: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(200),
             resolve_row_ids(&dataset, &[7], true),
@@ -2279,11 +2216,7 @@ mod tests {
         .unwrap();
         assert_eq!(result, vec![Some(expected)]);
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes
         );
     }
@@ -2314,17 +2247,13 @@ mod tests {
                     .unwrap(),
             );
         }
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         let other = prepare_shared(&dataset, fragment, &key, &[7])
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&held, &other));
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes
         );
         let weak = Arc::downgrade(&held);
@@ -2405,7 +2334,7 @@ mod tests {
     async fn allocation_bound_rejects_only_out_of_range_requests_without_io() {
         let dataset = super::super::cache::tests::dataset(true).await;
         let bound = dataset.manifest.next_row_id;
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         for ids in [vec![bound, bound], vec![bound, u64::MAX], vec![]] {
             assert_eq!(
                 resolve_row_ids(&dataset, &ids, true)
@@ -2416,11 +2345,7 @@ mod tests {
             );
         }
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_iops,
+            dataset.table_state.storage.io_stats_snapshot().read_iops,
             before.read_iops
         );
         let expected = scan_address(&dataset, 7).await;
@@ -2500,7 +2425,7 @@ mod tests {
                 load_deletions(&dataset, fragment, identity).await.unwrap();
             }
         }
-        let before = dataset.table_state.object_store.io_stats_snapshot();
+        let before = dataset.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &[0], true)
                 .await
@@ -2509,11 +2434,7 @@ mod tests {
             [Some(RowAddress::new_from_parts(0, 0))]
         );
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            dataset.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "preparing inline mappings must reuse the already cached deletion vectors"
         );
@@ -2528,7 +2449,7 @@ mod tests {
         let metadata = fragment.metadata();
         assert!(metadata.deletion_file.as_ref().unwrap().inline.is_none());
 
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let before = store.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&dataset, &[2, 1, 40], true)
@@ -2554,7 +2475,7 @@ mod tests {
         let identity = deletion_identity(&dataset, metadata, true)
             .unwrap()
             .unwrap();
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let before = store.io_stats_snapshot();
         let (from_resolver, from_fragment) = tokio::try_join!(
             load_deletions(&dataset, metadata, identity),
@@ -2593,7 +2514,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let before = current.table_state.object_store.io_stats_snapshot();
+        let before = current.table_state.storage.io_stats_snapshot();
         assert_eq!(
             resolve_row_ids(&current, &ids, true)
                 .await
@@ -2602,11 +2523,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            current
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            current.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "append must preserve prepared shuffled fragment lookups"
         );
@@ -2628,23 +2545,19 @@ mod tests {
             .iter()
             .find(|f| f.deletion_file.is_some())
             .unwrap();
-        let before = current.table_state.object_store.io_stats_snapshot();
+        let before = current.table_state.storage.io_stats_snapshot();
         let file = changed.deletion_file.as_ref().unwrap();
         lance_table::io::deletion::read_deletion_file(
             changed.id,
             file,
             &current.table_view().dataset_dir_for_deletion(file).unwrap(),
-            current.object_store(file.base_id).await.unwrap().as_ref(),
+            current.storage(file.base_id).await.unwrap().as_ref(),
         )
         .await
         .unwrap();
-        let deletion_bytes = current
-            .table_state
-            .object_store
-            .io_stats_snapshot()
-            .read_bytes
-            - before.read_bytes;
-        let before = current.table_state.object_store.io_stats_snapshot();
+        let deletion_bytes =
+            current.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes;
+        let before = current.table_state.storage.io_stats_snapshot();
         let deleted = [None, expected[1], None, None];
         assert_eq!(
             resolve_row_ids(&current, &ids, true)
@@ -2654,16 +2567,11 @@ mod tests {
             deleted
         );
         assert_eq!(
-            current
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes
-                - before.read_bytes,
+            current.table_state.storage.io_stats_snapshot().read_bytes - before.read_bytes,
             deletion_bytes,
             "a deletion must read only visibility, never the unchanged row-ID source"
         );
-        let before = current.table_state.object_store.io_stats_snapshot();
+        let before = current.table_state.storage.io_stats_snapshot();
         for _ in 0..3 {
             assert_eq!(
                 resolve_row_ids(&old, &ids, true).await.unwrap().unwrap(),
@@ -2678,11 +2586,7 @@ mod tests {
             );
         }
         assert_eq!(
-            current
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            current.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes
         );
     }
@@ -3138,9 +3042,9 @@ mod tests {
         // Shared-session manifest views with different base_paths must use distinct deletion vectors.
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let store_local = lance_io::object_store::ObjectStore::local();
-        let path_a = object_store::path::Path::from_absolute_path(dir_a.path()).unwrap();
-        let path_b = object_store::path::Path::from_absolute_path(dir_b.path()).unwrap();
+        let store_local = lance_io::storage::Storage::local();
+        let path_a = lance_io::storage::Path::from_absolute_path(dir_a.path()).unwrap();
+        let path_b = lance_io::storage::Path::from_absolute_path(dir_b.path()).unwrap();
         let del_a = lance_table::io::deletion::write_deletion_file(
             &path_a,
             0,
@@ -3369,9 +3273,9 @@ mod tests {
 
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let store_local = lance_io::object_store::ObjectStore::local();
-        let path_a = object_store::path::Path::from_absolute_path(dir_a.path()).unwrap();
-        let path_b = object_store::path::Path::from_absolute_path(dir_b.path()).unwrap();
+        let store_local = lance_io::storage::Storage::local();
+        let path_a = lance_io::storage::Path::from_absolute_path(dir_a.path()).unwrap();
+        let path_b = lance_io::storage::Path::from_absolute_path(dir_b.path()).unwrap();
         let del_a = lance_table::io::deletion::write_deletion_file(
             &path_a,
             65,
@@ -3508,27 +3412,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dataset_cross_bucket_manifest_views_isolate_base_object_stores() {
+    async fn dataset_cross_bucket_manifest_views_isolate_base_storages() {
         #[derive(Debug)]
         struct MultiBucketMemoryProvider {
-            buckets: std::collections::HashMap<String, lance_io::object_store::ObjectStore>,
+            buckets: std::collections::HashMap<String, Arc<dyn lance_io::storage::StorageBackend>>,
         }
 
         #[lance_derive::async_trait]
-        impl lance_io::object_store::ObjectStoreProvider for MultiBucketMemoryProvider {
-            async fn new_store(
+        impl lance_io::storage::StorageProvider for MultiBucketMemoryProvider {
+            async fn new_backend(
                 &self,
                 base_path: url::Url,
-                _params: &lance_io::object_store::ObjectStoreParams,
-            ) -> Result<lance_io::object_store::ObjectStore> {
+                _params: &lance_io::storage::StorageParams,
+            ) -> Result<lance_io::storage::BackendConfig> {
                 let host = base_path.host_str().unwrap_or_default();
-                self.buckets
-                    .get(host)
-                    .cloned()
-                    .ok_or_else(|| Error::invalid_input(format!("unknown mock bucket {host}")))
+                let backend =
+                    self.buckets.get(host).cloned().ok_or_else(|| {
+                        Error::invalid_input(format!("unknown mock bucket {host}"))
+                    })?;
+                let mut config = lance_io::storage::BackendConfig::new(backend, "mockbucket");
+                config.store_prefix = Some(format!("mockbucket${host}"));
+                config.list_is_lexically_ordered = true;
+                Ok(config)
             }
 
-            fn calculate_object_store_prefix(
+            fn calculate_storage_prefix(
                 &self,
                 url: &url::Url,
                 _storage_options: Option<&std::collections::HashMap<String, String>>,
@@ -3537,9 +3445,35 @@ mod tests {
             }
         }
 
-        let store_a = lance_io::object_store::ObjectStore::memory();
-        let store_b = lance_io::object_store::ObjectStore::memory();
-        let root = object_store::path::Path::from("root");
+        let backend_a = lance_io::utils::testing::memory_backend();
+        let backend_b = lance_io::utils::testing::memory_backend();
+        let registry = Arc::new(lance_io::storage::StorageRegistry::default());
+        registry.insert(
+            "mockbucket",
+            Arc::new(MultiBucketMemoryProvider {
+                buckets: [
+                    ("bucket-a".to_owned(), backend_a),
+                    ("bucket-b".to_owned(), backend_b),
+                ]
+                .into_iter()
+                .collect(),
+            }),
+        );
+        let (store_a, _) = lance_io::storage::Storage::from_uri_and_params(
+            registry.clone(),
+            "mockbucket://bucket-a/root",
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let (store_b, _) = lance_io::storage::Storage::from_uri_and_params(
+            registry.clone(),
+            "mockbucket://bucket-b/root",
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let root = lance_io::storage::Path::from("root");
 
         let del_a = lance_table::io::deletion::write_deletion_file(
             &root,
@@ -3569,18 +3503,6 @@ mod tests {
         store_b.copy(&src_b, &dst_b).await.unwrap();
 
         let base = super::super::cache::tests::dataset(false).await;
-        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
-        registry.insert(
-            "mockbucket",
-            Arc::new(MultiBucketMemoryProvider {
-                buckets: [
-                    ("bucket-a".to_owned(), store_a),
-                    ("bucket-b".to_owned(), store_b),
-                ]
-                .into_iter()
-                .collect(),
-            }),
-        );
         let session = Arc::new(Session::new(4 << 20, 4 << 20, registry));
         let mut view_a = base;
         view_a.index_cache = Arc::new(session.index_cache.for_dataset(&view_a.table_state.uri));
@@ -3622,7 +3544,7 @@ mod tests {
             ),
         );
 
-        // Clone shares TableState::base_object_stores, metadata_cache, and session.
+        // Clone shares TableState::base_stores, metadata_cache, and session.
         let mut view_b = view_a.clone();
         Arc::make_mut(&mut view_b.manifest).base_paths.insert(
             1,

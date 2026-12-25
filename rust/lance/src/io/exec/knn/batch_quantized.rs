@@ -30,9 +30,9 @@ use super::batch::ANNIvfBatchExec;
 use super::refine::{ChunkRefiner, EXACT_WORK_BYTES};
 use super::translate_hits_to_row_ids;
 use super::{
-    AnnIndexMetrics, SegmentPreFilter, batch_probe, cached_quantized_partition,
+    AnnIndexMetrics, ResultRestriction, SegmentFilter, batch_probe, cached_quantized_partition,
     capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
-    normalize_query_for_index, quantized_top_k, restrict_to_segment, segment_ownership_mask,
+    normalize_query_for_index, quantized_top_k, restrict_to_segment,
 };
 use crate::Dataset;
 use crate::dataset::rowids::RowAddrToRowId;
@@ -40,6 +40,7 @@ use crate::index::loading::VectorOpenSchedulers;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::{
     VectorQueryContract,
+    search_memory::{PartitionReservation, PartitionSearchMemory, SegmentSearchMemory},
     v2::{load_shared_quantized_partition, quantized_partition_cache_miss},
 };
 use crate::index::vector::vector_segments_row_addr_to_row_id;
@@ -74,7 +75,7 @@ pub(super) async fn vector_open_concurrency(
     for metadata in indices {
         if !seen_bases.contains(&metadata.base_id) {
             seen_bases.push(metadata.base_id);
-            let store = dataset.object_store_for_index(metadata).await?;
+            let store = dataset.storage_for_index(metadata).await?;
             min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
         }
     }
@@ -240,10 +241,10 @@ impl PreFilter for PreparedSegmentMask {
 struct Segment {
     index: Arc<dyn VectorIndex>,
     policy: AutoProbePolicy,
-    pre_filter: Arc<dyn PreFilter>,
-    restriction: Option<Arc<RowAddrMask>>,
+    filter: SegmentFilter,
     cache: Option<QuantizedRefinementCache>,
     ef: Option<usize>,
+    memory: Option<SegmentSearchMemory>,
 }
 
 pub(super) struct QuantizedMetrics {
@@ -281,6 +282,7 @@ pub(super) struct QuantizedBatchSearch {
 impl QuantizedBatchSearch {
     pub(super) async fn prepare(
         exec: ANNIvfBatchExec,
+        memory: Option<Arc<PartitionSearchMemory>>,
         pre_filter: Arc<DatasetPreFilter>,
         options: QuantizedBatchOptions,
         metrics: Arc<AnnIndexMetrics>,
@@ -303,20 +305,24 @@ impl QuantizedBatchSearch {
                 VectorQueryContract::of_index(index.as_ref()),
             )?;
             quantized_metrics.ownership_checks.add(1);
-            let restriction = segment_ownership_mask(dataset, metadata).await?;
-            let segment_filter: Arc<dyn PreFilter> = match &restriction {
-                Some(mask) => Arc::new(SegmentPreFilter::new(pre_filter.clone(), mask.clone())),
-                None => pre_filter.clone(),
-            };
+            // Quantized batches always check each available ownership mask,
+            // even when another segment lacks a fragment bitmap.
+            let mut filter = SegmentFilter::load(
+                dataset,
+                metadata,
+                pre_filter.clone(),
+                ResultRestriction::ByOwnership,
+            )
+            .await?;
             let policy = AutoProbePolicy::from_env(
                 query,
                 index.as_ref(),
                 pre_filter.as_ref(),
-                segment_filter.as_ref(),
+                filter.prefilter.as_ref(),
             )
             .await?;
-            segment_filter.wait_for_ready().await?;
-            if segment_filter.selects_nothing() {
+            filter.prefilter.wait_for_ready().await?;
+            if filter.prefilter.selects_nothing() {
                 metrics.segments_skipped.add(1);
                 continue;
             }
@@ -325,16 +331,20 @@ impl QuantizedBatchSearch {
             } else {
                 None
             };
-            let segment_filter: Arc<dyn PreFilter> = if restriction.is_some() {
-                Arc::new(PreparedSegmentMask(segment_filter.mask()))
-            } else {
-                segment_filter
-            };
+            if filter.result_mask.is_some() {
+                filter.prefilter = Arc::new(PreparedSegmentMask(filter.prefilter.mask()));
+            }
             segments.push(Segment {
+                memory: memory.clone().map(|memory| {
+                    SegmentSearchMemory::for_quantized_batch(
+                        memory,
+                        &index,
+                        is_reranking(index.as_ref(), query),
+                    )
+                }),
                 index,
                 policy,
-                pre_filter: segment_filter,
-                restriction,
+                filter,
                 cache,
                 ef: segment_efs.get(&metadata.uuid).copied(),
             });
@@ -465,26 +475,43 @@ impl QuantizedBatchSearch {
                 async move {
                     let query_index = start + query_index;
                     let row_ids = if let Some((partition_id, distance)) = probe {
-                        let rows = segment.index.partition_size(partition_id);
-                        let work = PartitionWork::new(rows, dim, 1);
-                        let permit = partition_bytes
-                            .acquire_many(work.reserved_bytes as u32)
-                            .instrument(trace_span!("quantized_partition_admission", query_index))
-                            .await
-                            .map_err(|error| DataFusionError::Internal(error.to_string()))?;
-                        self.metrics.partitions_searched.add(1);
-                        let batch = segment
-                            .score(
-                                partition_id,
-                                distance,
-                                &queries[query_index - start],
-                                self.options,
-                                &self.metrics,
-                                &OnceCell::new(),
-                            )
-                            .instrument(trace_span!("quantized_query_score", query_index))
-                            .await?;
-                        drop(permit);
+                        let query = &queries[query_index - start];
+                        let cached =
+                            cached_partition_result(query.1.as_ref(), partition_id, distance).await;
+                        let batch = if let Some(batch) = cached {
+                            self.metrics.partitions_searched.add(1);
+                            batch
+                        } else {
+                            let rows = segment.index.partition_size(partition_id);
+                            let work = PartitionWork::new(rows, dim, 1);
+                            let _permit = partition_bytes
+                                .acquire_many(work.reserved_bytes as u32)
+                                .instrument(trace_span!(
+                                    "quantized_partition_admission",
+                                    query_index
+                                ))
+                                .await
+                                .map_err(|error| DataFusionError::Internal(error.to_string()))?;
+                            // Take the work permit first so a query never holds
+                            // task memory while waiting for that permit.
+                            let reservation = match &segment.memory {
+                                Some(memory) => Some(memory.reserve(partition_id).await),
+                                None => None,
+                            };
+                            self.metrics.partitions_searched.add(1);
+                            segment
+                                .score(
+                                    partition_id,
+                                    distance,
+                                    query,
+                                    self.options,
+                                    &self.metrics,
+                                    &OnceCell::new(),
+                                    &reservation,
+                                )
+                                .instrument(trace_span!("quantized_query_score", query_index))
+                                .await?
+                        };
                         batch
                             .column_by_name(ROW_ID)
                             .ok_or_else(|| {
@@ -558,7 +585,63 @@ fn candidate_batch(start: usize, candidates: Vec<TopHits>) -> DataFusionResult<R
     )?)
 }
 
+async fn cached_partition_result(
+    cache: Option<&QuantizedRefinementCache>,
+    partition_id: usize,
+    dist_q_c: f32,
+) -> Option<RecordBatch> {
+    let cache = cache?;
+    let key = QuantizedRefinementKey {
+        identity: cache.identity,
+        partition_id,
+        dist_q_c,
+    };
+    // Defer miss accounting until scoring. Another query may fill the cache first.
+    let result = cache.cache.get_if_present_with_key(&key).await?;
+    Some(result.0.clone())
+}
+
 impl RankedChunk {
+    /// Merge hits before admission so a fully cached partition needs no
+    /// reservation even if its codes have been evicted.
+    async fn take_cached(
+        &mut self,
+        candidates: &mut [TopHits],
+        concurrency: usize,
+    ) -> DataFusionResult<()> {
+        if self.queries.iter().all(|(_, cache)| cache.is_none()) {
+            return Ok(());
+        }
+        let queries = &self.queries;
+        let assignments = std::mem::take(&mut self.partitions).into_iter().flat_map(
+            |(partition_id, assignments)| {
+                assignments
+                    .into_iter()
+                    .map(move |assignment| (partition_id, assignment))
+            },
+        );
+        let mut results = stream::iter(assignments)
+            .map(|(partition_id, (query_index, dist_q_c))| async move {
+                let cache = queries[query_index].1.as_ref();
+                let batch = cached_partition_result(cache, partition_id, dist_q_c).await;
+                (partition_id, (query_index, dist_q_c), batch)
+            })
+            .buffered(concurrency);
+        while let Some((partition_id, assignment, batch)) = results.next().await {
+            match batch {
+                Some(batch) => {
+                    batch_probe::append_candidates(&batch, &mut candidates[assignment.0])?;
+                }
+                None => self
+                    .partitions
+                    .entry(partition_id)
+                    .or_default()
+                    .push(assignment),
+            }
+        }
+        Ok(())
+    }
+
     async fn prefers_independent(
         &self,
         segment: &Segment,
@@ -656,13 +739,17 @@ impl Segment {
 
     async fn search_shared(
         &self,
-        ranked: RankedChunk,
+        mut ranked: RankedChunk,
         options: QuantizedBatchOptions,
         metrics: &AnnIndexMetrics,
         candidates: &mut [TopHits],
         dim: usize,
         cpu_count: usize,
     ) -> DataFusionResult<()> {
+        let probed = ranked.partitions.len();
+        ranked.take_cached(candidates, cpu_count).await?;
+        let fully_cached = probed - ranked.partitions.len();
+        metrics.partitions_searched.add(fully_cached);
         let (concurrency, scorers) = partition_parallelism(cpu_count, ranked.partitions.len());
         let work = ranked
             .partitions
@@ -675,7 +762,9 @@ impl Segment {
         run_partition_work(
             work,
             concurrency,
-            |(partition_id, assignments), work| {
+            self.memory.as_ref(),
+            |(partition_id, _)| *partition_id,
+            |(partition_id, assignments), work, reservation| {
                 self.search_partition(
                     partition_id,
                     assignments,
@@ -683,6 +772,7 @@ impl Segment {
                     options,
                     metrics,
                     work.scorers,
+                    reservation,
                 )
             },
             |results| {
@@ -695,6 +785,7 @@ impl Segment {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_partition(
         &self,
         partition_id: usize,
@@ -703,13 +794,15 @@ impl Segment {
         options: QuantizedBatchOptions,
         metrics: &AnnIndexMetrics,
         scorers: usize,
+        reservation: Option<Arc<PartitionReservation>>,
     ) -> DataFusionResult<Vec<(usize, RecordBatch)>> {
-        // Load lazily so an all-hit partition does not need quantized codes.
-        let loaded = OnceCell::new();
         metrics.partitions_searched.add(1);
+        // Share one load across assignments that still miss at scoring time.
+        let loaded = OnceCell::new();
         stream::iter(assignments)
             .map(|(query_index, dist_q_c)| {
                 let loaded = &loaded;
+                let reservation = &reservation;
                 async move {
                     let batch = self
                         .score(
@@ -719,6 +812,7 @@ impl Segment {
                             options,
                             metrics,
                             loaded,
+                            reservation,
                         )
                         .await?;
                     Ok((query_index, batch))
@@ -729,6 +823,7 @@ impl Segment {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn score<'a>(
         &'a self,
         partition_id: usize,
@@ -737,14 +832,13 @@ impl Segment {
         options: QuantizedBatchOptions,
         metrics: &'a AnnIndexMetrics,
         loaded: &OnceCell<Box<dyn crate::index::vector::ivf::v2::SharedQuantizedPartition + 'a>>,
+        reservation: &Option<Arc<PartitionReservation>>,
     ) -> DataFusionResult<RecordBatch> {
         let (query, cache) = query;
         cached_quantized_partition(cache.as_ref(), partition_id, dist_q_c, || async {
             let mut query = query.clone();
             query.dist_q_c = dist_q_c;
-            let rerank = self.index.index_type() == IndexType::IvfRq
-                && query.lower_bound.is_none()
-                && query.upper_bound.is_none();
+            let rerank = is_reranking(self.index.as_ref(), &query);
             if self.index.index_type() == IndexType::IvfRq && !rerank {
                 query.approx_mode = ApproxMode::Accurate;
             }
@@ -753,14 +847,17 @@ impl Segment {
                     load_shared_quantized_partition(
                         self.index.as_ref(),
                         partition_id,
-                        self.pre_filter.clone(),
+                        self.filter.prefilter.clone(),
                         &metrics.index_metrics,
                         rerank.then_some(options.candidate_limit),
+                        reservation.clone(),
                     )
                 })
                 .await?;
-            let batch =
-                restrict_to_segment(partition.search(&query).await?, self.restriction.as_deref())?;
+            let batch = restrict_to_segment(
+                partition.search(&query).await?,
+                self.filter.result_mask.as_deref(),
+            )?;
             if rerank {
                 Ok(quantized_top_k(&batch, &query)?)
             } else {
@@ -769,6 +866,14 @@ impl Segment {
         })
         .await
     }
+}
+
+/// RaBitQ range filters need accurate distances during candidate selection.
+/// Unbounded searches can use fast discovery followed by accurate reranking.
+fn is_reranking(index: &dyn VectorIndex, query: &Query) -> bool {
+    index.index_type() == IndexType::IvfRq
+        && query.lower_bound.is_none()
+        && query.upper_bound.is_none()
 }
 
 fn partition_parallelism(cpu_count: usize, partition_count: usize) -> (usize, usize) {
@@ -806,10 +911,13 @@ impl PartitionWork {
     }
 }
 
+/// Check both the local work limit and task-pool admission before scheduling.
 async fn run_partition_work<T, R, F: Future<Output = DataFusionResult<R>>>(
     partitions: impl Iterator<Item = (T, PartitionWork)>,
     concurrency: usize,
-    search: impl Fn(T, PartitionWork) -> F,
+    memory: Option<&SegmentSearchMemory>,
+    partition_id: impl Fn(&T) -> usize,
+    search: impl Fn(T, PartitionWork, Option<Arc<PartitionReservation>>) -> F,
     mut consume: impl FnMut(R) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     let mut partitions = partitions.peekable();
@@ -817,16 +925,32 @@ async fn run_partition_work<T, R, F: Future<Output = DataFusionResult<R>>>(
     let mut active_bytes = 0usize;
     loop {
         while active.len() < concurrency {
-            let Some((_, work)) = partitions.peek() else {
+            let Some((partition, work)) = partitions.peek() else {
                 break;
             };
             if active_bytes + work.reserved_bytes > PARTITION_WORK_BYTES {
                 break;
             }
+            let reservation = match memory {
+                None => None,
+                // Poll active searches to release their reservations. Waiting
+                // here for capacity would stall those same futures.
+                Some(memory) => {
+                    let id = partition_id(partition);
+                    match memory.try_reserve(id).await {
+                        Some(reservation) => Some(reservation),
+                        None if active.is_empty() => Some(memory.reserve(id).await),
+                        None => break,
+                    }
+                }
+            };
             if let Some((partition, work)) = partitions.next() {
                 let search = &search;
                 active.push(async move {
-                    Ok::<_, DataFusionError>((work.reserved_bytes, search(partition, work).await?))
+                    Ok::<_, DataFusionError>((
+                        work.reserved_bytes,
+                        search(partition, work, reservation).await?,
+                    ))
                 });
                 active_bytes += work.reserved_bytes;
             }
@@ -847,6 +971,7 @@ mod tests {
 
     use arrow_array::record_batch;
     use datafusion::execution::context::SessionConfig;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use futures::future::pending;
     use lance_core::cache::{CacheKey, CacheNamespace, KeyBuilder, LanceCache, QuickCacheBackend};
     use tokio::sync::Semaphore;
@@ -903,7 +1028,9 @@ mod tests {
         let mut scheduled = std::pin::pin!(run_partition_work(
             work,
             concurrency,
-            |id, work| {
+            None,
+            |id| *id,
+            |id, work, _| {
                 let active = &active;
                 let gates = &gates;
                 async move {
@@ -937,15 +1064,28 @@ mod tests {
         scheduled.await.unwrap();
     }
 
+    #[rstest::rstest]
+    #[case::work_budget(None, 4)]
+    #[case::two_fit(Some(8), 2)]
+    #[case::exhausted(Some(0), 1)]
     #[tokio::test]
-    async fn test_batch_knn_quantized_refinement_partition_work_byte_admission() {
+    async fn test_batch_knn_quantized_refinement_partition_work_byte_admission(
+        #[case] capacity: Option<usize>,
+        #[case] width: usize,
+    ) {
+        let pool =
+            capacity.map(|bytes| Arc::new(GreedyMemoryPool::new(bytes)) as Arc<dyn MemoryPool>);
+        let memory = pool.as_ref().map(|pool| {
+            let search = PartitionSearchMemory::for_pool(pool).unwrap();
+            SegmentSearchMemory::with_partition_bytes(search, &[4; 6])
+        });
         let gates: Vec<_> = (0..6).map(|_| Semaphore::new(0)).collect();
         let active = RefCell::new(BTreeMap::new());
         let bytes = PARTITION_WORK_BYTES / 4;
         let work = (0..6).map(|id| {
             let rows = match id {
-                // Both must run by themselves, even when reducing the scorer
-                // count makes the first reservation small enough to fit.
+                // A partition that fits with only one scorer and a partition
+                // whose size overflows must each run alone.
                 4 => PARTITION_WORK_BYTES / (32 * 4 + 64),
                 5 => usize::MAX,
                 _ => bytes / (32 * 4 + 64 * 2),
@@ -955,10 +1095,13 @@ mod tests {
         let mut scheduled = std::pin::pin!(run_partition_work(
             work,
             8,
-            |id, work| {
+            memory.as_ref(),
+            |id| *id,
+            |id, work, reservation| {
                 let active = &active;
                 let gates = &gates;
                 async move {
+                    assert_eq!(reservation.is_some(), capacity.is_some());
                     active
                         .borrow_mut()
                         .insert(id, (work.reserved_bytes, work.scorers));
@@ -969,23 +1112,24 @@ mod tests {
             },
             |()| Ok(()),
         ));
-        assert!(futures::poll!(scheduled.as_mut()).is_pending());
-        assert_eq!(
-            *active.borrow(),
-            BTreeMap::from_iter((0..4).map(|id| (id, (bytes, 2))))
-        );
-        for gate in &gates[..4] {
-            gate.add_permits(1);
-        }
-        for (id, gate) in gates.iter().enumerate().skip(4) {
+        for (start, gate) in gates.iter().enumerate() {
             assert!(futures::poll!(scheduled.as_mut()).is_pending());
-            assert_eq!(
-                *active.borrow(),
-                BTreeMap::from([(id, (PARTITION_WORK_BYTES, 1))])
-            );
+            let expected = if start < 4 {
+                let end = (start + width).min(4);
+                BTreeMap::from_iter((start..end).map(|id| (id, (bytes, 2))))
+            } else {
+                BTreeMap::from([(start, (PARTITION_WORK_BYTES, 1))])
+            };
+            assert_eq!(*active.borrow(), expected);
+            if let Some(pool) = &pool {
+                assert_eq!(pool.reserved(), 4 * expected.len());
+            }
             gate.add_permits(1);
         }
         scheduled.await.unwrap();
+        if let Some(pool) = pool {
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     #[test]
@@ -1033,7 +1177,9 @@ mod tests {
             run_partition_work(
                 work,
                 2,
-                |_, _| async {
+                None,
+                |id| *id,
+                |_, _, _| async {
                     filter.wait_for_ready().await?;
                     assert!(Arc::ptr_eq(&mask, &filter.mask()));
                     assert!(!filter.is_empty());
@@ -1067,7 +1213,9 @@ mod tests {
             let mut scheduled = std::pin::pin!(run_partition_work(
                 work,
                 1,
-                |id, _| {
+                None,
+                |id| *id,
+                |id, _, _| {
                     let cache = &cache;
                     let started = &started;
                     async move {

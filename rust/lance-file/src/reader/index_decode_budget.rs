@@ -800,7 +800,7 @@ impl FileReader {
     }
 }
 
-fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
+pub(super) fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
     let Error::Backpressure { message, .. } = err else {
         return false;
     };
@@ -1166,8 +1166,8 @@ mod tests {
 
         let budget = CountingBudget::new(8 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let file = scan
             .open_file_with_payload_read_budget(
@@ -1294,8 +1294,8 @@ mod tests {
 
         let budget = CountingBudget::new(8 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let file = scan
             .open_file_with_payload_read_budget(
@@ -1401,8 +1401,8 @@ mod tests {
 
         let inspect_budget = CountingBudget::new(16 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let inspect_file = scan
             .open_file_with_payload_read_budget(
@@ -1581,8 +1581,8 @@ mod tests {
         // 1. Refuse before any data read when budget lacks scattered-range sizing workspace.
         let tight = CountingBudget::new(8 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let tight_file = scan
             .open_file_with_payload_read_budget(
@@ -1706,8 +1706,8 @@ mod tests {
 
         let budget = CountingBudget::new(8 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let file = scan
             .open_file_with_payload_read_budget(
@@ -1802,7 +1802,7 @@ mod tests {
         .await;
 
         // Patch raw non-UTF-8 byte values into both Schema.metadata and Field.metadata.
-        let orig = fs.object_store.read_one_all(&fs.tmp_path).await.unwrap();
+        let orig = fs.storage.read_one_all(&fs.tmp_path).await.unwrap();
         let footer = FileReader::decode_footer(&orig).unwrap();
         let gbo_slice = orig.slice(
             footer.global_buff_offsets_start as usize..(orig.len() - crate::reader::FOOTER_LEN),
@@ -1868,11 +1868,11 @@ mod tests {
         patched.extend_from_slice(crate::format::MAGIC);
 
         let patched_path = lance_core::utils::tempfile::TempObjFile::default();
-        fs.object_store.put(&patched_path, &patched).await.unwrap();
+        fs.storage.put(&patched_path, &patched).await.unwrap();
 
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let ordinary_file = scan
             .open_file(&patched_path, &CachedFileSize::unknown())
@@ -1978,8 +1978,8 @@ mod tests {
 
         let budget = CountingBudget::new(8 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let file = scan
             .open_file_with_payload_read_budget(
@@ -2172,8 +2172,8 @@ mod tests {
 
         let budget = CountingBudget::new(8 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let file = scan
             .open_file_with_payload_read_budget(
@@ -2274,8 +2274,8 @@ mod tests {
 
         let budget = CountingBudget::new(32 << 20);
         let scan = ScanScheduler::new(
-            fs.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&fs.object_store),
+            fs.storage.clone(),
+            SchedulerConfig::max_bandwidth(&fs.storage),
         );
         let file = scan
             .open_file_with_payload_read_budget(

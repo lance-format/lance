@@ -58,6 +58,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
+use lance_select::MaskDomain;
 use tracing::instrument;
 
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
@@ -504,7 +505,7 @@ impl Scanner {
                 }
 
                 let byte_width = field.data_type().byte_width_opt();
-                let is_cloud = self.dataset.table_state.object_store.as_ref().is_cloud();
+                let is_cloud = self.dataset.table_state.storage.as_ref().is_cloud();
                 if is_cloud {
                     byte_width.is_some_and(|bw| bw < 1000)
                 } else {
@@ -814,6 +815,30 @@ impl Scanner {
     }
 
     pub(super) fn validate_options(&self) -> Result<()> {
+        if let Some(minimum) = self.minimum_should_match {
+            let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
+                self.full_text_query.as_ref().map(|q| &q.query)
+            else {
+                return Err(Error::invalid_input(
+                    "minimum_should_match requires a root Boolean full-text query",
+                ));
+            };
+            if minimum > query.should.len() {
+                return Err(Error::invalid_input(format!(
+                    "minimum_should_match {minimum} exceeds the {} SHOULD clauses",
+                    query.should.len()
+                )));
+            }
+            if self.pagination.is_some()
+                || self.nearest.is_some()
+                || self.minhash_query.is_some()
+                || self.filter.query_filter.is_some()
+            {
+                return Err(Error::not_supported(
+                    "minimum_should_match does not support cursor pagination or combined search queries",
+                ));
+            }
+        }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
         }
@@ -928,7 +953,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
+    pub(super) fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
         let references_row_offset = |expr: &Expr| {
             Planner::column_names_in_expr(expr)
                 .iter()
@@ -963,6 +988,14 @@ impl Scanner {
         }
 
         (early_expr, conjunction(late))
+    }
+
+    pub(super) fn has_missing_row_counts(&self) -> bool {
+        self.fragments
+            .as_ref()
+            .unwrap_or_else(|| self.dataset.fragments())
+            .iter()
+            .any(|fragment| fragment.physical_rows.is_none())
     }
 
     pub(super) async fn create_filter_plan(
@@ -1001,28 +1034,10 @@ impl Scanner {
             let filter_plan =
                 create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
-            // This tests if any of the fragments are missing the physical_rows property (old style)
-            // If they are then we cannot use scalar indices
-            let filter_plan = if filter_plan.index_query.is_some() {
-                let fragments = if let Some(fragments) = self.fragments.as_ref() {
-                    fragments
-                } else {
-                    self.dataset.fragments()
-                };
-                let mut has_missing_row_count = false;
-                for frag in fragments {
-                    if frag.physical_rows.is_none() {
-                        has_missing_row_count = true;
-                        break;
-                    }
-                }
-                if has_missing_row_count {
-                    // We need row counts to use scalar indices.  If we don't have them then
-                    // fallback to a non-indexed filter
-                    create_filter_plan(early_expr.clone(), &index_info, false)?
-                } else {
-                    filter_plan
-                }
+            // Scalar index execution requires physical row counts for the scan scope.
+            let filter_plan = if filter_plan.index_query.is_some() && self.has_missing_row_counts()
+            {
+                create_filter_plan(early_expr, &index_info, false)?
             } else {
                 filter_plan
             };
@@ -1322,7 +1337,10 @@ impl Scanner {
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
 
-        let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        let deferred_filter_columns = filter_plan
+            .post_materialization_expr()
+            .map(Planner::column_names_in_expr);
+        let has_deferred_filter = deferred_filter_columns.is_some();
         if require_full
             && !empty_scope
             && (has_deferred_filter || !filter_plan.expr_filter_plan.is_exact_index_search())
@@ -1357,14 +1375,26 @@ impl Scanner {
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         let mut prefix_fetch = None;
+        // Exported FTS plans expose their overlay block as row IDs to codecs.
+        // A local scan can keep the physical addresses from overlay coverage.
+        let fts_overlay_domain = match target {
+            PlanTarget::Native => MaskDomain::RowAddress,
+            PlanTarget::External | PlanTarget::AggregateSplit => MaskDomain::RowId,
+        };
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
             &full_text_query,
             &self.minhash_query,
         ) {
-            (Some(_), None, None) => self.vector_search_source(&mut filter_plan).await?,
-            (None, Some(query), None) => self.fts_search_source(&mut filter_plan, query).await?,
+            (Some(_), None, None) => {
+                self.vector_search_source(&mut filter_plan, fts_overlay_domain)
+                    .await?
+            }
+            (None, Some(query), None) => {
+                self.fts_search_source(&mut filter_plan, query, fts_overlay_domain)
+                    .await?
+            }
             (None, None, Some(query)) => {
                 self.minhash_search_source(&mut filter_plan, query).await?
             }
@@ -1404,9 +1434,15 @@ impl Scanner {
                     is_index_ordered = prefix_fetch.is_none();
                     ordered_read.plan
                 } else {
+                    let mut projection = self.source_projection()?;
+                    if scan_deleted_storage_rows && let Some(columns) = &deferred_filter_columns {
+                        // Deleted rows have no row id for a later take to fetch predicate inputs.
+                        projection = projection.union_columns(columns, OnMissing::Ignore)?;
+                    }
                     let planned_read = self
                         .filtered_read_source(
                             &mut filter_plan.expr_filter_plan,
+                            projection,
                             has_deferred_filter,
                             session,
                         )
@@ -1530,12 +1566,12 @@ impl Scanner {
                     OnMissing::Ignore,
                 )?;
             }
-            if let Some(post_expr) = filter_plan.post_materialization_expr() {
+            if let Some(columns) = deferred_filter_columns {
                 // The deferred predicate can reference columns the early read
                 // never loaded, such as `x` in `x > 3 OR _rowoffset < 2`.
                 pre_filter_projection = pre_filter_projection
-                    .union_columns(Planner::column_names_in_expr(post_expr), OnMissing::Ignore)?
-                    .union_columns([ROW_ADDR], OnMissing::Ignore)?;
+                    .union_columns(columns, OnMissing::Ignore)?
+                    .with_row_addr();
             }
             plan = self.take(plan, pre_filter_projection)?;
         }
@@ -1865,10 +1901,10 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use crate::dataset::Dataset;
@@ -2352,7 +2388,9 @@ mod tests {
             .await?;
         scan.limit(Some(4), Some(2))?;
         let plan = scan.create_native_plan().await?;
-        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        // The uncovered fragment defers `payload` to a take above the paged index read.
+        let take = find_filtered_read(plan.as_ref()).expect("payload take");
+        let read = find_filtered_read(take.children()[0].as_ref()).expect("native scalar read");
         let selected = read
             .get_or_create_plan(Arc::new(TaskContext::default()))
             .await?;
@@ -2385,8 +2423,8 @@ mod tests {
             .await?;
         let tracker = Arc::new(IOTracker::default());
         let dataset = DatasetBuilder::from_uri(dir.as_str())
-            .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2952,8 +2990,8 @@ mod tests {
             .unwrap();
         let tracker = Arc::new(IOTracker::default());
         let dataset = crate::dataset::builder::DatasetBuilder::from_uri(data_dir.as_str())
-            .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()
@@ -2976,6 +3014,7 @@ mod tests {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
+                MaskDomain::RowAddress,
             )
             .await
             .unwrap();
@@ -3027,15 +3066,21 @@ mod tests {
                 .collect(),
         );
         oracle.filter(predicate).unwrap();
-        oracle.use_scalar_index(false).with_row_id();
+        oracle
+            .use_scalar_index(false)
+            .with_row_id()
+            .with_row_address();
         oracle.project::<&str>(&[]).unwrap();
-        let expected = oracle.try_into_batch().await.unwrap();
-        let expected: BTreeSet<_> = expected[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .copied()
-            .collect();
+        let oracle = oracle.try_into_batch().await.unwrap();
+        let expected_in = |identity: &str| -> BTreeSet<_> {
+            oracle[identity]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect()
+        };
+        let expected = expected_in(ROW_ID);
         if plan.schema() == *IndexExprResultWireFormat::ThreeVariant.schema() {
             assert_eq!(batches.len(), 1);
             let (result, coverage) =
@@ -3061,17 +3106,21 @@ mod tests {
                 ))
             );
         } else {
+            // A scanned source identifies rows the way its consumer asked,
+            // except without stable row ids, where it keeps `_rowid`.
+            let identity = if stable_row_ids { ROW_ADDR } else { ROW_ID };
+            assert!(plan.schema().column_with_name(identity).is_some());
             let actual: BTreeSet<_> = batches
                 .iter()
                 .flat_map(|batch| {
-                    batch[ROW_ID]
+                    batch[identity]
                         .as_primitive::<UInt64Type>()
                         .values()
                         .iter()
                         .copied()
                 })
                 .collect();
-            assert_eq!(actual, expected);
+            assert_eq!(actual, expected_in(identity));
         }
     }
 

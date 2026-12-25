@@ -47,7 +47,7 @@ use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
 use super::adaptive_probe::interpolate_budget;
-use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, prefilter_for_segment};
+use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, ResultRestriction, SegmentFilter};
 use crate::dataset::Dataset;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
@@ -400,7 +400,12 @@ pub async fn warp_score(
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Vec<Stride>>> {
     let segment_filters = try_join_all(selection.segments.iter().map(|segment| {
-        prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
+        SegmentFilter::load(
+            dataset,
+            &segment.metadata,
+            pre_filter.clone(),
+            ResultRestriction::ByOwnership,
+        )
     }))
     .await?;
     let conversions = selection
@@ -453,7 +458,7 @@ pub async fn warp_score(
     let prepared = stream::iter(partitions)
         .map(|(segment_id, partition, tokens)| {
             let segment = &selection.segments[segment_id];
-            let pre_filter = segment_filters[segment_id].clone();
+            let pre_filter = segment_filters[segment_id].prefilter.clone();
             let to_similarity = conversions[segment_id];
             async move {
                 let (prepared, holder) = if segment.index.partition_size(partition) == 0 {
@@ -1829,10 +1834,15 @@ mod tests {
     ) -> Vec<Vec<Stride>> {
         let mut strides = vec![Vec::new(); selection.query_tokens.len()];
         for segment in &selection.segments {
-            let pre_filter =
-                prefilter_for_segment(dataset.clone(), &segment.metadata, pre_filter.clone())
-                    .await
-                    .unwrap();
+            let pre_filter = SegmentFilter::load(
+                dataset,
+                &segment.metadata,
+                pre_filter.clone(),
+                ResultRestriction::ByOwnership,
+            )
+            .await
+            .unwrap()
+            .prefilter;
             let to_similarity =
                 cosine_similarity_conversion(segment.index.as_ref(), segment.metadata.uuid)
                     .unwrap();

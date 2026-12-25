@@ -223,6 +223,16 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
     fn allows_byte_wide_fsl_booleans(&self) -> bool {
         false
     }
+
+    /// Whether a full-zip page may store a packed struct that has only
+    /// fixed-width children.
+    ///
+    /// Lance 2.1 and 2.2 define that layout only for mini-block pages. Strategies
+    /// for those versions keep the default, which writes wide packed structs as
+    /// mini-blocks as long as a chunk can hold their rows.
+    fn allows_fixed_packed_struct_full_zip(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn compress_required_block(

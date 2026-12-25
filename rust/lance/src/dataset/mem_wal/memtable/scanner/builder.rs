@@ -32,7 +32,7 @@ use crate::dataset::mem_wal::scanner::{
 
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::{
-    FtsMemQuery, MemQuery, SearchOptions, VectorMemQuery, plan_filter, plan_scoped_filter,
+    FtsMemQuery, SearchOptions, VectorMemQuery, plan_filter, plan_scoped_filter,
 };
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
@@ -1358,16 +1358,28 @@ impl MemTableScanner {
             validate_pk_types(&self.schema, pk_columns)?;
         }
 
-        // With a prefilter we use brute force rather than HNSW because graph
+        // With a prefilter we use brute force rather than an ANN index because
         // traversal cannot honor an arbitrary predicate. With PK rewrites, we
         // also need exact newest-before-top-k semantics: a stale near vector
-        // must not consume an HNSW top-k slot and hide the next live row. Pure
-        // append-only PK data can still use HNSW safely. This relies on
-        // `IndexStore` marking PK overrides before advancing the visible batch
-        // watermark, so any snapshot that sees a rewrite also sees the flag.
+        // must not consume a top-k slot and hide the next live row. Pure
+        // append-only PK data can always use the index; once overrides exist,
+        // indexed search remains safe iff `IndexStore` has a complete
+        // `SupersededLog` and the answering index natively filters superseded
+        // rows. Raw scans (`pk_columns.is_none()`) leave `dedup_pk = false` so
+        // superseded rows are always retained.
+        let mem_query = query.mem_query()?;
+        let answering_index = self.indexes.index_answering(&query.column, &mem_query);
+        let dedup_pk = pk_columns.is_some();
         let hnsw_safe_with_pk = pk_columns
             .as_ref()
-            .map(|_| self.indexes.has_pk_index() && !self.indexes.pk_has_overrides())
+            .map(|_| {
+                self.indexes.has_pk_index()
+                    && (!self.indexes.pk_has_overrides()
+                        || (self.indexes.superseded_log_is_complete()
+                            && answering_index
+                                .as_ref()
+                                .is_some_and(|idx| idx.supports_superseded_filtering())))
+            })
             .unwrap_or(true);
         // A distance lower bound excludes the *nearest* rows, and
         // `VectorIndexExec` can only drop them after the graph search has
@@ -1380,17 +1392,20 @@ impl MemTableScanner {
             && filter_predicate.is_none()
             && hnsw_safe_with_pk
             && hnsw_safe_with_bounds
-            && self.has_index_for(&query.column, &query.mem_query()?)
+            && answering_index.is_some()
         {
-            Arc::new(VectorIndexExec::new(
-                self.batch_store.clone(),
-                self.indexes.clone(),
-                query.clone(),
-                max_readable,
-                projection_indices,
-                base_schema,
-                self.with_row_id,
-            )?)
+            Arc::new(
+                VectorIndexExec::new(
+                    self.batch_store.clone(),
+                    self.indexes.clone(),
+                    query.clone(),
+                    max_readable,
+                    projection_indices,
+                    base_schema,
+                    self.with_row_id,
+                )?
+                .with_dedup_pk(dedup_pk),
+            )
         } else {
             let mut exec = MemTableBruteForceVectorExec::new(
                 self.batch_store.clone(),
@@ -1536,11 +1551,6 @@ impl MemTableScanner {
             }
         }
         Ok(Some(indices))
-    }
-
-    /// Whether some index on `column` can answer `query`.
-    fn has_index_for(&self, column: &str, query: &dyn MemQuery) -> bool {
-        self.indexes.index_answering(column, query).is_some()
     }
 }
 

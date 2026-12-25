@@ -3,9 +3,10 @@
 
 //! Interleave helpers for `skip_null` updates, shared by the hash and sort-merge join strategies.
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_buffer::NullBuffer;
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DataType};
 use arrow_select::interleave::interleave;
 
 use crate::Result;
@@ -13,6 +14,26 @@ use crate::Result;
 /// Returns the top-level (logical) null mask of `array`, or `None` if it has no nulls.
 pub(in crate::dataset) fn null_mask(array: &dyn Array) -> Option<NullBuffer> {
     array.logical_nulls().filter(|nulls| nulls.null_count() > 0)
+}
+
+/// Estimates additional storage for a logical validity mask before building the join.
+/// Nullable values can require a new bitmap even when the array has no physical nulls.
+pub(in crate::dataset) fn null_mask_allocation_bytes(array: &dyn Array) -> usize {
+    let is_allocated = match array.data_type() {
+        DataType::Null | DataType::RunEndEncoded(_, _) | DataType::Union(_, _) => {
+            array.is_nullable()
+        }
+        // Arrow reuses the keys' bitmap only if the values have none, even an all-valid one.
+        DataType::Dictionary(_, _) => {
+            array.is_nullable() && array.as_any_dictionary().values().logical_nulls().is_some()
+        }
+        _ => false,
+    };
+    if is_allocated {
+        array.len().div_ceil(8).next_multiple_of(64)
+    } else {
+        0
+    }
 }
 
 /// Interleaves one column from `arrays`, keeping the fallback value wherever the selected value

@@ -22,7 +22,7 @@ use lance_core::cache::{CacheKey, LanceCache};
 use lance_core::deepsize::DeepSizeOf;
 
 // A shared manifest also covers older snapshots without a transaction UUID.
-pub(super) fn same_snapshot(source: &Dataset, target: &Dataset) -> bool {
+pub fn same_snapshot(source: &Dataset, target: &Dataset) -> bool {
     std::ptr::eq(source.manifest(), target.manifest())
         || source
             .snapshot_identity()

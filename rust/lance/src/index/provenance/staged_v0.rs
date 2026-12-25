@@ -34,12 +34,33 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     segments: &[IndexMetadata],
     local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    let (sources, unverified) =
+        sources_with_build_receipts(dataset, reuse, segments, local_built_indices).await?;
+    let mut history = History::new(dataset).await?;
+    fragments_with_freshness(
+        &mut history,
+        reuse,
+        &sources,
+        unverified,
+        Freshness::Verified,
+    )
+    .await
+}
+
+/// Only proven contributions can supply postings. Publication also needs
+/// the rejected fragments to invalidate destinations with incomplete inputs.
+pub(super) async fn sources_with_build_receipts(
+    dataset: &Dataset,
+    reuse: &CompactFragReuseIndex,
+    segments: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<(Vec<IndexMetadata>, RoaringBitmap)> {
     let registered = dataset
         .table_view()
         .to_table()
         .load_index_metadata()
         .await?;
-    let mut history = History::new(dataset).await?;
+
     let mut sources = Vec::with_capacity(segments.len());
     let mut unverified = RoaringBitmap::new();
     for mut segment in segments.iter().cloned() {
@@ -52,7 +73,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
             has_registered_match = true;
             if let Some(stored_bitmap) = &stored.fragment_bitmap {
                 let mut projected = stored_bitmap.clone();
-                reuse.remap_fragment_bitmap(&mut projected)?;
+                reuse.remap_fragment_bitmap_for_index(&mut projected, &segment.name)?;
                 known |= stored_bitmap;
                 known |= projected;
             }
@@ -137,14 +158,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
         }
         sources.push(segment);
     }
-    fragments_with_freshness(
-        &mut history,
-        reuse,
-        &sources,
-        unverified,
-        Freshness::Verified,
-    )
-    .await
+    Ok((sources, unverified))
 }
 
 pub(super) struct ValidatedBuild {
@@ -263,6 +277,19 @@ async fn validate_build_from_record(
     else {
         return Ok(None);
     };
+    let physical = physical_coverage(dataset, segment, record, &built).await?;
+    Ok(Some(ValidatedBuild {
+        snapshot: Arc::new(Snapshot::new(built)),
+        physical,
+    }))
+}
+
+pub(super) async fn physical_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: StagedCoverageRecord,
+    built: &Dataset,
+) -> Result<RoaringBitmap> {
     let mut physical: RoaringBitmap = record.fragments.into_iter().collect();
     if let Some(zones) = stored_zone_fragments(dataset, segment).await? {
         let empty_live: RoaringBitmap = built
@@ -273,10 +300,7 @@ async fn validate_build_from_record(
             .collect();
         physical &= zones | empty_live;
     }
-    Ok(Some(ValidatedBuild {
-        snapshot: Arc::new(Snapshot::new(built)),
-        physical,
-    }))
+    Ok(physical)
 }
 
 impl ValidatedBuild {
@@ -444,7 +468,7 @@ pub(in crate::index) async fn restore_staged_v0_sources(
             continue;
         }
         let mut destinations = sources.clone();
-        reuse.remap_fragment_bitmap(&mut destinations)?;
+        reuse.remap_fragment_bitmap_for_index(&mut destinations, &segment.name)?;
         if destinations.is_empty()
             || !destinations.is_subset(&fresh)
             || !destinations.is_disjoint(coverage)
@@ -736,9 +760,9 @@ async fn recover_zoned_v0_sources(
         return Ok(None);
     };
     let mut remapped_restored = restored.clone();
-    reuse.remap_fragment_bitmap(&mut remapped_restored)?;
+    reuse.remap_fragment_bitmap_for_index(&mut remapped_restored, &source.name)?;
     let mut remapped_stored = stored_bitmap.clone();
-    reuse.remap_fragment_bitmap(&mut remapped_stored)?;
+    reuse.remap_fragment_bitmap_for_index(&mut remapped_stored, &registered_entry.name)?;
     if !remapped_restored.is_subset(&remapped_stored) {
         return Ok(None);
     }

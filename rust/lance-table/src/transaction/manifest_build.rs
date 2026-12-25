@@ -43,7 +43,6 @@ use crate::io::{
     commit::CommitHandler,
     manifest::{read_manifest, read_manifest_indexes},
 };
-use crate::rowids::version::build_version_meta;
 use crate::rowids::{read_row_ids, write_row_ids};
 use crate::system_index::frag_reuse::metadata::{is_tagged, validate_flags};
 use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index_entry};
@@ -56,7 +55,9 @@ use crate::system_index::mem_wal::{
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
-use crate::transaction::row_version::resolve_update_version_metadata;
+use crate::transaction::row_version::{
+    init_fresh_fragment_row_metadata, resolve_update_version_metadata,
+};
 use crate::transaction::update_map::apply_update_map;
 use crate::transaction::validate::{
     check_field_decoding_unchanged, merge_fragment_physically_rewritten,
@@ -72,8 +73,8 @@ use lance_core::datatypes::{
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, warn_if_legacy_storage_version};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -302,7 +303,7 @@ impl Transaction {
     /// state (SSTables, WAL entries, MemTables), so the result matches no
     /// point in time. Returns [`Error::NotSupported`].
     async fn refuse_mem_wal_restore(
-        object_store: &ObjectStore,
+        storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
         version: u64,
@@ -315,10 +316,10 @@ impl Transaction {
             Some("target")
         } else if current_manifest.index_section.is_some() {
             let location = commit_handler
-                .resolve_version_location(base_path, current_manifest.version, &object_store.inner)
+                .resolve_version_location(base_path, current_manifest.version, storage)
                 .await?;
             let current_indices =
-                read_manifest_indexes(object_store, &location, current_manifest).await?;
+                read_manifest_indexes(storage, &location, current_manifest).await?;
             has_mem_wal(&current_indices).then_some("current")
         } else {
             None
@@ -334,7 +335,7 @@ impl Transaction {
     }
 
     pub async fn restore_old_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
         version: u64,
@@ -342,6 +343,38 @@ impl Transaction {
         tx_path: &str,
         current_manifest: &Manifest,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        let location = commit_handler
+            .resolve_version_location(base_path, version, storage)
+            .await?;
+        let manifest = read_manifest(storage, &location.path, location.size).await?;
+        ensure_can_read_manifest(&manifest)?;
+        ensure_can_write_manifest(&manifest)?;
+        let indices = read_manifest_indexes(storage, &location, &manifest).await?;
+        Self::restore_loaded_manifest(
+            storage,
+            commit_handler,
+            base_path,
+            (manifest, indices),
+            config,
+            tx_path,
+            current_manifest,
+        )
+        .await
+    }
+
+    /// Restore a manifest and its indices read together by the commit runtime.
+    /// Consume that snapshot directly so a second lookup cannot change the source.
+    #[doc(hidden)]
+    pub async fn restore_loaded_manifest(
+        storage: &Storage,
+        commit_handler: &dyn CommitHandler,
+        base_path: &Path,
+        (mut manifest, indices): (Manifest, Vec<IndexMetadata>),
+        config: &ManifestBuildConfig,
+        tx_path: &str,
+        current_manifest: &Manifest,
+    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        let version = manifest.version;
         // Restore dispatches separately from the prepared build path, and it
         // has no use for a definitions list: ignoring one silently would lose
         // the caller's input.
@@ -350,10 +383,6 @@ impl Transaction {
                 "a complete clustering definitions list can only be committed with UpdateConfig",
             ));
         }
-        let location = commit_handler
-            .resolve_version_location(base_path, version, &object_store.inner)
-            .await?;
-        let mut manifest = read_manifest(object_store, &location.path, location.size).await?;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
         // manifests before apply_feature_flags can clear their unknown bits and
         // republish the referenced files as legacy-compatible.
@@ -369,10 +398,9 @@ impl Transaction {
         }
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
-        let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
-            object_store,
+            storage,
             commit_handler,
             base_path,
             version,
@@ -1154,13 +1182,7 @@ impl Transaction {
                     Self::fragments_with_ids(fragments.clone(), &mut fragment_id)
                         .collect::<Result<Vec<_>>>()?;
                 if let Some(next_row_id) = &mut next_row_id {
-                    Self::assign_row_ids(next_row_id, new_fragments.as_mut_slice())?;
-                    // Add version metadata for all new fragments
-                    for fragment in new_fragments.iter_mut() {
-                        let version_meta = build_version_meta(fragment, new_version);
-                        fragment.last_updated_at_version_meta = version_meta.clone();
-                        fragment.created_at_version_meta = version_meta;
-                    }
+                    init_fresh_fragment_row_metadata(next_row_id, &mut new_fragments, new_version)?;
                 }
                 for fragment in &new_fragments {
                     changed_clustering_references.fragment(fragment);
@@ -1426,13 +1448,7 @@ impl Transaction {
                     fragment_id += 1;
                 }
                 if let Some(next_row_id) = &mut next_row_id {
-                    Self::assign_row_ids(next_row_id, new_fragments.as_mut_slice())?;
-                    // Add version metadata for all new fragments
-                    for fragment in new_fragments.iter_mut() {
-                        let version_meta = build_version_meta(fragment, new_version);
-                        fragment.last_updated_at_version_meta = version_meta.clone();
-                        fragment.created_at_version_meta = version_meta;
-                    }
+                    init_fresh_fragment_row_metadata(next_row_id, &mut new_fragments, new_version)?;
                 }
                 for fragment in &new_fragments {
                     changed_clustering_references.fragment(fragment);
@@ -1682,10 +1698,11 @@ impl Transaction {
                 if let Some(next_row_id) = &mut next_row_id {
                     for (fragment, is_new) in merged_fragments.iter_mut().zip(is_new.iter()) {
                         if *is_new {
-                            Self::assign_row_ids(next_row_id, std::slice::from_mut(fragment))?;
-                            let version_meta = build_version_meta(fragment, new_version);
-                            fragment.last_updated_at_version_meta = version_meta.clone();
-                            fragment.created_at_version_meta = version_meta;
+                            init_fresh_fragment_row_metadata(
+                                next_row_id,
+                                std::slice::from_mut(fragment),
+                                new_version,
+                            )?;
                         } else if let Some(prev) = prev_by_id.get(&fragment.id)
                             && merge_fragment_physically_rewritten(prev, fragment)
                         {
@@ -8706,11 +8723,11 @@ mod tests {
     /// it, without its length prefix.
     async fn write_manifest_message(manifest: &mut Manifest) -> Vec<u8> {
         use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::{WriteExt, Writer};
-        use object_store::path::Path;
 
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("manifest");
         let mut writer = store.create(&path).await.unwrap();
         let pos = crate::io::manifest::write_manifest(writer.as_mut(), manifest, None, None)
@@ -9057,5 +9074,192 @@ mod tests {
             !bm.contains(3),
             "pure-insert fragment 3 MUST NOT be registered as indexed"
         );
+    }
+
+    #[rstest]
+    #[case::with_stable_row_ids(true)]
+    #[case::without_stable_row_ids(false)]
+    fn shared_fresh_row_init_across_append_overwrite_and_merge(#[case] stable: bool) {
+        let make_file = |path: &str| {
+            DataFile::new(
+                path,
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            )
+        };
+        let existing_meta = RowDatasetVersionMeta::from_sequence(
+            &RowDatasetVersionSequence::from_uniform_row_count(2, 1),
+        )
+        .unwrap();
+        let make_existing = |id: u64, rows: usize, row_ids: &[u64]| {
+            let mut frag = Fragment::new(id).with_physical_rows(rows);
+            frag.files = vec![make_file(&format!("existing_{id}.lance"))];
+            if stable {
+                frag.row_id_meta = Some(RowIdMeta::Inline(
+                    write_row_ids(&RowIdSequence::from(row_ids)).into(),
+                ));
+                if rows == 2 {
+                    frag.created_at_version_meta = Some(existing_meta.clone());
+                    frag.last_updated_at_version_meta = Some(existing_meta.clone());
+                }
+            }
+            frag
+        };
+        let stale_meta = RowDatasetVersionMeta::from_sequence(
+            &RowDatasetVersionSequence::from_uniform_row_count(2, 999),
+        )
+        .unwrap();
+        let make_fresh = |path: &str, rows: usize, with_stale_meta: bool| {
+            let mut frag = Fragment::new(0).with_physical_rows(rows);
+            frag.files = vec![make_file(path)];
+            if with_stale_meta {
+                frag.created_at_version_meta = Some(stale_meta.clone());
+                frag.last_updated_at_version_meta = Some(stale_meta.clone());
+            }
+            frag
+        };
+
+        let existing = vec![
+            make_existing(0, 2, &[10, 11]),
+            make_existing(1, 3, &[12, 13, 14]),
+        ];
+        let mut base = if stable {
+            let mut m = make_stable_row_id_manifest(existing.clone());
+            m.next_row_id = 100;
+            m.version = 3;
+            m.update_max_fragment_id();
+            m
+        } else {
+            let mut m = sample_manifest();
+            m.fragments = Arc::new(existing.clone());
+            m.version = 3;
+            m.update_max_fragment_id();
+            m
+        };
+        base.writer_feature_flags = base.reader_feature_flags;
+
+        let extract_row_ids = |frag: &Fragment| match frag.row_id_meta.as_ref().unwrap() {
+            RowIdMeta::Inline(bytes) => read_row_ids(bytes).unwrap().iter().collect::<Vec<_>>(),
+            RowIdMeta::Column => panic!("expected inline row ids"),
+        };
+
+        let (append_out, _) = Transaction::new(
+            base.version,
+            Operation::Append {
+                fragments: vec![
+                    make_fresh("app_a.lance", 2, stable),
+                    make_fresh("app_b.lance", 3, false),
+                ],
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "append.txn", &default_build_config())
+        .unwrap();
+
+        let (overwrite_out, _) = Transaction::new(
+            base.version,
+            Operation::Overwrite {
+                fragments: vec![
+                    make_fresh("ov_a.lance", 2, stable),
+                    make_fresh("ov_b.lance", 3, false),
+                ],
+                schema: base.schema.clone(),
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        )
+        .build_manifest(
+            Some(&base),
+            vec![],
+            "overwrite.txn",
+            &default_build_config(),
+        )
+        .unwrap();
+
+        let mut merge_frags = existing;
+        merge_frags.push(make_fresh("mg_a.lance", 2, stable));
+        merge_frags.push(make_fresh("mg_b.lance", 3, false));
+        let (merge_out, _) = Transaction::new(
+            base.version,
+            Operation::Merge {
+                fragments: merge_frags,
+                schema: base.schema.clone(),
+                preserves_nullability: true,
+            },
+            None,
+        )
+        .build_manifest(Some(&base), vec![], "merge.txn", &default_build_config())
+        .unwrap();
+
+        if stable {
+            // Merge preserves existing fragment version metadata while stamping new fragments.
+            assert_eq!(created_at_versions(&merge_out, 0), vec![1, 1]);
+            assert_eq!(last_updated_at_versions(&merge_out, 0), vec![1, 1]);
+        }
+
+        for (label, manifest, expected_ids) in [
+            ("append", &append_out, vec![0, 1, 2, 3]),
+            ("overwrite", &overwrite_out, vec![2, 3]),
+            ("merge", &merge_out, vec![0, 1, 2, 3]),
+        ] {
+            assert_eq!(manifest.version, 4, "{label}");
+            assert_eq!(
+                manifest.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+                expected_ids,
+                "{label}"
+            );
+            let f2 = manifest.fragments.iter().find(|f| f.id == 2).unwrap();
+            let f3 = manifest.fragments.iter().find(|f| f.id == 3).unwrap();
+            if stable {
+                assert_eq!(manifest.next_row_id, 105, "{label} next_row_id");
+                assert_eq!(extract_row_ids(f2), vec![100, 101], "{label} f2 row_ids");
+                assert_eq!(
+                    extract_row_ids(f3),
+                    vec![102, 103, 104],
+                    "{label} f3 row_ids"
+                );
+                assert_eq!(
+                    created_at_versions(manifest, 2),
+                    vec![4, 4],
+                    "{label} f2 created"
+                );
+                assert_eq!(
+                    last_updated_at_versions(manifest, 2),
+                    vec![4, 4],
+                    "{label} f2 updated"
+                );
+                assert_eq!(
+                    created_at_versions(manifest, 3),
+                    vec![4, 4, 4],
+                    "{label} f3 created"
+                );
+                assert_eq!(
+                    last_updated_at_versions(manifest, 3),
+                    vec![4, 4, 4],
+                    "{label} f3 updated"
+                );
+            } else {
+                assert_eq!(
+                    manifest.next_row_id, base.next_row_id,
+                    "{label} next_row_id"
+                );
+                assert!(f2.row_id_meta.is_none(), "{label} f2 row_id_meta");
+                assert!(f3.row_id_meta.is_none(), "{label} f3 row_id_meta");
+                assert!(f2.created_at_version_meta.is_none(), "{label} f2 created");
+                assert!(
+                    f2.last_updated_at_version_meta.is_none(),
+                    "{label} f2 updated"
+                );
+                assert!(f3.created_at_version_meta.is_none(), "{label} f3 created");
+                assert!(
+                    f3.last_updated_at_version_meta.is_none(),
+                    "{label} f3 updated"
+                );
+            }
+        }
     }
 }

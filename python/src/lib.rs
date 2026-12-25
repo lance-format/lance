@@ -44,6 +44,7 @@ use dataset::cleanup::{
     ExpireVersionsPlan, ExpireVersionsStats,
 };
 use dataset::io_stats::IoStats;
+use dataset::manifest_info::{ManifestInfo, ManifestWriterVersion};
 use dataset::merge_insert::MergeInsertBuilder;
 use dataset::optimize::{
     PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyPackEvacuationMetrics,
@@ -53,6 +54,7 @@ use dataset::optimize_indices::{
     PyIndexSegmentResult, PyOptimizeIndexMerge, PyOptimizeIndexTask, PyOptimizeIndices,
     PyOptimizeIndicesPlan,
 };
+use dataset::read_snapshot::PyReadSnapshot;
 use dataset::write::write_dataset;
 use env_logger::{Builder, Env};
 use file::{
@@ -84,13 +86,14 @@ pub(crate) mod fts;
 pub(crate) mod indices;
 pub(crate) mod mem_wal;
 pub(crate) mod namespace;
-pub(crate) mod object_store;
 pub(crate) mod otel;
 pub(crate) mod reader;
 pub(crate) mod rowids;
 pub(crate) mod scanner;
 pub(crate) mod schema;
 pub(crate) mod session;
+pub(crate) mod stats;
+pub(crate) mod storage;
 pub(crate) mod storage_options;
 pub(crate) mod tracing;
 pub(crate) mod transaction;
@@ -112,7 +115,7 @@ pub use indices::register_indices;
 pub use reader::LanceReader;
 use rowids::{PyRowIdSequence, PyRowIdSequenceIterator};
 pub use scanner::Scanner;
-pub use scanner::serialize_row_addrs;
+pub use scanner::{scan_partial_state, serialize_row_addrs};
 use transaction::PyInsertedRowsFilter;
 
 use crate::blob::{
@@ -293,8 +296,12 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scanner>()?;
     m.add_class::<scanner::PyAggregateSplitPlan>()?;
     m.add_class::<Dataset>()?;
+    m.add_class::<fts::PyCheckedIndexedBm25>()?;
     m.add_class::<dataset::PyTagSnapshot>()?;
     m.add_class::<DatasetBasePath>()?;
+    m.add_class::<ManifestWriterVersion>()?;
+    m.add_class::<ManifestInfo>()?;
+    m.add_class::<PyReadSnapshot>()?;
     m.add_class::<FileFragment>()?;
     m.add_class::<OverlayWriter>()?;
     m.add_class::<FragmentAddColumnsCleanup>()?;
@@ -320,6 +327,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LancePageMetadata>()?;
     m.add_class::<LanceBufferDescriptor>()?;
     m.add_class::<BFloat16>()?;
+    m.add_class::<stats::Statistics>()?;
+    m.add_class::<stats::StatisticsAccumulator>()?;
     m.add_class::<CleanupStats>()?;
     m.add_class::<ExpireVersionsStats>()?;
     m.add_class::<ExpireVersionsPlan>()?;
@@ -342,8 +351,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyIndexSegmentResult>()?;
     m.add_class::<ScanStatistics>()?;
     m.add_class::<Session>()?;
-    m.add_class::<object_store::PyObjectStoreProvider>()?;
-    m.add_class::<object_store::PyObjectStoreRegistry>()?;
+    m.add_class::<storage::PyStorageProvider>()?;
+    m.add_class::<storage::PyStorageRegistry>()?;
     m.add_class::<PyTraceEvent>()?;
     m.add_class::<TraceGuard>()?;
     m.add_class::<fts::FtsToken>()?;
@@ -373,6 +382,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_file_ranges))?;
     m.add_wrapped(wrap_pyfunction!(dataset::optimize::evacuate_blob_packs))?;
     m.add_wrapped(wrap_pyfunction!(serialize_row_addrs))?;
+    m.add_wrapped(wrap_pyfunction!(scan_partial_state))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments_transaction))?;
     m.add_wrapped(wrap_pyfunction!(schema_to_json))?;

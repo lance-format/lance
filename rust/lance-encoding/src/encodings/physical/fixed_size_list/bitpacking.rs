@@ -87,9 +87,13 @@ impl FixedSizeListValues<'_> {
             // buffers still describe the Arrow values, including nested child masks.
             let leaf = &mut self.leaf;
             let bytes_per_item = (leaf.bits_per_value / 8) as usize;
+            // The leaf is always shared with the source block: `try_new` clones it
+            // and the encoding candidates retain the source `DataBlock` to estimate
+            // the unmasked flat payload. `into_mutable` would therefore never reuse
+            // the allocation, so normalize a copy and leave the source leaf intact.
             let mut values = leaf.data.to_vec();
-            for (items_per_bit, validity) in masks {
-                clear_masked_items(&mut values, &validity, items_per_bit * bytes_per_item);
+            for (items_per_bit, validity) in &masks {
+                clear_masked_items(&mut values, validity, items_per_bit * bytes_per_item);
             }
             leaf.data = LanceBuffer::from(values);
             // The cloned leaf shares the source block's statistics. Recompute

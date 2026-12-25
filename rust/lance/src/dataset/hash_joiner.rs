@@ -11,17 +11,18 @@ use arrow_array::ArrayRef;
 use arrow_array::{Array, RecordBatch, RecordBatchReader, new_null_array};
 use arrow_buffer::NullBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
-use arrow_row::{OwnedRow, RowConverter, Rows, SortField};
+use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::interleave::interleave;
 use dashmap::{DashMap, ReadOnlyView};
+use datafusion::execution::memory_pool::MemoryReservation;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use tokio::task;
+use tokio::task::{self, JoinError};
 
 /// `HashJoiner` does hash join on two datasets.
 pub struct HashJoiner {
-    index_map: ReadOnlyView<OwnedRow, (usize, usize)>,
+    index_map: ReadOnlyView<Box<[u8]>, (usize, usize)>,
 
     index_type: ArrowDataType,
 
@@ -33,6 +34,19 @@ pub struct HashJoiner {
     /// Empty when nulls overwrite left values; otherwise `None` for a column without
     /// right-hand nulls, else one entry per right batch (`None` if that batch has no nulls).
     skip_null_masks: Vec<Option<Arc<[Option<NullBuffer>]>>>,
+
+    /// Declared last so the joiner drops its right-side data before its reservation.
+    reservation: Option<Arc<MemoryReservation>>,
+}
+
+/// A cancelled caller can leave a blocking task running. Pair its output with a reservation
+/// handle so even an unclaimed result stays charged until the task drops it.
+async fn spawn_blocking_reserved<T: Send + 'static>(
+    reservation: Option<Arc<MemoryReservation>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, JoinError> {
+    let (output, _reservation) = task::spawn_blocking(move || (work(), reservation)).await?;
+    Ok(output)
 }
 
 fn column_to_rows(column: ArrayRef) -> Result<Rows> {
@@ -49,7 +63,7 @@ impl HashJoiner {
     /// Returns an input error if the right-side join column contains duplicate keys,
     /// including duplicate nulls.
     pub async fn try_new(reader: Box<dyn RecordBatchReader + Send>, on: &str) -> Result<Self> {
-        Self::try_new_impl(reader, on, true).await
+        Self::try_new_impl(reader, on, true, None).await
     }
 
     /// Create a new `HashJoiner` that permits duplicate right-side keys.
@@ -58,17 +72,21 @@ impl HashJoiner {
     /// undefined. This is used by the fragment update path, whose low-level
     /// contract permits duplicates; merge-insert keeps the stricter
     /// [`Self::try_new`] behavior.
+    ///
+    /// When supplied, `reservation` is shared by the joiner and its blocking workers.
     pub(crate) async fn try_new_allow_duplicates(
         reader: Box<dyn RecordBatchReader + Send>,
         on: &str,
+        reservation: Option<Arc<MemoryReservation>>,
     ) -> Result<Self> {
-        Self::try_new_impl(reader, on, false).await
+        Self::try_new_impl(reader, on, false, reservation).await
     }
 
     async fn try_new_impl(
         reader: Box<dyn RecordBatchReader + Send>,
         on: &str,
         reject_duplicates: bool,
+        reservation: Option<Arc<MemoryReservation>>,
     ) -> Result<Self> {
         // Check column exist
         let schema = reader.schema();
@@ -85,9 +103,7 @@ impl HashJoiner {
             )));
         }
 
-        // Hold all data in memory for simple implementation. Can do external sort later.
-        // This is a blocking operation, so we'll run it in a separate thread.
-        let batches = tokio::task::spawn_blocking(|| {
+        let batches = spawn_blocking_reserved(reservation.clone(), || {
             reader.collect::<std::result::Result<Vec<RecordBatch>, _>>()
         })
         .await
@@ -114,15 +130,15 @@ impl HashJoiner {
 
         futures::stream::iter(batches.iter().enumerate().map(Ok::<_, Error>))
             .try_for_each_concurrent(get_num_compute_intensive_cpus(), |(batch_i, batch)| {
-                // A clone of map we can send to a new thread
                 let map = map.clone();
+                let reservation = reservation.clone();
                 async move {
                     let column = batch[on].clone();
                     let on = on.to_owned();
-                    let task_result = task::spawn_blocking(move || {
+                    let task_result = spawn_blocking_reserved(reservation, move || {
                         let rows = column_to_rows(column.clone())?;
                         for (row_i, row) in rows.iter().enumerate() {
-                            if map.insert(row.owned(), (batch_i, row_i)).is_some()
+                            if map.insert(row.as_ref().into(), (batch_i, row_i)).is_some()
                                 && reject_duplicates
                             {
                                 let options = FormatOptions::default().with_null("NULL");
@@ -160,6 +176,7 @@ impl HashJoiner {
             batches: right_batches,
             out_schema,
             skip_null_masks: Vec::new(),
+            reservation,
         })
     }
 
@@ -212,7 +229,7 @@ impl HashJoiner {
             .into_iter()
             .map(|row| {
                 self.index_map
-                    .get(&row.owned())
+                    .get(row.as_ref())
                     .map(|(batch_i, row_i)| (*batch_i, *row_i))
                     .unwrap_or((null_index, 0))
             })
@@ -254,9 +271,10 @@ impl HashJoiner {
 
                 let column_name = self.batches[0].schema().field(column_i).name().clone();
                 let indices = indices.clone();
+                let reservation = self.reservation.clone();
 
                 async move {
-                    let task_result = task::spawn_blocking(move || {
+                    let task_result = spawn_blocking_reserved(reservation, move || {
                         let array_refs = arrays.iter().map(|x| x.as_ref()).collect::<Vec<_>>();
                         interleave(array_refs.as_ref(), indices.as_ref())
                             .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))
@@ -337,7 +355,7 @@ impl HashJoiner {
             .enumerate()
             .map(|(left_rowi, row)| {
                 self.index_map
-                    .get(&row.owned())
+                    .get(row.as_ref())
                     .map(|(batch_i, row_i)| (*batch_i, *row_i))
                     .unwrap_or((left_batch_index, left_rowi))
             })
@@ -359,8 +377,9 @@ impl HashJoiner {
                 let null_masks = self.skip_null_masks.get(column_i).cloned().flatten();
                 // Clone of indices we can send to a new thread
                 let indices = indices.clone();
+                let reservation = self.reservation.clone();
                 async move {
-                    let task_result = task::spawn_blocking(move || {
+                    let task_result = spawn_blocking_reserved(reservation, move || {
                         let array_refs = arrays.iter().map(|x| x.as_ref()).collect::<Vec<_>>();
                         interleave_column_skipping_nulls(
                             &array_refs,
@@ -402,7 +421,7 @@ impl HashJoiner {
         let rows = column_to_rows(index_column)?;
         Ok(rows
             .iter()
-            .map(|row| self.index_map.get(&row.owned()).is_some())
+            .map(|row| self.index_map.get(row.as_ref()).is_some())
             .collect())
     }
 }
@@ -605,6 +624,183 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("Index column type mismatch: expected Int32, got UInt32")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lookup_and_collect_with_fallback_i64_and_utf8() {
+        use arrow_array::Int64Array;
+
+        let dataset = create_dataset().await;
+
+        // Int64 join keys across two RHS batches, with a null RHS payload to exercise skip_null.
+        let i64_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Utf8, true),
+        ]));
+        let rhs_i64 = vec![
+            RecordBatch::try_new(
+                i64_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+                    Arc::new(StringArray::from(vec![Some("r10"), None])),
+                ],
+            )
+            .unwrap(),
+            RecordBatch::try_new(
+                i64_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![Some(30), None])),
+                    Arc::new(StringArray::from(vec![Some("r30"), Some("rnull")])),
+                ],
+            )
+            .unwrap(),
+        ];
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            rhs_i64.into_iter().map(Ok),
+            i64_schema,
+        ));
+        let joiner = HashJoiner::try_new(reader, "k")
+            .await
+            .unwrap()
+            .with_skip_null(true);
+
+        let left_keys: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(30),
+            Some(10),
+            Some(20), // matches RHS row with null payload -> keep left under skip_null
+            Some(99), // missing -> fallback to left
+            None,     // matches RHS null key
+        ]));
+        assert_eq!(
+            joiner.lookup_indices(left_keys.clone()).unwrap(),
+            vec![(1, 0), (0, 0), (0, 1), (2, 0), (1, 1)]
+        );
+        assert_eq!(
+            joiner.matched_join_rows(left_keys.clone()).unwrap(),
+            vec![true, true, true, false, true]
+        );
+
+        let left_payload_schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+        let left_batch = RecordBatch::try_new(
+            left_payload_schema.clone(),
+            vec![Arc::new(StringArray::from(vec![
+                Some("l30"),
+                Some("l10"),
+                Some("l20"),
+                Some("l99"),
+                Some("lnull"),
+            ]))],
+        )
+        .unwrap();
+        let (out, updated) = joiner
+            .collect_with_fallback(&left_batch, left_keys, &dataset)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.column_by_name("v").unwrap().as_ref(),
+            &StringArray::from(vec![
+                Some("r30"),
+                Some("r10"),
+                Some("l20"),
+                Some("l99"),
+                Some("rnull"),
+            ])
+        );
+        assert_eq!(
+            updated,
+            Some(vec![Some(vec![true, true, false, false, true])])
+        );
+
+        // Empty left batch.
+        let empty_keys: ArrayRef = Arc::new(Int64Array::from(Vec::<Option<i64>>::new()));
+        assert!(
+            joiner
+                .lookup_indices(empty_keys.clone())
+                .unwrap()
+                .is_empty()
+        );
+        let empty_left = RecordBatch::new_empty(left_payload_schema.clone());
+        let (empty_out, _) = joiner
+            .collect_with_fallback(&empty_left, empty_keys, &dataset)
+            .await
+            .unwrap();
+        assert_eq!(empty_out.num_rows(), 0);
+
+        // Duplicate right-side keys: rejected by try_new, accepted by try_new_allow_duplicates.
+        let dup_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("v", DataType::Utf8, true),
+        ]));
+        let dup_batch = RecordBatch::try_new(
+            dup_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("a"), Some("a")])),
+                Arc::new(StringArray::from(vec![Some("v1"), Some("v2")])),
+            ],
+        )
+        .unwrap();
+        let dup_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![dup_batch.clone()].into_iter().map(Ok),
+            dup_schema.clone(),
+        ));
+        assert!(HashJoiner::try_new(dup_reader, "k").await.is_err());
+        let dup_reader_ok: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![dup_batch].into_iter().map(Ok),
+            dup_schema.clone(),
+        ));
+        let dup_joiner = HashJoiner::try_new_allow_duplicates(dup_reader_ok, "k", None)
+            .await
+            .unwrap();
+        let utf8_keys: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("missing")]));
+        let matched = dup_joiner.matched_join_rows(utf8_keys.clone()).unwrap();
+        assert_eq!(matched, vec![true, false]);
+        let idx = dup_joiner.lookup_indices(utf8_keys).unwrap();
+        assert_eq!(idx[0].0, 0);
+        assert_eq!(idx[1], (1, 0));
+
+        // Utf8 join keys exact round-trip.
+        let utf8_rhs = RecordBatch::try_new(
+            dup_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("alpha"), Some("beta"), None])),
+                Arc::new(StringArray::from(vec![Some("1"), Some("2"), Some("3")])),
+            ],
+        )
+        .unwrap();
+        let utf8_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![utf8_rhs].into_iter().map(Ok),
+            dup_schema,
+        ));
+        let utf8_joiner = HashJoiner::try_new(utf8_reader, "k").await.unwrap();
+        let probe: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("beta"),
+            Some("gamma"),
+            Some("alpha"),
+            None,
+        ]));
+        assert_eq!(
+            utf8_joiner.lookup_indices(probe.clone()).unwrap(),
+            vec![(0, 1), (1, 0), (0, 0), (0, 2)]
+        );
+        let probe_left = RecordBatch::try_new(
+            left_payload_schema,
+            vec![Arc::new(StringArray::from(vec![
+                Some("lb"),
+                Some("lg"),
+                Some("la"),
+                Some("ln"),
+            ]))],
+        )
+        .unwrap();
+        let (utf8_out, _) = utf8_joiner
+            .collect_with_fallback(&probe_left, probe, &dataset)
+            .await
+            .unwrap();
+        assert_eq!(
+            utf8_out.column_by_name("v").unwrap().as_ref(),
+            &StringArray::from(vec![Some("2"), Some("lg"), Some("1"), Some("3")])
         );
     }
 }

@@ -17,14 +17,14 @@ use async_trait::async_trait;
 use blob::LanceBlobFile;
 use chrono::{DateTime, Duration, Utc};
 use datafusion_common::ScalarValue;
-use futures::{StreamExt, TryFutureExt};
+use futures::StreamExt;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
 use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
+use lance_io::storage::Path;
 use log::error;
-use object_store::path::Path;
 use pyo3::exceptions::{
     PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
 };
@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -62,7 +62,7 @@ use lance::dataset::{
     scanner::Scanner as LanceScanner,
     transaction::{Operation, Transaction},
 };
-use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
@@ -85,8 +85,8 @@ use lance_index::{
         sq::builder::SQBuildParams,
     },
 };
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageParams,
 };
 use lance_linalg::distance::MetricType;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
@@ -94,8 +94,8 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
 
-use crate::error::PythonErrorExt;
-use crate::file::object_store_from_uri_or_path;
+use crate::error::{PythonErrorExt, io_or_commit_conflict};
+use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
@@ -103,7 +103,7 @@ use crate::indices::{
     PyIndexScanStatistics, PyIndexTermStatistics, extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
-use crate::rowids::extract_take_row_ids;
+use crate::rowids::{extract_take_positions, extract_take_row_ids};
 use crate::rt;
 use crate::scanner::{
     PyFullTextQuery, PySearchFilter, ScanStatistics, vector_query_params_from_dict,
@@ -123,6 +123,8 @@ use self::cleanup::{
 use self::commit::PyCommitLock;
 use self::delta::DatasetDeltaBuilder;
 use self::io_stats::IoStats;
+use self::manifest_info::ManifestInfo;
+use self::read_snapshot::PyReadSnapshot;
 use self::sql::SqlQueryBuilder;
 use self::write::{PyWriteDest, transforms_from_python};
 
@@ -132,9 +134,11 @@ pub mod cleanup;
 pub mod commit;
 pub(crate) mod delta;
 pub mod io_stats;
+pub(crate) mod manifest_info;
 pub(crate) mod merge_insert;
 pub mod optimize;
 pub mod optimize_indices;
+pub(crate) mod read_snapshot;
 mod replayable;
 pub(crate) mod sql;
 pub mod stats;
@@ -561,6 +565,40 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
+fn branch_read_error(err: Error) -> PyErr {
+    match err {
+        Error::InvalidRef { .. } | Error::RefNotFound { .. } => {
+            PyValueError::new_err(err.to_string())
+        }
+        _ => PyIOError::new_err(err.to_string()),
+    }
+}
+
+fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("parent_branch", branch.parent_branch)?;
+    dict.set_item("branch_identifier", branch.identifier.version_mapping)?;
+    dict.set_item("parent_version", branch.parent_version)?;
+    dict.set_item("create_at", branch.create_at)?;
+    dict.set_item("manifest_size", branch.manifest_size)?;
+    dict.set_item("metadata", branch.metadata)?;
+    dict.into_py_any(py)
+}
+
+fn ref_page_to_py<T>(
+    py: Python<'_>,
+    (mut entries, next): (Vec<(String, T)>, Option<String>),
+    convert: fn(Python<'_>, T) -> PyResult<Py<PyAny>>,
+) -> PyResult<(Py<PyDict>, Option<String>)> {
+    // The runtime selects keys in name order but reads their metadata concurrently.
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let page = PyDict::new(py);
+    for (name, contents) in entries {
+        page.set_item(name, convert(py, contents)?)?;
+    }
+    Ok((page.unbind(), next))
+}
+
 fn tag_update_result<T>(result: lance::Result<T>) -> PyResult<T> {
     match result {
         Err(err @ Error::RefConflict { .. }) => Err(PyValueError::new_err(err.to_string())),
@@ -768,9 +806,9 @@ impl Dataset {
         }
         // Set up store options (block size)
         if let Some(block_size) = block_size {
-            let mut store_params = params.store_options.take().unwrap_or_default();
+            let mut store_params = params.store_params.take().unwrap_or_default();
             store_params.block_size = Some(block_size);
-            params.store_options = Some(store_params);
+            params.store_params = Some(store_params);
         }
         if let Some(commit_handler) = commit_handler {
             let py_commit_lock = PyCommitLock::new(commit_handler);
@@ -827,7 +865,7 @@ impl Dataset {
             // Auto-create storage options provider from namespace client
             // when storage_options are present (meaning credentials came from namespace.describe_table)
             if initial_storage_options.is_some() {
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client.clone(), tid.clone()),
                 );
                 // Create accessor with initial options and provider for credential refresh
@@ -863,7 +901,7 @@ impl Dataset {
         if let Some(base_store_params) = base_store_params {
             for (base_path, opts) in base_store_params {
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
+                let store_params = StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 };
@@ -945,7 +983,7 @@ impl Dataset {
             // Mirror the open path: create a refreshable accessor only when the
             // caller supplied initial storage options.
             if let Some(storage_options) = storage_options.as_ref() {
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client.clone(), tid.clone()),
                 );
                 config.storage_options_accessor =
@@ -972,7 +1010,7 @@ impl Dataset {
             for (base_path, opts) in base_store_params {
                 config.base_store_params.insert(
                     base_path,
-                    ObjectStoreParams {
+                    StorageParams {
                         storage_options_accessor: Some(Arc::new(
                             StorageOptionsAccessor::with_static_options(opts),
                         )),
@@ -1125,6 +1163,15 @@ impl Dataset {
             rt().block_on(None, self.ds.index_term_statistics(index_name, &terms))?,
         )
         .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
+    fn index_top_terms(
+        &self,
+        index_name: &str,
+        limit: usize,
+    ) -> PyResult<Vec<PyIndexTermStatistics>> {
+        scan_statistics_error(rt().block_on(None, self.ds.index_top_terms(index_name, limit))?)
+            .map(|results| results.into_iter().map(Into::into).collect())
     }
 
     fn index_label_statistics(
@@ -1291,6 +1338,50 @@ impl Dataset {
         Ok(PyBytes::new(py, &statistics))
     }
 
+    #[pyo3(signature = (query, *, index_name, statistics, expected_snapshot_identity, max_import_bytes))]
+    #[allow(clippy::too_many_arguments)]
+    fn checked_indexed_bm25(
+        &self,
+        py: Python<'_>,
+        query: PyFullTextQuery,
+        index_name: String,
+        statistics: &Bound<'_, PyBytes>,
+        expected_snapshot_identity: &str,
+        max_import_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::fts::PyCheckedIndexedBm25> {
+        crate::fts::PyCheckedIndexedBm25::import(
+            py,
+            self.ds.clone(),
+            query,
+            index_name,
+            statistics,
+            expected_snapshot_identity,
+            max_import_bytes,
+        )
+    }
+
+    #[pyo3(signature = (filter, *, index_name, expected_snapshot_identity, scope_fragments, assigned_segments))]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_assigned_scalar_filter(
+        &self,
+        py: Python<'_>,
+        filter: String,
+        index_name: String,
+        expected_snapshot_identity: &str,
+        scope_fragments: &Bound<'_, PyAny>,
+        assigned_segments: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::indices::scalar::PyScalarIndexEvaluation> {
+        crate::indices::scalar::PyScalarIndexEvaluation::evaluate(
+            py,
+            self.ds.clone(),
+            filter,
+            index_name,
+            expected_snapshot_identity,
+            scope_fragments,
+            assigned_segments,
+        )
+    }
+
     /// Remap row addresses across compactions still recorded in the
     /// fragment-reuse index. Rows a compaction dropped become null. The index
     /// retains only recent rounds (older ones are pruned as index remap catches
@@ -1305,6 +1396,12 @@ impl Dataset {
         use lance_index::metrics::NoOpMetricsCollector;
 
         let array = make_array(addrs.0);
+        if array.as_any().downcast_ref::<UInt64Array>().is_none() {
+            return Err(PyValueError::new_err(format!(
+                "row addresses must be uint64, got {}",
+                array.data_type()
+            )));
+        }
         let frag_reuse_index = rt()
             .block_on(
                 Some(py),
@@ -1314,7 +1411,13 @@ impl Dataset {
                 PyIOError::new_err(format!("failed to open fragment reuse index: {err}"))
             })?;
 
-        Ok(frag_reuse_index.map(|fri| PyArrowType(fri.remap_row_ids_array(array).to_data())))
+        frag_reuse_index
+            .map(|fri| {
+                fri.try_remap_row_ids_array(array)
+                    .infer_error()
+                    .map(|remapped| PyArrowType(remapped.to_data()))
+            })
+            .transpose()
     }
 
     /// Look up the current row address of each row id. Null ids and ids that
@@ -1501,6 +1604,11 @@ impl Dataset {
                     scanner
                         .with_fts_index_name(index_name.extract::<String>()?)
                         .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                if let Some(minimum) = full_text_query.get_item("minimum_should_match")?
+                    && !minimum.is_none()
+                {
+                    scanner.with_minimum_should_match(Some(minimum.extract::<usize>()?));
                 }
                 let query_value = full_text_query
                     .get_item("query")?
@@ -1917,7 +2025,7 @@ impl Dataset {
     #[pyo3(signature=(row_indices, columns = None, columns_with_transform = None, io_parallelism = None))]
     fn take<'py>(
         self_: PyRef<'py, Self>,
-        row_indices: Vec<u64>,
+        #[pyo3(from_py_with = extract_take_positions)] row_indices: Vec<u64>,
         columns: Option<Vec<String>>,
         columns_with_transform: Option<Vec<(String, String)>>,
         io_parallelism: Option<u32>,
@@ -2266,7 +2374,7 @@ impl Dataset {
                     .await
                     .map(|_| new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2289,7 +2397,7 @@ impl Dataset {
                     .await
                     .map(|_| new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2331,7 +2439,7 @@ impl Dataset {
 
         let result = rt()
             .block_on(None, builder.execute())?
-            .map_err(|err| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = result.new_dataset;
         let dict = PyDict::new(py);
         dict.set_item("num_deleted_rows", result.num_deleted_rows)?;
@@ -2397,7 +2505,7 @@ impl Dataset {
 
         let new_self = rt()
             .block_on(None, operation.execute())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
 
         self.ds = new_self.new_dataset;
         let update_dict = PyDict::new(updates.py());
@@ -2441,7 +2549,7 @@ impl Dataset {
             .block_on(None, self.ds.add_bases(rust_bases, transaction_properties))?
             .map_err(|err| match err {
                 lance::Error::InvalidInput { .. } => PyValueError::new_err(err.to_string()),
-                _ => PyIOError::new_err(err.to_string()),
+                _ => io_or_commit_conflict(err),
             })?;
 
         self.ds = Arc::new(new_dataset);
@@ -2469,12 +2577,25 @@ impl Dataset {
         Ok(pyvers)
     }
 
-    fn _version_as_of(
+    #[pyo3(signature = (before_version, limit = None))]
+    fn versions_before(
+        &self,
+        py: Python<'_>,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let versions = rt()
+            .block_on(Some(py), self.ds.versions_before(before_version, limit))?
+            .infer_error()?;
+        versions.iter().map(|v| version_to_py(py, v)).collect()
+    }
+
+    fn _checkout_as_of(
         &self,
         py: Python<'_>,
         matches_timestamp: Py<PyAny>,
-    ) -> PyResult<Option<u64>> {
-        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+    ) -> PyResult<Option<Self>> {
+        let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
             tokio::task::block_in_place(|| {
                 Python::attach(|py| {
@@ -2485,12 +2606,63 @@ impl Dataset {
                 })
             })
         });
-        rt().block_on(Some(py), lookup)?.infer_error()?
+        let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
+        Ok(snapshot.map(|ds| Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        }))
     }
 
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {
         rt().block_on(Some(self_.py()), self_.ds.count_versions())?
             .infer_error()
+    }
+
+    #[pyo3(signature = (limit, before_version = None, property_keys = None))]
+    fn transaction_history(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.transaction_history(
+                    limit,
+                    before_version,
+                    property_keys.as_deref().unwrap_or_default(),
+                ),
+            )?
+            .infer_error()?;
+        let entries = PyList::empty(py);
+        for row in page.entries {
+            let entry = PyDict::new(py);
+            entry.set_item("version", row.version)?;
+            entry.set_item(
+                "timestamp",
+                row.timestamp.timestamp_nanos_opt().ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Timestamp out of range for version {}",
+                        row.version
+                    ))
+                })?,
+            )?;
+            entry.set_item("operation", row.operation)?;
+            entry.set_item("transaction_properties", row.transaction_properties)?;
+            entries.append(entry)?;
+        }
+        let result = PyDict::new(py);
+        result.set_item("entries", entries)?;
+        result.set_item(
+            "gaps",
+            page.gaps
+                .into_iter()
+                .map(|gap| gap.into_inner())
+                .collect::<Vec<_>>(),
+        )?;
+        result.into_py_any(py)
     }
 
     /// Fetches the currently checked out version of the dataset, with its
@@ -2516,9 +2688,25 @@ impl Dataset {
         self.ds.uuid().map(|id| id.to_string())
     }
 
+    /// Structured fields from the opened manifest.
+    ///
+    /// Reads the snapshot already in memory. Does not parse
+    /// [`Self::serialized_manifest`].
+    fn manifest_info(&self) -> ManifestInfo {
+        ManifestInfo::from(self.ds.manifest())
+    }
+
     /// Fetches the currently checked out version of the dataset.
     fn version(&self) -> PyResult<u64> {
         Ok(self.ds.version_id())
+    }
+
+    /// Identify the opened version, so that a later commit can check that it
+    /// lands on the same table and branch.
+    fn read_snapshot(self_: PyRef<'_, Self>) -> PyResult<PyReadSnapshot> {
+        rt().block_on(Some(self_.py()), self_.ds.read_snapshot())?
+            .infer_error()
+            .map(PyReadSnapshot)
     }
 
     fn latest_version(self_: PyRef<'_, Self>) -> PyResult<u64> {
@@ -2574,7 +2762,7 @@ impl Dataset {
         // Perform a shallow clone of the dataset into the target path.
         // `version` can be a version number or a tag name.
         // `storage_options` will be forwarded to the object store params for the new dataset.
-        let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
+        let store_params = storage_options.as_ref().map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts.clone()),
             )),
@@ -2600,15 +2788,16 @@ impl Dataset {
     }
 
     /// Deep clone the selected version into a new dataset.
-    #[pyo3(signature = (target_path, reference, storage_options=None))]
+    #[pyo3(signature = (target_path, reference, storage_options=None, *, resume=false))]
     fn deep_clone(
         &mut self,
         py: Python,
         target_path: String,
         reference: Option<Bound<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
+        resume: bool,
     ) -> PyResult<Self> {
-        let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
+        let store_params = storage_options.as_ref().map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts.clone()),
             )),
@@ -2620,7 +2809,7 @@ impl Dataset {
         let ds = rt()
             .block_on(
                 Some(py),
-                new_self.deep_clone(&target_path, reference, store_params),
+                new_self.deep_clone_with_resume(&target_path, reference, store_params, resume),
             )?
             .map_err(|err: Error| PyIOError::new_err(err.to_string()))?;
 
@@ -2637,7 +2826,7 @@ impl Dataset {
         let props = commit_message
             .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(None, new_self.restore_with_transaction_properties(props))?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2664,7 +2853,7 @@ impl Dataset {
     fn truncate_table(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.truncate_table())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -2849,6 +3038,21 @@ impl Dataset {
         pytags.into_py_any(py)
     }
 
+    fn tags_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.tags().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, tag_to_py)
+    }
+
     fn get_tag(self_: PyRef<'_, Self>, tag: String) -> PyResult<Py<PyAny>> {
         let tag_content =
             rt().block_on(None, self_.ds.tags().get(&tag))?
@@ -2958,7 +3162,7 @@ impl Dataset {
     ) -> PyResult<Self> {
         let mut new_self = self.ds.as_ref().clone();
         let reference = self.transform_ref(reference)?;
-        let store_params = storage_options.map(|opts| ObjectStoreParams {
+        let store_params = storage_options.map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts),
             )),
@@ -2995,6 +3199,23 @@ impl Dataset {
         Ok(())
     }
 
+    fn get_branch(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyAny>> {
+        let contents = rt()
+            .block_on(None, self.ds.branches().get(branch))?
+            .map_err(branch_read_error)?;
+        branch_to_py(py, contents)
+    }
+
+    fn branch_deletion_blockers(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let blockers = rt()
+            .block_on(None, self.ds.branches().deletion_blockers(branch))?
+            .map_err(branch_read_error)?;
+        let result = PyDict::new(py);
+        result.set_item("branches", blockers.branches)?;
+        result.set_item("tags", blockers.tags)?;
+        Ok(result.unbind())
+    }
+
     /// List branches as a Python dictionary mapping name -> metadata
     fn branches(self_: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = self_.py();
@@ -3002,17 +3223,25 @@ impl Dataset {
             .block_on(None, self_.ds.branches().list())?
             .infer_error()?;
         let pybranches = PyDict::new(py);
-        for (name, meta) in branches.iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            pybranches.set_item(name, dict.into_py_any(py)?)?;
+        for (name, meta) in branches {
+            pybranches.set_item(name, branch_to_py(py, meta)?)?;
         }
         Ok(pybranches.into())
+    }
+
+    fn branches_page(
+        &self,
+        py: Python<'_>,
+        limit: usize,
+        start_after: Option<&str>,
+    ) -> PyResult<(Py<PyDict>, Option<String>)> {
+        let page = rt()
+            .block_on(
+                Some(py),
+                self.ds.branches().fetch_page(start_after, Some(limit)),
+            )?
+            .infer_error()?;
+        ref_page_to_py(py, page, branch_to_py)
     }
 
     fn replace_branch_metadata(
@@ -3053,30 +3282,18 @@ impl Dataset {
                 self.ds.branches().list_ordered(ordering).await
             })?
             .infer_error()?;
-        let mut out: Vec<(String, Py<PyAny>)> = Vec::new();
-        for (name, meta) in ordered.into_iter() {
-            let dict = PyDict::new(py);
-            dict.set_item("parent_branch", meta.parent_branch.clone())?;
-            dict.set_item("branch_identifier", meta.identifier.version_mapping.clone())?;
-            dict.set_item("parent_version", meta.parent_version)?;
-            dict.set_item("create_at", meta.create_at)?;
-            dict.set_item("manifest_size", meta.manifest_size)?;
-            dict.set_item("metadata", meta.metadata.clone())?;
-            out.push((name, dict.into_py_any(py)?));
-        }
-        Ok(out)
+        ordered
+            .into_iter()
+            .map(|(name, meta)| Ok((name, branch_to_py(py, meta)?)))
+            .collect()
     }
 
     #[pyo3(signature = (**kwargs))]
     fn optimize_indices(&mut self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let options = optimize_indices::optimize_options(kwargs)?;
-        rt().block_on(
-            None,
-            new_self
-                .optimize_indices(&options)
-                .map_err(|err| PyIOError::new_err(err.to_string())),
-        )??;
+        rt().block_on(None, new_self.optimize_indices(&options))?
+            .io_or_commit_conflict_error()?;
 
         self.ds = Arc::new(new_self);
         Ok(())
@@ -3101,6 +3318,20 @@ impl Dataset {
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
+    }
+
+    fn validate_vector_index(&self, column: &str, index_type: &str, metric: &str) -> PyResult<()> {
+        let field = self
+            .ds
+            .schema()
+            .field_case_insensitive(column)
+            .ok_or_else(|| PyKeyError::new_err(format!("{column} not found in schema")))?;
+        let index_type = IndexType::try_from(index_type.to_uppercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let metric = MetricType::try_from(metric.to_lowercase().as_str())
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        validate_vector_index(index_type, metric, &field.data_type())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
@@ -3511,6 +3742,16 @@ impl Dataset {
         Ok(crate::bitmap::PyBitmap::new(candidates))
     }
 
+    fn serialize_partial_state(
+        &self,
+        py: Python<'_>,
+        slices: Vec<(u32, u64, u64)>,
+    ) -> PyResult<Vec<u8>> {
+        let slices = crate::scanner::fragment_slices(slices);
+        py.detach(|| self.ds.serialize_partial_state(&slices))
+            .infer_error()
+    }
+
     fn num_small_files(&self, max_rows_per_group: usize) -> PyResult<usize> {
         rt().block_on(None, self.ds.num_small_files(max_rows_per_group))
             .map_err(|err| PyIOError::new_err(err.to_string()))
@@ -3562,6 +3803,38 @@ impl Dataset {
     ) -> PyResult<Bound<'py, PyAny>> {
         let batch = rt()
             .block_on(None, self.ds.statistics().zone_statistics(&index_name))?
+            .infer_error()?;
+        batch.to_pyarrow(py)
+    }
+
+    /// Exact ZoneMap null row positions, or ``None`` when no null bitmap is persisted.
+    #[pyo3(signature = (index_name))]
+    fn zone_null_rows<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let rows = rt()
+            .block_on(None, self.ds.statistics().zone_null_rows(&index_name))?
+            .infer_error()?;
+        rows.map(|array| array.to_data().to_pyarrow(py)).transpose()
+    }
+
+    /// Per-fragment value counts for a BITMAP index, as one Arrow record batch.
+    #[pyo3(signature = (index_name, fragment_ids=None))]
+    fn bitmap_value_counts<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+        fragment_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let batch = rt()
+            .block_on(
+                None,
+                self.ds
+                    .statistics()
+                    .bitmap_value_counts(&index_name, fragment_ids.as_deref()),
+            )?
             .infer_error()?;
         batch.to_pyarrow(py)
     }
@@ -3623,17 +3896,16 @@ impl Dataset {
         ignore_not_found: Option<bool>,
     ) -> PyResult<()> {
         rt().spawn(None, async move {
-            let (object_store, path) =
-                object_store_from_uri_or_path(&dest, storage_options).await?;
-            validate_dataset_root_for_drop(&object_store, &path)
+            let (storage, path) = storage_from_uri_or_path(&dest, storage_options).await?;
+            validate_dataset_root_for_drop(&storage, &path)
                 .await
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            let result = object_store.remove_dir_all(path).await;
+            let result = storage.remove_dir_all(path).await;
 
             match result {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    let is_not_found = matches!(&e, lance_core::Error::NotFound { .. });
+                    let is_not_found = matches!(&e, lance_io::storage::Error::NotFound { .. });
 
                     if let Some(true) = ignore_not_found {
                         if is_not_found {
@@ -3651,7 +3923,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3669,6 +3941,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3699,13 +3972,14 @@ impl Dataset {
             None,
             base_store_params,
             enable_table_uuid,
+            read_snapshot,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false, read_snapshot = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3722,6 +3996,7 @@ impl Dataset {
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         enable_table_uuid: bool,
+        read_snapshot: Option<PyRef<'_, PyReadSnapshot>>,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3738,8 +4013,8 @@ impl Dataset {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
-        let object_store_params = if accessor.is_some() {
-            Some(ObjectStoreParams {
+        let storage_params = if accessor.is_some() {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             })
@@ -3780,6 +4055,7 @@ impl Dataset {
 
         // Resolve Arrow IDs while the Python input type is still available.
         // The core commit path receives only ordinary Lance operations.
+        let has_read_snapshot = read_snapshot.is_some();
         let read_dataset = if is_arrow {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
@@ -3787,7 +4063,7 @@ impl Dataset {
                     PyWriteDest::Uri(uri) => {
                         let mut builder =
                             DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
-                                store_options: object_store_params.clone(),
+                                store_params: storage_params.clone(),
                                 commit_handler: commit_handler.clone(),
                                 ..Default::default()
                             });
@@ -3808,11 +4084,21 @@ impl Dataset {
                         if rust_transaction.read_version != 0
                             && dataset.version_id() != rust_transaction.read_version =>
                     {
-                        Some(Arc::new(
-                            dataset
-                                .checkout_version(rust_transaction.read_version)
-                                .await?,
-                        ))
+                        match dataset
+                            .checkout_version(rust_transaction.read_version)
+                            .await
+                        {
+                            Ok(dataset) => Some(Arc::new(dataset)),
+                            // The version or branch is gone, so the commit fails too.
+                            // With a snapshot it can tell what was recreated.
+                            Err(
+                                Error::DatasetNotFound { .. }
+                                | Error::NotFound { .. }
+                                | Error::RefNotFound { .. }
+                                | Error::VersionNotFound { .. },
+                            ) if has_read_snapshot => Some(dataset),
+                            Err(error) => return Err(error),
+                        }
                     }
                     dataset => dataset,
                 };
@@ -3841,6 +4127,10 @@ impl Dataset {
             builder = builder.with_append_idempotency_property(property);
         }
 
+        if let Some(snapshot) = read_snapshot {
+            builder = builder.with_read_snapshot(snapshot.0.clone());
+        }
+
         match transaction.getattr("_staged_merge_write") {
             Ok(write) if !write.is_none() => {
                 let (rows, count): (Option<Bound<'_, PyBytes>>, u64) = write.extract()?;
@@ -3860,7 +4150,7 @@ impl Dataset {
             builder = builder.use_stable_row_ids(enable);
         }
 
-        if let Some(store_params) = object_store_params {
+        if let Some(store_params) = storage_params {
             builder = builder.with_store_params(store_params);
         }
 
@@ -3900,8 +4190,8 @@ impl Dataset {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
 
-        let object_store_params = if accessor.is_some() {
-            Some(ObjectStoreParams {
+        let storage_params = if accessor.is_some() {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             })
@@ -3926,7 +4216,7 @@ impl Dataset {
                 base_store_params,
             ));
 
-        if let Some(store_params) = object_store_params {
+        if let Some(store_params) = storage_params {
             builder = builder.with_store_params(store_params);
         }
 
@@ -3975,7 +4265,7 @@ impl Dataset {
     fn migrate_to_non_reusable_field_ids(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.migrate_to_non_reusable_field_ids())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -3996,7 +4286,7 @@ impl Dataset {
         )?
         .map_err(|err| match err {
             lance::Error::InvalidInput { source, .. } => PyValueError::new_err(source.to_string()),
-            _ => PyIOError::new_err(err.to_string()),
+            _ => io_or_commit_conflict(err),
         })?;
         self.ds = Arc::new(new_self);
         Ok(())
@@ -4247,7 +4537,7 @@ impl Dataset {
             }
             builder.await
         })?
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4301,7 +4591,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4310,7 +4600,7 @@ impl Dataset {
         let mut new_self = self.ds.as_ref().clone();
         let changed = rt()
             .block_on(None, new_self.inline_deletions())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(changed)
     }
@@ -4318,7 +4608,7 @@ impl Dataset {
     fn start_tracking_index_minor_versions(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         rt().block_on(None, new_self.start_tracking_index_minor_versions())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4345,7 +4635,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(new_config)
     }
@@ -4372,7 +4662,7 @@ impl Dataset {
                 }
                 builder.await
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4446,7 +4736,7 @@ impl Dataset {
                 builder.await?;
                 Ok(new_self)
             })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4655,7 +4945,7 @@ impl Dataset {
                 builder.execute().await?;
                 Ok::<Arc<LanceDataset>, lance_core::Error>(ds)
             })?
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+            .io_or_commit_conflict_error()?;
         self.ds = new_ds;
         Ok(())
     }

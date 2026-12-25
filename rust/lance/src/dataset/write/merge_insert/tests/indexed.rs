@@ -116,10 +116,14 @@ async fn test_indexed_merge_insert_spills_wide_source() {
         assert!(source_sort.replay_bytes_written > POOL_BYTES);
     }
     // The join and replay have their own spill counters. Check each SortExec directly.
+    // Because unconditional `UpdateAll` projects only target join keys (not the wide
+    // `payload` column), `indexed_join`'s target sort stays well within the pool and
+    // no longer needs to spill, while `indexed_source_sort` and `fragment_update_sort`
+    // still spill the wide source rows.
     let plans = scope.plans();
     for (stage, minimum) in [
         ("indexed_source_sort", 2),
-        ("indexed_join", 1),
+        ("indexed_join", 0),
         ("fragment_update_sort", 1),
     ] {
         let plan = plans.iter().find(|plan| plan.purpose == stage).unwrap();
@@ -140,6 +144,13 @@ async fn test_indexed_merge_insert_spills_wide_source() {
         assert!(
             spills >= minimum,
             "{stage} spilled {spills} files, expected at least {minimum}"
+        );
+        assert!(
+            plan.execution
+                .operators
+                .iter()
+                .any(|op| op.name == "CoalesceSortInputExec"),
+            "{stage} sorts its input batches without joining small ones"
         );
     }
     let peak = pool.max_reserved();
@@ -3550,7 +3561,7 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
     };
     use crate::dataset::{ReadParams, builder::DatasetBuilder};
     use arrow_array::types::Int64Type;
-    use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+    use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
     use lance_table::format::RowIdMeta;
 
     let tmp = TempStrDir::default();
@@ -3680,8 +3691,8 @@ async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
     let cold = Arc::new(
         DatasetBuilder::from_uri(&uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(io.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![io.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4014,4 +4025,355 @@ async fn srid_v2_indexed_merge_insert_compaction_fri_overlays_and_composite() {
         .values();
     assert_eq!(ids, &[0, 2, 3, 4, 6, 7, 8, 10, 11, 100]);
     assert_eq!(vals, &[500, 200, 13, 14, 16, 700, 18, 20, 21, 1000]);
+}
+
+#[tokio::test]
+async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
+    use std::fmt::{Display, Formatter};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use arrow_array::{Int64Array, StringArray};
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
+        StorageParams,
+    };
+
+    #[derive(Default, Debug)]
+    struct IoStats {
+        enabled: AtomicBool,
+        data_get_calls: AtomicU64,
+        data_get_bytes: AtomicU64,
+        index_get_calls: AtomicU64,
+        index_get_bytes: AtomicU64,
+    }
+
+    impl IoStats {
+        fn reset_and_enable(&self) {
+            self.data_get_calls.store(0, Ordering::SeqCst);
+            self.data_get_bytes.store(0, Ordering::SeqCst);
+            self.index_get_calls.store(0, Ordering::SeqCst);
+            self.index_get_bytes.store(0, Ordering::SeqCst);
+            self.enabled.store(true, Ordering::SeqCst);
+        }
+
+        fn record_read(&self, path: &str, bytes: u64) {
+            if !self.enabled.load(Ordering::Acquire) {
+                return;
+            }
+            if path.contains("/data/") {
+                self.data_get_calls.fetch_add(1, Ordering::Relaxed);
+                self.data_get_bytes.fetch_add(bytes, Ordering::Relaxed);
+            } else if path.contains("/_indices/") {
+                self.index_get_calls.fetch_add(1, Ordering::Relaxed);
+                self.index_get_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingDelayStore {
+        inner: Arc<dyn StorageBackend>,
+        stats: Arc<IoStats>,
+        io_delay: Duration,
+    }
+
+    impl Display for CountingDelayStore {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingDelayStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for CountingDelayStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StorageResult<PutResult> {
+            if self.stats.enabled.load(Ordering::Acquire) && !self.io_delay.is_zero() {
+                tokio::time::sleep(self.io_delay).await;
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+            if self.stats.enabled.load(Ordering::Acquire) && !self.io_delay.is_zero() {
+                tokio::time::sleep(self.io_delay).await;
+            }
+            let result = self.inner.get_opts(location, options).await?;
+            let bytes = result.range.end.saturating_sub(result.range.start);
+            self.stats.record_read(location.as_ref(), bytes);
+            Ok(result)
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
+            if self.stats.enabled.load(Ordering::Acquire) && !self.io_delay.is_zero() {
+                tokio::time::sleep(self.io_delay).await;
+            }
+            let out = self.inner.get_ranges(location, ranges).await?;
+            let bytes: u64 = out.iter().map(|b| b.len() as u64).sum();
+            self.stats.record_read(location.as_ref(), bytes);
+            Ok(out)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StorageResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> StorageResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StorageResult<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingDelayWrapper {
+        stats: Arc<IoStats>,
+        io_delay: Duration,
+    }
+
+    impl BackendWrapper for CountingDelayWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(CountingDelayStore {
+                inner: original,
+                stats: self.stats.clone(),
+                io_delay: self.io_delay,
+            })
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    // Semi-compressible ~200 KiB wide-row payload (~40–50 KiB compressed/row).
+    let make_batch = |ids: &[i64]| -> RecordBatch {
+        let mut payloads = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let mut s = String::with_capacity(200 * 1024);
+            for k in 0..2000 {
+                let h = ((id as u64).wrapping_mul(6364136223846793005)
+                    ^ (k as u64).wrapping_mul(1442695040888963407))
+                .rotate_left(17);
+                s.push_str(&format!(
+                    "tok={:016x},field=wide_payload_{:04},seq={:04};",
+                    h,
+                    id % 997,
+                    k
+                ));
+            }
+            payloads.push(s);
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )
+        .unwrap()
+    };
+
+    // 400 indexed rows (4 fragments) + 100 unindexed rows (2 fragments).
+    let indexed_ids: Vec<i64> = (0..400).collect();
+    let unindexed_ids: Vec<i64> = (400..500).collect();
+    let indexed_batch = make_batch(&indexed_ids);
+    let unindexed_batch = make_batch(&unindexed_ids);
+
+    for (label, when_matched, expected_updated) in [
+        ("insert_only", WhenMatched::DoNothing, 0_u64),
+        ("upsert_all", WhenMatched::UpdateAll, 32_u64),
+    ] {
+        let stats = Arc::new(IoStats::default());
+        let wrapper = Arc::new(CountingDelayWrapper {
+            stats: stats.clone(),
+            io_delay: Duration::from_millis(15),
+        });
+        let store_params = StorageParams {
+            backend_wrappers: vec![wrapper],
+            ..Default::default()
+        };
+        let uri = format!("memory://remote_io_merge_bench_{label}");
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], schema.clone()),
+            &uri,
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                store_params: Some(store_params.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], schema.clone()),
+            Some(WriteParams {
+                max_rows_per_file: 50,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut ds_arc = Arc::new(ds);
+        for round in 0..2_usize {
+            let round_label = if round == 0 { "cold" } else { "warm" };
+            let mut round_ids = Vec::with_capacity(128);
+            round_ids.extend(0..24);
+            round_ids.extend(400..408);
+            let new_base = 1000 + (round as i64) * 1000;
+            round_ids.extend(new_base..(new_base + 96));
+            let round_batch = make_batch(&round_ids);
+            let single_row_batches: Vec<_> = (0..round_batch.num_rows())
+                .map(|r| Ok(round_batch.slice(r, 1)))
+                .collect();
+
+            let mut job = MergeInsertBuilder::try_new(ds_arc.clone(), vec!["id".into()])
+                .unwrap()
+                .when_matched(when_matched.clone())
+                .when_not_matched(WhenNotMatched::InsertAll)
+                .try_build()
+                .unwrap();
+            let scope = analysis::AnalysisScope::observing_subplan_starts(job.dataset.uri());
+            let session = &job.spill_session_context;
+            job.spill_session_context = SessionContext::new_with_config_rt(
+                session.copied_config().with_extension(scope.clone()),
+                session.runtime_env(),
+            );
+
+            stats.reset_and_enable();
+            let t0 = Instant::now();
+            let (updated, merge_stats) = job
+                .execute_reader(Box::new(RecordBatchIterator::new(
+                    single_row_batches,
+                    schema.clone(),
+                )))
+                .await
+                .unwrap();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            ds_arc = updated;
+
+            let plans = scope.plans();
+            let probe_compute_ms: f64 = plans
+                .iter()
+                .find(|p| p.purpose == "index_probe")
+                .and_then(|p| {
+                    p.execution
+                        .operators
+                        .iter()
+                        .find(|op| op.name == "MapIndexExec")
+                })
+                .map(|op| {
+                    op.metrics
+                        .iter()
+                        .filter_map(|m| match (&*m.name, &m.value) {
+                            ("elapsed_compute", ExecutionMetricValue::Time(t)) => {
+                                Some(t.as_secs_f64() * 1000.0)
+                            }
+                            _ => None,
+                        })
+                        .sum()
+                })
+                .unwrap_or(0.0);
+
+            let data_get_calls = stats.data_get_calls.load(Ordering::SeqCst);
+            let data_get_bytes = stats.data_get_bytes.load(Ordering::SeqCst);
+            let index_get_calls = stats.index_get_calls.load(Ordering::SeqCst);
+            let index_get_bytes = stats.index_get_bytes.load(Ordering::SeqCst);
+            tracing::info!(
+                mode = label,
+                round = round_label,
+                wall_ms,
+                probe_compute_ms,
+                data_get_calls,
+                data_get_kib = data_get_bytes as f64 / 1024.0,
+                index_get_calls,
+                index_get_kib = index_get_bytes as f64 / 1024.0,
+                inserted = merge_stats.num_inserted_rows,
+                updated = merge_stats.num_updated_rows,
+                "simulated remote I/O merge_insert metrics"
+            );
+            assert_eq!(merge_stats.num_inserted_rows, 96);
+            assert_eq!(merge_stats.num_updated_rows, expected_updated);
+            // Key-only target projection must avoid reading the 200 KiB target payloads
+            // (~2.7+ MiB compressed on baseline; key-only reads stay well under 256 KiB).
+            assert!(
+                data_get_bytes < 256 * 1024,
+                "expected key-only target reads < 256 KiB for {label}/{round_label}, got {data_get_bytes} bytes"
+            );
+        }
+    }
 }

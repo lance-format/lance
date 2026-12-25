@@ -1131,7 +1131,12 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 }
 
 impl MiniBlockScheduler {
-    pub(in super::super) fn enable_sharding_for(&mut self, leaf: &arrow_schema::DataType) {
+    pub(in super::super) fn enable_sharding_for(&mut self, mut leaf: &arrow_schema::DataType) {
+        // A physical fixed-size list is one item in the chunk index, so its
+        // dimension does not affect where a page can be split.
+        while let arrow_schema::DataType::FixedSizeList(item, 1..) = leaf {
+            leaf = item.data_type();
+        }
         // List schedulers pass the item type here. Keep variable-width leaves
         // in one decoder: concatenating their partial buffers can exceed the
         // byte estimate, especially when reading disjoint string ranges.

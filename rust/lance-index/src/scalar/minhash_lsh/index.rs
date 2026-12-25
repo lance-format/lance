@@ -181,7 +181,7 @@ pub struct MinHashLshIndex {
     signatures: Arc<dyn IndexReader>,
     page_rows: usize,
     /// Largest band key of each logical page of `bands.lance`.
-    page_max_keys: Vec<u64>,
+    page_max_keys: Arc<Vec<u64>>,
     num_docs: usize,
     /// Documents per resident signature chunk; see [`RESIDENT_CHUNK_BYTES`].
     signature_chunk_docs: usize,
@@ -417,7 +417,7 @@ impl MinHashLshIndex {
             bands,
             signatures,
             page_rows,
-            page_max_keys,
+            page_max_keys: Arc::new(page_max_keys),
             num_docs,
             signature_chunk_docs,
             candidate_batch,
@@ -426,6 +426,35 @@ impl MinHashLshIndex {
             frag_reuse_index,
             results_are_row_addresses,
         }))
+    }
+
+    /// Share this index's page table with another request, which reads and
+    /// remaps through its own store, remapper and cache handle.
+    pub(super) async fn rebind_for_request(
+        &self,
+        store: &dyn IndexStore,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Self> {
+        let (bands, signatures) = futures::try_join!(
+            store.open_index_file(BANDS_FILENAME),
+            store.open_index_file(SIGNATURES_FILENAME)
+        )?;
+        Ok(Self {
+            params: self.params.clone(),
+            generator: self.generator.clone(),
+            bands,
+            signatures,
+            page_rows: self.page_rows,
+            page_max_keys: self.page_max_keys.clone(),
+            num_docs: self.num_docs,
+            signature_chunk_docs: self.signature_chunk_docs,
+            candidate_batch: self.candidate_batch,
+            window_pages: self.window_pages,
+            cache: WeakLanceCache::from(cache),
+            frag_reuse_index,
+            results_are_row_addresses: self.results_are_row_addresses,
+        })
     }
 
     pub fn params(&self) -> &MinHashLshIndexParams {
@@ -534,6 +563,7 @@ impl MinHashLshIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
         let Some((first, _)) = sources.first() else {
             return Err(Error::invalid_input(
                 "merging MinHash LSH segments requires at least one segment".to_string(),
@@ -1523,23 +1553,39 @@ impl BucketScan {
     fn pop_linear_candidate(&mut self) -> Option<(u32, u32)> {
         let mut doc_id = u32::MAX;
         let mut shared = 0;
-        for cursor in &self.cursors {
+        let mut first_idx = 0;
+        let mut last_idx = 0;
+        for (idx, cursor) in self.cursors.iter().enumerate() {
             if let Some(&head) = cursor.window.as_slice().first() {
-                if head < doc_id {
+                if shared == 0 || head < doc_id {
                     doc_id = head;
                     shared = 1;
+                    first_idx = idx;
+                    last_idx = idx;
                 } else if head == doc_id {
                     shared += 1;
+                    last_idx = idx;
                 }
             }
         }
         if shared == 0 {
             return None;
         }
-        for cursor in &mut self.cursors {
+        if shared == 1 {
+            let cursor = &mut self.cursors[first_idx];
+            cursor.window.next();
+            cursor.next += 1;
+            return Some((doc_id, 1));
+        }
+        let mut remaining = shared;
+        for cursor in &mut self.cursors[first_idx..=last_idx] {
             if cursor.window.as_slice().first() == Some(&doc_id) {
                 cursor.window.next();
                 cursor.next += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         Some((doc_id, shared))
@@ -1874,6 +1920,7 @@ impl MinHashLshIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH remap")?;
         let files = MinHashLshIndexBuilder::try_new(self.params.clone())?
             .rebuild_from(
                 vec![self.signature_source(RowIdTransform::Remap(mapping))],
@@ -1923,6 +1970,7 @@ impl ScalarIndex for MinHashLshIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH update")?;
         let transform = match &old_data_filter {
             Some(filter) => RowIdTransform::Filter(filter),
             None => RowIdTransform::Keep,
@@ -1958,6 +2006,7 @@ pub async fn merge_minhash_indices(
     sources: &[(&MinHashLshIndex, Option<&OldIndexDataFilter>)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("MinHash LSH segment merge")?;
     MinHashLshIndex::merge_segments(sources, None, dest_store, noop_progress()).await
 }
 
@@ -2207,7 +2256,7 @@ mod selection_tests {
     use arrow_array::StringArray;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::utils::tempfile::TempObjDir;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use std::collections::{BTreeMap, HashSet};
 
@@ -2406,7 +2455,7 @@ mod selection_tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2503,5 +2552,76 @@ mod selection_tests {
         assert!(heap_admitted);
         assert!(refilled, "the scan never consumed a refilled window");
         assert_eq!(actual, expected);
+    }
+
+    fn scan_with_windows(windows: Vec<Vec<u32>>) -> BucketScan {
+        let cursors = windows
+            .into_iter()
+            .map(|w| BucketCursor {
+                next: 0,
+                end: w.len(),
+                window: w.into_iter(),
+            })
+            .collect();
+        BucketScan::new(cursors)
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_empty_and_single() {
+        let mut empty = scan_with_windows(vec![]);
+        assert_eq!(empty.pop_linear_candidate(), None);
+
+        let mut all_empty = scan_with_windows(vec![vec![], vec![]]);
+        assert_eq!(all_empty.pop_linear_candidate(), None);
+
+        let mut single = scan_with_windows(vec![vec![7, 9]]);
+        assert_eq!(single.pop_linear_candidate(), Some((7, 1)));
+        assert_eq!(single.cursors[0].next, 1);
+        assert_eq!(single.pop_linear_candidate(), Some((9, 1)));
+        assert_eq!(single.cursors[0].next, 2);
+        assert_eq!(single.pop_linear_candidate(), None);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_sparse_positions() {
+        // Unique minimum at start, middle, and end.
+        let mut at_start = scan_with_windows(vec![vec![1, 10], vec![5], vec![9]]);
+        assert_eq!(at_start.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_start.positions(), vec![1, 0, 0]);
+
+        let mut at_middle = scan_with_windows(vec![vec![5], vec![1, 10], vec![9]]);
+        assert_eq!(at_middle.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_middle.positions(), vec![0, 1, 0]);
+
+        let mut at_end = scan_with_windows(vec![vec![5], vec![9], vec![1, 10]]);
+        assert_eq!(at_end.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_end.positions(), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_dense_with_gaps_and_all_match() {
+        // Matching cursors at indices 1 and 3 with non-matching cursors before,
+        // between, and after.
+        let mut gapped =
+            scan_with_windows(vec![vec![10], vec![2, 20], vec![5], vec![2, 30], vec![8]]);
+        assert_eq!(gapped.pop_linear_candidate(), Some((2, 2)));
+        assert_eq!(gapped.positions(), vec![0, 1, 0, 1, 0]);
+        assert_eq!(gapped.cursors[1].window.as_slice(), &[20]);
+        assert_eq!(gapped.cursors[3].window.as_slice(), &[30]);
+
+        // All cursors matching the same minimum doc id.
+        let mut all_match = scan_with_windows(vec![vec![4, 5], vec![4, 6], vec![4, 7]]);
+        assert_eq!(all_match.pop_linear_candidate(), Some((4, 3)));
+        assert_eq!(all_match.positions(), vec![1, 1, 1]);
+        assert_eq!(all_match.pop_linear_candidate(), Some((5, 1)));
+        assert_eq!(all_match.positions(), vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_u32_max_head() {
+        let mut scan = scan_with_windows(vec![vec![], vec![u32::MAX], vec![u32::MAX]]);
+        assert_eq!(scan.pop_linear_candidate(), Some((u32::MAX, 2)));
+        assert_eq!(scan.positions(), vec![0, 1, 1]);
+        assert_eq!(scan.pop_linear_candidate(), None);
     }
 }

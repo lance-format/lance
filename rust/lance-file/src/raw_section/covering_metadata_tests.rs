@@ -20,10 +20,10 @@ use lance_encoding::constants::{
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding};
 use lance_encoding::format::pb23;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 
 use super::tests::{StrictSingleLeaseBudget, counting_memory_store};
 use super::{RawIoBudget, RawSectionOpenOptions, RawSectionReader};
@@ -44,7 +44,7 @@ fn buffer_pairs(bufs: &[BufferDescriptor]) -> Vec<(u64, u64)> {
 }
 
 async fn write_mixed_v2_3_fullzip_file(
-    store: &Arc<ObjectStore>,
+    store: &Arc<Storage>,
     path: &Path,
     num_pages: usize,
     rows_per_page: usize,
@@ -646,7 +646,10 @@ async fn test_cmo_alignment_padding_and_truncated_cmo_rejection() {
     .unwrap();
     let expected_meta = orig_raw.read_file_metadata().await.unwrap();
     let expected_index = orig_raw.read_metadata_index().await.unwrap();
-    let orig_bytes = store.read_range(&orig_path, 0..orig_size).await.unwrap();
+    let orig_bytes = store
+        .read_range_raw(&orig_path, 0..orig_size)
+        .await
+        .unwrap();
     let orig_footer = orig_raw.footer;
     assert_eq!(orig_footer.num_columns, 2);
 
@@ -775,7 +778,7 @@ async fn test_zero_column_metadata_bridge_across_versions_and_padding() {
     let empty_schema = Schema::try_from(&ArrowSchema::empty()).unwrap();
 
     async fn finish_zero_col(
-        store: &Arc<ObjectStore>,
+        store: &Arc<Storage>,
         path: &Path,
         version: ConcreteFileVersion,
         schema: Schema,
@@ -853,7 +856,7 @@ async fn test_zero_column_metadata_bridge_across_versions_and_padding() {
     let v22_path = Path::from("zero_col_v2_2.lance");
     let v22_size = store.size(&v22_path).await.unwrap();
     let mut padded_zero = store
-        .read_range(&v22_path, 0..v22_size)
+        .read_range_raw(&v22_path, 0..v22_size)
         .await
         .unwrap()
         .to_vec();

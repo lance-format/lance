@@ -27,14 +27,14 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_index::vector::{PartitionSearchResult, Query, VECTOR_RESULT_SCHEMA, VectorIndex};
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path as ObjPath, PutMultipartOptions, PutOptions,
+    PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
+};
 use lance_linalg::distance::DistanceType;
 use lance_select::RowAddrMask;
-use object_store::path::Path as ObjPath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
 
@@ -138,7 +138,7 @@ impl PreFilter for EmptyOnFirstWaitFilter {
     }
 }
 
-/// `ObjectStore` wrapper that gates reads on index files when `armed` is set.
+/// `Storage` wrapper that gates reads on index files when `armed` is set.
 #[derive(Debug)]
 struct GatedIndexReads {
     armed: Arc<AtomicBool>,
@@ -165,12 +165,12 @@ impl GatedIndexReads {
     }
 }
 
-impl WrappingObjectStore for GatedIndexReads {
+impl BackendWrapper for GatedIndexReads {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(GatedIndexStore {
             target: original,
             armed: self.armed.clone(),
@@ -178,19 +178,11 @@ impl WrappingObjectStore for GatedIndexReads {
             release: self.release.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct GatedIndexStore {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn StorageBackend>,
     armed: Arc<AtomicBool>,
     hit_gate: Arc<Notify>,
     release: Arc<Semaphore>,
@@ -215,7 +207,7 @@ impl std::fmt::Display for GatedIndexStore {
 }
 
 #[async_trait]
-impl object_store::ObjectStore for GatedIndexStore {
+impl StorageBackend for GatedIndexStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -264,6 +256,14 @@ impl object_store::ObjectStore for GatedIndexStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
         self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, opts: CopyOptions) -> OSResult<()> {
@@ -471,8 +471,8 @@ async fn hnsw_streaming_pending_empty_filter_counts_all_completed_probes() {
     let gate = Arc::new(GatedIndexReads::new());
     let ds = DatasetBuilder::from_uri(dir.as_str())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(gate.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![gate.clone()],
                 ..Default::default()
             }),
             ..Default::default()

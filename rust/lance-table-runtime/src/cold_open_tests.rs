@@ -16,19 +16,19 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult,
+    StorageBackend,
+};
 use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
 use lance_table::io::commit::external_manifest::{
     ExternalManifestCommitHandler, ExternalManifestStore,
 };
 use lance_table::io::commit::{
     ManifestLocation, ManifestNamingScheme, write_manifest_file_to_path,
-};
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions,
 };
 use prost_types::Any;
 use uuid::Uuid;
@@ -94,7 +94,7 @@ impl RequestCounters {
 
 #[derive(Debug)]
 struct CountingStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     counters: Arc<RequestCounters>,
 }
 
@@ -105,13 +105,13 @@ impl fmt::Display for CountingStore {
 }
 
 #[async_trait]
-impl OSObjectStore for CountingStore {
+impl StorageBackend for CountingStore {
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -119,15 +119,11 @@ impl OSObjectStore for CountingStore {
         &self,
         location: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
         if options.head {
             self.counters.head_count.fetch_add(1, Ordering::SeqCst);
             let mut res = self.inner.get_opts(location, options).await?;
@@ -136,9 +132,9 @@ impl OSObjectStore for CountingStore {
             }
             return Ok(res);
         }
-        if matches!(options.range, Some(GetRange::Suffix(_))) {
+        if options.range.is_none() && options.suffix.is_some() {
             if self.counters.reject_suffix.load(Ordering::SeqCst) {
-                return Err(object_store::Error::NotSupported {
+                return Err(StorageError::NotSupported {
                     source: "suffix range disabled in test".into(),
                 });
             }
@@ -158,13 +154,13 @@ impl OSObjectStore for CountingStore {
                 self.inner
                     .put_opts(&replace_path, payload.into(), PutOptions::default())
                     .await?;
-                return Err(object_store::Error::Precondition {
+                return Err(StorageError::Precondition {
                     path: location.to_string(),
                     source: "manifest replaced before conditional read".into(),
                 });
             }
             if self.counters.reject_if_match.load(Ordering::SeqCst) {
-                return Err(object_store::Error::NotSupported {
+                return Err(StorageError::NotSupported {
                     source: "if_match disabled in test".into(),
                 });
             }
@@ -207,14 +203,22 @@ impl OSObjectStore for CountingStore {
         Ok(res)
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        locations: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(locations)
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
 
@@ -222,20 +226,23 @@ impl OSObjectStore for CountingStore {
         &self,
         prefix: Option<&Path>,
         offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         self.inner.list_with_offset(prefix, offset)
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StorageResult<()> {
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -244,7 +251,7 @@ impl OSObjectStore for CountingStore {
         from: &Path,
         to: &Path,
         options: RenameOptions,
-    ) -> object_store::Result<()> {
+    ) -> StorageResult<()> {
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -252,24 +259,16 @@ impl OSObjectStore for CountingStore {
 #[derive(Debug)]
 struct CountingWrapper(Arc<RequestCounters>);
 
-impl WrappingObjectStore for CountingWrapper {
+impl BackendWrapper for CountingWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn OSObjectStore>,
-    ) -> Arc<dyn OSObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(CountingStore {
             inner: original,
             counters: self.0.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -295,7 +294,7 @@ async fn write_table_with_index(
     extra_config_bytes: usize,
 ) -> (Path, u64, IndexMetadata) {
     let builder = TableBuilder::from_uri(uri);
-    let (store, base, _) = builder.build_object_store().await.unwrap();
+    let (store, base, _) = builder.build_storage().await.unwrap();
     let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
     let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
     let mut manifest = Manifest::new(
@@ -348,8 +347,8 @@ fn builder_with_counter(
     session: Arc<TableSession>,
     block_size: Option<usize>,
 ) -> TableBuilder {
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(CountingWrapper(counters.clone()))),
+    let params = StorageParams {
+        backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
         block_size,
         ..Default::default()
     };
@@ -421,8 +420,8 @@ async fn pinned_open_can_reload_over_budget_manifest() {
         LanceCache::no_cache(),
         Default::default(),
     ));
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(CountingWrapper(counters.clone()))),
+    let params = StorageParams {
+        backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
         block_size: Some(4096),
         ..Default::default()
     };
@@ -568,6 +567,24 @@ async fn test_a1_suffix_not_supported_and_large_manifest_consistency() {
     assert_eq!(t.version_id(), 1);
     assert!(counters.heads() >= 1);
     assert_eq!(counters.suffix_gets(), 0);
+
+    counters.reset();
+    let page = t.transaction_history(1, None, &[]).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].version, 1);
+    assert!(page.entries[0].operation.is_none());
+    assert_eq!(counters.heads(), 0);
+    assert_eq!(counters.manifest_gets(), 2);
+
+    let mut location = t.state.manifest_location.clone();
+    location.size = None;
+    counters.reset();
+    let record = crate::manifest::read_record_at(&t.state, &location, |_, _| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(record.timestamp, page.entries[0].timestamp);
+    assert_eq!(counters.heads(), 1);
+    assert_eq!(counters.manifest_gets(), 2);
 
     // 2. Large manifest with ETag binds if_match on follow-up range read.
     let counters = Arc::new(RequestCounters::default());
@@ -896,14 +913,13 @@ async fn test_opt_b_snapshot_index_metadata_zero_io_and_invalidation() {
         .await
         .unwrap();
     let wrapped_counters = Arc::new(RequestCounters::default());
-    let wrapped =
-        table.with_object_store_wrappers([
-            Arc::new(CountingWrapper(wrapped_counters.clone())) as Arc<dyn WrappingObjectStore>
-        ]);
+    let wrapped = table.with_backend_wrappers([
+        Arc::new(CountingWrapper(wrapped_counters.clone())) as Arc<dyn BackendWrapper>,
+    ]);
     let _ = wrapped.load_index_metadata().await.unwrap();
     assert!(
         wrapped_counters.gets() > 0,
-        "with_object_store_wrappers must clear old store's snapshot-retained listing"
+        "with_backend_wrappers must clear old store's snapshot-retained listing"
     );
 }
 
@@ -965,9 +981,7 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
 
     // Simulate drop/recreate of the same URI+version with a new manifest generation (new ETag
     // and different index UUID at the same section offset).
-    let (store, _) = lance_io::object_store::ObjectStore::from_uri(uri)
-        .await
-        .unwrap();
+    let (store, _) = lance_io::storage::Storage::from_uri(uri).await.unwrap();
     let mut manifest2 = table.manifest().clone();
     manifest2
         .config
@@ -1019,9 +1033,7 @@ async fn test_a1_ddb_large_manifest_precondition_retry_enforces_expected_size() 
     let alt_uri = alt_dir.path().to_str().unwrap();
     let (alt_path, alt_size, _) = write_table_with_index(alt_uri, 3072).await;
     assert_ne!(expected_size, alt_size);
-    let (alt_store, _) = lance_io::object_store::ObjectStore::from_uri(alt_uri)
-        .await
-        .unwrap();
+    let (alt_store, _) = lance_io::storage::Storage::from_uri(alt_uri).await.unwrap();
     let alt_bytes = alt_store.read_one_all(&alt_path).await.unwrap().to_vec();
 
     let ext_store = Arc::new(StaticExternalStore {
@@ -1064,8 +1076,8 @@ async fn test_a1_commit_create_and_append_then_reopen_uses_head_zero_body_bytes(
     let uri = dir.path().to_str().unwrap();
     let counters = Arc::new(RequestCounters::default());
     let session = private_session(16 << 20, 16 << 20);
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(CountingWrapper(counters.clone()))),
+    let store_params = StorageParams {
+        backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
         ..Default::default()
     };
 

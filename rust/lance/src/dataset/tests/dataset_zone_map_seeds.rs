@@ -17,7 +17,7 @@ use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeListArray, Int32Array, Int64Array,
     RecordBatch, RecordBatchIterator, StringArray, StringViewArray, StructArray,
-    TimestampMicrosecondArray,
+    TimestampMicrosecondArray, record_batch,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use bytes::Bytes;
@@ -664,8 +664,8 @@ fn serving_file(fragment: &Fragment, field_id: i32) -> &DataFile {
 
 async fn open_data_file(dataset: &Dataset, path: &str) -> FileReader {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let path = dataset.table_state.base.clone().join(DATA_DIR).join(path);
     let file_scheduler = scheduler
@@ -997,6 +997,112 @@ async fn test_zone_map_refresh_after_rewrite_and_deferred_compaction() {
         let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
         ids.sort_unstable();
         assert_eq!(ids, [3, 10, 24], "use_scalar_index={use_index}");
+    }
+}
+
+#[tokio::test]
+async fn test_zone_map_null_refresh_with_stable_row_ids_and_btree() {
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(
+            [Ok(rows(0..800, |id| (id % 11 != 0).then_some(id % 50)))],
+            schema(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 80,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["val"],
+            IndexType::ZoneMap,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            false,
+        )
+        .await
+        .unwrap();
+    // A remappable sibling makes compaction record the address mappings that
+    // can turn stale ZoneMap null positions into live rows.
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset.delete("id % 4 = 1").await.unwrap();
+
+    let ids: Vec<i32> = (88..800).step_by(11).filter(|id| id % 4 != 1).collect();
+    let values = vec![7; ids.len()];
+    let source = record_batch!(("id", Int32, ids), ("val", Int32, values)).unwrap();
+    let source_schema = source.schema();
+    let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap();
+    let reader = Box::new(RecordBatchIterator::new([Ok(source)], source_schema));
+    let (updated, _) = job.execute(reader_to_stream(reader)).await.unwrap();
+    let mut dataset = updated.as_ref().clone();
+    let index = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.name == "val_idx")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        index.fragment_bitmap.unwrap().iter().collect::<Vec<_>>(),
+        [0]
+    );
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap: true,
+            target_rows_per_fragment: 100,
+            materialize_deletions_threshold: 0.0001,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+
+    let null_ids = [0, 11, 22, 44, 55, 66];
+    for (filter, is_null) in [("val IS NULL", true), ("val IS NOT NULL", false)] {
+        let expected: Vec<i32> = (0..800)
+            .filter(|id| id % 4 != 1 && null_ids.contains(id) == is_null)
+            .collect();
+        for use_index in [false, true] {
+            let mut scan = dataset.scan();
+            scan.project(&["id", "val"])
+                .unwrap()
+                .filter(filter)
+                .unwrap()
+                .use_scalar_index(use_index);
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert_eq!(plan.contains("ScalarIndexQuery"), use_index, "{plan}");
+            let batch = scan.try_into_batch().await.unwrap();
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{filter}, use_scalar_index={use_index}");
+        }
     }
 }
 
@@ -2785,7 +2891,7 @@ async fn test_binary_copy_translates_remapped_seed_fields() {
             assert!(seed_in_file(&source, &file.path, "val").await.is_some());
             destination
                 .table_state
-                .object_store
+                .storage
                 .copy(
                     &source
                         .table_state

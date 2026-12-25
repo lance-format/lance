@@ -146,7 +146,9 @@ mod tests {
     #[rstest]
     #[test_log::test(tokio::test)]
     async fn test_value_fsl_primitive(
-        #[values(DataType::Int8, DataType::Float32, DataType::Float64)] data_type: DataType,
+        // Random floats take the same flat value path at either width, so Float64
+        // adds no coverage over Float32.
+        #[values(DataType::Int8, DataType::Float32)] data_type: DataType,
         #[values(
             TestEncoding::Array,
             TestEncoding::StructuralU16,

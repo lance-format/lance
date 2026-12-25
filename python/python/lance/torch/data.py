@@ -30,6 +30,7 @@ from lance._dataset.cache import CachedDataset
 from lance.dependencies import _check_for_numpy, torch
 from lance.dependencies import numpy as np
 
+from ..lance import _parse_field_path
 from ..sampler import (
     FullScanSampler,
     Sampler,
@@ -317,7 +318,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
             Batch size to yield for each iteration.
         columns : list of str, optional
             The names of the column to read, by default None, which means reading all
-            columns.
+            columns. A nested field is named by its path, such as ``"meta.score"``.
         samples : int, optional
             Target number of sampled rows. Zero or None leaves selection to the
             sampler. A positive value cannot be combined with an explicit sampler.
@@ -389,7 +390,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self._to_tensor_fn = to_tensor_fn
         self._hf_converter = None
 
-        self._blob_columns = self._blob_columns()
+        schema = dataset.schema
+        self._blob_columns = self._blob_columns(schema)
         if self._blob_columns:
             if (
                 isinstance(columns, dict)
@@ -410,9 +412,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self.sampler = sampler
 
         # Dataset with huggingface metadata
+        metadata = schema.metadata
         if (
-            dataset.schema.metadata is not None
-            and (hf_meta := dataset.schema.metadata.get(b"huggingface")) is not None
+            metadata is not None
+            and (hf_meta := metadata.get(b"huggingface")) is not None
         ):
             from ..hf import HuggingFaceConverter
 
@@ -489,8 +492,12 @@ class LanceDataset(torch.utils.data.IterableDataset):
             return self.dataset.schema
         if isinstance(self.columns, dict):
             return self.dataset.scanner(columns=self.columns).projected_schema
-        fields = [self.dataset.schema.field(col) for col in self.columns]
-        return pa.schema(fields, metadata=self.dataset.schema.metadata)
+        schema = self.dataset.schema
+        if any(col not in schema.names for col in self.columns):
+            # Nested paths and metadata columns are not top-level fields.
+            return self.dataset.scanner(columns=self.columns).projected_schema
+        fields = [schema.field(col) for col in self.columns]
+        return pa.schema(fields, metadata=schema.metadata)
 
     def _resolve_shard(self):
         if not self._auto_detect_rank:
@@ -559,7 +566,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         dataset = self.dataset
         use_blob_api = bool(self._blob_columns)
-        projected_columns = self.columns or dataset.schema.names
+        projected_columns = self._projection() or dataset.schema.names
         if use_blob_api:
             if isinstance(projected_columns, dict):
                 projected_columns = {
@@ -653,19 +660,52 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
-    def _blob_columns(self) -> Dict[str, str]:
+    def _projection(self) -> Optional[Union[List[str], Dict[str, str]]]:
+        """The columns to read, with nested paths as expressions.
+
+        A scan returns the nested column ``"a.b"`` as a column of that name, but
+        ``take``, which the batch samplers use, returns the struct ``a`` holding
+        only ``b``. Reading the path as an expression gives the same column on
+        both paths.
+        """
+        if not self.columns or isinstance(self.columns, dict):
+            return self.columns
+        names = self.dataset.schema.names
+        if not any("." in col and col not in names for col in self.columns):
+            return self.columns
+
+        def expression(col: str) -> str:
+            # A blob column is matched by name and read through the blob API.
+            if col in self._blob_columns:
+                return col
+            # Quote every name, which may hold SQL syntax such as the "-" in
+            # "meta.score-1".
+            segments = [col] if col in names else _parse_field_path(col)
+            return ".".join(f"`{name.replace('`', '``')}`" for name in segments)
+
+        return {col: expression(col) for col in self.columns}
+
+    def _blob_columns(self, schema: pa.Schema) -> Dict[str, str]:
         """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
         if not cols:
-            cols = self.dataset.schema.names
+            cols = schema.names
         if not isinstance(cols, dict):
             cols = {col: col for col in cols}
-        schema = self.dataset.schema
         blob_cols = {}
+        if not isinstance(self.columns, dict) and any(
+            col not in schema.names for col in cols
+        ):
+            # Let the scanner resolve nested paths and metadata columns such as
+            # ``_rowid``, and reject columns that do not exist.
+            try:
+                self.dataset.scanner(columns=list(cols)).projected_schema
+            except ValueError as e:
+                raise KeyError(f"Cannot select columns {list(cols)}: {e}") from e
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
             # expression that is a bare column name can select a blob column.
-            if isinstance(self.columns, dict) and source not in schema.names:
+            if source not in schema.names:
                 continue
             if _is_blob_column(schema.field(source)):
                 logging.debug("Column %s is a Blob column", col)

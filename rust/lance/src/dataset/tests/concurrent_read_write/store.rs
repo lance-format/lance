@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use futures::{StreamExt, stream::BoxStream};
-use lance_io::object_store::WrappingObjectStore;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
 use tokio::sync::{Notify, watch};
 
@@ -50,29 +50,18 @@ impl ReadGate {
     }
 }
 
-impl WrappingObjectStore for ReadGate {
-    fn wrap(&self, _prefix: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for ReadGate {
+    fn wrap(&self, _prefix: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
         Arc::new(GatedStore {
             inner,
             gate: self.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        match self.request {
-            Request::Versions => None,
-            Request::File(_) => Some(original),
-        }
-    }
 }
 
 #[derive(Debug)]
 struct GatedStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     gate: ReadGate,
 }
 
@@ -83,8 +72,8 @@ impl std::fmt::Display for GatedStore {
 }
 
 #[lance_derive::async_trait]
-impl ObjectStore for GatedStore {
-    async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+impl StorageBackend for GatedStore {
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> StorageResult<GetResult> {
         // File gates wait on content. Discovery may legitimately use a HEAD request.
         if self.gate.matches(path) && (!opts.head || matches!(self.gate.request, Request::Versions))
         {
@@ -93,7 +82,18 @@ impl ObjectStore for GatedStore {
         self.inner.get_opts(path, opts).await
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    async fn get_ranges(
+        &self,
+        path: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> StorageResult<Vec<bytes::Bytes>> {
+        if self.gate.matches(path) {
+            self.gate.wait().await;
+        }
+        self.inner.get_ranges(path, ranges).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
         let entries = self.inner.list(prefix);
         if matches!(self.gate.request, Request::Versions)
             && prefix.is_some_and(|p| self.gate.matches(p))
@@ -109,7 +109,27 @@ impl ObjectStore for GatedStore {
         entries
     }
 
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
+        let entries = self.inner.list_with_offset(prefix, offset);
+        if matches!(self.gate.request, Request::Versions)
+            && prefix.is_some_and(|p| self.gate.matches(p))
+        {
+            let gate = self.gate.clone();
+            return futures::stream::once(async move {
+                gate.wait().await;
+                entries
+            })
+            .flatten()
+            .boxed();
+        }
+        entries
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StorageResult<ListResult> {
         if matches!(self.gate.request, Request::Versions)
             && prefix.is_some_and(|p| self.gate.matches(p))
         {
@@ -118,12 +138,25 @@ impl ObjectStore for GatedStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> StorageResult<PaginatedListResult> {
+        if matches!(self.gate.request, Request::Versions)
+            && prefix.is_some_and(|p| p.contains("_versions"))
+        {
+            self.gate.wait().await;
+        }
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn put_opts(
         &self,
         path: &Path,
         data: PutPayload,
         opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> StorageResult<PutResult> {
         self.inner.put_opts(path, data, opts).await
     }
 
@@ -131,23 +164,22 @@ impl ObjectStore for GatedStore {
         &self,
         path: &Path,
         opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> StorageResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(path, opts).await
     }
 
     fn delete_stream(
         &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
+        paths: BoxStream<'static, StorageResult<Path>>,
+    ) -> BoxStream<'static, StorageResult<Path>> {
         self.inner.delete_stream(paths)
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        opts: CopyOptions,
-    ) -> object_store::Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> StorageResult<()> {
         self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> StorageResult<()> {
+        self.inner.rename_opts(from, to, opts).await
     }
 }

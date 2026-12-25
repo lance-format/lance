@@ -196,13 +196,27 @@ pub(super) fn phrase_matches_positions(
     slop: u32,
 ) -> bool {
     debug_assert_eq!(query_tokens.len(), document_positions.len());
+    phrase_matches_positions_by(
+        query_tokens,
+        query_groups,
+        |slot| document_positions[slot].as_slice(),
+        slop,
+    )
+}
+
+pub(super) fn phrase_matches_positions_by<'a>(
+    query_tokens: &Tokens,
+    query_groups: &[Vec<usize>],
+    positions: impl Fn(usize) -> &'a [u32],
+    slop: u32,
+) -> bool {
     let Some(first_group) = query_groups.first() else {
         return false;
     };
     // Same-position tokens are alternatives, just like the indexed posting unions.
     let mut candidates = first_group
         .iter()
-        .flat_map(|index| &document_positions[*index])
+        .flat_map(|index| positions(*index))
         .copied()
         .collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -217,10 +231,7 @@ pub(super) fn phrase_matches_positions(
             return false;
         };
         let mut next_candidates = Vec::new();
-        for &position in groups[1]
-            .iter()
-            .flat_map(|index| &document_positions[*index])
-        {
+        for &position in groups[1].iter().flat_map(|index| positions(*index)) {
             let position = u64::from(position);
             if candidates.iter().any(|candidate| {
                 let least = u64::from(*candidate) + u64::from(query_delta);
@@ -1834,9 +1845,24 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         .map(|term| (term.clone(), flat_df.get(term).copied().unwrap_or(0)))
         .collect();
     if !indexed_segments.is_empty() && base_scorer.is_none() {
-        for segment in indexed_segments {
-            let (seg_tokens, seg_docs, seg_df) =
-                segment.bm25_stats_for_terms(&unique_expanded, None).await?;
+        let io_parallelism = indexed_segments
+            .iter()
+            .map(|segment| segment.store.io_parallelism().max(1))
+            .min()
+            .unwrap_or(1)
+            .min(tokio::sync::Semaphore::MAX_PERMITS);
+        let permits = Arc::new(tokio::sync::Semaphore::new(io_parallelism));
+        let mut segment_stats = stream::iter(indexed_segments.iter().cloned().map(|segment| {
+            let permits = Arc::clone(&permits);
+            let terms = &unique_expanded;
+            async move {
+                segment
+                    .bm25_stats_for_terms_with_permits(terms, None, Some(permits))
+                    .await
+            }
+        }))
+        .buffered(io_parallelism);
+        while let Some((seg_tokens, seg_docs, seg_df)) = segment_stats.try_next().await? {
             total_docs += seg_docs;
             total_tokens += seg_tokens;
             for (term, df) in unique_expanded.iter().zip(seg_df) {

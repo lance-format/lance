@@ -49,7 +49,6 @@ lance-index = { workspace = true }
 lance-linalg = { workspace = true }
 lance-io = { workspace = true }
 lance-table = { workspace = true }
-object_store = { workspace = true }
 arrow = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }

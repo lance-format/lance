@@ -684,47 +684,61 @@ impl Quantization for ProductQuantizer {
     type Metadata = ProductQuantizationMetadata;
     type Storage = ProductQuantizationStorage;
 
+    fn prepare_build(
+        params: Arc<Self::BuildParams>,
+    ) -> Result<impl FnOnce(&dyn Array, DistanceType) -> Result<Self> + Send + 'static> {
+        // Supplied codebooks skip training and its admission check, as in `build`.
+        let context = params
+            .codebook
+            .is_none()
+            .then(builder::PQTrainingContext::new)
+            .transpose()?;
+        Ok(move |data: &dyn Array, distance_type| match context {
+            Some(context) => params.build_prepared(data, distance_type, context),
+            None => Self::build(data, distance_type, &params),
+        })
+    }
+
     fn build(
         data: &dyn Array,
         distance_type: DistanceType,
         params: &Self::BuildParams,
     ) -> Result<Self> {
+        let Some(codebook) = params.codebook.as_ref() else {
+            return params.build(data, distance_type);
+        };
         assert_eq!(data.null_count(), 0);
         let fsl = data.as_fixed_size_list_opt().ok_or(Error::index(format!(
             "PQ builder: input is not a FixedSizeList: {}",
             data.data_type()
         )))?;
 
-        if let Some(codebook) = params.codebook.as_ref() {
-            let dimension = fsl.value_length() as usize;
-            validate_codebook_value_type(codebook.data_type(), &fsl.value_type())?;
-            validate_supplied_codebook(
-                codebook.len(),
-                dimension,
-                params.num_sub_vectors,
-                params.num_bits,
-            )?;
-            return Ok(Self::new(
-                params.num_sub_vectors,
-                params.num_bits as u32,
-                dimension,
-                FixedSizeListArray::try_new_from_values(codebook.clone(), fsl.value_length())?,
-                distance_type,
-            ));
-        }
-
-        params.build(data, distance_type)
+        let dimension = fsl.value_length() as usize;
+        validate_codebook_value_type(codebook.data_type(), &fsl.value_type())?;
+        validate_supplied_codebook(
+            codebook.len(),
+            dimension,
+            params.num_sub_vectors,
+            params.num_bits,
+        )?;
+        Ok(Self::new(
+            params.num_sub_vectors,
+            params.num_bits as u32,
+            dimension,
+            FixedSizeListArray::try_new_from_values(codebook.clone(), fsl.value_length())?,
+            distance_type,
+        ))
     }
 
     fn retrain(&mut self, data: &dyn Array) -> Result<()> {
-        assert_eq!(data.null_count(), 0);
         let params = PQBuildParams::with_codebook(
             self.num_sub_vectors,
             self.num_bits as usize,
             Arc::new(self.codebook.clone()),
         );
 
-        *self = params.build(data, self.distance_type)?;
+        let replacement = params.build(data, self.distance_type)?;
+        *self = replacement;
         Ok(())
     }
 

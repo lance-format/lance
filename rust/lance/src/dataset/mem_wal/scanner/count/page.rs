@@ -18,8 +18,8 @@ use lance_encoding::decoder::{
 };
 use lance_file::reader::{FileReader, FileReaderOptions, ReaderProjection};
 use lance_io::ReadBatchParams;
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 
 use super::metadata::{CountFileMetadata, read_exact};
 use super::{CountBudget, Reservation, exhausted};
@@ -42,7 +42,7 @@ pub(super) struct CountPageCache(HashMap<u32, (usize, Arc<EncodedPage>)>);
 /// Choose a row range contained in one physical page for every projected
 /// column. Pages need not share boundaries across columns.
 pub(super) async fn read_projected_batch(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     metadata: &CountFileMetadata,
     projection: &ReaderProjection,
@@ -164,7 +164,7 @@ impl EncodingsIo for EncodedPage {
 }
 
 pub(super) struct ColumnRead<'a> {
-    pub(super) store: &'a ObjectStore,
+    pub(super) store: &'a Storage,
     pub(super) path: &'a Path,
     pub(super) metadata: &'a CountFileMetadata,
     pub(super) schema: Arc<Schema>,
