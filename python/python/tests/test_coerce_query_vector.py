@@ -149,6 +149,13 @@ def test_coerce_query_vector_rejects_matrix_tensors():
         _coerce_query_vector(matrices)
 
 
+def test_float64_query_keeps_small_integer_batches_compact():
+    queries = pa.array([[1, 2], [3, 4]], type=pa.list_(pa.int32()))
+    batch, _ = _coerce_query_vector(queries, target_element_type=pa.float64())
+    assert batch.type.value_type == pa.float32()
+    assert batch.to_pylist() == queries.to_pylist()
+
+
 def test_coerce_fixed_size_list_slice_rejects_inexact_float32():
     query = pa.array([[1, 0], [16777217, 0]], type=pa.list_(pa.int32(), 2))
     with pytest.raises(pa.ArrowInvalid, match="16777217"):
@@ -286,34 +293,39 @@ def test_scanner_snapshots_only_the_query_slice(vector_dataset, query_type):
 
 
 @pytest.mark.parametrize(
-    "query_type",
-    [pa.list_(pa.float64()), pa.large_list(pa.float64()), pa.list_(pa.float64(), 2)],
+    "list_type",
+    [pa.list_, pa.large_list, lambda t: pa.list_(t, 2)],
     ids=["list", "large_list", "fixed_size_list"],
 )
-def test_arrow_query_batches_preserve_float64_precision(tmp_path, query_type):
-    # These two coordinates round to the same Float32 value.
-    nearby = 1.0 + 2**-26
+@pytest.mark.parametrize(
+    ("element_type", "first", "nearby", "outside"),
+    [
+        pytest.param(pa.float64(), 1.0, 1.0 + 2**-26, 0.0, id="double"),
+        pytest.param(pa.int64(), 1_700_000_000, 1_700_000_001, 2**53 + 1, id="integer"),
+    ],
+)
+def test_arrow_query_batches_preserve_float64_precision(
+    tmp_path, list_type, element_type, first, nearby, outside
+):
+    # Each pair is distinct in Float64 but rounds to the same Float32 value.
     dataset = lance.write_dataset(
         pa.table(
             {
                 "id": [1, 2],
                 "vector": pa.array(
-                    [[1.0, 0.0], [nearby, 0.0]], type=pa.list_(pa.float64(), 2)
+                    [[first, 0], [nearby, 0]], type=pa.list_(pa.float64(), 2)
                 ),
             }
         ),
         tmp_path / "float64_vectors",
         max_rows_per_file=1,
     )
-    queries = pa.array([[nearby, 0.0], [1.0, 0.0]], type=query_type)
+    # Casting the slice must not inspect an integer outside Float64's exact range.
+    queries = pa.array(
+        [[outside, 0], [nearby, 0], [first, 0], [outside, 0]],
+        type=list_type(element_type),
+    ).slice(1, 2)
     options = {"column": "vector", "k": 1, "use_index": False}
-    batch = dataset.scanner(
-        columns=["id"],
-        nearest={
-            **options,
-            "q": pa.chunked_array([queries.slice(0, 1), queries.slice(1, 1)]),
-        },
-    ).to_table()
     individual = pa.concat_tables(
         [
             dataset.scanner(
@@ -322,9 +334,12 @@ def test_arrow_query_batches_preserve_float64_precision(tmp_path, query_type):
             for query in queries
         ]
     )
-    assert batch["query_index"].to_pylist() == [0, 1]
-    assert batch["id"].to_pylist() == [2, 1]
-    assert batch.drop_columns(["query_index"]).equals(individual)
+    chunked = pa.chunked_array([queries.slice(0, 1), queries.slice(1, 1)])
+    for q in (queries, chunked):
+        batch = dataset.scanner(columns=["id"], nearest={**options, "q": q}).to_table()
+        assert batch["query_index"].to_pylist() == [0, 1]
+        assert batch["id"].to_pylist() == [2, 1]
+        assert batch.drop_columns(["query_index"]).equals(individual)
 
 
 @pytest.fixture(params=[False, True], ids=["flat", "ivf-flat"])
