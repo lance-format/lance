@@ -598,6 +598,8 @@ class LanceDataset(pa.dataset.Dataset):
             path encoded twice; longer names that already exist remain
             available for lookup, checkout, metadata updates, and deletion.
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]
+            Omitting the reference uses the checked-out snapshot and fails if
+            that version has been removed or replaced.
             An integer specifies a version number in the current branch; a string
             specifies a tag name; a Tuple[Optional[str], Optional[int]] specifies
             a version number in a specified branch. (None, None) means the latest

@@ -607,7 +607,9 @@ impl Dataset {
         }
     }
 
-    pub(crate) fn table_view(&self) -> TableView<'_> {
+    /// Borrow the checked-out table for bindings.
+    #[doc(hidden)]
+    pub fn table_view(&self) -> TableView<'_> {
         TableView::new(&self.table_state, &self.manifest, &self.refs)
     }
 
@@ -742,9 +744,22 @@ impl Dataset {
         store_params: Option<StorageParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
+        self.create_branch_from_ref(branch, Some(version.into()), store_params, metadata)
+            .await
+    }
+
+    /// Create a branch from the checkout when the binding omits the selector.
+    #[doc(hidden)]
+    pub async fn create_branch_from_ref(
+        &mut self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        store_params: Option<StorageParams>,
+        metadata: HashMap<String, String>,
+    ) -> Result<Self> {
         let reservation = self
             .table_view()
-            .reserve_branch_with_metadata(branch, version, metadata)
+            .reserve_branch_from_ref(branch, version, metadata)
             .await?;
         self.complete_branch(reservation, store_params).await
     }

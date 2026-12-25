@@ -8718,6 +8718,32 @@ async fn write_versions(uri: &str, count: i32, enable_v2_manifest_paths: bool) -
     dataset
 }
 
+#[tokio::test]
+async fn test_implicit_branch_source_replaced_after_reservation() {
+    let dir = TempDir::default();
+    let other = TempDir::default();
+    let source = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let replacement = Dataset::write(id_rows(10, 1), &other.path_str(), None)
+        .await
+        .unwrap();
+    let reservation = source
+        .table_view()
+        .reserve_branch_from_ref("child", None, HashMap::new())
+        .await
+        .unwrap();
+    std::fs::copy(
+        to_local_path(&replacement.manifest_location().path),
+        to_local_path(&source.manifest_location().path),
+    )
+    .unwrap();
+
+    let err = source.complete_branch(reservation, None).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert!(source.checkout_version(("child", None)).await.is_err());
+}
+
 fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {
     gen_batch()
         .col("id", array::step_custom::<Int32Type>(start, 1))

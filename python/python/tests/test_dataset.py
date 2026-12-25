@@ -2051,6 +2051,57 @@ def test_write_dataset_enable_non_reusable_field_ids(
     assert field_ids == {"a": 0, "c": 2 if enable else 1}
 
 
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_implicit_ref_rejects_replaced_checkout(tmp_path: Path, enable_table_uuid):
+    path = tmp_path / "table"
+
+    def write(start):
+        return lance.write_dataset(
+            pa.table({"id": [start, start + 1]}),
+            path,
+            max_rows_per_file=1,
+            enable_table_uuid=enable_table_uuid,
+        )
+
+    stale = write(10)
+    path.rename(tmp_path / "old")
+    current = write(90)
+    current.tags.create("release", 1, metadata={"owner": "qa"})
+    before = current.tags.get("release")
+
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.create("candidate")
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.update("release")
+    with pytest.raises(OSError, match="snapshot"):
+        stale.create_branch("child")
+    assert current.tags.list() == {"release": before}
+    assert "child" not in current.branches.list()
+
+    # Explicit selectors still resolve at the URI.
+    stale.tags.create("candidate", 1)
+    stale.tags.update("candidate", (None, None))
+    child = stale.create_branch("child", "candidate")
+    assert child.to_table().equals(current.to_table())
+
+
+def test_implicit_ref_keeps_checked_out_version(tmp_path: Path):
+    uri = str(tmp_path / "table") + "/"
+    data = pa.table({"id": [10, 11]})
+    held = lance.write_dataset(
+        data, uri, max_rows_per_file=1, disable_transaction_file=True
+    )
+    latest = lance.write_dataset(pa.table({"id": [12]}), uri, mode="append")
+    latest.tags.create("release", 2, metadata={"owner": "qa"})
+    held.tags.create("candidate", metadata={"checked": "yes"})
+    held.tags.update("release")
+    assert latest.tags.get_version("candidate") == 1
+    assert latest.tags.get("candidate")["metadata"] == {"checked": "yes"}
+    assert latest.tags.get_version("release") == 1
+    assert latest.tags.get("release")["metadata"] == {"owner": "qa"}
+    assert held.create_branch("child").to_table().equals(data)
+
+
 def test_observed_tag_promotion():
     uri = f"shared-memory://promotion-{uuid.uuid4()}/table"
     ds = lance.write_dataset(pa.table({"value": [1]}), uri)

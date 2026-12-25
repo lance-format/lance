@@ -149,6 +149,41 @@ impl Refs {
     }
 }
 
+pub(crate) enum Selector<'a> {
+    Explicit(Ref),
+    Checkout(crate::TableView<'a>),
+}
+
+impl<'a> Selector<'a> {
+    pub(crate) fn new(view: crate::TableView<'a>, reference: Option<Ref>) -> Self {
+        match reference {
+            Some(reference) => Self::Explicit(reference),
+            None => Self::Checkout(view),
+        }
+    }
+}
+
+impl crate::TableView<'_> {
+    /// Publish a tag at the checkout when the caller omits the selector.
+    pub async fn create_tag(
+        &self,
+        tag: &str,
+        reference: Option<Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
+        self.tags()
+            .create_at(tag, Selector::new(*self, reference), metadata)
+            .await
+    }
+
+    /// Move a tag to the checkout when the caller omits the selector.
+    pub async fn update_tag(&self, tag: &str, reference: Option<Ref>) -> Result<()> {
+        self.tags()
+            .update_at(tag, Selector::new(*self, reference))
+            .await
+    }
+}
+
 /// Tags operation
 #[derive(Debug, Clone)]
 pub struct Tags<'a> {
@@ -179,7 +214,12 @@ impl TagSnapshot {
     pub async fn update(self, reference: impl Into<Ref>) -> Result<()> {
         self.refs
             .tags()
-            .update_from(&self.name, reference, self.contents, self.update)
+            .update_from(
+                &self.name,
+                Selector::Explicit(reference.into()),
+                self.contents,
+                self.update,
+            )
             .await
     }
 }
@@ -363,6 +403,16 @@ impl Tags<'_> {
         reference: impl Into<Ref>,
         metadata: HashMap<String, String>,
     ) -> Result<()> {
+        self.create_at(tag, Selector::Explicit(reference.into()), metadata)
+            .await
+    }
+
+    async fn create_at(
+        &self,
+        tag: &str,
+        reference: Selector<'_>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
         let tag_file = self.tag_path(tag)?;
 
         let now = Utc::now();
@@ -462,6 +512,11 @@ impl Tags<'_> {
     }
 
     pub async fn update(&self, tag: &str, reference: impl Into<Ref>) -> Result<()> {
+        self.update_at(tag, Selector::Explicit(reference.into()))
+            .await
+    }
+
+    async fn update_at(&self, tag: &str, reference: Selector<'_>) -> Result<()> {
         let (current, update) = self.read_for_update(tag, TagRead::ForMutation).await?;
         self.update_from(tag, reference, current, update).await
     }
@@ -469,17 +524,16 @@ impl Tags<'_> {
     async fn update_from(
         &self,
         tag: &str,
-        reference: impl Into<Ref>,
+        reference: Selector<'_>,
         current: TagContents,
         update: TagUpdate,
     ) -> Result<()> {
         // A version on the opened branch can lose that branch after we read
         // the tag. A missing source tag or an unrelated branch is still a lookup error.
-        let reference = reference.into();
         let on_current_branch = match &reference {
-            VersionNumber(_) => true,
-            Version(branch, _) => *branch == self.refs.base_location.branch,
-            Tag(_) => false,
+            Selector::Checkout(_) | Selector::Explicit(VersionNumber(_)) => true,
+            Selector::Explicit(Version(branch, _)) => *branch == self.refs.base_location.branch,
+            Selector::Explicit(Tag(_)) => false,
         };
         let (contents, target) = self
             .build_tag_content_by_ref(
@@ -554,12 +608,12 @@ impl Tags<'_> {
 
     async fn build_tag_content_by_ref(
         &self,
-        reference: impl Into<Ref>,
+        reference: Selector<'_>,
         created_at: Option<DateTime<Utc>>,
         updated_at: Option<DateTime<Utc>>,
         metadata: HashMap<String, String>,
     ) -> Result<(TagContents, BranchIdentifier)> {
-        let target = self.refs.target(reference.into()).await?;
+        let target = self.refs.target(reference).await?;
         let snapshot = self.refs.resolve_target(target).await?;
         let contents = TagContents {
             branch: snapshot.branch,
@@ -838,7 +892,10 @@ impl Branches<'_> {
     ) -> Result<BranchContents> {
         self.create_with_metadata(
             branch_name,
-            Version(source_branch.map(str::to_owned), Some(version_number)),
+            Selector::Explicit(Version(
+                source_branch.map(str::to_owned),
+                Some(version_number),
+            )),
             BranchCreation::MetadataOnly,
         )
         .await
@@ -847,7 +904,7 @@ impl Branches<'_> {
     pub(crate) async fn create_with_metadata(
         &self,
         branch_name: &str,
-        reference: Ref,
+        reference: Selector<'_>,
         creation: BranchCreation,
     ) -> Result<BranchContents> {
         check_valid_branch(branch_name)?;
@@ -867,7 +924,7 @@ impl Branches<'_> {
     async fn publish_branch(
         &self,
         branch_name: &str,
-        target: target::Target,
+        target: target::Target<'_>,
         creation: BranchCreation,
         intent: &mut BranchIntent<'_>,
     ) -> Result<BranchContents> {
@@ -1871,6 +1928,7 @@ pub struct BranchContents {
 #[derive(Debug)]
 #[must_use = "a reserved branch keeps its name until it is completed or deleted"]
 pub struct BranchReservation {
+    pub(crate) checkout: Option<Box<crate::Table>>,
     pub(crate) branch: String,
     pub(crate) source_branch: Option<String>,
     pub(crate) source_version: u64,

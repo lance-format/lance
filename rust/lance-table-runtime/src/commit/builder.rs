@@ -893,7 +893,7 @@ impl<'a> CommitBuilder<'a> {
             .map(|(table, _)| table)
     }
 
-    async fn execute_commit(
+    pub(crate) async fn execute_commit(
         mut self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,

@@ -131,7 +131,12 @@ async fn reject_target_from_previous_branch_generation() {
     let refs = &table.refs;
     let tags = refs.tags();
     let (contents, target) = tags
-        .build_tag_content_by_ref(("dev", 1), None, None, HashMap::new())
+        .build_tag_content_by_ref(
+            Selector::Explicit(("dev", 1).into()),
+            None,
+            None,
+            HashMap::new(),
+        )
         .await
         .unwrap();
     refs.branches().delete("dev", false).await.unwrap();
