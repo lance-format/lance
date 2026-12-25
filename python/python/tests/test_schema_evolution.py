@@ -718,6 +718,48 @@ def test_add_columns_udf_with_checkpoint_is_reusable(tmp_path):
     assert dataset.schema == expected.schema
 
 
+def test_checkpoint_resume_after_cleanup(tmp_path):
+    table = pa.table({"id": range(30)})
+    dataset = lance.write_dataset(table, tmp_path / "data", max_rows_per_file=10)
+    schema = pa.schema([pa.field("double", pa.int64())])
+    checkpoint = tmp_path / "checkpoint.sqlite"
+
+    @lance.batch_udf(output_schema=schema, checkpoint_file=checkpoint)
+    def double_id(batch):
+        first_id = batch["id"][0].as_py()
+        if first_id >= double_id.fail_at:
+            raise RuntimeError("injected UDF failure")
+        double_id.calls.append(first_id)
+        return pa.record_batch([pc.multiply(batch["id"], 2)], schema=schema)
+
+    def interrupt(fail_at):
+        double_id.fail_at = fail_at
+        double_id.calls = []
+        with pytest.raises(Exception, match="injected UDF failure"):
+            dataset.add_columns(double_id)
+
+    interrupt(20)
+    assert double_id.calls == [0, 10]
+
+    # No version references the files of the saved fragments.
+    stats = dataset.cleanup_old_versions(delete_unverified=True)
+    assert stats.data_files_removed == 2
+
+    # The recomputed fragments replace the saved ones for a later resume.
+    interrupt(20)
+    assert double_id.calls == [0, 10]
+    interrupt(20)
+    assert double_id.calls == []
+
+    double_id.fail_at = 30
+    dataset.add_columns(double_id)
+    assert double_id.calls == [20]
+    assert dataset.to_table() == table.append_column(
+        "double", pa.array(range(0, 60, 2))
+    )
+    dataset.validate()
+
+
 @pytest.mark.parametrize("use_fragments", [False, True])
 def test_add_columns_exprs(tmp_path, use_fragments):
     tab = pa.table({"a": range(100)})

@@ -1034,6 +1034,27 @@ fn validate_checkpoint_context(
     }
 }
 
+/// Whether the data files a checkpointed fragment adds to `fragment` still exist.
+///
+/// No version references them until add_columns commits, so
+/// [`Dataset::cleanup_old_versions`] can remove them before the call is resumed.
+async fn checkpointed_files_exist(fragment: &FileFragment, cached: &Fragment) -> Result<bool> {
+    let existing = &fragment.metadata().files;
+    for file in &cached.files {
+        if existing
+            .iter()
+            .any(|other| other.base_id == file.base_id && other.path == file.path)
+        {
+            continue;
+        }
+        let (store, path) = fragment.dataset().resolve_data_file_location(file).await?;
+        if !store.exists(&path).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn add_columns_parallelism(
     fragments: &[FileFragment],
     read_columns: Option<&[String]>,
@@ -1414,8 +1435,13 @@ async fn add_columns_impl(
                     })
                     .transpose()
             });
-            if let Some(fragment) = cached? {
-                return Ok(Some(fragment));
+            if let Some(cached) = cached? {
+                if checkpointed_files_exist(fragment, &cached).await? {
+                    return Ok(Some(cached));
+                }
+                log::warn!(
+                    "Computing fragment {fragment_id} again: its checkpointed data files were removed"
+                );
             }
         }
 
