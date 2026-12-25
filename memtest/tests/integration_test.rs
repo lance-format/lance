@@ -2,9 +2,9 @@ use libc::{c_void, size_t};
 use std::ptr;
 
 // Import from the library we're testing
-use memtest::{memtest_get_stats, memtest_reset_stats, MemtestStats};
+use memtest::{MemtestStats, memtest_get_stats, memtest_reset_stats};
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: size_t) -> *mut c_void;
     fn calloc(count: size_t, element_size: size_t) -> *mut c_void;
     fn realloc(ptr: *mut c_void, size: size_t) -> *mut c_void;
@@ -165,14 +165,84 @@ fn test_realloc_null_is_malloc() {
 
     unsafe {
         // realloc(NULL, size) should behave like malloc
-        let ptr = realloc(ptr::null_mut(), 100);
+        let ptr = realloc(std::hint::black_box(ptr::null_mut()), 100);
         assert!(!ptr.is_null());
 
         let stats = get_stats();
         assert_eq!(stats.total_allocations, 1);
+        assert_eq!(stats.total_deallocations, 0);
         assert_eq!(stats.total_bytes_allocated, 100);
 
         free(ptr);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_realloc_aligned() {
+    reset_stats();
+    unsafe {
+        let pattern: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let mut ptr = memalign(64, pattern.len());
+        assert!(!ptr.is_null());
+        ptr.cast::<u8>()
+            .copy_from_nonoverlapping(pattern.as_ptr(), pattern.len());
+
+        for size in [512, 64] {
+            ptr = realloc(ptr, size);
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize % 64, 0);
+            let prefix = &pattern[..size.min(pattern.len())];
+            let data = std::slice::from_raw_parts(ptr.cast::<u8>(), prefix.len());
+            assert_eq!(data, prefix);
+            assert_eq!(get_stats().current_bytes, size as u64);
+        }
+
+        let stats = get_stats();
+        assert_eq!(stats.total_allocations, 3);
+        assert_eq!(stats.total_deallocations, 2);
+        assert_eq!(stats.peak_bytes, 512);
+
+        assert!(realloc(ptr, 0).is_null());
+        let stats = get_stats();
+        assert_eq!(stats.total_allocations, 3);
+        assert_eq!(stats.total_deallocations, 3);
+        assert_eq!(stats.current_bytes, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_realloc_failure_preserves_allocation() {
+    unsafe {
+        // glibc rejects requests larger than PTRDIFF_MAX.
+        let size = std::hint::black_box(usize::MAX);
+        reset_stats();
+        assert!(realloc(std::hint::black_box(ptr::null_mut()), size).is_null());
+        assert_eq!(get_stats().total_allocations, 0);
+        assert_eq!(get_stats().total_deallocations, 0);
+
+        for aligned in [false, true] {
+            reset_stats();
+            let ptr = if aligned {
+                memalign(128, 64)
+            } else {
+                malloc(64)
+            };
+            assert!(!ptr.is_null());
+            ptr.cast::<u8>().write(42);
+            assert!(realloc(ptr, size).is_null());
+            assert_eq!(ptr.cast::<u8>().read(), 42);
+            let stats = get_stats();
+            assert_eq!(stats.total_allocations, 1);
+            assert_eq!(stats.total_deallocations, 0);
+            assert_eq!(stats.total_bytes_allocated, 64);
+            assert_eq!(stats.total_bytes_deallocated, 0);
+            assert_eq!(stats.current_bytes, 64);
+            assert_eq!(stats.peak_bytes, 64);
+            free(ptr);
+            assert_eq!(get_stats().current_bytes, 0);
+        }
     }
 }
 
