@@ -218,8 +218,11 @@ fn is_valid_posix_memalign_alignment(alignment: usize) -> bool {
 #[unsafe(no_mangle)]
 #[cfg(target_os = "linux")]
 pub unsafe extern "C" fn malloc(size: size_t) -> *mut c_void {
-    STATS.record_allocation(size);
-    to_virtual(sys::malloc(size.saturating_add(HEADER_SIZE)), size, 0)
+    let actual_ptr = unsafe { sys::malloc(size.saturating_add(HEADER_SIZE)) };
+    if !actual_ptr.is_null() {
+        STATS.record_allocation(size);
+    }
+    unsafe { to_virtual(actual_ptr, size, 0) }
 }
 
 #[unsafe(no_mangle)]
@@ -228,12 +231,11 @@ pub unsafe extern "C" fn calloc(size: size_t, element_size: size_t) -> *mut c_vo
     let Some(total_size) = size.checked_mul(element_size) else {
         return std::ptr::null_mut();
     };
-    STATS.record_allocation(total_size);
-    to_virtual(
-        sys::calloc(total_size.saturating_add(HEADER_SIZE), 1),
-        total_size,
-        0,
-    )
+    let actual_ptr = unsafe { sys::calloc(total_size.saturating_add(HEADER_SIZE), 1) };
+    if !actual_ptr.is_null() {
+        STATS.record_allocation(total_size);
+    }
+    unsafe { to_virtual(actual_ptr, total_size, 0) }
 }
 
 #[unsafe(no_mangle)]
@@ -339,12 +341,14 @@ pub unsafe extern "C" fn memtest_realloc(ptr: *mut c_void, size: size_t) -> *mut
 #[unsafe(no_mangle)]
 #[cfg(target_os = "linux")]
 pub unsafe extern "C" fn memalign(alignment: size_t, size: size_t) -> *mut c_void {
-    STATS.record_allocation(size);
     // Allocate extra space for header + padding to maintain alignment
     // We need: header (24 bytes) + actual_ptr (8 bytes) + padding to reach alignment
     let extra = alignment.saturating_add(HEADER_SIZE).saturating_add(8);
-    let actual_ptr = sys::memalign(alignment, size.saturating_add(extra));
-    to_virtual(actual_ptr, size, alignment)
+    let actual_ptr = unsafe { sys::memalign(alignment, size.saturating_add(extra)) };
+    if !actual_ptr.is_null() {
+        STATS.record_allocation(size);
+    }
+    unsafe { to_virtual(actual_ptr, size, alignment) }
 }
 
 #[unsafe(no_mangle)]
@@ -354,33 +358,37 @@ pub unsafe extern "C" fn posix_memalign(
     alignment: size_t,
     size: size_t,
 ) -> i32 {
-    STATS.record_allocation(size);
     let extra = alignment.saturating_add(HEADER_SIZE).saturating_add(8);
-    let actual_ptr = sys::memalign(alignment, size.saturating_add(extra));
+    let actual_ptr = unsafe { sys::memalign(alignment, size.saturating_add(extra)) };
     if actual_ptr.is_null() {
         return libc::ENOMEM;
     }
-    *memptr = to_virtual(actual_ptr, size, alignment);
+    unsafe { *memptr = to_virtual(actual_ptr, size, alignment) };
+    STATS.record_allocation(size);
     0
 }
 
 #[unsafe(no_mangle)]
 #[cfg(target_os = "linux")]
 pub unsafe extern "C" fn aligned_alloc(alignment: size_t, size: size_t) -> *mut c_void {
-    STATS.record_allocation(size);
     let extra = alignment.saturating_add(HEADER_SIZE).saturating_add(8);
-    let actual_ptr = sys::memalign(alignment, size.saturating_add(extra));
-    to_virtual(actual_ptr, size, alignment)
+    let actual_ptr = unsafe { sys::memalign(alignment, size.saturating_add(extra)) };
+    if !actual_ptr.is_null() {
+        STATS.record_allocation(size);
+    }
+    unsafe { to_virtual(actual_ptr, size, alignment) }
 }
 
 #[unsafe(no_mangle)]
 #[cfg(target_os = "linux")]
 pub unsafe extern "C" fn valloc(size: size_t) -> *mut c_void {
-    STATS.record_allocation(size);
-    let page_size = libc::sysconf(libc::_SC_PAGESIZE) as size_t;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as size_t;
     let extra = page_size.saturating_add(HEADER_SIZE).saturating_add(8);
-    let actual_ptr = sys::memalign(page_size, size.saturating_add(extra));
-    to_virtual(actual_ptr, size, page_size)
+    let actual_ptr = unsafe { sys::memalign(page_size, size.saturating_add(extra)) };
+    if !actual_ptr.is_null() {
+        STATS.record_allocation(size);
+    }
+    unsafe { to_virtual(actual_ptr, size, page_size) }
 }
 
 #[unsafe(no_mangle)]
