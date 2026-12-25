@@ -874,7 +874,7 @@ pub(super) async fn build_scalar_index(
     if writes_row_addrs(plugin.name()) && !allows_row_addr_indices(dataset).await? {
         dataset.features().ensure_enabled(
             &[Feature::RowAddrIndices],
-            &format!(
+            format!(
                 "Creating a {} index on a table with stable row IDs",
                 plugin.name()
             ),
