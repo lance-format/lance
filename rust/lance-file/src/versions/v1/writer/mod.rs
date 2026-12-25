@@ -184,8 +184,8 @@ impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
         }
 
         for batch in batches {
-            // Compare, ignore metadata and dictionary
-            //   dictionary should have been checked earlier and could be an expensive check
+            // Compare, ignore metadata and dictionary. Dictionary keys are
+            // written against the field's dictionary in `write_dictionary_arr`.
             let schema = Schema::try_from(batch.schema().as_ref())?;
             schema.check_compatible(
                 &self.schema,
@@ -463,6 +463,9 @@ impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
 
         // Write the dictionary keys.
         let mut encoder = DictionaryEncoder::new(object_writer, key_type);
+        if let Some(values) = field.dictionary.as_ref().and_then(|d| d.values.as_ref()) {
+            encoder = encoder.with_dictionary(values);
+        }
         let pos = encoder.encode(arrs).await?;
         let arrs_length: i32 = arrs.iter().map(|a| a.len() as i32).sum();
         let page_info = PageInfo::new(pos, arrs_length as usize);
@@ -713,7 +716,7 @@ mod tests {
         DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray,
         FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
         LargeBinaryArray, ListArray, NullArray, StringArray, TimestampMicrosecondArray,
-        TimestampSecondArray, UInt8Array, types::UInt32Type,
+        TimestampSecondArray, UInt8Array, UInt32Array, cast::AsArray, types::UInt32Type,
     };
     use arrow_buffer::i256;
     use arrow_schema::{
@@ -946,6 +949,80 @@ mod tests {
         let reader = FileReader::try_new(&store, &path, schema).await.unwrap();
         let actual = reader.read_batch(0, .., reader.schema()).await.unwrap();
         assert_eq!(actual, batch);
+    }
+
+    /// A v1 file stores the field's dictionary once, so batches with their own
+    /// dictionaries are written as keys into it.
+    #[tokio::test]
+    async fn test_write_batches_with_other_dictionaries() {
+        let dictionary = |keys: Vec<u32>, values: Vec<&str>| -> ArrayRef {
+            Arc::new(DictionaryArray::new(
+                UInt32Array::from(keys),
+                Arc::new(StringArray::from(values)),
+            ))
+        };
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let batch = |column: ArrayRef| RecordBatch::try_new(arrow_schema.clone(), vec![column]);
+        let first = batch(dictionary(vec![0, 1, 2, 1], vec!["a", "b", "c"])).unwrap();
+        let mut schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        schema.set_dictionary(&first).unwrap();
+
+        // The same values in another order, plus an unused extra value.
+        let reordered = batch(dictionary(vec![0, 1, 0], vec!["c", "a", "x"])).unwrap();
+        let subset = batch(dictionary(vec![0, 0], vec!["b"])).unwrap();
+
+        let store = Storage::memory();
+        let path = Path::from("/foo");
+        let mut file_writer = FileWriter::<NotSelfDescribing>::try_new(
+            &store,
+            &path,
+            schema.clone(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        file_writer.write(&[first, reordered]).await.unwrap();
+        file_writer.write(&[subset]).await.unwrap();
+        file_writer.finish().await.unwrap();
+
+        let reader = FileReader::try_new(&store, &path, schema.clone())
+            .await
+            .unwrap();
+        let mut actual = Vec::new();
+        for batch_id in 0..reader.num_batches() as i32 {
+            let batch = reader
+                .read_batch(batch_id, .., reader.schema())
+                .await
+                .unwrap();
+            let values = arrow_cast::cast(&batch["d"], &DataType::Utf8).unwrap();
+            actual.extend(
+                values
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|value| value.map(str::to_string)),
+            );
+        }
+        let expected =
+            ["a", "b", "c", "b", "c", "a", "c", "b", "b"].map(|value| Some(value.to_string()));
+        assert_eq!(actual, expected);
+
+        // A value the field's dictionary lacks has no key to be written as.
+        let mut file_writer = FileWriter::<NotSelfDescribing>::try_new(
+            &store,
+            &Path::from("/bar"),
+            schema.clone(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let outside = batch(dictionary(vec![1], vec!["a", "z"])).unwrap();
+        let err = file_writer.write(&[outside]).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("dictionary value z"), "{err}");
     }
 
     #[tokio::test]

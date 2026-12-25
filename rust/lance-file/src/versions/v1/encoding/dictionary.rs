@@ -4,17 +4,20 @@
 //! Dictionary encoding.
 //!
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::cast::{as_dictionary_array, as_primitive_array};
+use arrow_array::cast::{AsArray, as_dictionary_array, as_primitive_array};
 use arrow_array::types::{
     ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef, DictionaryArray, PrimitiveArray, UInt32Array};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::DataType;
 
+use lance_arrow::scalar::ArrowScalar;
 use lance_core::{Error, Result};
 use lance_io::{
     ReadBatchParams,
@@ -27,11 +30,28 @@ use super::plain::{PlainDecoder, PlainEncoder};
 pub struct DictionaryEncoder<'a> {
     writer: &'a mut dyn Writer,
     key_type: &'a DataType,
+    /// The field's dictionary, which readers pair with every key of the field.
+    dictionary: Option<&'a ArrayRef>,
 }
 
 impl<'a> DictionaryEncoder<'a> {
     pub fn new(writer: &'a mut dyn Writer, key_type: &'a DataType) -> Self {
-        Self { writer, key_type }
+        Self {
+            writer,
+            key_type,
+            dictionary: None,
+        }
+    }
+
+    /// Write keys that index `dictionary`, the one dictionary a v1 file keeps
+    /// for the field.
+    ///
+    /// An array whose own dictionary differs, such as a later batch of the
+    /// write or a value computed by an update, has its keys rewritten to the
+    /// positions of the same values in `dictionary`.
+    pub fn with_dictionary(mut self, dictionary: &'a ArrayRef) -> Self {
+        self.dictionary = Some(dictionary);
+        self
     }
 
     async fn write_typed_array<T: ArrowDictionaryKeyType>(
@@ -40,17 +60,30 @@ impl<'a> DictionaryEncoder<'a> {
     ) -> Result<usize> {
         assert!(!arrs.is_empty());
         let data_type = arrs[0].data_type();
-        let pos = self.writer.tell().await?;
-        let mut plain_encoder = PlainEncoder::new(self.writer, data_type);
 
+        let differs = |array: &&dyn Array| {
+            self.dictionary
+                .is_some_and(|dictionary| as_dictionary_array::<T>(*array).values() != dictionary)
+        };
+        let positions = if arrs.iter().any(differs) {
+            self.dictionary.map(value_positions).transpose()?
+        } else {
+            None
+        };
         let keys = arrs
             .iter()
             .map(|a| {
                 let dict_arr = as_dictionary_array::<T>(*a);
-                dict_arr.keys() as &dyn Array
+                match &positions {
+                    Some(positions) if differs(a) => rekey(dict_arr, positions),
+                    _ => Ok(dict_arr.keys().clone()),
+                }
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
+        let keys = keys.iter().map(|k| k as &dyn Array).collect::<Vec<_>>();
 
+        let pos = self.writer.tell().await?;
+        let mut plain_encoder = PlainEncoder::new(self.writer, data_type);
         plain_encoder.encode(keys.as_slice()).await?;
         Ok(pos)
     }
@@ -75,6 +108,63 @@ impl DictionaryEncoder<'_> {
             ))),
         }
     }
+}
+
+/// Map each value of `dictionary` to its first position.
+fn value_positions(dictionary: &ArrayRef) -> Result<HashMap<ArrowScalar, usize>> {
+    let mut positions = HashMap::with_capacity(dictionary.len());
+    for position in 0..dictionary.len() {
+        positions
+            .entry(ArrowScalar::try_new(dictionary, position)?)
+            .or_insert(position);
+    }
+    Ok(positions)
+}
+
+/// The keys of `array` as positions in the dictionary described by
+/// `positions`, keeping null keys and keys of null values null.
+fn rekey<T: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<T>,
+    positions: &HashMap<ArrowScalar, usize>,
+) -> Result<PrimitiveArray<T>> {
+    let values = array.values();
+    let mut new_keys = Vec::with_capacity(values.len());
+    let mut is_missing = vec![false; values.len()];
+    for (index, missing) in is_missing.iter_mut().enumerate() {
+        let value = ArrowScalar::try_new(values, index)?;
+        let key = match positions.get(&value) {
+            Some(&position) => Some(T::Native::from_usize(position).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Dictionary position {position} does not fit the key type {}",
+                    T::DATA_TYPE
+                ))
+            })?),
+            None => {
+                *missing = !value.is_null();
+                None
+            }
+        };
+        new_keys.push(key);
+    }
+    // Only a value that a key points to has to be in the dictionary.
+    if let Some(index) = array
+        .keys()
+        .iter()
+        .flatten()
+        .map(|key| key.as_usize())
+        .find(|&index| is_missing[index])
+    {
+        let value = ArrowScalar::try_new(values, index)?;
+        return Err(Error::invalid_input(format!(
+            "Cannot write the dictionary value {value} to a legacy (0.1) data file: the \
+             file's dictionary for this column does not contain it. Legacy files store one \
+             dictionary per column; use data storage version 2.0 or later to write values \
+             outside it"
+        )));
+    }
+    let new_keys = new_keys.into_iter().collect::<PrimitiveArray<T>>();
+    let rekeyed = arrow_select::take::take(&new_keys, array.keys(), None)?;
+    Ok(rekeyed.as_primitive::<T>().clone())
 }
 
 /// Decoder for Dictionary encoding.

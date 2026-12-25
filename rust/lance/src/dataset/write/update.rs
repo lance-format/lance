@@ -2440,6 +2440,101 @@ mod tests {
         assert_eq!(actual["name"].as_string::<i32>(), &expected);
     }
 
+    /// A legacy file stores one dictionary per column, so the values an update
+    /// computes must be written as keys into that dictionary.
+    #[tokio::test]
+    async fn test_update_legacy_dictionary_column() {
+        let names = arrow_array::DictionaryArray::new(
+            Int32Array::from(vec![0, 1, 0, 2]),
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", arrow_schema::DataType::Int64, false),
+            Field::new("name", names.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])),
+                Arc::new(names),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        async fn names_by_id(dataset: &Dataset) -> Vec<(i64, String)> {
+            let batch = dataset.scan().try_into_batch().await.unwrap();
+            let names = arrow_cast::cast(&batch["name"], &arrow_schema::DataType::Utf8).unwrap();
+            let mut rows = batch["id"]
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .zip(names.as_string::<i32>().iter())
+                .map(|(id, name)| (*id, name.unwrap().to_string()))
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        }
+        let expected = |names: [&str; 4]| {
+            (0..4_i64)
+                .zip(names)
+                .map(|(id, name)| (id, name.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 0")
+            .unwrap()
+            .set("name", "'c'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        assert_eq!(names_by_id(&updated).await, expected(["c", "b", "a", "c"]));
+
+        // Every row is rewritten, with a dictionary in another order.
+        let updated = UpdateBuilder::new(updated)
+            .set("name", "CASE WHEN id = 3 THEN 'b' ELSE name END")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        assert_eq!(names_by_id(&updated).await, expected(["c", "b", "a", "b"]));
+
+        // A value outside the column's dictionary cannot be stored in a legacy file.
+        let err = UpdateBuilder::new(updated.clone())
+            .update_where("id = 1")
+            .unwrap()
+            .set("name", "'z'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the file's dictionary for this column does not contain it"),
+            "{err}"
+        );
+        assert_eq!(names_by_id(&updated).await, expected(["c", "b", "a", "b"]));
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_update_with_partial_scalar_index(
