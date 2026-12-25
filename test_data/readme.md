@@ -82,6 +82,10 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   and 0.24.1 wrote the v3 index layout in a Lance 2.0 file (0, 3), in two
   fragments. 0.24.1 also recorded empty index details, which readers fill in
   from that metadata.
+* `v0.16.1/legacy_fts_unsorted_tokens`: A legacy (unpartitioned) INVERTED
+  index over 60 rows in two fragments. 0.15.x and 0.16.x wrote its
+  `tokens.lance` in hash map order rather than sorted by token, so readers must
+  not assume the token dictionary is sorted.
 * `v0.19.2/legacy_ivf_pq_4bit_unpacked` and `v0.24.1/legacy_ivf_pq_4bit`:
   Legacy (v1) IVF-PQ indices built with `num_bits=4` over the same 512 rows,
   split over four fragments so compaction has to remap the index. Before

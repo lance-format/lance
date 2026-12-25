@@ -2405,3 +2405,71 @@ async fn test_full_text_search_after_compacting_a_branch(#[case] distributed: bo
 
     assert_eq!(matching_ids(&branch).await, expected);
 }
+
+/// Lance 0.15 and 0.16 wrote the token dictionary of a legacy (unpartitioned)
+/// full-text index in hash map order. Searching such an index failed to load
+/// the dictionary, and so did optimizing or compacting a table that has one.
+#[tokio::test]
+async fn test_legacy_fts_index_with_unsorted_tokens() {
+    let test_dir =
+        crate::utils::test::copy_test_data_to_tmp("v0.16.1/legacy_fts_unsorted_tokens").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+
+    // Each search must return exactly the rows whose text has the word.
+    async fn check(dataset: &Dataset, step: &str) {
+        let rows = dataset.scan().try_into_batch().await.unwrap();
+        let ids = rows["id"].as_primitive::<Int32Type>();
+        let texts = rows["text"].as_string::<i32>();
+        for word in ["zulu", "kiwi", "fox", "hotel", "echo"] {
+            let mut expected = (0..rows.num_rows())
+                .filter(|&i| texts.value(i).split(' ').any(|w| w == word))
+                .map(|i| ids.value(i))
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            assert!(!expected.is_empty(), "{word} must match some rows");
+
+            let mut scanner = dataset.scan();
+            scanner
+                .project(&["id"])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new(word.to_string()))
+                .unwrap();
+            let batch = scanner.try_into_batch().await.unwrap();
+            let mut actual = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "search for {word} {step}");
+        }
+    }
+
+    check(&dataset, "on the 0.16.1 index").await;
+
+    dataset.delete("id % 7 = 3").await.unwrap();
+    check(&dataset, "after a delete").await;
+
+    let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(metrics.fragments_removed > 0);
+    check(&dataset, "after compaction").await;
+
+    let new_rows = RecordBatch::try_new(
+        Arc::new(dataset.schema().into()),
+        vec![
+            Arc::new(Int32Array::from(vec![100, 101])),
+            Arc::new(arrow_array::StringArray::from(vec!["zulu fox", "kiwi"])),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(new_rows.clone())], new_rows.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&lance_index::optimize::OptimizeOptions::default())
+        .await
+        .unwrap();
+    check(&dataset, "after optimize_indices").await;
+}

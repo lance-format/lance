@@ -307,11 +307,20 @@ impl TokenSet {
             let token_col = batch[TOKEN_COL].as_string::<i32>();
             let token_id_col = batch[TOKEN_ID_COL].as_primitive::<datatypes::UInt32Type>();
 
+            let mut entries = Vec::with_capacity(batch.num_rows());
             for (token, &token_id) in token_col.iter().zip(token_id_col.values().iter()) {
                 let token =
                     token.ok_or(Error::index("found null token in token set".to_owned()))?;
                 next_id = next_id.max(token_id + 1);
                 total_length += token.len();
+                entries.push((token, token_id));
+            }
+            // The FST needs its keys in order. Lance 0.15 and 0.16 wrote the
+            // legacy token file in hash map order, so sort what is not sorted.
+            if !entries.is_sorted_by(|(lhs, _), (rhs, _)| lhs <= rhs) {
+                entries.sort_unstable_by_key(|&(token, _)| token);
+            }
+            for (token, token_id) in entries {
                 tokens.insert(token, token_id as u64).map_err(|e| {
                     Error::index(format!("failed to insert token {}: {}", token, e))
                 })?;
