@@ -136,6 +136,27 @@ def test_add_columns_udf(tmp_path, use_fragments):
     check_add_columns(dataset, expected, use_fragments, triple_a, read_columns=["a"])
 
 
+class UdfError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("use_fragments", [False, True])
+def test_add_columns_udf_error_is_raised_unchanged(tmp_path, use_fragments):
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", pa.int64())]))
+    def failing_udf(batch):
+        raise UdfError("udf failed")
+
+    with pytest.raises(UdfError, match="udf failed") as exc_info:
+        if use_fragments:
+            dataset.get_fragments()[0].merge_columns(failing_udf)
+        else:
+            dataset.add_columns(failing_udf)
+    assert exc_info.traceback[-1].name == "failing_udf"
+    assert dataset.schema.names == ["a"]
+
+
 @pytest.mark.parametrize("use_fragments", [False, True])
 def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments):
     @lance.batch_udf()
