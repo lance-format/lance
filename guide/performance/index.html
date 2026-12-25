@@ -824,7 +824,11 @@ the scan:</p>
   process-wide request budget through this setting. The cloud default of 64 can be too aggressive
   across regions or over the public internet.</li>
 <li><code>io_buffer_size</code> limits buffered I/O bytes and applies backpressure when decoding falls behind.</li>
-<li><code>batch_readahead</code> limits concurrent batch decoding. It does not control the size of storage range requests.</li>
+<li><code>batch_readahead</code> limits concurrent batch decoding. It does not control the size of storage range requests.
+  An ordered scan also reads the columns it fetches after the filter this many batches at a time, and at least 4.
+  The default follows the number of CPU cores, so such reads hold more memory on larger machines, even if you
+  configure nothing. If they use too much, lower <code>batch_readahead</code> or <code>batch_size</code>, or set <code>read_memory_limit</code> on the
+  session. On a machine with few cores, raise <code>batch_readahead</code> if such reads from object storage are slow.</li>
 </ul>
 <p>For a bandwidth-constrained remote connection, start with conservative settings and tune upward:</p>
 <div class="language-shell highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nv">LANCE_IO_THREADS</span><span class="o">=</span><span class="m">8</span><span class="w"> </span>python<span class="w"> </span>scan.py
