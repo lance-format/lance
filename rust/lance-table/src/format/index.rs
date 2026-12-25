@@ -510,6 +510,24 @@ impl IndexMetadata {
             })
     }
 
+    /// Whether a stable-row-ID reader must verify this ZoneMap (v0, legacy) or
+    /// BloomFilter (v0, current) segment's bitmap against its index file. Lance
+    /// releases before 11.0.0 could extend or rewrite `fragment_bitmap` on updates
+    /// and eager compactions without writing matching zones.
+    pub fn zone_coverage_requires_verification(&self) -> bool {
+        self.index_version == 0
+            && self
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| !bitmap.is_empty())
+            && self.index_details.as_ref().is_some_and(|details| {
+                matches!(
+                    IndexDetailsType::from_url(&details.type_url),
+                    Some(IndexDetailsType::ZoneMap | IndexDetailsType::BloomFilter)
+                )
+            })
+    }
+
     /// True when this index both stores row addresses ([`Self::results_are_row_addrs`])
     /// and its type actively supports being remapped in place onto a rewrite's new
     /// fragments, rather than just losing coverage of them until rebuilt.
@@ -2027,6 +2045,32 @@ mod tests {
             address_domain != Some(false)
         );
         assert!(!metadata.supports_eager_remap());
+    }
+
+    #[rstest]
+    #[case::zonemap_v0_table("/lance.table.ZoneMapIndexDetails", 0, Some(vec![0]), true)]
+    #[case::zonemap_v0_pb("/lance.index.pb.ZoneMapIndexDetails", 0, Some(vec![0]), true)]
+    #[case::zonemap_v1("/lance.table.ZoneMapIndexDetails", 1, Some(vec![0]), false)]
+    #[case::zonemap_v0_empty("/lance.table.ZoneMapIndexDetails", 0, Some(vec![]), false)]
+    #[case::zonemap_v0_none("/lance.table.ZoneMapIndexDetails", 0, None, false)]
+    #[case::bloom_v0("/lance.index.pb.BloomFilterIndexDetails", 0, Some(vec![0]), true)]
+    #[case::bloom_v1("/lance.index.pb.BloomFilterIndexDetails", 1, Some(vec![0]), false)]
+    #[case::bloom_v0_empty("/lance.index.pb.BloomFilterIndexDetails", 0, Some(vec![]), false)]
+    #[case::btree_v0("/lance.table.BTreeIndexDetails", 0, Some(vec![0]), false)]
+    fn test_zone_coverage_requires_verification(
+        #[case] type_url: &str,
+        #[case] index_version: i32,
+        #[case] fragments: Option<Vec<u32>>,
+        #[case] expected: bool,
+    ) {
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.index_version = index_version;
+        metadata.fragment_bitmap = fragments.map(|frags| frags.into_iter().collect());
+        metadata.index_details = Some(Arc::new(prost_types::Any {
+            type_url: type_url.into(),
+            value: Vec::new(),
+        }));
+        assert_eq!(metadata.zone_coverage_requires_verification(), expected);
     }
 
     #[rstest]
