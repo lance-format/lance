@@ -54,7 +54,7 @@ use lance_index::scalar::{
     RowIdRemapper, ScalarIndex, TrainingCriteria, TrainingOrdering, index_files_to_table,
 };
 use lance_table::format::IndexMetadata;
-use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
+use lance_table_runtime::TakeSelection;
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -102,7 +102,7 @@ pub(crate) fn covering_training_params(
 #[derive(Debug)]
 struct DatasetDocumentColumns {
     dataset: Dataset,
-    projection: Schema,
+    ids: Vec<i32>,
     fields: Vec<(String, Arc<ArrowField>)>,
     field_ids: String,
     source: Option<String>,
@@ -149,10 +149,10 @@ pub(crate) async fn bind_document_columns(
     Ok(
         store.with_fts_document_columns(Arc::new(DatasetDocumentColumns {
             dataset: dataset.clone(),
+            ids: ids.to_vec(),
             fields,
             source: crate::index::fts_covering::source_snapshot(dataset).await?,
             field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
-            projection: dataset.schema().project_by_ids(ids, true),
         })),
     )
 }
@@ -194,15 +194,13 @@ impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentCo
         } else {
             TakeSelection::RowIds(ids.values())
         };
-        let mut requested = self.projection.clone();
-        requested.fields.push(Field::try_from(
-            documents.schema_ref().field_with_name(identity)?,
-        )?);
-        let table = self.dataset.table_view().to_table();
-        let projection = TakeProjection::try_new(Arc::new(table.clone()), &requested)?;
-        let values = table
-            .take_with_options(selection, &projection, TakeOptions::default())
-            .await?;
+        let values = crate::index::fts_covering::take_stored_columns(
+            &self.dataset,
+            selection,
+            &self.ids,
+            Some(identity),
+        )
+        .await?;
         let positions = if values.num_rows() == ids.len() {
             None
         } else {

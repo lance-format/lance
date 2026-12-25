@@ -1977,7 +1977,7 @@ async fn test_raw_clone_uses_source_provider_defaults(
             &Default::default(),
         )
         .await?;
-        for (relative, path, base_id) in source.collect_paths(&store).await? {
+        for (relative, path, base_id) in source.plan_deep_clone(&store).await?.paths {
             let mut target_path = base.clone();
             target_path.extend(relative.parts());
             source

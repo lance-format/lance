@@ -1355,6 +1355,7 @@ mod wrapped_bitpacked_levels {
             chunks: Vec::new(),
             instructions: Vec::new(),
             has_large_chunk: false,
+            variable_plan: Default::default(),
         };
         (task, LanceBuffer::from(bytes))
     }
@@ -1970,6 +1971,7 @@ fn test_miniblock_decode_and_structural_projection_multi_selection_cursor() {
                 })
                 .collect(),
             has_large_chunk: true,
+            variable_plan: Default::default(),
         };
         Box::new(task).decode().unwrap()
     };

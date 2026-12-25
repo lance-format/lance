@@ -232,7 +232,6 @@ impl ZoneMapMaintenance {
         // Check whole logical indices, including unreadable siblings. These
         // names were discovered, so keep the table-wide skip behavior.
         let groups = optimizable_indices(
-            dataset,
             indices.iter().filter(|s| names.contains(s.name.as_str())),
             &OptimizeOptions::merge(self.merge_segments),
         )?;
@@ -337,6 +336,7 @@ impl ZoneMapMaintenance {
                 inputs,
                 fragments,
                 &OptimizeOptions::merge(count),
+                false,
             )
             .await?;
         }

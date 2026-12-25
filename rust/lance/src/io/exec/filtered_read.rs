@@ -104,6 +104,7 @@ use read_schemas::FragmentReadSchemas;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
+use super::knn::{capped_cpu_pool_size, explicit_target_partitions};
 use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
@@ -220,6 +221,8 @@ struct ScopedFragmentRead {
     // Physical offsets selected before coalescing reads across small holes.
     selected_offsets: Option<Arc<RoaringBitmap>>,
     ranges: Vec<Range<u64>>,
+    // Read every live row. `ranges` is then filled when the fragment is opened.
+    all_live_rows: bool,
     physical_selection: Option<Arc<RowAddrTreeMap>>,
     // The scan's projection plus the columns the filter needs
     read_projection: Arc<Projection>,
@@ -1164,6 +1167,7 @@ impl FilteredReadStream {
         Ok(FilteredReadInternalPlan {
             ranges_exclude_deletions: options.fragments.is_none() && !options.with_deleted_rows,
             rows: fragments_to_read,
+            all_live_rows: false,
             physical_selection: None,
             filters,
             scan_range_after_filter,
@@ -2094,6 +2098,28 @@ impl FilteredReadOptions {
         }
     }
 
+    /// Whether a read without an index can take every live row of the selected
+    /// fragments, so that its plan does not need to know which rows are deleted.
+    fn reads_all_live_rows(&self) -> bool {
+        self.scan_range_before_filter.is_none()
+            && self.physical_row_addr_prefilter.is_none()
+            && !self.with_deleted_rows
+            && !self.only_indexed_fragments
+    }
+
+    /// The filter of every selected fragment when no index answers a part of it.
+    fn filters_without_index(&self, dataset: &Dataset) -> HashMap<u32, Arc<Expr>> {
+        self.full_filter
+            .as_ref()
+            .map_or_else(HashMap::new, |filter| {
+                let filter = Arc::new(filter.clone());
+                self.selected_fragments(dataset)
+                    .iter()
+                    .map(|fragment| (fragment.id as u32, filter.clone()))
+                    .collect()
+            })
+    }
+
     /// Specify the fragments to read.
     ///
     /// Scan results will be returned in the order of the fragments given here.
@@ -2404,11 +2430,17 @@ pub struct FilteredReadPlan {
 /// This avoids expensive range↔bitmap conversion
 #[derive(Clone, Debug)]
 struct FilteredReadInternalPlan {
-    /// Only internal scans over manifest descriptors guarantee live physical ranges.
+    /// Only internal scans over manifest descriptors, and those that load the deletions
+    /// of a fragment as they open it, guarantee live physical ranges.
     /// Imported and row-stream plans must keep the reader's deletion check.
     ranges_exclude_deletions: bool,
     /// Fragment ID to ranges to read (BTreeMap for deterministic order with scan_range_after_filter)
     rows: BTreeMap<u32, Vec<Range<u64>>>,
+    /// Read every live row of the selected fragments; `rows` is then empty.
+    /// The deletions of a fragment are loaded when it is opened, so a scan
+    /// that stops early does not load the others, and the ranges between
+    /// scattered deletions are held only for the fragments being read.
+    all_live_rows: bool,
     /// For physical scans without an index, defer range expansion and deletion
     /// checks to each fragment's read windows.
     physical_selection: Option<Arc<RowAddrTreeMap>>,
@@ -2421,6 +2453,19 @@ struct FilteredReadInternalPlan {
 }
 
 impl FilteredReadInternalPlan {
+    /// Read every live row of the selected fragments. Which rows those are is
+    /// left to the reads of the fragments, so this plan needs no I/O.
+    fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Self {
+        Self {
+            ranges_exclude_deletions: true,
+            rows: BTreeMap::new(),
+            all_live_rows: true,
+            physical_selection: None,
+            filters: options.filters_without_index(dataset),
+            scan_range_after_filter: options.scan_range_after_filter.clone(),
+        }
+    }
+
     /// Convert internal plan (ranges) to external plan (bitmap) for distributed execution
     fn to_external_plan(&self, fragments: &[Fragment]) -> FilteredReadPlan {
         let mut rows = RowAddrTreeMap::new();
@@ -2798,6 +2843,7 @@ impl FilteredReadExec {
         let internal_plan = FilteredReadInternalPlan {
             ranges_exclude_deletions: false,
             rows: BTreeMap::new(),
+            all_live_rows: false,
             physical_selection: Some(Arc::new(plan.rows)),
             filters: plan.filters,
             scan_range_after_filter: plan.scan_range_after_filter,
@@ -2824,24 +2870,13 @@ impl FilteredReadExec {
                 if let Some(rows) = &options.physical_row_addr_prefilter {
                     validate_physical_rows(&dataset, rows).await?;
                     if index_input.is_none() {
-                        let filters =
-                            options
-                                .full_filter
-                                .as_ref()
-                                .map_or_else(HashMap::new, |filter| {
-                                    let filter = Arc::new(filter.clone());
-                                    options
-                                        .selected_fragments(&dataset)
-                                        .iter()
-                                        .map(|fragment| (fragment.id as u32, filter.clone()))
-                                        .collect()
-                                });
                         return Ok(FilteredReadInternalPlan {
                             ranges_exclude_deletions: false,
                             rows: BTreeMap::new(),
+                            all_live_rows: false,
                             physical_selection: (!options.only_indexed_fragments)
                                 .then(|| rows.clone()),
-                            filters,
+                            filters: options.filters_without_index(&dataset),
                             scan_range_after_filter: options.scan_range_after_filter.clone(),
                         });
                     }
@@ -2984,16 +3019,26 @@ impl FilteredReadExec {
             let inner = if let Some(running_stream) = &*running_stream {
                 running_stream.get_stream(&metrics, partition)
             } else {
-                let plan = Self::get_or_create_plan_impl(
-                    &plan_cell,
-                    dataset.clone(),
-                    &options,
-                    index_input.as_ref(),
-                    partition,
-                    context.clone(),
-                )
-                .await
-                .map_err(|e| DataFusionError::External(e.into()))?;
+                // A plan in the cell can be exported, so it lists the live rows. A read
+                // that has none yet leaves them to its fragments.
+                let plan = if plan_cell.get().is_none()
+                    && index_input.is_none()
+                    && options.reads_all_live_rows()
+                {
+                    FilteredReadInternalPlan::for_all_live_rows(&dataset, &options)
+                } else {
+                    Self::get_or_create_plan_impl(
+                        &plan_cell,
+                        dataset.clone(),
+                        &options,
+                        index_input.as_ref(),
+                        partition,
+                        context.clone(),
+                    )
+                    .await
+                    .map_err(|e| DataFusionError::External(e.into()))?
+                    .clone()
+                };
                 let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
                     ScanBudget::new(
                         reader,
@@ -3007,7 +3052,7 @@ impl FilteredReadExec {
                     dataset,
                     options,
                     Arc::new(FilteredReadGlobalMetrics::new(&metrics)),
-                    plan.clone(),
+                    plan,
                     None,
                     None,
                     None,
@@ -3158,6 +3203,7 @@ impl FilteredReadExec {
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let budget_reader = query_read_budget(&self.dataset.session, &context);
+        let target_partitions = explicit_target_partitions(context.session_config());
         let input_stream = source.plan.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let source = source.clone();
@@ -3199,7 +3245,11 @@ impl FilteredReadExec {
                 budget_reader,
                 decoded_column_widths,
             ));
-            Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_row_limit))
+            Ok::<_, DataFusionError>(row_stream_read.apply(
+                input_stream,
+                fixed_row_limit,
+                target_partitions,
+            ))
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -3218,10 +3268,10 @@ impl FilteredReadExec {
     }
 }
 
-/// How many batches run concurrently.  Each batch's read already carries
-/// the full fragment-readahead and decode parallelism, so a shallow pipeline
-/// keeps the I/O pipe full; running every batch at once only multiplies that
-/// into lock contention
+/// How many batches run concurrently by default.  Each batch's read already
+/// carries the full fragment-readahead and decode parallelism, so a shallow
+/// pipeline keeps the I/O pipe full when the rows are scattered; running every
+/// batch at once only multiplies that into lock contention
 const ROW_STREAM_CONCURRENT_BATCHES: usize = 4;
 
 /// Stable row-ID routing metadata, shared across batches of a row stream.
@@ -3386,6 +3436,7 @@ impl RowStreamRead {
             FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3564,6 +3615,7 @@ impl RowStreamRead {
             return Ok(FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3610,6 +3662,7 @@ impl RowStreamRead {
         Ok(FilteredReadInternalPlan {
             ranges_exclude_deletions: false,
             rows,
+            all_live_rows: false,
             physical_selection: None,
             filters: HashMap::new(),
             scan_range_after_filter: None,
@@ -7626,6 +7679,7 @@ mod tests {
         use datafusion::physical_plan::ExecutionPlanProperties;
         use datafusion::physical_plan::sorts::sort::SortExec;
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::prelude::SessionConfig;
         use lance_datafusion::exec::OneShotExec;
         use rstest::rstest;
 
@@ -7988,6 +8042,7 @@ mod tests {
             let plan = FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8045,6 +8100,7 @@ mod tests {
             let plan = FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8225,6 +8281,59 @@ mod tests {
                     .all(|value| value == Some(first_payload.as_slice()))
             );
             assert_eq!(blobs.value(100), second_payload.as_slice());
+        }
+
+        /// An ordered take reads ahead as many batches as the scan decodes
+        /// concurrently within the session's limit, and never fewer than the
+        /// default
+        #[rstest]
+        #[case::default_minimum(1, 16, ROW_STREAM_CONCURRENT_BATCHES)]
+        #[case::configured(8, 16, 8)]
+        #[case::session_limit(8, 6, 6)]
+        #[tokio::test]
+        async fn take_reads_ahead_by_decode_parallelism(
+            #[case] parallelism: usize,
+            #[case] target_partitions: usize,
+            #[case] expected: usize,
+        ) {
+            let fixture = take_fixture(false).await;
+            let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                ROW_ADDR,
+                DataType::UInt64,
+                true,
+            )]));
+            let pulled = Arc::new(AtomicUsize::new(0));
+            let batches = (0..10).map({
+                let (schema, pulled) = (schema.clone(), pulled.clone());
+                move |offset| {
+                    pulled.fetch_add(1, Ordering::Relaxed);
+                    let keys = Arc::new(UInt64Array::from(vec![offset]));
+                    Ok(RecordBatch::try_new(schema.clone(), vec![keys])?)
+                }
+            });
+            let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter(batches));
+            let projection = fixture
+                .dataset
+                .empty_projection()
+                .union_column("i", OnMissing::Error)
+                .unwrap();
+            let options = FilteredReadOptions::new(projection)
+                .with_batch_size(1)
+                .with_threading_mode(FilteredReadThreadingMode::OnePartitionMultipleThreads(
+                    parallelism,
+                ));
+            let plan = FilteredReadExec::try_new(
+                fixture.dataset.clone(),
+                options,
+                Some(Arc::new(OneShotExec::new(Box::pin(input)))),
+            )
+            .unwrap();
+
+            let config = SessionConfig::new().with_target_partitions(target_partitions);
+            let context = Arc::new(TaskContext::default().with_session_config(config));
+            let mut output = plan.execute(0, context).unwrap();
+            output.try_next().await.unwrap().unwrap();
+            assert_eq!(pulled.load(Ordering::Relaxed), expected);
         }
 
         /// Tiny input batches merge up to the target and oversized ones pass

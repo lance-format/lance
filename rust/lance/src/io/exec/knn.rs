@@ -49,6 +49,7 @@ use datafusion_physical_expr::{
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
@@ -80,7 +81,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::RowAddrToRowId;
+use crate::dataset::rowids::{DomainMask, RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
@@ -446,43 +447,15 @@ pub static KNN_PARTITION_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-/// Create a new ANN execution node. `overlay_block`, when `Some`, excludes rows whose index
-/// entries may be stale due to a newer data overlay (see [`ANNIvfSubIndexExec::with_overlay_block`]).
-/// `external_mask`, when `Some`, additionally restricts the scan to a caller-supplied
-/// allow/block set (see [`ANNIvfSubIndexExec::with_external_mask`]).
+type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
+
+/// Build the ANN partition and search nodes with the planner's mask domains.
 pub fn new_knn_exec(
     dataset: Arc<Dataset>,
     indices: &[IndexMetadata],
     query: &Query,
     prefilter_source: PreFilterSource,
-    overlay_block: Option<RowAddrMask>,
-    external_mask: Option<Arc<RowAddrMask>>,
-    quantized_refine_factor: Option<u32>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    new_knn_exec_with_refinement_cache(
-        dataset,
-        indices,
-        query,
-        prefilter_source,
-        overlay_block,
-        external_mask,
-        quantized_refine_factor,
-        None,
-    )
-}
-
-type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
-
-// Keep the public constructor's signature and conservative behavior for callers
-// that cannot prove the scanner-level eligibility conditions.
-#[allow(clippy::too_many_arguments)]
-pub fn new_knn_exec_with_refinement_cache(
-    dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
-    query: &Query,
-    prefilter_source: PreFilterSource,
-    overlay_block: Option<RowAddrMask>,
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -503,12 +476,7 @@ pub fn new_knn_exec_with_refinement_cache(
         prefilter_source,
     )?;
     sub_index.opened_indices = Some(opened_indices);
-    if let Some(overlay_block) = overlay_block {
-        sub_index = sub_index.with_overlay_block(overlay_block);
-    }
-    if external_mask.is_some() {
-        sub_index = sub_index.with_external_mask(external_mask);
-    }
+    sub_index.masks = masks;
     if let Some(factor) = quantized_refine_factor {
         sub_index = sub_index.with_quantized_refine_factor(factor)?;
     }
@@ -818,13 +786,7 @@ pub struct ANNIvfSubIndexExec {
     /// Prefiltering input
     prefilter_source: PreFilterSource,
 
-    /// Row addresses whose index entries are stale due to a newer data overlay. Blocked from
-    /// index results at execution time via [`DatasetPreFilter::with_overlay_block`].
-    overlay_block: Option<RowAddrMask>,
-
-    /// Optional external row-address allow/block mask, combined with the
-    /// prefilter using logical AND.
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
 
     /// Datafusion Plan Properties
     properties: Arc<PlanProperties>,
@@ -845,7 +807,8 @@ pub struct ANNIvfSubIndexExec {
 impl ANNIvfSubIndexExec {
     /// Whether this ANN node applies a filter and reads only IVF_RQ segments.
     pub(crate) fn is_filtered_ivf_rq(&self) -> bool {
-        (!matches!(self.prefilter_source, PreFilterSource::None) || self.external_mask.is_some())
+        (!matches!(self.prefilter_source, PreFilterSource::None)
+            || self.masks.external_mask.is_some())
             && self.indices.iter().all(|index| {
                 index.index_details.as_ref().is_some_and(|details| {
                     crate::index::vector::details::derive_vector_index_type(details) == "IVF_RQ"
@@ -878,8 +841,7 @@ impl ANNIvfSubIndexExec {
             indices,
             query,
             prefilter_source,
-            overlay_block: None,
-            external_mask: None,
+            masks: PreFilterMasks::default(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             quantized_refine_factor: None,
@@ -888,17 +850,17 @@ impl ANNIvfSubIndexExec {
         })
     }
 
-    /// Block stale row addresses (see the `overlay_block` field) from index results.
+    /// Block stale row IDs from index results.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
-        self.overlay_block = Some(overlay_block);
+        self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
         self
     }
 
-    /// Restrict the ANN search to a caller-supplied row-address allow/block set.
+    /// Restrict the ANN search to a caller-supplied row-ID allow/block set.
     /// Intersected with the prefilter, so top-k is computed over surviving rows
     /// rather than filtered afterwards. No-op when `mask` is `None`.
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
-        self.external_mask = mask;
+        self.masks.external_mask = mask.map(DomainMask::row_ids);
         self
     }
 
@@ -938,14 +900,18 @@ impl ANNIvfSubIndexExec {
         self.quantized_refine_factor
     }
 
-    /// Returns the stale-overlay row-address block mask, if configured.
+    /// Returns the row-ID block mask for reconstructing an exported plan.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
-        self.overlay_block.as_ref()
+        self.masks.row_id_overlay_block()
     }
 
-    /// Returns the external row-address restriction mask, if configured.
+    /// Returns the external row-ID restriction mask, if configured.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
-        self.external_mask.as_ref()
+        self.masks.external_mask.as_ref().map(|mask| &mask.mask)
+    }
+
+    pub(crate) fn has_masks(&self) -> bool {
+        self.masks.overlay_block.is_some() || self.masks.external_mask.is_some()
     }
 }
 
@@ -1581,6 +1547,41 @@ impl PreFilter for SegmentPreFilter {
     }
 }
 
+/// Batch IVF and WARP have already merged the top-k across all segments.
+/// Only load row ID sequences and deletion vectors for fragments in those hits.
+async fn translate_top_k_to_row_ids(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    address_domain: bool,
+    batch: RecordBatch,
+) -> DataFusionResult<RecordBatch> {
+    if !address_domain || !dataset.manifest.uses_stable_row_ids() || batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+
+    let addresses = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::internal("vector search result has no row-id column"))?
+        .as_primitive::<UInt64Type>();
+    let fragments: RoaringBitmap = addresses
+        .values()
+        .iter()
+        .map(|&addr| RowAddress::from(addr).fragment_id())
+        .collect();
+    // Preserve the coverage restriction of vector_segments_row_addr_to_row_id.
+    // A segment without a bitmap may cover any live fragment.
+    let covered = fragments.iter().filter(|id| {
+        segments.iter().any(|segment| {
+            segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|bitmap| bitmap.contains(*id))
+        })
+    });
+    let lookup = live_row_addr_to_row_id_lookup(dataset, covered).await?;
+    translate_hits_to_row_ids(batch, &lookup)
+}
+
 /// Replace a search result's stored row addresses with row ids.
 ///
 /// A row whose address no longer resolves -- deleted, or moved by a rewrite
@@ -2197,7 +2198,7 @@ fn effective_query_parallelism(
 /// and so does a value changed after Lance built the session. A later change
 /// to the default value itself cannot be told apart; set
 /// `LanceExecutionOptions::target_partition` to limit a session reliably.
-fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
+pub(super) fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
     let target = config.target_partitions();
     let is_default = config
         .get_extension::<DefaultTargetPartitions>()
@@ -2211,7 +2212,10 @@ fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
 /// would undo a `LANCE_CPU_THREADS` set above the core count, which is how callers
 /// oversubscribe partition search: each probed partition is loaded from object
 /// storage, so an 8-CPU container would otherwise load at most 8 at a time.
-fn capped_cpu_pool_size(cpu_pool_size: usize, target_partitions: Option<usize>) -> usize {
+pub(super) fn capped_cpu_pool_size(
+    cpu_pool_size: usize,
+    target_partitions: Option<usize>,
+) -> usize {
     target_partitions
         .map_or(cpu_pool_size, |target| cpu_pool_size.min(target))
         .max(1)
@@ -3442,8 +3446,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 indices: self.indices.clone(),
                 query: self.query.clone(),
                 prefilter_source,
-                overlay_block: self.overlay_block.clone(),
-                external_mask: self.external_mask.clone(),
+                masks: self.masks.clone(),
                 properties: self.properties.clone(),
                 metrics: ExecutionPlanMetricsSet::new(),
                 quantized_refine_factor: self.quantized_refine_factor,
@@ -3482,8 +3485,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let cache_eligible = cache_options.is_some()
             && quantized_refine_factor.is_some()
             && matches!(self.prefilter_source, PreFilterSource::None)
-            && self.overlay_block.is_none()
-            && self.external_mask.is_none();
+            && !self.has_masks();
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
         let indices = Arc::new(self.indices.clone());
@@ -3545,7 +3547,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &prefilter_source,
             ds.clone(),
             &indices,
-            PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone()),
+            self.masks.clone(),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them
@@ -3557,7 +3559,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &indices,
             &query,
             quantized_refine_factor,
-            self.external_mask.as_ref(),
+            self.external_mask(),
             pre_filter.as_ref(),
         );
         let indices_by_uuid = Arc::new(
@@ -4755,7 +4757,7 @@ mod tests {
             &indices,
             &query,
             PreFilterSource::None,
-            None,
+            PreFilterMasks::default(),
             None,
             None,
         )
@@ -7840,6 +7842,67 @@ mod tests {
             local_fragment_aliases: Default::default(),
             minor_version: 0,
         }
+    }
+
+    #[rstest]
+    #[case::known_coverage(Some(RoaringBitmap::from_iter([2, 3])), &[4, 2, 4], &[0., 3., 4.])]
+    #[case::unknown_coverage(None, &[4, 1, 2, 4], &[0., 2., 3., 4.])]
+    #[tokio::test]
+    async fn top_k_translation_preserves_coverage_and_live_rows(
+        #[case] coverage: Option<RoaringBitmap>,
+        #[case] expected_ids: &[u64],
+        #[case] expected_distances: &[f32],
+    ) {
+        let reader = lance_datagen::gen_batch()
+            .col("i", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(2), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("i = 3").await.unwrap();
+        let segments = [
+            segment_over(&dataset, Some(RoaringBitmap::from_iter([1]))),
+            segment_over(&dataset, coverage),
+        ];
+        // Include a deletion, a live row outside the known coverage, a repeat,
+        // an out-of-bounds offset, and a fragment absent from the snapshot.
+        let addr = |id, offset| u64::from(RowAddress::new_from_parts(id, offset));
+        let hits = arrow_array::record_batch!(
+            (DIST_COL, Float32, [0., 1., 2., 3., 4., 5., 6.]),
+            (
+                ROW_ID,
+                UInt64,
+                [
+                    addr(2, 0),
+                    addr(1, 1),
+                    addr(0, 1),
+                    addr(1, 0),
+                    addr(2, 0),
+                    addr(2, 2),
+                    addr(3, 0)
+                ]
+            )
+        )
+        .unwrap();
+        let translated = translate_top_k_to_row_ids(&dataset, &segments, true, hits)
+            .await
+            .unwrap();
+        assert_eq!(
+            translated[ROW_ID].as_primitive::<UInt64Type>().values(),
+            expected_ids
+        );
+        assert_eq!(
+            translated[DIST_COL].as_primitive::<Float32Type>().values(),
+            expected_distances
+        );
     }
 
     /// The delta segments' `ef` comes from the rows the manifest records for

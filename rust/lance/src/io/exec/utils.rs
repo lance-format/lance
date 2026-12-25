@@ -53,6 +53,7 @@ use super::scalar_index::{ScalarIndexExec, prefilter_upper_in_coverage};
 use crate::Dataset;
 use crate::dataset::rowids::DomainMask;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::visibility::IndexVisibility;
 use crate::session::Session;
 
 mod scoped_rows;
@@ -296,7 +297,25 @@ pub(crate) struct PreFilterMasks {
 }
 
 impl PreFilterMasks {
-    /// The public FTS reconstruction API only accepts row IDs. Native scans
+    /// Only the overlay originates as physical addresses. Caller-supplied
+    /// restrictions always enter the scanner as row IDs.
+    pub(crate) async fn from_visibility(
+        stale_rows: &IndexVisibility,
+        overlay_domain: MaskDomain,
+        external_mask: Option<Arc<RowAddrMask>>,
+    ) -> Result<Self> {
+        match overlay_domain {
+            MaskDomain::RowAddress => Ok(Self {
+                overlay_block: stale_rows
+                    .block_mask_by_address()
+                    .map(|block| DomainMask::row_addrs(Arc::new(block))),
+                external_mask: external_mask.map(DomainMask::row_ids),
+            }),
+            MaskDomain::RowId => Ok(Self::row_ids(stale_rows.block_mask().await?, external_mask)),
+        }
+    }
+
+    /// The public reconstruction API only accepts row IDs. Native scans
     /// can hold an address block that must never be reinterpreted as IDs.
     pub(crate) fn row_id_overlay_block(&self) -> Option<&RowAddrMask> {
         self.overlay_block

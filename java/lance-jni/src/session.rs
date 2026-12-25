@@ -500,6 +500,24 @@ pub fn session_from_handle(handle: jlong) -> Option<Arc<LanceSession>> {
     Some(session_arc.clone())
 }
 
+/// Shares the native session behind a Java `Session`, or returns `None` for a null or closed one.
+/// `Session.pin` holds the session's lock, so a concurrent `close` cannot free the handle. Callers
+/// outside `org.lance` cannot call the package-private `pin` themselves.
+pub fn session_from_java(env: &mut JNIEnv, session: &JObject) -> Result<Option<Arc<LanceSession>>> {
+    if session.is_null() {
+        return Ok(None);
+    }
+    let pinned = env
+        .call_method(session, "pin", "()Lorg/lance/Session;", &[])?
+        .l()?;
+    if pinned.is_null() {
+        return Ok(None);
+    }
+    let shared = get_session_handle(env, &pinned).map(session_from_handle);
+    env.call_method(&pinned, "close", "()V", &[])?;
+    shared
+}
+
 /// Creates a raw handle from an Arc<LanceSession>.
 /// This is used when returning a session handle from a dataset.
 ///

@@ -618,6 +618,53 @@ enum Quantizer {
     Pq { bits: usize },
 }
 
+async fn vector_neighbors(dataset: &Dataset, query: &[f32], k: usize) -> Vec<(i32, f32)> {
+    let query = Float32Array::from(query.to_vec());
+    let batch = dataset
+        .scan()
+        .nearest("vec", &query, k)
+        .unwrap()
+        .nprobes(64)
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    batch["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(
+            batch["_distance"]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .copied(),
+        )
+        .collect()
+}
+
+// A tie can cross the cutoff. Each rank must still have the right distance,
+// and each ID must carry its own score and occur at most once.
+fn valid_top_k(top: &[(i32, f32)], ranked: &[(i32, f32)]) -> bool {
+    top.len() <= ranked.len()
+        && top.iter().enumerate().all(|(i, &(id, distance))| {
+            distance == ranked[i].1
+                && ranked.contains(&(id, distance))
+                && !top[..i].iter().any(|&(other, _)| other == id)
+        })
+}
+
+#[test]
+fn test_pq4_cutoff_tie() {
+    let ranked = [(1, 0.0), (41, 0.5), (131, 0.5), (2, 1.0)];
+    assert!(valid_top_k(&[ranked[0], ranked[2]], &ranked));
+    assert!(!valid_top_k(&[ranked[0], ranked[3]], &ranked));
+    assert!(!valid_top_k(&[ranked[0], (2, 0.5)], &ranked));
+    assert!(!valid_top_k(&[ranked[0], ranked[1], ranked[1]], &ranked));
+}
+
 #[rstest]
 #[case::flat_one(Quantizer::Flat, 1, None, false)]
 #[case::flat_multi(Quantizer::Flat, 2, None, false)]
@@ -721,7 +768,12 @@ async fn test_compaction_merges_compatible_vector_segments(
         dataset.delete(predicate).await.unwrap();
     }
     let query = vec![0.5; DIM as usize];
-    let before = vector_knn_ids(&dataset, &query, 10).await;
+    let before = vector_neighbors(&dataset, &query, 10).await;
+    let all_before = if matches!(quantizer, Quantizer::Pq { bits: 4 }) {
+        Some(vector_neighbors(&dataset, &query, 384).await)
+    } else {
+        None
+    };
     let options = CompactionOptions {
         target_rows_per_fragment: 1_000,
         ..Default::default()
@@ -756,7 +808,27 @@ async fn test_compaction_merges_compatible_vector_segments(
     );
     dataset.validate().await.unwrap();
 
-    let after = vector_knn_ids(&dataset, &query, 10).await;
+    let after = vector_neighbors(&dataset, &query, 10).await;
+    if let Some(mut all_before) = all_before {
+        let mut all_after = vector_neighbors(&dataset, &query, 384).await;
+        for top in [&before, &after] {
+            assert_eq!(top.len(), 10);
+            assert!(valid_top_k(top, &all_before), "{top:?}");
+        }
+        // The merge moves codes unchanged, including those outside the top ten.
+        all_before.sort_unstable_by_key(|row| row.0);
+        all_after.sort_unstable_by_key(|row| row.0);
+        assert!(
+            all_before
+                .iter()
+                .map(|row| row.0)
+                .eq((0..384).filter(|id| id % 3 != 0))
+        );
+        assert_eq!(all_after, all_before);
+    } else {
+        assert_eq!(after, before);
+    }
+    let after: Vec<_> = after.into_iter().map(|(id, _)| id).collect();
     let query_array = Float32Array::from(query);
     let mut scanner = dataset.scan();
     scanner.nearest("vec", &query_array, 10).unwrap();
@@ -767,8 +839,6 @@ async fn test_compaction_merges_compatible_vector_segments(
     scanner.use_index(false);
     let truth = scanner.try_into_batch().await.unwrap();
     let truth = truth["id"].as_primitive::<Int32Type>().values();
-    // A merge moves the codes as they are, so the answers stay the same.
-    assert_eq!(after, before);
     if quantizer == Quantizer::Flat {
         assert_eq!(after.as_slice(), truth.as_ref());
     } else {

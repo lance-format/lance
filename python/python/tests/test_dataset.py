@@ -211,6 +211,163 @@ def test_pydantic_enum_fields_store_enum_values(tmp_path: Path, entry_point):
     ]
 
 
+def test_pydantic_enum_values_in_mixed_collections_and_dict_keys(tmp_path: Path):
+    from typing import Any, Dict, Tuple, Union
+
+    from lance.dependencies import _enum_values
+
+    class _StrColor(str, Enum):
+        RED = "red"
+
+    class _MixedListRow(BaseModel):
+        items: List[Union[str, _Color]]
+
+    class _MixedTupleRow(BaseModel):
+        items: Tuple[str, _Color]
+
+    class _MixedAnyRow(BaseModel):
+        items: List[Any]
+
+    class _EnumKeyDictRow(BaseModel):
+        counts: Dict[_Color, int]
+
+    list_schema = pa.schema([("items", pa.list_(pa.string()))])
+
+    ds_list = lance.write_dataset(
+        [_MixedListRow(items=["plain", _Color.RED])],
+        tmp_path / "mixed_list",
+        schema=list_schema,
+    )
+    assert ds_list.to_table().to_pylist() == [{"items": ["plain", "red"]}]
+
+    ds_tuple = lance.write_dataset(
+        [_MixedTupleRow(items=("plain", _Color.RED))],
+        tmp_path / "mixed_tuple",
+        schema=list_schema,
+    )
+    assert ds_tuple.to_table().to_pylist() == [{"items": ["plain", "red"]}]
+
+    ds_str_enum = lance.write_dataset(
+        [_MixedAnyRow(items=[_StrColor.RED, _Color.BLUE])],
+        tmp_path / "mixed_str_enum",
+        schema=list_schema,
+    )
+    assert ds_str_enum.to_table().to_pylist() == [{"items": ["red", "blue"]}]
+
+    ds_map = lance.write_dataset(
+        [_EnumKeyDictRow(counts={_Color.RED: 1, _Color.BLUE: 2})],
+        tmp_path / "enum_map",
+        schema=pa.schema([("counts", pa.map_(pa.string(), pa.int64()))]),
+    )
+    assert ds_map.to_table().to_pylist() == [{"counts": [("red", 1), ("blue", 2)]}]
+
+    ds_struct = lance.write_dataset(
+        [_EnumKeyDictRow(counts={_Color.RED: 1})],
+        tmp_path / "enum_struct",
+        schema=pa.schema([("counts", pa.struct([("red", pa.int64())]))]),
+    )
+    assert ds_struct.to_table().to_pylist() == [{"counts": {"red": 1}}]
+
+    # Nested containers behind plain scalars, tuple dict keys, and fast-path identity.
+    assert _enum_values([1, {"color": _Color.RED}, [2, _Color.BLUE]]) == [
+        1,
+        {"color": "red"},
+        [2, "blue"],
+    ]
+    assert _enum_values({(0, _Color.RED): _Color.BLUE}) == {(0, "red"): "blue"}
+    assert _enum_values(("plain", _Color.RED)) == ("plain", "red")
+    assert _enum_values((("count", _Priority.HIGH), ("color", _Color.RED))) == [
+        ("count", 2),
+        ("color", "red"),
+    ]
+    assert _enum_values(
+        (("count", _Priority.HIGH), ("color", _Color.RED)), preserve_tuples=True
+    ) == (("count", 2), ("color", "red"))
+    plain_vec = [0.5, 1.5, 2.5]
+    assert _enum_values(plain_vec) is plain_vec
+    plain_nested_tuple = (1, [2])
+    assert _enum_values(plain_nested_tuple) is plain_nested_tuple
+
+
+def test_pydantic_enum_dict_key_collision_raises(tmp_path: Path):
+    from typing import Any, Dict
+
+    from lance.dependencies import _enum_values
+
+    class _AltColor(Enum):
+        RED = "red"
+
+    class _BoolFlag(Enum):
+        YES = True
+
+    class _Row(BaseModel):
+        counts: Dict[Any, int]
+
+    schema = pa.schema([("counts", pa.map_(pa.string(), pa.int64()))])
+    for name, payload in [
+        ("enum_str", {_Color.RED: 1, "red": 2}),
+        ("cross_enum", {_Color.RED: 1, _AltColor.RED: 2}),
+    ]:
+        row = _Row(counts=payload)
+        assert len(row.counts) == 2
+        with pytest.raises(ValueError, match="Conflicting dictionary keys"):
+            lance.write_dataset([row], tmp_path / name, schema=schema)
+
+    with pytest.raises(ValueError, match="Conflicting dictionary keys"):
+        _enum_values({_BoolFlag.YES: 1, 1: 2})
+    with pytest.raises(ValueError, match="Conflicting dictionary keys"):
+        _enum_values({(0, _Color.RED): 1, (0, "red"): 2})
+
+
+def test_pydantic_tuple_preserved_for_positional_struct_and_map_pairs(tmp_path: Path):
+    from typing import Any, List, Tuple
+
+    class _PositionalRow(BaseModel):
+        pair: Tuple[Any, List[int]]
+
+    class _MapPairsRow(BaseModel):
+        pairs: List[Tuple[_Color, int]]
+
+    non_enum_schema = pa.schema(
+        [("pair", pa.struct([("n", pa.int64()), ("xs", pa.list_(pa.int64()))]))]
+    )
+    ds_plain = lance.write_dataset(
+        [_PositionalRow(pair=(1, [2]))],
+        tmp_path / "positional_plain",
+        schema=non_enum_schema,
+    )
+    assert ds_plain.to_table().to_pylist() == [{"pair": {"n": 1, "xs": [2]}}]
+
+    enum_schema = pa.schema(
+        [("pair", pa.struct([("c", pa.string()), ("xs", pa.list_(pa.int64()))]))]
+    )
+    ds_enum = lance.write_dataset(
+        [_PositionalRow(pair=(_Color.RED, [2]))],
+        tmp_path / "positional_enum",
+        schema=enum_schema,
+    )
+    assert ds_enum.to_table().to_pylist() == [{"pair": {"c": "red", "xs": [2]}}]
+
+    ds_pairs = lance.write_dataset(
+        [_MapPairsRow(pairs=[(_Color.RED, 1), (_Color.BLUE, 2)])],
+        tmp_path / "map_pairs",
+        schema=pa.schema([("pairs", pa.map_(pa.string(), pa.int64()))]),
+    )
+    assert ds_pairs.to_table().to_pylist() == [{"pairs": [("red", 1), ("blue", 2)]}]
+
+    class _NamedPairsRow(BaseModel):
+        pair: Tuple[Tuple[str, _Color], Tuple[str, _Priority]]
+
+    ds_named = lance.write_dataset(
+        [_NamedPairsRow(pair=(("c", _Color.RED), ("n", _Priority.HIGH)))],
+        tmp_path / "named_pairs",
+        schema=pa.schema(
+            [("pair", pa.struct([("c", pa.string()), ("n", pa.int64())]))]
+        ),
+    )
+    assert ds_named.to_table().to_pylist() == [{"pair": {"c": "red", "n": 2}}]
+
+
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 def test_pydantic_inferred_schema_uses_field_names(tmp_path: Path, entry_point):
     from pydantic import ConfigDict, Field
@@ -2049,6 +2206,57 @@ def test_write_dataset_enable_non_reusable_field_ids(
     field_ids = {f.name(): f.id() for f in fields}
     # Without the option, c takes b's dropped ID.
     assert field_ids == {"a": 0, "c": 2 if enable else 1}
+
+
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_implicit_ref_rejects_replaced_checkout(tmp_path: Path, enable_table_uuid):
+    path = tmp_path / "table"
+
+    def write(start):
+        return lance.write_dataset(
+            pa.table({"id": [start, start + 1]}),
+            path,
+            max_rows_per_file=1,
+            enable_table_uuid=enable_table_uuid,
+        )
+
+    stale = write(10)
+    path.rename(tmp_path / "old")
+    current = write(90)
+    current.tags.create("release", 1, metadata={"owner": "qa"})
+    before = current.tags.get("release")
+
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.create("candidate")
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.update("release")
+    with pytest.raises(OSError, match="snapshot"):
+        stale.create_branch("child")
+    assert current.tags.list() == {"release": before}
+    assert "child" not in current.branches.list()
+
+    # Explicit selectors still resolve at the URI.
+    stale.tags.create("candidate", 1)
+    stale.tags.update("candidate", (None, None))
+    child = stale.create_branch("child", "candidate")
+    assert child.to_table().equals(current.to_table())
+
+
+def test_implicit_ref_keeps_checked_out_version(tmp_path: Path):
+    uri = str(tmp_path / "table") + "/"
+    data = pa.table({"id": [10, 11]})
+    held = lance.write_dataset(
+        data, uri, max_rows_per_file=1, disable_transaction_file=True
+    )
+    latest = lance.write_dataset(pa.table({"id": [12]}), uri, mode="append")
+    latest.tags.create("release", 2, metadata={"owner": "qa"})
+    held.tags.create("candidate", metadata={"checked": "yes"})
+    held.tags.update("release")
+    assert latest.tags.get_version("candidate") == 1
+    assert latest.tags.get("candidate")["metadata"] == {"checked": "yes"}
+    assert latest.tags.get_version("release") == 1
+    assert latest.tags.get("release")["metadata"] == {"owner": "qa"}
+    assert held.create_branch("child").to_table().equals(data)
 
 
 def test_observed_tag_promotion():
@@ -8992,6 +9200,35 @@ def test_merge_insert_input_kinds(tmp_path: Path, materialized: bool):
         "id": [0, 1, 2, 3, 4, 5, 6],
         "value": [0, 10, 20, 0, 0, 50, 60],
     }
+
+
+@pytest.mark.parametrize("source_kind", ["table", "reader", "dataset"])
+def test_merge_insert_source_with_long_dictionary(tmp_path: Path, source_kind: str):
+    # An int8 key counts 128 entries, and this dictionary holds two more.
+    tag_type = pa.dictionary(pa.int8(), pa.string())
+    stored = pa.array(["tag-0"] * 1000).cast(tag_type)
+    dataset = lance.write_dataset(
+        pa.table({"id": range(1000), "tag": stored}), tmp_path / "dataset"
+    )
+    # The indexed join copies the source rows of every kind of source.
+    dataset.create_scalar_index("id", "BTREE")
+    tags = pa.DictionaryArray.from_arrays(
+        pa.array(range(20), pa.int8()), pa.array([f"tag-{i}" for i in range(130)])
+    )
+    table = pa.table({"id": range(990, 1010), "tag": tags})
+    source = {
+        "table": table,
+        "reader": table.to_reader(max_chunksize=10),
+        "dataset": pa_ds.dataset(table),
+    }[source_kind]
+
+    dataset.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(source)
+
+    merged = dataset.to_table(filter="id >= 989").sort_by("id")
+    assert merged["id"].to_pylist() == list(range(989, 1010))
+    assert merged["tag"].to_pylist() == ["tag-0"] + [f"tag-{i}" for i in range(20)]
 
 
 def test_merge_insert_commit_message(tmp_path: Path):

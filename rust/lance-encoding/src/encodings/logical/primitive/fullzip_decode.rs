@@ -2116,7 +2116,7 @@ pub(super) fn inspect_fullzip_frames(
                         };
                         if measure && selected {
                             let (bytes, scratch) = visit(value)?;
-                            decoded = decoded.saturating_add(bytes);
+                            decoded = decoded.checked_add(bytes).ok_or_else(invalid_page)?;
                             workspace = workspace.max(scratch);
                         }
                     }
@@ -2138,7 +2138,9 @@ pub(super) fn inspect_fullzip_frames(
             } else {
                 walk(false, true)?
             };
-            total_decoded = total_decoded.saturating_add(decoded);
+            total_decoded = total_decoded
+                .checked_add(decoded)
+                .ok_or_else(invalid_page)?;
             max_workspace = max_workspace.max(workspace);
             Ok(())
         };

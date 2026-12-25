@@ -71,6 +71,7 @@ use super::projection::{
     validate_projection_names,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use super::unload_blob_v2_schema;
 use crate::dataset::mem_wal::TOMBSTONE;
 use crate::dataset::mem_wal::index::FtsMemQuery;
 use crate::dataset::mem_wal::index::IndexStore;
@@ -707,6 +708,7 @@ impl LsmFtsSearchPlanner {
         pk_columns: Vec<String>,
         base_schema: SchemaRef,
     ) -> Self {
+        let base_schema = Arc::new(unload_blob_v2_schema(&base_schema));
         Self {
             collector,
             pk_columns,
@@ -750,7 +752,7 @@ impl LsmFtsSearchPlanner {
     /// Defaults to the base schema, so a caller that has no ids to give is
     /// matched by name as it was.
     pub fn with_identity_schema(mut self, schema: SchemaRef) -> Self {
-        self.identity_schema = schema;
+        self.identity_schema = Arc::new(unload_blob_v2_schema(&schema));
         self
     }
 

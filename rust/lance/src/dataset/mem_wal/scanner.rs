@@ -31,11 +31,15 @@
 //! let stream = scanner.try_into_stream().await?;
 //! ```
 
+use std::sync::Arc;
+
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
 use datafusion::prelude::{Expr, SessionContext};
+use lance_arrow::FieldExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
+use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, LANCE_FIELD_ID_KEY};
 use lance_core::{Error, Result};
 
 mod block_list;
@@ -70,11 +74,41 @@ pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer, sstable_datas
 pub use vector_search::LsmVectorSearchPlanner;
 pub(crate) use vector_search::eligible_fsl_mask;
 
+/// Rewrite Blob v2 fields in an Arrow schema to their `Dataset::scan()`
+/// descriptor view, preserving nullability and any [`LANCE_FIELD_ID_KEY`].
+pub(super) fn unload_blob_v2_schema(schema: &ArrowSchema) -> ArrowSchema {
+    fn unload_field(field: &Field) -> Field {
+        if field.is_blob_v2() {
+            let mut metadata = BLOB_V2_DESC_FIELD.metadata().clone();
+            if let Some(id) = field.metadata().get(LANCE_FIELD_ID_KEY) {
+                metadata.insert(LANCE_FIELD_ID_KEY.to_string(), id.clone());
+            }
+            return Field::new(
+                field.name().as_str(),
+                BLOB_V2_DESC_TYPE.clone(),
+                field.is_nullable(),
+            )
+            .with_metadata(metadata);
+        }
+        let data_type = match field.data_type() {
+            DataType::Struct(children) => {
+                DataType::Struct(children.iter().map(|c| Arc::new(unload_field(c))).collect())
+            }
+            DataType::List(item) => DataType::List(Arc::new(unload_field(item))),
+            DataType::LargeList(item) => DataType::LargeList(Arc::new(unload_field(item))),
+            _ => return field.clone(),
+        };
+        field.clone().with_data_type(data_type)
+    }
+
+    let fields: Vec<Field> = schema.fields().iter().map(|f| unload_field(f)).collect();
+    ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+}
+
 /// Parse a SQL filter expression against a MemWAL source schema.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
     let ctx = SessionContext::new();
-    let df_schema = schema
-        .clone()
+    let df_schema = unload_blob_v2_schema(schema)
         .to_dfschema()
         .map_err(|e| Error::invalid_input(format!("Failed to create DFSchema: {}", e)))?;
     ctx.parse_sql_expr(filter_expr, &df_schema)
