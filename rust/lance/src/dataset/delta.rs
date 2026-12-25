@@ -46,6 +46,7 @@ use tracing::warn;
 
 mod changed_columns;
 mod counts;
+mod restored_rows;
 pub use counts::DeltaChangeCounts;
 
 /// Rows per batch of [`DatasetDelta::get_deleted_row_ids`], taken from the
@@ -571,10 +572,12 @@ impl DatasetDelta {
     ///
     /// Requires stable row ids at both nonzero endpoints; version 0 is the empty snapshot.
     ///
-    /// This returns rows where `_row_created_at_version` is greater than `begin_version`
-    /// and less than or equal to `end_version`.
+    /// Without a restore, this returns rows where `_row_created_at_version` is greater
+    /// than `begin_version` and less than or equal to `end_version`. Across a restore,
+    /// this returns end-snapshot rows whose stable row ids are not live at the beginning,
+    /// including rows revived with their original creation versions.
     /// Rows and their values are read as of the resolved end version.
-    /// Available inline row-version metadata is used to prune fragments before reading data files.
+    /// Inline row-version metadata prunes fragments when version filters apply.
     ///
     /// The result always includes:
     /// - `_row_created_at_version`: Version when the row was created
@@ -632,8 +635,11 @@ impl DatasetDelta {
     /// This returns rows where `_row_last_updated_at_version` is greater than `begin_version`
     /// and less than or equal to `end_version`, but `_row_created_at_version` is less than
     /// or equal to `begin_version` (to exclude newly inserted rows).
+    /// Across a restore, this instead compares the endpoints: a row must be live at
+    /// both and have different `_row_last_updated_at_version` values, even when the
+    /// end value is older. Rows revived by the restore count as inserted.
     /// Rows and their values are read as of the resolved end version.
-    /// Available inline row-version metadata is used to prune fragments before reading data files.
+    /// Inline row-version metadata prunes fragments when version filters apply.
     ///
     /// The result always includes:
     /// - `_row_created_at_version`: Version when the row was created
@@ -696,8 +702,10 @@ impl DatasetDelta {
     /// Condition 2:
     ///     This returns rows where `_row_created_at_version` is greater than `begin_version`
     ///     and less than or equal to `end_version`.
+    /// Across a restore, this returns the union of [`Self::get_inserted_rows`] and
+    /// [`Self::get_updated_rows`] using the endpoint snapshots.
     /// Rows and their values are read as of the resolved end version.
-    /// Available inline row-version metadata is used to prune fragments before reading data files.
+    /// Inline row-version metadata prunes fragments when version filters apply.
     ///
     /// The result always includes:
     /// - `_row_created_at_version`: Version when the row was created
@@ -765,13 +773,27 @@ impl DatasetDelta {
         begin_version: u64,
         end_version: u64,
     ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows_with_comparison(change, options, begin_version, end_version)
+            .await
+            .map(|(rows, _)| rows)
+    }
+
+    // Return the comparison endpoint as well so counts can classify revived rows
+    // without resolving the range or inspecting transaction history again.
+    async fn scan_rows_with_comparison(
+        &self,
+        change: RowChange,
+        options: &DeltaScanOptions,
+        begin_version: u64,
+        end_version: u64,
+    ) -> Result<(DatasetRecordBatchStream, Option<Arc<Dataset>>)> {
         // Version 0 is the empty snapshot and has no manifest to check out.
         let dataset = if end_version == 0 || end_version == self.base_dataset.version().version {
             self.base_dataset.clone()
         } else {
             self.base_dataset.checkout_version(end_version).await?
         };
-        if begin_version != 0 && begin_version != end_version {
+        let begin = if begin_version != 0 && begin_version != end_version {
             let begin = if begin_version == self.base_dataset.version().version {
                 self.base_dataset.clone()
             } else {
@@ -782,12 +804,22 @@ impl DatasetDelta {
                     "row changes require stable row ids, version {begin_version} does not use them"
                 )));
             }
-        }
+            Some(Arc::new(begin))
+        } else {
+            None
+        };
         if end_version != 0 && !dataset.manifest.uses_stable_row_ids() {
             return Err(Error::invalid_input(format!(
                 "row changes require stable row ids, version {end_version} does not use them"
             )));
         }
+        let comparison_begin = if let Some(begin) = begin
+            && restored_rows::requires_snapshot_comparison(&begin, end_version).await?
+        {
+            Some(begin)
+        } else {
+            None
+        };
         let inserted_filter = || {
             format!(
                 "{ROW_CREATED_AT_VERSION} > {begin_version} AND {ROW_CREATED_AT_VERSION} <= {end_version}"
@@ -805,6 +837,15 @@ impl DatasetDelta {
         };
 
         let fragments = pruned_fragments(&dataset.manifest.fragments, |fragment| {
+            if let Some(begin) = &comparison_begin {
+                // Identical fragments have the same live ids and row versions.
+                return begin
+                    .manifest
+                    .fragments
+                    .binary_search_by_key(&fragment.id, |fragment| fragment.id)
+                    .ok()
+                    .is_none_or(|index| begin.manifest.fragments[index] != *fragment);
+            }
             let in_range = |version| version > begin_version && version <= end_version;
             let may_have_inserts = || {
                 version_meta_may_match(
@@ -894,9 +935,18 @@ impl DatasetDelta {
             ])?;
         }
 
-        // Fragment pruning is conservative; the row filter determines the exact result.
-        scanner.filter(&filter)?;
-        scanner.try_into_stream().await
+        let rows = if let Some(begin) = &comparison_begin {
+            restored_rows::compare_snapshot_rows(
+                begin.clone(),
+                scanner.try_into_stream().await?,
+                change,
+            )
+        } else {
+            // Fragment pruning is conservative; the row filter determines the exact result.
+            scanner.filter(&filter)?;
+            scanner.try_into_stream().await?
+        };
+        Ok((rows, comparison_begin))
     }
 }
 
@@ -3156,6 +3206,132 @@ mod tests {
         assert!(
             deleted.is_empty(),
             "a restored row is live at both endpoints: {deleted:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::before_restore(1, 3, vec![], vec![1], vec![2])]
+    #[case::restored(3, 4, vec![2], vec![1], vec![])]
+    #[case::after_restore(3, 6, vec![2], vec![0, 1], vec![3])]
+    #[case::same_snapshot(1, 4, vec![], vec![], vec![])]
+    #[case::same_version(4, 4, vec![], vec![], vec![])]
+    #[case::empty_begin(0, 4, vec![0, 1, 2, 3], vec![], vec![])]
+    #[tokio::test]
+    async fn test_row_changes_across_restore(
+        #[case] begin_version: u64,
+        #[case] end_version: u64,
+        #[case] inserted: Vec<i32>,
+        #[case] updated: Vec<i32>,
+        #[case] deleted: Vec<u64>,
+        #[values(false, true)] has_missing_history: bool,
+    ) {
+        let data = lance_datagen::gen_batch()
+            .col("key", array::step::<Int32Type>())
+            .col("value", array::fill_utf8("a".to_owned()))
+            .into_reader_rows(RowCount::from(4), BatchCount::from(1));
+        let dataset = Dataset::write(
+            data,
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let mut dataset = update_where(dataset, "key = 1", "b").await;
+        dataset.delete("key = 2").await.unwrap();
+        let mut dataset = dataset.checkout_version(1).await.unwrap();
+        dataset.restore().await.unwrap();
+        let mut dataset = update_where(dataset, "key = 0 OR key = 2", "c").await;
+        dataset.delete("key = 3").await.unwrap();
+        if has_missing_history {
+            let removed_version = if end_version > 4 { 4 } else { 2 };
+            let removed = dataset.checkout_version(removed_version).await.unwrap();
+            dataset
+                .table_state
+                .storage
+                .delete(&removed.table_state.manifest_location.path)
+                .await
+                .unwrap();
+        }
+        // Resolve both endpoints from a handle older than the restore.
+        let dataset = dataset.checkout_version(1).await.unwrap();
+        let delta = dataset
+            .delta()
+            .with_begin_version(begin_version)
+            .with_end_version(end_version)
+            .build()
+            .unwrap();
+        let mut upserted = inserted.clone();
+        upserted.extend(&updated);
+        upserted.sort_unstable();
+        for (change, expected) in [
+            (RowChange::Inserted, &inserted),
+            (RowChange::Updated, &updated),
+            (RowChange::Upserted, &upserted),
+        ] {
+            for options in [
+                DeltaScanOptions::default(),
+                DeltaScanOptions::default().with_columns(["key"]),
+            ] {
+                let batch = collect_stream(delta.scan_rows(change, &options).await.unwrap()).await;
+                let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+                keys.sort_unstable();
+                assert_eq!(keys, *expected, "{change:?}");
+                assert!(batch.column_by_name(ROW_ID).is_some());
+                assert!(batch.column_by_name(ROW_CREATED_AT_VERSION).is_some());
+                assert!(batch.column_by_name(ROW_LAST_UPDATED_AT_VERSION).is_some());
+                assert!(
+                    batch[ROW_CREATED_AT_VERSION]
+                        .as_primitive::<UInt64Type>()
+                        .iter()
+                        .all(|version| version == Some(1))
+                );
+                if let Some(values) = batch.column_by_name("value") {
+                    for (key, value) in batch["key"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .zip(values.as_string::<i32>().iter())
+                    {
+                        let expected = if end_version == 3 && *key == 1 {
+                            "b"
+                        } else if end_version == 6 && (*key == 0 || *key == 2) {
+                            "c"
+                        } else {
+                            "a"
+                        };
+                        assert_eq!(value, Some(expected));
+                    }
+                }
+            }
+        }
+        assert_eq!(collect_deleted(&delta).await, deleted);
+        dataset.session().file_metadata_cache().clear().await;
+        dataset.table_state.storage.io_stats_incremental();
+        assert_eq!(
+            delta.change_counts().await.unwrap(),
+            super::DeltaChangeCounts {
+                inserted: inserted.len() as u64,
+                updated: updated.len() as u64,
+                deleted: deleted.len() as u64,
+            }
+        );
+        assert!(
+            dataset
+                .table_state
+                .storage
+                .io_stats_incremental()
+                .requests
+                .iter()
+                .all(|request| request
+                    .path
+                    .filename()
+                    .is_none_or(|name| !name.ends_with(".lance"))),
+            "change counts must not read user data files"
         );
     }
 
