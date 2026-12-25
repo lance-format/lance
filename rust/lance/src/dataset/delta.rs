@@ -27,6 +27,7 @@ use datafusion_physical_expr::expressions::Column;
 use futures::Stream;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_core::Error;
+use lance_core::ROW_ADDR;
 use lance_core::ROW_CREATED_AT_VERSION;
 use lance_core::ROW_ID;
 use lance_core::ROW_ID_FIELD;
@@ -850,7 +851,15 @@ impl DatasetDelta {
                     .fragments
                     .binary_search_by_key(&fragment.id, |fragment| fragment.id)
                     .ok()
-                    .is_none_or(|index| begin.manifest.fragments[index] != *fragment);
+                    .is_none_or(|index| begin.manifest.fragments[index] != *fragment)
+                    // Rows created after the beginning cannot be updates, even across restores.
+                    && (!matches!(change, RowChange::Updated)
+                        || version_meta_may_match(
+                            fragment.id,
+                            ROW_CREATED_AT_VERSION,
+                            fragment.created_at_version_meta.as_ref(),
+                            |version| version <= begin_version,
+                        ));
             }
             let in_range = |version| version > begin_version && version <= end_version;
             let may_have_inserts = || {
@@ -886,7 +895,7 @@ impl DatasetDelta {
         if let Some(fragments) = fragments {
             scanner.with_fragments(fragments);
         }
-        if let Some(columns) = &options.columns {
+        let projection = if let Some(columns) = &options.columns {
             let system_columns = [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
             let schema = dataset.schema();
             let mut names = HashSet::with_capacity(columns.len());
@@ -929,26 +938,37 @@ impl DatasetDelta {
                 expr: Expr::Column(LogicalColumn::from_name(column)),
                 name: column.to_owned(),
             }));
-            scanner
-                .set_projection_plan(ProjectionPlan::from_physical_projection(projection, output));
+            ProjectionPlan::from_physical_projection(projection, output)
         } else {
             // Stable snapshots can contain field names that cannot be parsed as paths.
-            scanner.project_with_transform(&[
-                (WILDCARD, WILDCARD),
-                (ROW_ID, ROW_ID),
-                (ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION),
-                (ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION),
-            ])?;
-        }
+            ProjectionPlan::from_expressions(
+                dataset.clone(),
+                &[
+                    (WILDCARD, WILDCARD),
+                    (ROW_ID, ROW_ID),
+                    (ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION),
+                    (ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION),
+                ],
+            )?
+        };
 
         let rows = if let Some(begin) = &comparison_begin {
+            scanner.project(&[
+                ROW_ID,
+                ROW_CREATED_AT_VERSION,
+                ROW_LAST_UPDATED_AT_VERSION,
+                ROW_ADDR,
+            ])?;
             restored_rows::compare_snapshot_rows(
                 begin.clone(),
+                dataset,
                 scanner.try_into_stream().await?,
+                projection,
                 change,
-            )
+            )?
         } else {
             // Fragment pruning is conservative; the row filter determines the exact result.
+            scanner.set_projection_plan(projection);
             scanner.filter(&filter)?;
             scanner.try_into_stream().await?
         };
@@ -1365,8 +1385,10 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::types::UInt64Type;
+    use arrow_schema::{DataType, Field};
     use chrono::Duration;
     use futures::TryStreamExt;
+    use lance_arrow::SchemaExt;
     use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, WILDCARD};
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_io::stream::RecordBatchStream;
@@ -1485,9 +1507,15 @@ mod tests {
     async fn test_delta_default_projection_preserves_unnamed_column(
         #[case] change: RowChange,
         #[case] expected: Vec<(u64, i32)>,
+        #[values(false, true)] is_wide_range: bool,
     ) {
         let dir = copy_test_data_to_tmp("v14.0.3/empty_column_name/data.lance").unwrap();
-        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        if is_wide_range {
+            for _ in 0..33 {
+                dataset.delete("false").await.unwrap();
+            }
+        }
         let delta = dataset.delta().compared_against_version(1).build().unwrap();
         let stream = match change {
             RowChange::Inserted => delta.get_inserted_rows().await,
@@ -3286,8 +3314,21 @@ mod tests {
             for options in [
                 DeltaScanOptions::default(),
                 DeltaScanOptions::default().with_columns(["key"]),
+                DeltaScanOptions::default().with_columns(["value", "key"]),
             ] {
                 let batch = collect_stream(delta.scan_rows(change, &options).await.unwrap()).await;
+                let mut names = options
+                    .columns
+                    .clone()
+                    .unwrap_or_else(|| vec!["key".to_owned(), "value".to_owned()]);
+                names.extend(
+                    [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION]
+                        .map(str::to_owned),
+                );
+                assert_eq!(
+                    batch.schema().field_names(),
+                    names.iter().collect::<Vec<_>>()
+                );
                 let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
                 keys.sort_unstable();
                 assert_eq!(keys, *expected, "{change:?}");
@@ -3345,6 +3386,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_restored_rows_preserve_nested_projection() {
+        let data = lance_datagen::gen_batch()
+            .col("key", array::step::<Int32Type>())
+            .col(
+                "meta",
+                array::rand_struct(vec![Field::new("inner", DataType::Int32, true)].into()),
+            )
+            .into_reader_rows(RowCount::from(4), BatchCount::from(1));
+        let mut dataset = Dataset::write(
+            data,
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("key = 1").await.unwrap();
+        let mut dataset = dataset.checkout_version(1).await.unwrap();
+        dataset.restore().await.unwrap();
+        let delta = dataset.delta().compared_against_version(2).build().unwrap();
+        let options = DeltaScanOptions::default().with_columns(["meta.inner", "key"]);
+        let batch = collect_stream(
+            delta
+                .get_inserted_rows_with_options(&options)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let expected = scan_project_filter(
+            &dataset,
+            &[
+                "meta.inner",
+                "key",
+                ROW_ID,
+                ROW_CREATED_AT_VERSION,
+                ROW_LAST_UPDATED_AT_VERSION,
+            ],
+            Some("key = 1"),
+        )
+        .await;
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch, expected);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_row_changes_do_not_read_long_history(#[values(33, 65)] span: u64) {
@@ -3384,6 +3473,88 @@ mod tests {
                 .filename()
                 .is_none_or(|name| !name.ends_with(".lance"))
         }));
+    }
+
+    #[rstest]
+    #[case::appends(false, RowChange::Updated)]
+    #[case::compaction(true, RowChange::Upserted)]
+    #[tokio::test]
+    async fn test_wide_delta_does_not_read_unchanged_data(
+        #[case] is_compacted: bool,
+        #[case] change: RowChange,
+    ) {
+        let data = || {
+            lance_datagen::gen_batch()
+                .col("key", array::step::<Int32Type>())
+                .col(
+                    "value",
+                    array::rand_utf8(lance_datagen::ByteCount::from(256), false),
+                )
+                .into_reader_rows(RowCount::from(4), BatchCount::from(1))
+        };
+        let mut dataset = Dataset::write(
+            data(),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        if is_compacted {
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 100,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(metrics.fragments_removed, 2);
+            assert_eq!(dataset.get_fragments().len(), 1);
+            while dataset.version().version < 34 {
+                dataset.delete("false").await.unwrap();
+            }
+        } else {
+            for _ in 0..33 {
+                dataset.append(data(), None).await.unwrap();
+            }
+            assert!(dataset.get_fragments().len() >= 35);
+        }
+        assert_eq!(dataset.version().version, 34);
+
+        dataset.session().file_metadata_cache().clear().await;
+        dataset.table_state.storage.io_stats_incremental();
+        let delta = dataset
+            .delta()
+            .with_begin_version(1)
+            .with_end_version(34)
+            .build()
+            .unwrap();
+        let batch = collect_stream(
+            delta
+                .scan_rows(change, &DeltaScanOptions::default())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(batch.num_rows(), 0);
+        let stats = dataset.table_state.storage.io_stats_incremental();
+        let data_files: Vec<_> = stats
+            .requests
+            .iter()
+            .filter_map(|request| request.path.filename())
+            .filter(|name| name.ends_with(".lance"))
+            .collect();
+        assert!(
+            data_files.is_empty(),
+            "an empty wide delta must not read user data files: {data_files:?}"
+        );
     }
 
     #[rstest]

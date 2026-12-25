@@ -8,15 +8,18 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{BooleanArray, RecordBatch};
 use datafusion::error::DataFusionError;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_datafusion::projection::ProjectionPlan;
 use lance_io::stream::RecordBatchStream;
 
 use super::RowChange;
 use crate::Result;
-use crate::dataset::scanner::DatasetRecordBatchStream;
+use crate::dataset::scanner::{DatasetRecordBatchStream, Scanner};
 use crate::dataset::transaction::Operation;
 use crate::dataset::{Dataset, ProjectionRequest};
 
@@ -63,20 +66,41 @@ pub(super) async fn requires_snapshot_comparison(
 
 pub(super) fn compare_snapshot_rows(
     begin: Arc<Dataset>,
+    end: Arc<Dataset>,
     rows: DatasetRecordBatchStream,
+    projection: ProjectionPlan,
     change: RowChange,
-) -> DatasetRecordBatchStream {
+) -> Result<DatasetRecordBatchStream> {
     let schema = rows.schema();
+    // Classify metadata batches before loading user columns. Compaction and wide
+    // ranges can otherwise read all end data even when no rows changed.
     let rows = rows
-        .and_then(move |batch| {
+        .try_filter_map(move |batch| {
             let begin = begin.clone();
             async move {
                 let mask = snapshot_row_mask(&begin, &batch, change).await?;
-                Ok(arrow_select::filter::filter_record_batch(&batch, &mask)?)
+                if mask.true_count() == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(arrow_select::filter::filter_record_batch(
+                    &batch, &mask,
+                )?))
             }
         })
         .map_err(DataFusionError::from);
-    DatasetRecordBatchStream::new(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
+    let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+        schema, rows,
+    ))));
+    let physical_projection = projection.physical_projection.clone();
+    let mut scanner = Scanner::new(end);
+    scanner.set_projection_plan(projection);
+    let plan = scanner.take(input, physical_projection)?;
+    let output = scanner.calculate_final_projection(plan.schema().as_ref())?;
+    let plan = Arc::new(ProjectionExec::try_new(output, plan)?);
+    Ok(DatasetRecordBatchStream::new(execute_plan(
+        plan,
+        LanceExecutionOptions::default(),
+    )?))
 }
 
 pub(super) async fn snapshot_row_mask(
