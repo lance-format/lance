@@ -696,7 +696,12 @@ impl TreeNodeVisitor<'_> for ColumnCapturingVisitor {
                 self.current_path.clear();
             }
             Expr::ScalarFunction(udf) if udf.name() == GetFieldFunc::default().name() => {
-                if let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = &udf.args[1] {
+                // One call can name several fields. Stop at the first, which covers
+                // the rest and any field an outer call takes from the result.
+                if udf.args.len() > 2 {
+                    self.current_path.clear();
+                }
+                if let Some(Expr::Literal(ScalarValue::Utf8(Some(name)), _)) = udf.args.get(1) {
                     self.current_path.push_front(name.clone())
                 } else {
                     self.current_path.clear();
