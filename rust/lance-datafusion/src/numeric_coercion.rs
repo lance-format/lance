@@ -62,9 +62,11 @@ fn cast_literal(value: &ScalarValue, data_type: &DataType) -> DFResult<ScalarVal
     value.cast_to(data_type)
 }
 
-/// The number that `double` was written as, or `None` if `data_type` is not a
-/// decimal or does not hold it. Arrow multiplies the double by a power of ten,
-/// so `8.05` at scale 15 is `8.050000000000001`.
+/// `double` as a decimal, or `None` if `data_type` is not a decimal or does not
+/// hold it. The result is exact if the decimal can hold it: 2^63 stays
+/// 9223372036854775808. Otherwise the digits that `double` was written with are
+/// rounded, so `8.05` stays `8.05`. Arrow multiplies by a power of ten instead,
+/// which gives `8.050000000000001` at scale 15.
 fn double_as_decimal(double: f64, data_type: &DataType) -> Option<ScalarValue> {
     let (DataType::Decimal32(_, scale)
     | DataType::Decimal64(_, scale)
@@ -75,14 +77,8 @@ fn double_as_decimal(double: f64, data_type: &DataType) -> Option<ScalarValue> {
     };
     // Arrow does not parse decimals of a negative scale.
     let scale = u8::try_from(*scale).ok()?;
-    // A double keeps any 15 digits. With more, its shortest digits may not be
-    // the written ones, and it is taken as it is if the decimal can hold that:
-    // 2^63 is 9223372036854775808, not 9223372036854776000.
-    let shortest = format!("{double:e}");
-    let (mantissa, _) = shortest.split_once('e')?;
-    let num_digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
     let is_exact = (double * 2_f64.powi(scale.into())).fract() == 0.0;
-    let text = if num_digits > 15 && is_exact {
+    let text = if is_exact {
         format!("{double:.*}", usize::from(scale))
     } else {
         double.to_string()
@@ -1279,6 +1275,14 @@ mod tests {
     #[case::nested("CAST(CAST(8.05 AS DOUBLE) AS DECIMAL(30, 15))", "8.050000000000000")]
     #[case::arithmetic("CAST(8.05 AS DECIMAL(30, 15)) * 1", "8.050000000000000")]
     #[case::exact_integer("CAST(9223372036854775808.0 AS DECIMAL(20, 0))", "9223372036854775808")]
+    #[case::exact_round_integer(
+        "CAST(1000000000000009984.0 AS DECIMAL(20, 0))",
+        "1000000000000009984"
+    )]
+    #[case::exact_fraction(
+        "CAST(137438953472.100006103515625 AS DECIMAL(30, 15))",
+        "137438953472.100006103515625"
+    )]
     #[case::sixteen_digits(
         "CAST(1234567890.123456 AS DECIMAL(30, 15))",
         "1234567890.123456000000000"
