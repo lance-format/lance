@@ -392,6 +392,15 @@ impl LanceIndexStore {
         self
     }
 
+    /// Bind this index store's file reads to a caller-supplied [`ScanScheduler`]
+    /// so index reads share the caller's request concurrency and read-ahead budgets.
+    #[doc(hidden)]
+    pub fn with_scheduler(mut self, scheduler: Arc<ScanScheduler>) -> Self {
+        self.scheduler = scheduler;
+        self.has_custom_io_budget = true;
+        self
+    }
+
     /// Bind the physical reads of a request-owned index store to a caller's
     /// payload budget. Metadata parsing and decoding require separate
     /// admission by the caller.
