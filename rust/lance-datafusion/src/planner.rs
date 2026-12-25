@@ -15,7 +15,7 @@ use crate::logical_expr::{
     ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
 };
 use crate::membership::protect_memberships;
-use crate::numeric_coercion::unwrap_widening_casts;
+use crate::numeric_coercion::{fold_decimal_casts, unwrap_widening_casts};
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
 use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
@@ -1645,6 +1645,10 @@ impl Planner {
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
+
+        // After coercion, which casts the default in `coalesce(price, 8.05)`, and
+        // before `simplify`, which folds the cast.
+        let expr = fold_decimal_casts(expr)?;
 
         // After coercion, which is what casts a `Float32` column compared with a
         // `Float64` literal, and before the float comparison rewrite, which would
