@@ -37,7 +37,7 @@ use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
 use crate::dataset::utils::to_logical_stream;
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 /// Vector (KNN) search state, set by [`LsmScanner::nearest`] and friends. Mirrors
 /// the subset of `lance::dataset::scanner::Query` the LSM vector planner honors.
@@ -244,7 +244,7 @@ pub struct LsmScanner {
     bounded_count_caller: Option<watch::Receiver<()>>,
     /// Store params for opening SSTables, reusing the base dataset's
     /// store. Defaults to the base table's params.
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
     /// Cache of opened SSTable datasets. When set, repeated
     /// queries against the same generation skip the manifest read entirely.
     sstable_cache: Option<Arc<dyn DatasetCache>>,
@@ -276,9 +276,6 @@ impl LsmScanner {
         // the shared index / metadata caches without extra wiring. An
         // explicit `with_session` still overrides this.
         let session = Some(base_table.session());
-        // The scanner only ever opens SSTables with these — the base
-        // table is already open and handed in — so they must not carry a
-        // path-bound store binding.
         let store_params = base_table.store_params().map(derived_store_params);
         Self {
             identity_schema: Arc::new(crate::dataset::mem_wal::arrow_schema_with_field_ids(
@@ -470,11 +467,8 @@ impl LsmScanner {
     /// Set the store params used to open SSTables. Defaults to the
     /// base table's; set explicitly on a fresh-tier-only scanner (no base table).
     ///
-    /// Pass the params the *base* was opened with. As in [`Self::new`], they are
-    /// adapted for generation URIs: a path-bound `object_store` binding would
-    /// redirect every generation open at the base table itself, so it is dropped
-    /// while storage options, wrapper, and credentials carry over.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    /// Generation URIs inherit storage options, wrappers, and credentials.
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(derived_store_params(&store_params));
         self
     }
@@ -596,6 +590,29 @@ impl LsmScanner {
     /// [`Self::nprobes`], [`Self::minimum_nprobes`], [`Self::maximum_nprobes`],
     /// [`Self::refine`], and [`Self::distance_metric`].
     pub fn nearest(mut self, column: &str, key: &dyn Array, k: usize) -> Result<Self> {
+        self.set_nearest(column, key, k, None)?;
+        Ok(self)
+    }
+
+    /// Configure a vector search as in [`Self::nearest`] while retaining the
+    /// scanner if the query arguments are invalid. An absent metric uses L2.
+    ///
+    /// ```
+    /// use arrow_array::Float32Array;
+    /// use lance::dataset::mem_wal::LsmScanner;
+    ///
+    /// fn configure_search(scanner: &mut LsmScanner) -> lance::Result<()> {
+    ///     let query = Float32Array::from(vec![0.0, 1.0]);
+    ///     scanner.set_nearest("vector", &query, 10, None)
+    /// }
+    /// ```
+    pub fn set_nearest(
+        &mut self,
+        column: &str,
+        key: &dyn Array,
+        k: usize,
+        metric_type: Option<DistanceType>,
+    ) -> Result<()> {
         validate_nearest_query(key, k)?;
         self.search.set_vector(LsmVectorQuery {
             column: column.to_string(),
@@ -603,9 +620,9 @@ impl LsmScanner {
             k,
             probe_bounds: ProbeBounds::default(),
             refine_factor: None,
-            metric_type: None,
+            metric_type,
         });
-        Ok(self)
+        Ok(())
     }
 
     /// Search exactly `nprobes` IVF partitions on indexed arms by setting both
@@ -1079,38 +1096,9 @@ impl LsmScanner {
             .map_err(|e| Error::invalid_input(e.to_string()))?;
         // One key per row, in the index key space (typed value, or encoded
         // `Binary` tuple for a composite PK).
-        let keys: Vec<ScalarValue> = (0..pks.num_rows())
-            .map(|row| {
-                let values: Vec<ScalarValue> = pk_indices
-                    .iter()
-                    .map(|&col| ScalarValue::try_from_array(pks.column(col), row))
-                    .collect::<std::result::Result<_, _>>()
-                    .map_err(|e| Error::invalid_input(e.to_string()))?;
-                super::block_list::on_disk_pk_key(&values)
-            })
-            .collect::<Result<_>>()?;
+        let keys = super::block_list::on_disk_pk_keys(pks, &pk_indices)?;
 
-        // A row is contained if any generation contains its key. Probe each
-        // generation once (batched), narrowing to still-unfound rows.
-        let mut contained = vec![false; keys.len()];
-        let mut live: Vec<usize> = (0..keys.len()).collect();
-        for membership in &memberships {
-            if live.is_empty() {
-                break;
-            }
-            let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-            let mask = membership.contains_keys(&live_keys).await?;
-            let mut next_live = Vec::with_capacity(live.len());
-            for (pos, &row) in live.iter().enumerate() {
-                if mask[pos] {
-                    contained[row] = true;
-                } else {
-                    next_live.push(row);
-                }
-            }
-            live = next_live;
-        }
-        Ok(contained)
+        super::exec::probe_blocked_keys(&keys, &memberships).await
     }
 
     fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {
@@ -1562,9 +1550,9 @@ mod tests {
         let scanner = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
             .project(&["vector"])
             .unwrap();
-        let _ = base.table_state.object_store.io_stats_incremental(); // reset
+        let _ = base.table_state.storage.io_stats_incremental(); // reset
         let count = scanner.count_rows().await.unwrap();
-        let stats = base.table_state.object_store.io_stats_incremental();
+        let stats = base.table_state.storage.io_stats_incremental();
 
         assert_eq!(count, ROWS as u64, "count must match the base row count");
         assert!(

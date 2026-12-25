@@ -10,8 +10,13 @@ pub mod scanner;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow_array::{Array, RecordBatch, RecordBatchIterator};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray,
+};
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::dictionary::trim_batch_dictionaries;
+use lance_arrow::r#struct::StructArrayExt;
 use lance_core::datatypes::Schema;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
@@ -19,14 +24,13 @@ use tokio::sync::RwLock;
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::MemTableDataTarget;
 use super::index::IndexStore;
 use super::util::{WatchableOnceCell, WatchableOnceCellReader};
 use super::wal::WalFlushFailure;
 use super::wal::WalFlushResult;
 use super::write::DurabilityResult;
 use crate::Dataset;
-use crate::blob::{BlobIdAllocator, prepared_to_descriptor_blob_schema};
+use crate::blob::prepared_to_descriptor_blob_schema;
 use crate::dataset::write::dictionary_budget::{DictionaryReservation, DictionaryValueBudget};
 use batch_store::BatchStore;
 
@@ -92,15 +96,6 @@ pub struct MemTable {
     /// Generation number (incremented on flush).
     generation: u64,
 
-    /// Reserved SSTable/data-file identity for this generation.
-    target: Option<MemTableDataTarget>,
-
-    /// The original WAL for a reserved target, before schema reconciliation.
-    replayed_target: Option<ReplayedDataTarget>,
-
-    /// Shared by the generation-scoped Blob preprocessor and replay recovery.
-    blob_id_allocator: BlobIdAllocator,
-
     /// Primary key bloom filter for staleness detection.
     pk_bloom_filter: Sbbf,
     /// Decoded size of the primary-key columns across every batch appended so
@@ -118,8 +113,6 @@ pub struct MemTable {
     /// Used for WAL replay starting point during recovery.
     /// None means the memtable is still active (not frozen).
     frozen_at_wal_entry_position: Option<u64>,
-    /// Earliest write wall-clock time covered by this memtable, in UTC millis.
-    oldest_write_millis: Option<i64>,
 
     /// Reader for WAL flush completion notification.
     /// Set when the memtable is frozen and a WAL flush request is sent.
@@ -135,11 +128,6 @@ pub struct MemTable {
     /// Created when the memtable is frozen and set with a value when the flush completes.
     /// Used by backpressure to wait for oldest memtable flush completion.
     memtable_flush_completion: std::sync::Mutex<Option<WatchableOnceCell<DurabilityResult>>>,
-}
-
-pub(super) struct ReplayedDataTarget {
-    pub(super) positions: Vec<u64>,
-    pub(super) schemas: Vec<Arc<ArrowSchema>>,
 }
 
 /// Cached Dataset with timestamp for eventual consistency.
@@ -173,6 +161,50 @@ pub fn pk_bloom_filter_bytes() -> usize {
             .map(|f| f.estimated_memory_size())
             .unwrap_or(0)
     })
+}
+
+/// Give `batch` the form in which the memtable stores it.
+///
+/// Dictionary entries that no key addresses are dropped. A caller's batch can hold some,
+/// and so can a WAL entry, and arrow panics when a read of the memtable rebuilds the rows
+/// of a dictionary with more entries than its keys address.
+fn normalize_batch(batch: RecordBatch) -> Result<RecordBatch> {
+    push_struct_nulls_down(trim_batch_dictionaries(batch))
+}
+
+/// Make every child of a null struct null too, at any struct depth.
+///
+/// Arrow lets a null struct hide valid child values, and a filter on a nested
+/// field reads the child array alone, so it would match the hidden values. A
+/// Lance file does not store them; dropping them here gives a row the same
+/// field values before and after its flush.
+fn push_struct_nulls_down(batch: RecordBatch) -> Result<RecordBatch> {
+    fn push_down(array: &ArrayRef) -> Result<ArrayRef> {
+        let Some(array) = array.as_struct_opt().filter(|s| s.num_columns() > 0) else {
+            return Ok(array.clone());
+        };
+        let (fields, children, nulls) = array.pushdown_nulls()?.into_parts();
+        let children = children.iter().map(push_down).collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(StructArray::try_new(fields, children, nulls)?))
+    }
+
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Struct(_)))
+    {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(push_down)
+        .collect::<Result<Vec<_>>>()?;
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
 }
 
 impl MemTable {
@@ -255,31 +287,6 @@ impl MemTable {
         batch_capacity: usize,
         global_offset: usize,
     ) -> Result<Self> {
-        Self::with_capacity_at_target(
-            schema,
-            generation,
-            pk_field_ids,
-            cache_config,
-            batch_capacity,
-            global_offset,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_capacity_at_target(
-        schema: Arc<ArrowSchema>,
-        generation: u64,
-        pk_field_ids: Vec<i32>,
-        cache_config: CacheConfig,
-        batch_capacity: usize,
-        global_offset: usize,
-        target: Option<MemTableDataTarget>,
-    ) -> Result<Self> {
-        let batch_capacity = target
-            .as_ref()
-            .map(|target| batch_capacity.max(target.batch_capacity))
-            .unwrap_or(batch_capacity);
         let lance_schema = Schema::try_from(schema.as_ref())?;
         let scan_schema = Arc::new(prepared_to_descriptor_blob_schema(schema.as_ref())?);
         let dictionary_budget = DictionaryValueBudget::try_new(&schema)?;
@@ -299,10 +306,9 @@ impl MemTable {
         let dataset_uri = format!("memory://{}", Uuid::new_v4());
 
         // Create lock-free batch store
-        let batch_store = Arc::new(BatchStore::with_capacity_at_target(
+        let batch_store = Arc::new(BatchStore::with_capacity_at_generation(
             batch_capacity,
             global_offset,
-            target.clone(),
             generation,
         ));
 
@@ -321,9 +327,6 @@ impl MemTable {
             cache_config,
             cached_dataset: RwLock::new(None),
             generation,
-            target,
-            replayed_target: None,
-            blob_id_allocator: BlobIdAllocator::new(1),
             pk_bloom_filter,
             pk_field_ids,
             pk_bytes: 0,
@@ -336,7 +339,6 @@ impl MemTable {
             // test `test_unindexed_memtable_visibility_after_flush`.
             indexes: Some(Arc::new(IndexStore::new())),
             frozen_at_wal_entry_position: None,
-            oldest_write_millis: None,
             wal_flush_completion: std::sync::Mutex::new(None),
             memtable_flush_completion: std::sync::Mutex::new(Some(memtable_flush_cell)),
         })
@@ -448,21 +450,14 @@ impl MemTable {
 
     /// Earliest write wall-clock time covered by this memtable, in UTC millis.
     pub fn oldest_write_millis(&self) -> Option<i64> {
-        self.oldest_write_millis
+        self.batch_store.oldest_write_millis()
     }
 
     /// Record a write timestamp, keeping the earliest timestamp seen by this memtable.
-    pub(crate) fn record_oldest_write_millis(&mut self, ts_millis: i64) {
-        self.oldest_write_millis = Some(
-            self.oldest_write_millis
-                .map_or(ts_millis, |cur| cur.min(ts_millis)),
-        );
-    }
-
-    fn stamp_oldest_write_now(&mut self) {
-        if self.oldest_write_millis.is_none() {
-            self.oldest_write_millis = Some(crate::utils::temporal::utc_now().timestamp_millis());
-        }
+    /// Call it before the batches are inserted, so a WAL flush never sees them
+    /// without their bound.
+    pub(crate) fn record_oldest_write_millis(&self, ts_millis: i64) {
+        self.batch_store.record_oldest_write_millis(ts_millis);
     }
 
     /// Insert a record batch into the MemTable.
@@ -491,6 +486,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
+        let batch = normalize_batch(batch)?;
         let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Row offset is the current row count (before adding this batch)
@@ -515,7 +511,6 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
-        self.stamp_oldest_write_now();
 
         Ok(batch_position)
     }
@@ -542,6 +537,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
+        let batch = normalize_batch(batch)?;
         let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Update bloom filter with primary keys
@@ -557,7 +553,6 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
-        self.stamp_oldest_write_now();
 
         Ok((batch_position, row_offset, estimated_size))
     }
@@ -594,6 +589,10 @@ impl MemTable {
                 return Err(Error::invalid_input(format!("Batch {} is empty", i)));
             }
         }
+        let batches = batches
+            .into_iter()
+            .map(normalize_batch)
+            .collect::<Result<Vec<_>>>()?;
         let reservation = self.reserve_dictionary_values(&batches)?;
 
         // Update bloom filter for all batches
@@ -610,7 +609,6 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
-        self.stamp_oldest_write_now();
 
         Ok(results)
     }
@@ -755,9 +753,9 @@ impl MemTable {
         if self.batch_store.is_empty() {
             return Err(Error::invalid_input("Cannot construct Dataset: no batches"));
         }
-        if self.target.is_some() {
+        if self.has_blob_v2() {
             return Err(Error::not_supported(
-                "constructing a standalone Dataset from a Blob v2 MemTable; use MemTable::scan so descriptors keep the preassigned data-file identity",
+                "constructing a standalone Dataset from a Blob v2 MemTable; use MemTable::scan so managed Blob v2 descriptors keep their generation base",
             ));
         }
 
@@ -837,30 +835,11 @@ impl MemTable {
         self.generation
     }
 
-    pub(crate) fn target(&self) -> Option<&MemTableDataTarget> {
-        self.target.as_ref()
-    }
-
-    pub(super) fn record_replayed_target(&mut self, position: u64, schema: Arc<ArrowSchema>) {
-        if let Some(replay) = self.replayed_target.as_mut() {
-            replay.positions.push(position);
-            if !replay.schemas.contains(&schema) {
-                replay.schemas.push(schema);
-            }
-        } else {
-            self.replayed_target = Some(ReplayedDataTarget {
-                positions: vec![position],
-                schemas: vec![schema],
-            });
-        }
-    }
-
-    pub(super) fn replayed_target(&self) -> Option<&ReplayedDataTarget> {
-        self.replayed_target.as_ref()
-    }
-
-    pub(crate) fn blob_id_allocator(&self) -> BlobIdAllocator {
-        self.blob_id_allocator.clone()
+    /// Whether this MemTable's schema contains any Blob v2 field (at any depth).
+    pub(crate) fn has_blob_v2(&self) -> bool {
+        self.lance_schema
+            .fields_pre_order()
+            .any(|field| field.is_blob_v2())
     }
 
     /// Get total row count.

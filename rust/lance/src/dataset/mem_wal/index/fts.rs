@@ -749,9 +749,18 @@ struct QueryPositionGroup {
 }
 
 fn query_position_groups(tokens: &Tokens, is_phrase_query: bool) -> Vec<QueryPositionGroup> {
+    // Overlapping tokens can be emitted out of phrase-position order.
+    let phrase_order = (is_phrase_query
+        && (1..tokens.len()).any(|idx| tokens.position(idx) < tokens.position(idx - 1)))
+    .then(|| {
+        let mut order: Vec<_> = (0..tokens.len()).collect();
+        order.sort_unstable_by_key(|&idx| (tokens.position(idx), idx));
+        order
+    });
     let mut groups = Vec::with_capacity(tokens.len());
     let mut current_position = None;
-    for idx in 0..tokens.len() {
+    for slot in 0..tokens.len() {
+        let idx = phrase_order.as_ref().map_or(slot, |order| order[slot]);
         let position = if is_phrase_query {
             tokens.position(idx)
         } else {
@@ -3516,14 +3525,24 @@ impl BatchTermBuilder {
     /// same contract as the on-disk format and Lucene's
     /// `DOCS_AND_FREQS_AND_POSITIONS` vs `DOCS_AND_FREQS`. Without positions,
     /// term/BM25 search works but phrase search is unsupported.
-    fn build(self, batch_position: usize, with_position: bool) -> Arc<TermChunk> {
+    fn build(mut self, batch_position: usize, with_position: bool) -> Arc<TermChunk> {
         let positions = with_position.then(|| {
             // CSR offsets are the frequency prefix sum.
             let mut offsets = Vec::with_capacity(self.frequencies.len() + 1);
             offsets.push(0u32);
             let mut acc = 0u32;
             for &f in &self.frequencies {
-                acc += f;
+                let end = acc + f;
+                if f > 1 {
+                    // Normalization can merge tokens an analyzer emitted out of
+                    // order. Phrase cursors and partition deltas require sorted
+                    // positions, with every occurrence still counted.
+                    let positions = &mut self.pos_data[acc as usize..end as usize];
+                    if !positions.is_sorted() {
+                        positions.sort_unstable();
+                    }
+                }
+                acc = end;
                 offsets.push(acc);
             }
             Positions {
@@ -3921,18 +3940,15 @@ fn phrase_search_tail(
         .unwrap();
 
     let mut results = Vec::new();
+    // Reuse position-slice and frequency buffers across candidate documents.
+    let mut all_positions: Vec<&[u32]> = vec![&[]; tokens.len()];
+    let mut frequencies = vec![0u32; tokens.len()];
     for chunk in &per_token_chunks[smallest_idx] {
         for (doc_idx, &document_position) in chunk.row_positions.iter().enumerate() {
-            let Some(pos) = chunk
-                .positions
-                .as_ref()
-                .map(|p| p.doc_positions(doc_idx).to_vec())
-            else {
+            let Some(pos) = chunk.positions.as_ref().map(|p| p.doc_positions(doc_idx)) else {
                 continue;
             };
-            let mut all_positions: Vec<Vec<u32>> = vec![Vec::new(); tokens.len()];
             all_positions[smallest_idx] = pos;
-            let mut frequencies = vec![0u32; tokens.len()];
             frequencies[smallest_idx] = chunk.frequencies[doc_idx];
             let mut all_present = true;
             for (ti, chunks) in per_token_chunks.iter().enumerate() {
@@ -3945,7 +3961,7 @@ fn phrase_search_tail(
                         all_positions[ti] = c
                             .positions
                             .as_ref()
-                            .map(|p| p.doc_positions(other_idx).to_vec())
+                            .map(|p| p.doc_positions(other_idx))
                             .unwrap_or_default();
                     }
                     None => {
@@ -4099,6 +4115,7 @@ fn tail_phrase_group_docs(
     docs
 }
 
+/// Check sorted document positions against ordered phrase groups.
 fn phrase_matches<T: AsRef<[u32]>>(
     positions: &[T],
     query_groups: &[QueryPositionGroup],
@@ -4109,45 +4126,85 @@ fn phrase_matches<T: AsRef<[u32]>>(
         query_groups.len(),
         "each query group must have one document position list"
     );
-    if positions.is_empty() {
-        return false;
+    if positions.len() <= 1 {
+        return positions
+            .first()
+            .is_some_and(|group| !group.as_ref().is_empty());
     }
-    for &first_pos in positions[0].as_ref() {
-        if phrase_from_position(positions, query_groups, first_pos, slop) {
-            return true;
-        }
-    }
-    false
-}
 
-fn phrase_from_position<T: AsRef<[u32]>>(
-    positions: &[T],
-    query_groups: &[QueryPositionGroup],
-    first_pos: u32,
-    slop: u32,
-) -> bool {
-    let mut expected = first_pos;
-    for (idx, token_positions) in positions.iter().enumerate().skip(1) {
-        // Query filters remove tokens without collapsing their positions.
-        let Some(query_delta) = query_groups[idx]
-            .position
-            .checked_sub(query_groups[idx - 1].position)
-        else {
+    const INLINE_GROUPS: usize = 8;
+    let mut inline = [0; INLINE_GROUPS];
+    let mut overflow;
+    let cursors = if let Some(cursors) = inline.get_mut(..positions.len()) {
+        cursors
+    } else {
+        overflow = vec![0; positions.len()];
+        &mut overflow
+    };
+    let slop = i64::from(slop);
+    let mut left = 0;
+    while left + 1 < positions.len() {
+        let right = left + 1;
+        let left_positions = positions[left].as_ref();
+        let right_positions = positions[right].as_ref();
+        let (Some(&left_pos), Some(&right_pos)) = (
+            left_positions.get(cursors[left]),
+            right_positions.get(cursors[right]),
+        ) else {
             return false;
         };
-        let min = u64::from(expected) + u64::from(query_delta);
-        let max = min + u64::from(slop);
-        match token_positions
-            .as_ref()
-            .iter()
-            .filter(|&&p| u64::from(p) >= min && u64::from(p) <= max)
-            .min()
-        {
-            Some(&p) => expected = p,
-            None => return false,
+        let left_offset = i64::from(query_groups[left].position);
+        let right_offset = i64::from(query_groups[right].position);
+        let left_relative = i64::from(left_pos) - left_offset;
+        let right_relative = i64::from(right_pos) - right_offset;
+
+        // For a valid pair, left <= right <= left + slop in relative
+        // coordinates. A position below the required bound cannot work with
+        // the other cursor's current or later positions.
+        if right_relative < left_relative {
+            advance_phrase_cursor(
+                right_positions,
+                &mut cursors[right],
+                left_relative + right_offset,
+            );
+        } else if right_relative > left_relative + slop {
+            advance_phrase_cursor(
+                left_positions,
+                &mut cursors[left],
+                right_relative - slop + left_offset,
+            );
+            // Advancing the left cursor may invalidate the preceding pair.
+            left = left.saturating_sub(1);
+        } else {
+            left = right;
         }
     }
     true
+}
+
+fn advance_phrase_cursor(positions: &[u32], cursor: &mut usize, minimum: i64) {
+    *cursor += 1;
+    let remaining = &positions[*cursor..];
+    if remaining
+        .first()
+        .is_none_or(|&position| i64::from(position) >= minimum)
+    {
+        return;
+    }
+
+    // Bound the binary search from the current cursor, so nearby matches and
+    // long runs of positions below the bound both stay cheap.
+    let mut bound = 1;
+    while remaining
+        .get(bound)
+        .is_some_and(|&position| i64::from(position) < minimum)
+    {
+        bound *= 2;
+    }
+    let start = bound / 2;
+    let end = (bound + 1).min(remaining.len());
+    *cursor +=
+        start + remaining[start..end].partition_point(|&position| i64::from(position) < minimum);
 }
 
 /// Loosen `anchor` by `factor`, in the direction that admits *more* results
@@ -5769,7 +5826,7 @@ impl MemIndex for FtsMemIndex {
         let mut builder = self.to_index_builder(partition_id, generation.total_rows)?;
         let (uuid, dir) = generation.new_index_dir();
         let store = LanceIndexStore::new(
-            generation.object_store.clone(),
+            generation.storage.clone(),
             dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -6700,6 +6757,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn memwal_phrase_positions_group_unordered_alternatives() {
+        let index = position_index(0, "description");
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            ["alpha beta", "gamma beta", "beta alpha", "gamma delta beta"]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+
+        // Some analyzers emit a whole token after subwords that start later.
+        let query = Tokens::with_positions(
+            vec!["alpha".into(), "beta".into(), "gamma".into()],
+            vec![0, 1, 0],
+            lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+        );
+        for include_tail in [true, false] {
+            if !include_tail {
+                index.flush();
+            }
+            let state = index.state.load_full();
+            assert_eq!(
+                rows(index.search_phrase_tokens(&state.snapshot(), &query, 0, include_tail)),
+                vec![0, 1],
+            );
+        }
+    }
+
+    #[test]
+    fn memwal_phrase_positions_order_each_document_before_freeze() {
+        let mut builder = BatchTermBuilder::with_first(0, 7);
+        builder.observe(0, 2);
+        builder.observe(0, 2);
+        builder.observe(1, 1);
+        builder.observe(1, 3);
+
+        let chunk = builder.build(0, true);
+        let positions = chunk.positions.as_ref().unwrap();
+        assert_eq!(positions.doc_positions(0), &[2, 2, 7]);
+        assert_eq!(positions.doc_positions(1), &[1, 3]);
+        assert_eq!(chunk.frequencies, vec![3, 2]);
+
+        let mut docs = DocSet::default();
+        assert_eq!(docs.append(0, 3), 0);
+        assert_eq!(docs.append(1, 2), 1);
+        let partition = build_partition(
+            vec![(
+                Arc::from("ad"),
+                vec![
+                    (0, chunk.frequencies[0], positions.doc_positions(0).to_vec()),
+                    (1, chunk.frequencies[1], positions.doc_positions(1).to_vec()),
+                ],
+            )],
+            docs,
+        );
+        let mut cursor = PostingCursor::new(&partition, 0);
+        assert_eq!(cursor.positions(), &[2, 2, 7]);
+        assert_eq!(cursor.freq(), 3);
+        cursor.advance();
+        assert_eq!(cursor.positions(), &[1, 3]);
+        assert_eq!(cursor.freq(), 2);
+    }
+
     #[rstest]
     #[case::long_token("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", false)]
     #[case::stop_word("the", true)]
@@ -6914,6 +7035,109 @@ mod tests {
         let entries = index2.search_phrase("goodbye world", 0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].row_position, 1);
+    }
+
+    #[test]
+    fn test_phrase_search_tail_reused_buffers_no_stale_state() {
+        let schema = create_test_schema();
+        let index = position_index(1, "description");
+
+        // Interleave matching docs (with differing term frequencies), docs with
+        // all tokens present but non-adjacent/wrong order, and docs missing a
+        // token (causing early `break` with `!all_present`) across multiple
+        // chunks so any stale position or frequency slot would leak.
+        let patterns: [&str; 6] = [
+            // 0: exact match, tf = (1, 1, 1), dl = 4
+            "alpha beta gamma pad",
+            // 1: missing `beta` (triggers early break)
+            "alpha gamma pad pad",
+            // 2: all present, out of order
+            "gamma beta alpha pad",
+            // 3: exact match, repeated `alpha` and `gamma`, tf = (2, 1, 2), dl = 6
+            "alpha beta gamma alpha gamma pad",
+            // 4: missing `gamma` (triggers late break after overwriting `beta`)
+            "alpha beta pad pad",
+            // 5: non-adjacent for slop=0, matches for slop=1, tf = (1, 1, 1), dl = 4
+            "alpha pad beta gamma",
+        ];
+
+        let num_docs = 60usize;
+        let batch_size = 15usize;
+        for start in (0..num_docs).step_by(batch_size) {
+            let end = start + batch_size;
+            let ids: Vec<i32> = (start..end).map(|i| i as i32).collect();
+            let texts: Vec<&str> = (start..end).map(|i| patterns[i % patterns.len()]).collect();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap();
+            index.insert_batch(&batch, start as u64).unwrap();
+        }
+
+        let state = index.state.load();
+        let snap = state.tail.snapshot();
+        let tokens: Vec<String> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let query_groups: Vec<QueryPositionGroup> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| QueryPositionGroup {
+                position: i as u32,
+                tokens: vec![t.clone()],
+            })
+            .collect();
+        let scorer = build_scorer(&state, &snap, &tokens, true);
+        let qws: [f32; 3] = [
+            scorer.query_weight("alpha"),
+            scorer.query_weight("beta"),
+            scorer.query_weight("gamma"),
+        ];
+
+        let expected_score = |freqs: [u32; 3], dl: u32| -> f32 {
+            qws.iter()
+                .zip(freqs)
+                .map(|(&qw, f)| qw * scorer.doc_weight(f, dl))
+                .sum()
+        };
+
+        let exact =
+            phrase_search_tail(&snap, &state.tail.terms, &tokens, &query_groups, 0, &scorer);
+        let mut exact_by_row: HashMap<u64, f32> =
+            exact.iter().map(|e| (e.row_position, e.score)).collect();
+        let expected_exact_rows: Vec<u64> = (0..num_docs as u64)
+            .filter(|r| matches!(r % 6, 0 | 3))
+            .collect();
+        assert_eq!(exact.len(), expected_exact_rows.len());
+        for row in expected_exact_rows {
+            let score = exact_by_row
+                .remove(&row)
+                .expect("missing expected exact match");
+            let expected = if row % 6 == 0 {
+                expected_score([1, 1, 1], 4)
+            } else {
+                expected_score([2, 1, 2], 6)
+            };
+            assert!(
+                (score - expected).abs() < 1e-6,
+                "row {row}: got score {score}, expected {expected}"
+            );
+        }
+        assert!(exact_by_row.is_empty());
+
+        let with_slop =
+            phrase_search_tail(&snap, &state.tail.terms, &tokens, &query_groups, 1, &scorer);
+        let mut slop_rows: Vec<u64> = with_slop.iter().map(|e| e.row_position).collect();
+        slop_rows.sort_unstable();
+        let expected_slop_rows: Vec<u64> = (0..num_docs as u64)
+            .filter(|r| matches!(r % 6, 0 | 3 | 5))
+            .collect();
+        assert_eq!(slop_rows, expected_slop_rows);
     }
 
     #[test]

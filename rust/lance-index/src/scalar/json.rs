@@ -94,12 +94,6 @@ const JSON_MINOR_VERSION: u32 = 0;
 /// The current batch and the spill I/O buffers are additional.
 const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 
-#[cfg(test)]
-tokio::task_local! {
-    /// Overrides cgroup memory limit for JSON training sort tests without mutating env vars.
-    static TEST_JSON_SORT_MEMORY_LIMIT: u64;
-}
-
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
 ///
@@ -503,6 +497,7 @@ impl ScalarIndex for JsonIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON remap")?;
         let target_created = self.target_index.remap(mapping, dest_store).await?;
         self.wrap_target(target_created)
     }
@@ -512,6 +507,7 @@ impl ScalarIndex for JsonIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON remap")?;
         let target_created = self
             .target_index
             .remap_streaming(translator, dest_store)
@@ -525,6 +521,7 @@ impl ScalarIndex for JsonIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON update")?;
         let new_data = self.prepare_update_data(new_data).await?;
         let target_created = self
             .target_index
@@ -1630,24 +1627,31 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        #[cfg(test)]
-        let memory_limit = TEST_JSON_SORT_MEMORY_LIMIT
-            .try_with(|limit| *limit)
+        let explicit_pool = std::env::var("LANCE_MEM_POOL_SIZE")
             .ok()
-            .or_else(cgroup_memory_limit_bytes);
-        #[cfg(not(test))]
-        let memory_limit = cgroup_memory_limit_bytes();
-        let has_explicit_pool =
-            std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+            .and_then(|bytes| bytes.parse::<u64>().ok());
+        let (plan, options) =
+            Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), explicit_pool)?;
+        execute_plan(plan, options)
+    }
+
+    /// Build the plan [`Self::sort_stream_by_value`] executes, given the process
+    /// memory limit and the pool size `LANCE_MEM_POOL_SIZE` sets explicitly, if any.
+    fn sort_by_value_plan(
+        data: SendableRecordBatchStream,
+        memory_limit: Option<u64>,
+        explicit_pool: Option<u64>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, LanceExecutionOptions)> {
         let mut options = LanceExecutionOptions {
             use_spilling: true,
+            mem_pool_size: explicit_pool,
             ..Default::default()
         };
         let is_constrained = memory_limit
             .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
             .is_some();
         if let Some(limit) = memory_limit
-            && !has_explicit_pool
+            && explicit_pool.is_none()
             && options.use_spilling()
         {
             let pool_cap = if is_constrained {
@@ -1659,7 +1663,7 @@ impl JsonIndexPlugin {
         }
         let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(OneShotExec::new(data));
-        if options.use_spilling() && (is_constrained || has_explicit_pool) {
+        if options.use_spilling() && (is_constrained || explicit_pool.is_some()) {
             let effective_pool = options.mem_pool_size();
             let max_input_bytes =
                 usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
@@ -1678,7 +1682,7 @@ impl JsonIndexPlugin {
             },
         };
         let plan = Arc::new(SortExec::new([sort_expr].into(), input));
-        execute_plan(plan, options)
+        Ok((plan, options))
     }
 }
 
@@ -1739,6 +1743,7 @@ impl BasicTrainer for JsonIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("json trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<JsonTrainingRequest>()
             .unwrap();
@@ -2492,7 +2497,7 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use std::ops::Bound;
     use std::sync::{
@@ -3020,7 +3025,7 @@ mod tests {
     async fn test_json_lookup_forwards_to_target(#[case] results_are_row_addresses: bool) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3720,6 +3725,25 @@ mod tests {
         path: &str,
         json_docs: &[&str],
     ) -> CreatedIndex {
+        let json_docs = json_docs.iter().copied().map(Some).collect::<Vec<_>>();
+        train_json_index_with_nulls(
+            store,
+            target_index_type,
+            expected_ordering,
+            path,
+            &json_docs,
+        )
+        .await
+    }
+
+    /// Like [`train_json_index`], with `None` for a null document.
+    async fn train_json_index_with_nulls(
+        store: Arc<dyn IndexStore>,
+        target_index_type: &str,
+        expected_ordering: TrainingOrdering,
+        path: &str,
+        json_docs: &[Option<&str>],
+    ) -> CreatedIndex {
         use crate::progress::noop_progress;
         use arrow_array::{LargeBinaryArray, UInt64Array};
         use futures::stream;
@@ -3737,16 +3761,16 @@ mod tests {
 
         assert_eq!(request.criteria().ordering, expected_ordering);
 
-        let jsonb: Vec<Vec<u8>> = json_docs
+        let jsonb: Vec<Option<Vec<u8>>> = json_docs
             .iter()
-            .map(|s| s.parse::<lance_jsonb::OwnedJsonb>().unwrap().to_vec())
+            .map(|doc| doc.map(|s| s.parse::<lance_jsonb::OwnedJsonb>().unwrap().to_vec()))
             .collect();
 
         let mut fields = Vec::with_capacity(3);
         fields.push(Field::new(VALUE_COLUMN_NAME, DataType::LargeBinary, true));
         let mut columns = Vec::with_capacity(3);
         columns.push(Arc::new(LargeBinaryArray::from(
-            jsonb.iter().map(|v| Some(v.as_slice())).collect::<Vec<_>>(),
+            jsonb.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
         )) as ArrayRef);
         if request.criteria().needs_row_ids {
             fields.push(Field::new(ROW_ID, DataType::UInt64, false));
@@ -3781,11 +3805,11 @@ mod tests {
     fn local_json_index_store() -> (Arc<dyn IndexStore>, lance_core::utils::tempfile::TempObjDir) {
         use crate::scalar::lance_format::LanceIndexStore;
         use lance_core::utils::tempfile::TempObjDir;
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;
@@ -3824,6 +3848,82 @@ mod tests {
             schema,
             stream::iter([Ok(batch)]),
         ))
+    }
+
+    fn nullable_json_stream(json_docs: &[Option<&str>]) -> SendableRecordBatchStream {
+        use arrow_array::LargeBinaryArray;
+        use futures::stream;
+
+        let jsonb = json_docs
+            .iter()
+            .map(|doc| doc.map(|json| json.parse::<lance_jsonb::OwnedJsonb>().unwrap().to_vec()))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            VALUE_COLUMN_NAME,
+            DataType::LargeBinary,
+            true,
+        )]));
+        let values = LargeBinaryArray::from(jsonb.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter([Ok(batch)]),
+        ))
+    }
+
+    /// A target trained on no value at the path falls back to Utf8, and only a
+    /// new value of another type makes maintenance rebuild it: null-only input
+    /// and further strings merge incrementally. A target that learned its type
+    /// from a value never rebuilds.
+    #[rstest]
+    #[case::empty(&[], true)]
+    #[case::missing(&[Some("{}")], true)]
+    #[case::json_null(&[Some(r#"{"x":null}"#)], true)]
+    #[case::null_column(&[None], true)]
+    #[case::mixed_nulls(&[None, Some("{}"), Some(r#"{"x":null}"#)], true)]
+    #[case::learned_utf8(&[Some(r#"{"x":"a"}"#)], false)]
+    #[case::learned_int64(&[Some(r#"{"x":1}"#)], false)]
+    // Spill-enabled index builds share the cached DataFusion memory pool within the
+    // test process, so keep them in one resource group.
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_json_needs_type_rebuild(
+        #[case] initial_docs: &[Option<&str>],
+        #[case] is_fallback: bool,
+        #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
+    ) {
+        let (store, _tmpdir) = local_json_index_store();
+        let ordering = match target {
+            "zonemap" | "bloomfilter" => TrainingOrdering::Addresses,
+            _ => TrainingOrdering::None,
+        };
+        let created =
+            train_json_index_with_nulls(store.clone(), target, ordering, "x", initial_docs).await;
+        let index = load_json_index(store, &created.index_details).await;
+        let json = index.as_any().downcast_ref::<JsonIndex>().unwrap();
+        assert_eq!(json.needs_type_inference(), is_fallback);
+
+        let cases: [(&[Option<&str>], bool); 7] = [
+            (&[Some(r#"{"x":5}"#)], true),
+            (&[Some(r#"{"x":1.5}"#)], true),
+            (&[Some(r#"{"x":true}"#)], true),
+            (&[Some(r#"{"x":"value"}"#)], false),
+            (&[None, Some("{}"), Some(r#"{"x":null}"#)], false),
+            // The first value decides, wherever it falls.
+            (&[None, Some(r#"{"x":null}"#), Some(r#"{"x":5}"#)], true),
+            (&[], false),
+        ];
+        for (new_docs, rebuilds_fallback) in cases {
+            let rebuilds = json
+                .needs_type_rebuild(nullable_json_stream(new_docs))
+                .await
+                .unwrap();
+            assert_eq!(
+                rebuilds,
+                is_fallback && rebuilds_fallback,
+                "{target} trained on {initial_docs:?}, appending {new_docs:?}"
+            );
+        }
     }
 
     #[rstest]
@@ -4823,9 +4923,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_json_sort_stream_by_value_8x12mib_constrained_intermediate_merge() {
+    async fn test_json_sort_by_value_8x12mib_constrained_intermediate_merge() {
         use arrow_array::{StringArray, UInt64Array};
         use futures::stream;
+        use lance_datafusion_exec::exec::{execute_plan_with_diagnostics, new_task_context};
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
@@ -4850,14 +4951,27 @@ mod tests {
         }
         let input: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
-        let sorted = TEST_JSON_SORT_MEMORY_LIMIT
-            .scope(
-                256 * 1024 * 1024,
-                JsonIndexPlugin::sort_stream_by_value(input),
-            )
-            .await
-            .unwrap();
+        let (plan, options) =
+            JsonIndexPlugin::sort_by_value_plan(input, Some(256 * 1024 * 1024), None).unwrap();
+        let ctx = new_task_context(&options).unwrap();
+        let counts = Arc::new(std::sync::Mutex::new(None));
+        let report = Arc::clone(&counts);
+        let sorted = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *report.lock().unwrap() = Some(diag.summary.all_counts.clone());
+            }),
+        )
+        .unwrap();
         let out: Vec<RecordBatch> = sorted.try_collect().await.unwrap();
+        let counts = counts.lock().unwrap().take().unwrap();
+        assert!(
+            counts.get("intermediate_merge_runs_written") > Some(&0)
+                && counts.get("intermediate_merge_runs_read") > Some(&0),
+            "expected an intermediate merge pass, got {counts:?}"
+        );
         let got_addrs: Vec<u64> = out
             .iter()
             .flat_map(|b| {

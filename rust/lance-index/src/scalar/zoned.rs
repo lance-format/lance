@@ -191,6 +191,7 @@ where
         mut self,
         stream: SendableRecordBatchStream,
     ) -> Result<(Vec<P::ZoneStatistics>, RowAddrTreeMap)> {
+        crate::resources::admission::check_unscoped_index_build("zone-based train")?;
         let zone_size = usize::try_from(self.zone_capacity).map_err(|_| {
             Error::invalid_input("zone capacity does not fit into usize on this platform")
         })?;
@@ -334,6 +335,7 @@ where
         self,
         stream: SendableRecordBatchStream,
     ) -> Result<(Vec<P::ZoneStatistics>, RowAddrTreeMap)> {
+        crate::resources::admission::check_unscoped_index_build("zone-based train")?;
         let zone_size = usize::try_from(self.zone_capacity).map_err(|_| {
             Error::invalid_input("zone capacity does not fit into usize on this platform")
         })?;

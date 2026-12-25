@@ -58,6 +58,18 @@ def test_bf16_value():
     assert not any(comparison for comparison in should_be_false)
 
 
+def test_bf16_scalar_equality_without_ml_dtypes(monkeypatch):
+    values = bfloat16_array([1.5, None, 1.5])
+    assert values[0] == bfloat16(1.5)
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    assert values[0] == values[2]
+    assert values[0] == BFloat16(1.5)
+    assert values[1] == values[1]
+    assert not (values[0] == values[1])
+    assert not (values[0] == 1.5)
+
+
 def test_bf16_from_bytes_roundtrip():
     assert BFloat16.from_bytes(b"\xc0\x3f") == BFloat16(1.5)
 
@@ -136,6 +148,30 @@ def test_bf16_pandas(provide_pandas):
     pd.testing.assert_series_equal(arr_arrow.to_pandas(), arr_pandas)
 
 
+@pytest.mark.parametrize("dtype", ["Float32", "Int64", "float32[pyarrow]"])
+def test_bf16_pandas_nullable_input(dtype):
+    series = pd.Series([1, pd.NA, -2], dtype=dtype).astype("lance.bfloat16")
+    assert pa.array(series) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_nullable_iterator():
+    # pandas accepts iterators here, but its annotation does not list them.
+    array = pd.array(
+        iter([1, pd.NA, -2]),  # ty: ignore[invalid-argument-type]
+        dtype="lance.bfloat16",
+    )
+    assert pa.array(array) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_missing_scalars():
+    series = pd.Series([pd.NA, None, np.nan], dtype="lance.bfloat16")
+    assert series.isna().tolist() == [True, True, False]
+    assert math.isnan(series.iloc[2].as_float())
+
+    with pytest.raises(TypeError):
+        pd.Series([pd.NA, "invalid"], dtype="lance.bfloat16")
+
+
 def test_bf16_pandas_dataframe_ops(provide_pandas):
     table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
     df = table.to_pandas()
@@ -212,16 +248,44 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_bf16_pandas_nullable_float_export(provide_pandas, dtype):
+def test_bf16_pandas_astype_empty(provide_pandas, dtype):
+    storage = pa.Array.from_buffers(pa.binary(2), 0, [None, None])
+    array = pa.ExtensionArray.from_storage(BFloat16Type(), storage)
+    result = array.to_pandas().astype(dtype)
+    assert result.empty
+    assert result.dtype == np.dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_astype_signaling_nan(provide_pandas, dtype):
+    values = np.array([0x7F81], dtype=np.uint16).view(np.dtype(bfloat16))
+    series = BFloat16Array.from_numpy(values).to_pandas()
+    with np.errstate(all="raise"):
+        expected = np.array(series.tolist(), dtype=dtype)
+        assert series.astype(dtype).to_numpy().tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_nullable_float_export(provide_pandas, dtype, monkeypatch):
     chunks = [bfloat16_array([3.0, -0.0]), bfloat16_array([None, 1.5])]
     series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
     result = series.to_numpy(dtype=dtype)
     assert result.dtype == np.dtype(dtype)
     np.testing.assert_array_equal(result, [3.0, -0.0, np.nan, 1.5])
     assert np.signbit(result[1])
+    cast = series.astype(dtype)
+    assert cast.dtype == result.dtype
+    np.testing.assert_array_equal(cast.to_numpy(), result)
+    assert np.signbit(cast.iloc[1])
+    cast.iloc[0] = 0
     result[0] = 0
     np.testing.assert_array_equal(
         series.to_numpy(dtype=dtype, na_value=-2.5), [3.0, -0.0, -2.5, 1.5]
+    )
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    np.testing.assert_array_equal(
+        series.astype(dtype).to_numpy(), [3.0, -0.0, np.nan, 1.5]
     )
 
 
@@ -284,6 +348,7 @@ def test_bf16_array_cast():
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
+        assert not bf16_arr.to_numpy().flags.writeable
         assert bf16_arr[0] == BFloat16(1.0)
         assert bf16_arr[0] == bfloat16(1.0)
 
@@ -299,7 +364,8 @@ def test_bf16_array_cast():
 
 def test_bf16_array_cast_with_nulls():
     for dt in [pa.float16(), pa.float32(), pa.float64()]:
-        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        scalar = dt.to_pandas_dtype()
+        floats = pa.array([scalar(1), None, scalar(3), scalar(4), None], dt).slice(1)
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
         assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
@@ -362,6 +428,43 @@ def test_fixed_size_list_cast_without_nulls():
     casted = lance.arrow.cast(fsl, pa.list_(pa.float64(), 2))
     assert casted.null_count == 0
     assert casted.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_bf16_self_cast_and_string_target_edge_cases(monkeypatch):
+    bf16_arr = lance.arrow.cast(pa.array([1.0, None, 3.0], pa.float32()), "bf16")
+    bf16_fsl = pa.FixedSizeListArray.from_arrays(bf16_arr.slice(0, 2), 2)
+
+    # Casting bfloat16 (or FixedSizeList<bfloat16>) to itself should be a no-op
+    # and should not require ml_dtypes.
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    for target in [BFloat16Type(), "bfloat16", "bf16"]:
+        same = lance.arrow.cast(bf16_arr, target)
+        assert same == bf16_arr
+        assert same.is_null().to_pylist() == [False, True, False]
+
+    same_fsl = lance.arrow.cast(bf16_fsl, pa.list_(BFloat16Type(), 2))
+    assert same_fsl == bf16_fsl
+
+    # String target types on FixedSizeList should fall back to pyarrow instead of
+    # raising AttributeError inside pa.types.is_fixed_size_list(target_type).
+    fsl_f32 = pa.FixedSizeListArray.from_arrays(pa.array([1.0, 2.0], pa.float32()), 2)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        lance.arrow.cast(fsl_f32, "float32")
+
+    # Zero-width non-null FixedSizeList, target child field metadata, and cast kwargs.
+    fsl_zero = pa.array([[], [], []], type=pa.list_(pa.float32(), 0))
+    casted_zero = lance.arrow.cast(fsl_zero, pa.list_(pa.float64(), 0))
+    assert len(casted_zero) == 3
+    assert casted_zero.type == pa.list_(pa.float64(), 0)
+    assert casted_zero.to_pylist() == [[], [], []]
+
+    custom_type = pa.list_(pa.field("v", pa.float64(), nullable=True), 2)
+    assert lance.arrow.cast(fsl_f32, custom_type).type == custom_type
+
+    fsl_f64 = pa.FixedSizeListArray.from_arrays(pa.array([1.5, 2.5], pa.float64()), 2)
+    assert lance.arrow.cast(
+        fsl_f64, pa.list_(pa.int32(), 2), safe=False
+    ).to_pylist() == [[1, 2]]
 
 
 def test_bf16_roundtrip(tmp_path: Path):
@@ -601,6 +704,18 @@ def test_image_array_from_permuted_tensor_array():
     assert np.array_equal(images.to_numpy(), pixels)
 
 
+def test_permuted_image_slice_owns_pixels():
+    pixels = np.arange(24, dtype=np.uint8)
+    storage = pa.FixedSizeListArray.from_arrays(pixels, 6)
+    tensor_type = pa.fixed_shape_tensor(pa.uint8(), [2, 1, 3], permutation=[1, 0, 2])
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+
+    images = ImageArray.from_array(tensors.slice(1, 2))
+    pixels.fill(0)
+    assert list(images.type.shape) == [1, 2, 3]
+    assert images.to_pylist() == [list(range(6, 12)), list(range(12, 18))]
+
+
 def test_image_to_tensor_keeps_singleton_axis(png_uris):
     encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
     # The stride of a singleton axis is never used, so these strides are
@@ -687,6 +802,33 @@ def test_image_to_encoded_keeps_null_images(
             if data is not None:
                 decoded = np.asarray(Image.open(io.BytesIO(data)))
                 np.testing.assert_array_equal(decoded, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.int8, np.int16, np.int32, np.uint32, np.int64, np.float32]
+)
+def test_image_to_encoded_rejects_dtypes_png_cannot_hold(dtype):
+    pytest.importorskip("PIL.Image")
+    pixels = np.array([[[-1, 0, 70000], [2**31 - 1, 255, 1]]]).astype(dtype)
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    with pytest.raises(ValueError, match=rf"got {np.dtype(dtype).name}\."):
+        tensors.to_encoded()
+
+
+@pytest.mark.parametrize(
+    "pixels",
+    [
+        np.array([[[0, 1, 255], [7, 128, 254]]], dtype=np.uint8),
+        np.array([[[0, 1, 65535], [256, 32768, 65534]]], dtype=np.uint16),
+    ],
+    ids=["uint8", "uint16"],
+)
+def test_image_to_encoded_round_trips_png_dtypes(pixels):
+    pytest.importorskip("PIL.Image")
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    decoded = tensors.to_encoded().to_tensor()
+    assert decoded.type == tensors.type
+    np.testing.assert_array_equal(decoded.to_numpy(), pixels)
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

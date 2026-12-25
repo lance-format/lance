@@ -17,7 +17,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_select::RowAddrMask;
-use rayon::prelude::*;
 
 use super::{
     InvertedIndex, PreparedBm25Query,
@@ -299,13 +298,20 @@ pub(super) fn residual_competitive_score_floor(
     Some(next_up(f32::from_bits(lower_bits)))
 }
 
+#[cold]
+#[inline(never)]
+fn non_finite_score_error(score: f32, context: &str) -> Error {
+    Error::invalid_input(format!(
+        "{context} produced a non-finite FTS score: {score}"
+    ))
+}
+
+#[inline]
 pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {
     if score.is_finite() {
         Ok(score)
     } else {
-        Err(Error::invalid_input(format!(
-            "{context} produced a non-finite FTS score: {score}"
-        )))
+        Err(non_finite_score_error(score, context))
     }
 }
 
@@ -958,6 +964,9 @@ pub(super) struct MaterializedScorer {
     block_bounds: Box<[ScoreBounds]>,
     global_score_upper_bound: f32,
     index: Option<usize>,
+    /// Keeps `index == None` after the last row distinct from the initial state,
+    /// so later calls cannot restart from the first row.
+    exhausted: bool,
     shallow: Option<ShallowRange>,
     min_competitive_score: f32,
     scores_non_negative: bool,
@@ -991,6 +1000,7 @@ impl MaterializedScorer {
             block_bounds,
             global_score_upper_bound,
             index: None,
+            exhausted: false,
             shallow: None,
             min_competitive_score: f32::NEG_INFINITY,
             scores_non_negative,
@@ -1083,6 +1093,7 @@ impl MaterializedScorer {
             return Ok(Some(self.rows[index].row_id));
         }
         self.index = None;
+        self.exhausted = true;
         self.shallow = None;
         Ok(None)
     }
@@ -1094,10 +1105,16 @@ impl ComposableScorer for MaterializedScorer {
     }
 
     fn next(&mut self) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         self.position_at(self.index.map_or(0, |index| index + 1))
     }
 
     fn advance(&mut self, target: u64) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         if self.doc().is_some_and(|doc| doc >= target) {
             return Ok(self.doc());
         }
@@ -4314,6 +4331,25 @@ impl PreparedFtsGlobalStatistics {
     }
 }
 
+#[doc(hidden)]
+pub use leaf_prepare::{
+    FtsGlobalStatisticsAccumulator, FtsGlobalStatisticsSegmentPlan, SegmentStatsDelta,
+};
+
+/// Validate that a query can be prepared for global FTS statistics before
+/// opening any physical index segments.
+#[doc(hidden)]
+pub fn validate_fts_global_statistics_query(query: &FtsQuery) -> Result<()> {
+    let mut leaf_queries = Vec::new();
+    collect_leaf_queries(query, &mut leaf_queries)?;
+    if leaf_queries.is_empty() {
+        return Err(Error::invalid_input(
+            "FTS query must contain at least one scoring leaf",
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare every scoring leaf and one corpus-wide BM25 scorer for a
 /// one-column FTS query.
 ///
@@ -5227,6 +5263,42 @@ async fn compound_search_impl(
     .await
 }
 
+fn score_compound_partition_chunk(
+    partitions: Vec<LoadedPartition>,
+    plan: &CompoundScorerPlan,
+    mask: &RowAddrMask,
+    metrics: &dyn MetricsCollector,
+    limit: usize,
+    shared_score: Arc<CompetitiveScore>,
+    bulk: Option<reqopt_bulk::Eligible>,
+) -> Result<Vec<SinglePartitionOutcome>> {
+    partitions
+        .into_iter()
+        .map(|partition| {
+            if partition.stable_row_id.is_some() {
+                collect_stable_partition(
+                    partition,
+                    plan,
+                    mask,
+                    metrics,
+                    limit,
+                    Arc::clone(&shared_score),
+                )
+            } else {
+                collect_single_partition(
+                    partition,
+                    plan,
+                    mask,
+                    metrics,
+                    limit,
+                    Arc::clone(&shared_score),
+                    bulk,
+                )
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compound_search_with_scorer_plan(
     indices: &[Arc<InvertedIndex>],
@@ -5253,6 +5325,7 @@ pub(super) async fn compound_search_with_scorer_plan(
         prepared_leaves,
     )
     .await?;
+    let plan = Arc::new(plan);
     let bulk = if params.limit.is_some() && initial_score_floor.is_none() && stable_order.is_none()
     {
         reqopt_bulk::query_eligibility(query, &leaves)
@@ -5298,50 +5371,68 @@ pub(super) async fn compound_search_with_scorer_plan(
             .flatten()
             .collect::<Vec<_>>();
         while !partitions.is_empty() {
-            let cpu_plan = plan.clone();
-            let cpu_mask = mask.clone();
-            let cpu_metrics = metrics.clone();
             let shared_score = collector.competitive_score.clone();
-            let cpu_limit = limit;
-            // Score all loaded partitions in parallel across CPU cores while
-            // sharing one atomic `CompetitiveScore` floor so later blocks prune
-            // against the global top-k threshold.
-            let outcomes: Vec<SinglePartitionOutcome> = spawn_cpu(move || {
-                let collect = |partition: LoadedPartition| {
-                    if partition.stable_row_id.is_some() {
-                        collect_stable_partition(
-                            partition,
+            // Scope concurrency tracking strictly to the CPU scoring dispatch
+            // (excluding partition I/O and deferred-row resolution) so waiting
+            // I/O queries do not inflate active CPU pressure.
+            let outcomes: Vec<SinglePartitionOutcome> = {
+                let search_guard = super::index::scheduling::MODERN_SEARCHES.enter();
+                let workers = get_num_compute_intensive_cpus().max(1);
+                let (chunk_size, max_in_flight) =
+                    search_guard.compound_scheduling(partitions.len(), workers);
+                if chunk_size >= partitions.len() {
+                    let cpu_plan = Arc::clone(&plan);
+                    let cpu_mask = mask.clone();
+                    let cpu_metrics = metrics.clone();
+                    spawn_cpu(move || {
+                        score_compound_partition_chunk(
+                            partitions,
                             &cpu_plan,
                             cpu_mask.as_ref(),
                             cpu_metrics.as_ref(),
-                            cpu_limit,
-                            shared_score.clone(),
-                        )
-                    } else {
-                        collect_single_partition(
-                            partition,
-                            &cpu_plan,
-                            cpu_mask.as_ref(),
-                            cpu_metrics.as_ref(),
-                            cpu_limit,
-                            shared_score.clone(),
+                            limit,
+                            shared_score,
                             bulk,
                         )
-                    }
-                };
-                if partitions.len() > 1 {
-                    partitions
-                        .into_par_iter()
-                        .map(collect)
-                        .collect::<Result<Vec<_>>>()
+                    })
+                    .await?
                 } else {
-                    partitions
+                    let mut iter = partitions.into_iter();
+                    let chunks = std::iter::from_fn(move || {
+                        (iter.len() > 0).then(|| iter.by_ref().take(chunk_size).collect::<Vec<_>>())
+                    });
+                    // Dispatch chunks lazily via `buffer_unordered(max_in_flight)` so
+                    // `with_compute_concurrency`, >16-partition indexes, and small
+                    // `LANCE_FTS_SEARCH_CHUNK` values never oversubscribe `lance-cpu`.
+                    stream::iter(chunks)
+                        .map(|chunk| {
+                            let cpu_plan = Arc::clone(&plan);
+                            let cpu_mask = mask.clone();
+                            let cpu_metrics = metrics.clone();
+                            let chunk_score = Arc::clone(&shared_score);
+                            async move {
+                                spawn_cpu(move || {
+                                    score_compound_partition_chunk(
+                                        chunk,
+                                        &cpu_plan,
+                                        cpu_mask.as_ref(),
+                                        cpu_metrics.as_ref(),
+                                        limit,
+                                        chunk_score,
+                                        bulk,
+                                    )
+                                })
+                                .await
+                            }
+                        })
+                        .buffer_unordered(max_in_flight)
+                        .try_collect::<Vec<_>>()
+                        .await?
                         .into_iter()
-                        .map(collect)
-                        .collect::<Result<Vec<_>>>()
+                        .flatten()
+                        .collect()
                 }
-            })
-            .await?;
+            };
 
             let mut deferred_list = Vec::new();
             let mut overflow_list = Vec::new();
@@ -6687,6 +6778,35 @@ mod tests {
         .unwrap();
         let results = TopKCollector::new(2).collect(&mut dismax).unwrap();
         assert_eq!(results, rows(&[(1, 4.0), (2, 4.0)]));
+    }
+
+    #[test]
+    fn exhausted_nested_must_not_does_not_exclude_later_rows() {
+        // The nested MUST_NOT cancels every nested match, so the nested clause
+        // excludes nothing. It runs out while the outer scorer is on row 1.
+        let values = [(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)];
+        let nested = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![materialized(&values)],
+        )
+        .unwrap();
+        let mut boolean = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![Box::new(nested)],
+        )
+        .unwrap();
+        let results = TopKCollector::new(10).collect(&mut boolean).unwrap();
+        assert_eq!(results, rows(&values));
+    }
+
+    #[test]
+    fn materialized_scorer_stays_exhausted() {
+        let mut scorer = materialized(&[(1, 1.0), (2, 1.0)]);
+        assert_eq!(scorer.advance(3).unwrap(), None);
+        assert_eq!(scorer.next().unwrap(), None);
+        assert_eq!(scorer.advance(1).unwrap(), None);
     }
 
     #[test]
@@ -8540,5 +8660,22 @@ mod tests {
             + (bm25.query_weight("alpha") * bm25.doc_weight(1, 10)
                 + bm25.query_weight("beta") * bm25.doc_weight(1, 10));
         assert_eq!(results[0].score.to_bits(), expected_512.to_bits());
+    }
+
+    #[test]
+    fn checked_score_preserves_finite_bits_and_non_finite_error() {
+        for score in [0.0_f32, -0.0_f32, 1.25_f32, f32::MAX] {
+            let ok = checked_score(score, "unit test").unwrap();
+            assert_eq!(ok.to_bits(), score.to_bits());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = checked_score(bad, "unit test").unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("unit test produced a non-finite FTS score: {bad}")),
+                "{err}"
+            );
+        }
     }
 }

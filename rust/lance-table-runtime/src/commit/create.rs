@@ -7,7 +7,8 @@ use std::sync::Arc;
 use futures::StreamExt;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams};
 use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
@@ -21,7 +22,6 @@ use lance_table::system_index::mem_wal::{
     new_mem_wal_index_meta,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
-use object_store::path::Path;
 use prost::Message;
 use uuid::Uuid;
 
@@ -37,7 +37,7 @@ use super::publish::{
 };
 
 struct CloneSource {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base_path: Path,
     commit_handler: Arc<dyn CommitHandler>,
     manifest: Manifest,
@@ -49,7 +49,7 @@ struct CloneSource {
 /// Mint a `dir_id` that differs from `exclude_dir_id` and whose directory
 /// under `base_path` holds nothing yet.
 async fn mint_mem_wal_dir_id(
-    store: &ObjectStore,
+    store: &Storage,
     base_path: &Path,
     uri: &str,
     exclude_dir_id: &str,
@@ -61,7 +61,7 @@ async fn mint_mem_wal_dir_id(
         }
         let prefix = base_path.clone().join(mem_wal_dir_name(&dir_id));
         let first = store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -84,8 +84,8 @@ pub fn assign_new_table_field_ids(schema: &mut Schema, inherited: bool) -> Resul
 
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_new_dataset(
-    object_store: &ObjectStore,
-    source_store: Option<&ObjectStore>,
+    storage: &Storage,
+    source_store: Option<&Storage>,
     commit_handler: &Arc<dyn CommitHandler>,
     base_path: &Path,
     uri: &str,
@@ -98,7 +98,7 @@ pub async fn commit_new_dataset(
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_new_dataset_with_publication(
-        object_store,
+        storage,
         source_store,
         commit_handler,
         base_path,
@@ -115,6 +115,7 @@ pub async fn commit_new_dataset(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -124,8 +125,8 @@ pub async fn commit_new_dataset(
 /// this attempt's manifest is conclusively absent.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit_new_dataset_with_publication(
-    object_store: &ObjectStore,
-    source_store: Option<&ObjectStore>,
+    storage: &Storage,
+    source_store: Option<&Storage>,
     commit_handler: &Arc<dyn CommitHandler>,
     base_path: &Path,
     uri: &str,
@@ -139,8 +140,9 @@ pub(super) async fn commit_new_dataset_with_publication(
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
     source_snapshot: Option<&Table>,
-    store_params: Option<&ObjectStoreParams>,
-    base_store_params: Option<&HashMap<String, ObjectStoreParams>>,
+    copied_indices: Option<&[IndexMetadata]>,
+    store_params: Option<&StorageParams>,
+    base_store_params: Option<&HashMap<String, StorageParams>>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
     super::transaction::ensure_prepared_on_published(transaction)?;
@@ -184,19 +186,19 @@ pub(super) async fn commit_new_dataset_with_publication(
                 }
                 source.view().ensure_branch_exists().await?;
                 (
-                    source.state.object_store.clone(),
+                    source.state.storage.clone(),
                     source.state.base.clone(),
                     source.state.commit_handler.clone(),
                 )
             } else if let Some(store) = source_store {
                 (
                     Arc::new(store.clone()),
-                    ObjectStore::extract_path_from_uri(registry, ref_path)?,
+                    Storage::extract_path_from_uri(registry, ref_path)?,
                     commit_handler.clone(),
                 )
             } else {
                 // An implicit source uses its URI's provider and commit handler defaults.
-                let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
+                let (store, path) = Storage::from_uri_and_params_for_authorized_read(
                     registry,
                     ref_path,
                     &Default::default(),
@@ -207,40 +209,50 @@ pub(super) async fn commit_new_dataset_with_publication(
                     Box::pin(commit_handler_from_url_and_store(ref_path, &None, &store)).await?;
                 (store, path, handler)
             };
-        let source_manifest_location = if let Some(source) = source_snapshot {
-            source.state.manifest_location.clone()
-        } else {
-            source_commit_handler
-                .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
+        let source_manifest_location = source_commit_handler
+            .resolve_version_location(&source_base_path, *ref_version, &source_store)
+            .await?;
+        // A deep clone may have spent hours copying files from this snapshot.
+        // Never publish metadata from a different table under the same URI.
+        let (source_manifest, mut indices) = if let Some(source) = source_snapshot {
+            ensure_can_write_manifest(source.manifest())?;
+            super::transactions::load_checked_snapshot(source, source_manifest_location.clone())
                 .await?
-        };
-        let source_manifest = Table::load_manifest(
-            &source_store,
-            &source_manifest_location,
-            ref_path.as_str(),
-            &session,
-        )
-        .await?;
-        ensure_can_write_manifest(&source_manifest)?;
-
-        // Prepare the cloned index metadata now: an uncloneable tagged FRI
-        // history must be rejected before anything is written to the target.
-        let mut indices = if let Some(index_section_pos) = source_manifest.index_section {
-            let reader = source_store.open(&source_manifest_location.path).await?;
-            let section: pb::IndexSection =
-                lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
-            let contract = CoveringContract::of(&source_manifest);
-            section
-                .indices
-                .into_iter()
-                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-                .collect::<Result<Vec<_>>>()?
         } else {
-            vec![]
+            let source_manifest = Table::load_manifest(
+                &source_store,
+                &source_manifest_location,
+                ref_path.as_str(),
+                &session,
+            )
+            .await?;
+
+            ensure_can_write_manifest(&source_manifest)?;
+            // Prepare the cloned index metadata now: an uncloneable tagged FRI
+            // history must be rejected before anything is written to the target.
+            let indices = if let Some(index_section_pos) = source_manifest.index_section {
+                let reader = source_store.open(&source_manifest_location.path).await?;
+                let section: pb::IndexSection =
+                    lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
+                let contract = CoveringContract::of(&source_manifest);
+                section
+                    .indices
+                    .into_iter()
+                    .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                vec![]
+            };
+            (source_manifest, indices)
         };
-        if let Some(source) = source_snapshot {
-            // The on-disk index section can share its key with a replacement branch.
-            source.view().ensure_branch_exists().await?;
+        // The manifest only records the offset of the index section. A changed
+        // UUID at the same offset would point at files we never copied.
+        if copied_indices.is_some_and(|copied| copied != indices) {
+            return Err(Error::RefConflict {
+                message: format!(
+                    "Cannot deep clone version {ref_version} of {ref_path}: the source indices changed while copying"
+                ),
+            });
         }
         let new_base_id =
             lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;
@@ -249,8 +261,7 @@ pub(super) async fn commit_new_dataset_with_publication(
         for index in &mut indices {
             if index.name == MEM_WAL_INDEX_NAME {
                 let details = load_mem_wal_index_details(index.clone())?;
-                let dir_id =
-                    mint_mem_wal_dir_id(object_store, base_path, uri, &details.dir_id).await?;
+                let dir_id = mint_mem_wal_dir_id(storage, base_path, uri, &details.dir_id).await?;
                 *index = new_mem_wal_index_meta(
                     source_manifest.version,
                     details.for_new_incarnation(dir_id),
@@ -281,7 +292,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                     session.store_registry(),
                     &index,
                     base_remap,
-                    object_store,
+                    storage,
                     base_path,
                 )
                 .await?;
@@ -314,10 +325,10 @@ pub(super) async fn commit_new_dataset_with_publication(
     };
 
     let transaction_file = if !build_config.disable_transaction_file() {
-        match write_transaction_file(object_store, base_path, &pb_transaction).await {
+        match write_transaction_file(storage, base_path, &pb_transaction).await {
             Ok(transaction_file) => transaction_file,
             Err(err) => {
-                cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+                cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
                 return Err(err);
             }
         }
@@ -407,7 +418,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                         "A deep clone with managed blobs requires copying their payloads and descriptors",
                     ))?;
                     lifecycle
-                        .copy_managed_blobs(source, object_store, base_path, uri, &mut new_manifest)
+                        .copy_managed_blobs(source, storage, base_path, uri, &mut new_manifest)
                         .await?;
                 }
 
@@ -439,8 +450,8 @@ pub(super) async fn commit_new_dataset_with_publication(
         Ok(staged) => staged,
         Err(error) => {
             // No manifest write can have referenced these staged files yet.
-            cleanup_transaction_file(object_store, base_path, &transaction_file).await;
-            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            cleanup_transaction_file(storage, base_path, &transaction_file).await;
+            cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
             return Err(error);
         }
     };
@@ -456,7 +467,7 @@ pub(super) async fn commit_new_dataset_with_publication(
     let result = write_manifest_file_for_transaction(
         || {
             let mut storage =
-                crate::TableStorage::simple(Arc::new(object_store.clone()), base_path.clone(), uri)
+                crate::TableStorage::simple(Arc::new(storage.clone()), base_path.clone(), uri)
                     .with_store_registry(session.store_registry());
             if let Some(params) = store_params {
                 storage = storage.with_store_params(params.clone());
@@ -466,7 +477,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             }
             storage
         },
-        object_store,
+        storage,
         commit_handler.as_ref(),
         base_path,
         &mut manifest,
@@ -498,7 +509,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                 metadata_cache,
                 session.as_ref(),
                 uri,
-                object_store,
+                storage,
                 transaction,
                 &manifest,
                 &manifest_location,
@@ -517,8 +528,8 @@ pub(super) async fn commit_new_dataset_with_publication(
             if let Some(publication) = publication.as_mut() {
                 **publication = ManifestPublication::NotPublished;
             }
-            cleanup_transaction_file(object_store, base_path, &transaction_file).await;
-            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            cleanup_transaction_file(storage, base_path, &transaction_file).await;
+            cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
             Err(error.into())
         }
         Err(CommitError::CommitConflict) => {
@@ -528,7 +539,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             // transaction file a landed manifest would reference).
             let protected_loss = initial_publication == InitialManifestPublication::NotPublished;
             match verify_commit_outcome(
-                object_store,
+                storage,
                 commit_handler.as_ref(),
                 base_path,
                 manifest.version,
@@ -549,14 +560,14 @@ pub(super) async fn commit_new_dataset_with_publication(
                     if protected_loss {
                         // Each submission has its own sidecar and relocated
                         // files, even when it submits the same transaction.
-                        cleanup_transaction_file(object_store, base_path, &transaction_file).await;
-                        cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+                        cleanup_transaction_file(storage, base_path, &transaction_file).await;
+                        cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
                     }
                     record_new_dataset_commit(
                         metadata_cache,
                         session.as_ref(),
                         uri,
-                        object_store,
+                        storage,
                         transaction,
                         &committed_manifest,
                         &location,
@@ -583,13 +594,13 @@ pub(super) async fn commit_new_dataset_with_publication(
             if let Some(publication) = publication.as_mut() {
                 **publication = ManifestPublication::NotPublished;
             }
-            cleanup_transaction_file(object_store, base_path, &transaction_file).await;
-            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            cleanup_transaction_file(storage, base_path, &transaction_file).await;
+            cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
             Err(Error::dataset_already_exists(base_path.to_string()))
         }
         Err(CommitError::OtherError(err)) => {
             match verify_commit_outcome(
-                object_store,
+                storage,
                 commit_handler.as_ref(),
                 base_path,
                 manifest.version,
@@ -611,7 +622,7 @@ pub(super) async fn commit_new_dataset_with_publication(
                         metadata_cache,
                         session.as_ref(),
                         uri,
-                        object_store,
+                        storage,
                         transaction,
                         &committed_manifest,
                         &location,
@@ -635,8 +646,8 @@ pub(super) async fn commit_new_dataset_with_publication(
                     ));
                 }
             }
-            cleanup_transaction_file(object_store, base_path, &transaction_file).await;
-            cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+            cleanup_transaction_file(storage, base_path, &transaction_file).await;
+            cleanup_spilled_clone_files(storage, &spilled_clone_files).await;
             Err(err)
         }
     }
@@ -648,12 +659,12 @@ async fn record_new_dataset_commit(
     metadata_cache: &DSMetadataCache,
     session: &TableSession,
     uri: &str,
-    object_store: &ObjectStore,
+    storage: &Storage,
     transaction: &Transaction,
     manifest: &Manifest,
     location: &ManifestLocation,
 ) {
-    if let Some(key) = ManifestTransactionKey::new(object_store, location) {
+    if let Some(key) = ManifestTransactionKey::new(storage, location) {
         metadata_cache
             .insert_with_key(&key, Arc::new(transaction.clone()))
             .await;

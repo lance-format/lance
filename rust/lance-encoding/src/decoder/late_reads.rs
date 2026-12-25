@@ -12,7 +12,10 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use lance_core::Result;
 
-use super::{BatchShared, BatchState, IO_REQUEST_BATCH_BYTES, PendingRead, RequestBatch};
+use super::{
+    BatchDecodeReservation, BatchShared, BatchState, IO_REQUEST_BATCH_BYTES, PendingRead,
+    RequestBatch,
+};
 use crate::EncodingsIo;
 
 /// Bounds the late reads that a 2.0 run, with its nested list batches, has sent
@@ -137,6 +140,14 @@ impl EncodingsIo for LateReadGuard {
         self.batch.with_decode_budget(bytes)
     }
 
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.batch.reserve_payload_workspace(bytes)
+    }
+
+    fn reserve_decode_batch(&self, inputs: usize) -> Result<BatchDecodeReservation> {
+        self.batch.reserve_decode_batch(inputs)
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.batch.scoped_io_stats()
     }
@@ -239,10 +250,14 @@ impl BatchShared {
         // scheduler's dispatch.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                let batch = self.clone();
+                // Each pending read owns the batch. If the decoder drains it
+                // during the yield, don't keep its I/O and memory reservation alive.
+                let batch = Arc::downgrade(self);
                 runtime.spawn(async move {
                     tokio::task::yield_now().await;
-                    batch.flush_late();
+                    if let Some(batch) = batch.upgrade() {
+                        batch.flush_late();
+                    }
                 });
             }
             // Off a Tokio runtime there is nothing to spawn the yield on, so
@@ -367,6 +382,14 @@ impl EncodingsIo for NestedSteps {
 
     fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
         self.0.with_decode_budget(bytes)
+    }
+
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.0.reserve_payload_workspace(bytes)
+    }
+
+    fn reserve_decode_batch(&self, inputs: usize) -> Result<BatchDecodeReservation> {
+        self.0.reserve_decode_batch(inputs)
     }
 
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
@@ -539,6 +562,30 @@ mod tests {
         for (read, start) in [(early, 100_u64), (late, 300), (first, 500), (second, 700)] {
             assert_eq!(read.await.unwrap()[0].as_ref(), &start.to_le_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn queued_flush_does_not_keep_a_drained_batch_alive() {
+        let io = Arc::new(RecordingIo::default());
+        let weak_io = Arc::downgrade(&io);
+        let batch = Arc::new(RequestBatch::new(io));
+        let guard = batch.late_read_guard();
+        batch.finish_scheduling();
+        let mut read = guard.submit_request(vec![100..108], 1);
+        drop(guard);
+        drop(batch);
+
+        // Drive the decoder past its yield before the background flush can run.
+        assert!(futures::poll!(&mut read).is_pending());
+        let bytes = read
+            .now_or_never()
+            .expect("the decoder should submit the read itself")
+            .unwrap();
+        assert_eq!(bytes[0].as_ref(), &100_u64.to_le_bytes());
+        assert!(
+            weak_io.upgrade().is_none(),
+            "the queued flush retained the I/O"
+        );
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod cache;
+mod replay;
 pub(crate) use cache::{CachedMapping, open_mapping};
 
 #[cfg(test)]
@@ -719,7 +720,7 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
             .join(index.uuid.to_string())
             .join(file.path.as_str());
         dataset
-            .object_store_for_index(index)
+            .storage_for_index(index)
             .await?
             .open(&path)
             .await?
@@ -924,7 +925,7 @@ pub mod tests {
         }
         let id = Uuid::new_v4();
         let store = LanceIndexStore::with_format_version(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset
                 .table_state
                 .base
@@ -984,12 +985,7 @@ pub mod tests {
                 .indices_dir()
                 .join(uuid.to_string())
                 .join("details.binpb");
-            let mut writer = dataset
-                .table_state
-                .object_store
-                .create(&path)
-                .await
-                .unwrap();
+            let mut writer = dataset.table_state.storage.create(&path).await.unwrap();
             writer.write_all(&content).await.unwrap();
             writer.shutdown().await.unwrap();
             field(
@@ -1040,7 +1036,7 @@ pub mod tests {
         dataset.index_cache.clear().await;
         let key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.table_state.object_store.store_prefix,
+            store_identity: &dataset.table_state.storage.store_prefix,
             e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         dataset
@@ -1067,7 +1063,7 @@ pub mod tests {
         manifest.transaction_file = None;
         manifest.transaction_section = None;
         let location = crate::dataset::write_manifest_file(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             dataset.table_state.commit_handler.as_ref(),
             &dataset.table_state.base,
             &mut manifest,
@@ -1209,7 +1205,7 @@ pub mod tests {
         for mut target in [legacy, tagged] {
             let fragments = target.manifest.fragments.clone();
             let expected_indices = lance_table::io::manifest::read_manifest_indexes(
-                &target.table_state.object_store,
+                &target.table_state.storage,
                 &target.table_state.manifest_location,
                 &target.manifest,
             )
@@ -1220,7 +1216,7 @@ pub mod tests {
             assert_eq!(target.manifest.version, latest);
             assert_eq!(target.manifest.fragments, fragments);
             let restored_indices = lance_table::io::manifest::read_manifest_indexes(
-                &target.table_state.object_store,
+                &target.table_state.storage,
                 &target.table_state.manifest_location,
                 &target.manifest,
             )
@@ -1275,7 +1271,7 @@ pub mod tests {
         manifest.reader_feature_flags &= !flag;
         manifest.writer_feature_flags &= !flag;
         let error = crate::dataset::write_manifest_file(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             dataset.table_state.commit_handler.as_ref(),
             &dataset.table_state.base,
             &mut manifest,
@@ -1581,8 +1577,7 @@ pub mod tests {
         let fri = install(&mut dataset, content, destinations, false).await;
         let first = FragmentReuseIndex::open(&dataset, &fri).await.unwrap();
         let mut rebound = dataset.clone();
-        rebound.table_state.object_store =
-            Arc::new(dataset.table_state.object_store.as_ref().clone());
+        rebound.table_state.storage = Arc::new(dataset.table_state.storage.as_ref().clone());
         let second = FragmentReuseIndex::open(&rebound, &fri).await.unwrap();
         assert!(Arc::ptr_eq(&first.ledger, &second.ledger));
         assert!(!Arc::ptr_eq(&first.readers[0], &second.readers[0]));
@@ -2414,6 +2409,61 @@ pub mod tests {
         u64::from(RowAddress::new_from_parts(fragment, offset))
     }
 
+    #[tokio::test]
+    async fn replay_traces_survivors_to_the_nearest_indexed_source() {
+        // F10 holds A0 A1 B0 B1. Deleting A1 before the next rewrite means
+        // F20's second row came from B, not from F10's second physical offset.
+        let mapping = ordered_reader(
+            &[
+                (
+                    &[(0, 2), (1, 2)],
+                    &[(10, 4)],
+                    &[(0, 0), (0, 1), (1, 0), (1, 1)],
+                ),
+                (&[(10, 4)], &[(20, 3)], &[(10, 0), (10, 2), (10, 3)]),
+            ],
+            &[20],
+        )
+        .await;
+        let offsets = RoaringBitmap::from_iter([0, 1, 2]);
+        for (selected, siblings, expected) in [
+            (vec![0], vec![1], vec![0]),
+            (vec![1], vec![0], vec![1, 2]),
+            (vec![10], vec![0, 1], vec![0, 1, 2]),
+            (vec![0, 1], vec![10], vec![]),
+        ] {
+            assert_eq!(
+                mapping
+                    .selected_source_offsets(
+                        20,
+                        &offsets,
+                        &RoaringBitmap::from_iter(selected),
+                        &RoaringBitmap::from_iter(siblings),
+                    )
+                    .await
+                    .unwrap(),
+                RoaringBitmap::from_iter(expected)
+            );
+        }
+        // An overlapping legacy claim on F1 is ambiguous only for rows that
+        // actually came from F1. Do not reject a proven F0 row beside them.
+        let selected = RoaringBitmap::from_iter([0, 1]);
+        let siblings = RoaringBitmap::from_iter([1]);
+        let first = RoaringBitmap::from_iter([0]);
+        assert_eq!(
+            mapping
+                .selected_source_offsets(20, &first, &selected, &siblings)
+                .await
+                .unwrap(),
+            first
+        );
+        let error = mapping
+            .selected_source_offsets(20, &offsets, &selected, &siblings)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("both claim direct coverage"));
+    }
+
     /// Translate `inputs` as committed segment `segment` of the group
     /// `provenance`, before the final coverage filter.
     async fn translate_as(
@@ -2997,7 +3047,7 @@ pub mod tests {
         let details = if external {
             let mut writer = dataset
                 .table_state
-                .object_store
+                .storage
                 .create(&details_path)
                 .await
                 .unwrap();
@@ -3106,7 +3156,7 @@ pub mod tests {
         assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
 
         let indices = lance_table::io::manifest::read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -3116,7 +3166,7 @@ pub mod tests {
         if external {
             let bytes = dataset
                 .table_state
-                .object_store
+                .storage
                 .open(&details_path)
                 .await
                 .unwrap()

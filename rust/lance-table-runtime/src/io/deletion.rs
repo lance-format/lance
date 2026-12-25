@@ -26,16 +26,8 @@ pub async fn read_deletion_file_from_storage(
         .get_or_insert_with_key(key, || async {
             // Resolve the store inside the loader so cache hits skip it.
             let dataset_dir = storage.dataset_dir_for_deletion(deletion_file, base_paths)?;
-            let object_store = storage
-                .object_store(deletion_file.base_id, base_paths)
-                .await?;
-            read_deletion_file(
-                fragment_id,
-                deletion_file,
-                &dataset_dir,
-                object_store.as_ref(),
-            )
-            .await
+            let storage = storage.storage(deletion_file.base_id, base_paths).await?;
+            read_deletion_file(fragment_id, deletion_file, &dataset_dir, storage.as_ref()).await
         })
         .await
 }
@@ -48,7 +40,7 @@ impl TableView<'_> {
         deletion_file: &DeletionFile,
     ) -> lance_core::Result<Arc<DeletionVector>> {
         read_deletion_file_from_storage(
-            &self.storage(),
+            &self.table_storage(),
             fragment_id,
             deletion_file,
             &self.manifest.base_paths,
@@ -141,7 +133,7 @@ pub fn inline_deletions_max_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_table::format::{BasePath, DeletionFileType};
     use lance_table::io::deletion::deletion_file_path;
     use roaring::RoaringBitmap;
@@ -170,7 +162,7 @@ mod tests {
         };
 
         for (uri, row) in [(&uri_a, 1_u32), (&uri_b, 2_u32)] {
-            let (store, root) = ObjectStore::from_uri(uri).await.unwrap();
+            let (store, root) = Storage::from_uri(uri).await.unwrap();
             let mut encoded = Vec::new();
             RoaringBitmap::from_iter([row])
                 .serialize_into(&mut encoded)

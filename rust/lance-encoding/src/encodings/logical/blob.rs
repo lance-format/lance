@@ -478,6 +478,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use lance_core::datatypes::BLOB_V2_LOGICAL_MINIMAL_FIELDS;
+    use rstest::rstest;
 
     #[test]
     fn test_blob_encoder_creation() {
@@ -495,6 +496,68 @@ mod tests {
             create_test_field_encoder(strategy.as_ref(), &field, &mut column_index, &options);
 
         assert!(encoder.is_ok());
+    }
+
+    /// The legacy blob page has no repetition levels, so a list or map of blobs
+    /// must be refused before it is written, whatever its depth.
+    #[rstest]
+    #[case::list(|blob: ArrowField| ArrowField::new_list("w", blob, true), true)]
+    #[case::large_list(|blob: ArrowField| ArrowField::new_large_list("w", blob, true), true)]
+    #[case::list_of_list(
+        |blob: ArrowField| ArrowField::new_list("w", ArrowField::new_list("item", blob, true), true),
+        true
+    )]
+    #[case::list_of_struct(
+        |blob: ArrowField| ArrowField::new_list("w", ArrowField::new_struct("item", vec![blob], true), true),
+        true
+    )]
+    #[case::struct_of_list(
+        |blob: ArrowField| ArrowField::new_struct("s", vec![ArrowField::new_list("w", blob, true)], true),
+        true
+    )]
+    #[case::map(
+        |blob: ArrowField| ArrowField::new_map(
+            "w", "entries", ArrowField::new("key", DataType::Utf8, false), blob, false, true,
+        ),
+        true
+    )]
+    #[case::struct_field(|blob: ArrowField| ArrowField::new_struct("w", vec![blob], true), false)]
+    fn test_legacy_blob_refused_in_repeated_field(
+        #[case] wrap: fn(ArrowField) -> ArrowField,
+        #[case] refused: bool,
+    ) {
+        let create = |marked: bool| {
+            let mut leaf = ArrowField::new("item", DataType::LargeBinary, true);
+            if marked {
+                leaf = leaf.with_metadata(HashMap::from([(
+                    lance_arrow::BLOB_META_KEY.to_string(),
+                    "true".to_string(),
+                )]));
+            }
+            create_test_field_encoder(
+                test_encoding_strategy(TestEncoding::StructuralU32).as_ref(),
+                &Field::try_from(wrap(leaf)).unwrap(),
+                &mut ColumnIndexSequence::default(),
+                &EncodingOptions::default(),
+            )
+            .map(|_| ())
+        };
+
+        match create(true) {
+            Err(error) => {
+                assert!(refused, "{error}");
+                assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+                let message = error.to_string();
+                assert!(
+                    message.contains("Field 'w' holds blobs inside a list or map"),
+                    "{message}"
+                );
+                assert!(message.contains("data file version 2.2"), "{message}");
+            }
+            Ok(()) => assert!(!refused, "a repeated legacy blob was accepted"),
+        }
+        // The same column without the blob marker is an ordinary column.
+        create(false).unwrap();
     }
 
     #[test]

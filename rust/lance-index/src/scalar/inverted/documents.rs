@@ -23,8 +23,8 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_io::storage::Path;
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
@@ -2445,6 +2445,29 @@ impl PartitionDocuments {
         projection.resident_with_reservation(shared_addresses, shared_reservation)
     }
 
+    /// Return whether this partition has an already-resident, unremapped, dense
+    /// row-address projection whose cached validation proved strictly ascending
+    /// addresses in local DocId order.
+    ///
+    /// This check is read-only and non-triggering: it never reads `docs.lance`,
+    /// starts validation, or traverses documents, and it rejects any remapper,
+    /// owned/remapped projection, deleted-slot bitmap (`live_docs`), evicted
+    /// shared buffer, or non-`Ordered` validation state.
+    pub(crate) fn has_resident_ordered_unremapped_addresses(&self) -> bool {
+        if self.remapper.is_some() || self.batch_remapper.is_some() {
+            return false;
+        }
+        let Some(projection) = self.projection.get() else {
+            return false;
+        };
+        matches!(projection.addresses, AddressValues::Shared { .. })
+            && projection.live_docs.is_none()
+            && self.shared_addresses.load().upgrade().is_some()
+            && CachedRowAddressOrder::from_raw(
+                projection.ordered_validation.load(AtomicOrdering::Acquire),
+            ) == CachedRowAddressOrder::Ordered
+    }
+
     /// Atomically pin a resident address projection and acquire (or reuse) a
     /// pool-scoped `8N` reservation for evictable `Shared` buffers.
     ///
@@ -3380,7 +3403,7 @@ mod tests {
     use lance_core::cache::{LanceCache, QuickCacheBackend};
     use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
     use roaring::RoaringTreemap;
     use tokio::sync::Notify;
@@ -3618,7 +3641,7 @@ mod tests {
         cache: Arc<LanceCache>,
     ) -> (TempObjDir, Arc<LanceIndexStore>, Arc<LanceCache>) {
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             directory.clone(),
             cache.clone(),
         ));
@@ -3733,6 +3756,13 @@ mod tests {
 
         fn remap_row_ids_record_batch(&self, _: RecordBatch, _: usize) -> Result<RecordBatch> {
             unreachable!("not used by document projection tests")
+        }
+    }
+
+    #[async_trait]
+    impl BatchRowIdRemapper for TestRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            Ok(row_ids.iter().map(|&id| self.remap_row_id(id)).collect())
         }
     }
 
@@ -5199,5 +5229,85 @@ mod tests {
         );
         assert!(!documents.lengths_loaded());
         assert!(!documents.projection_loaded());
+    }
+
+    #[tokio::test]
+    async fn resident_ordered_unremapped_address_gate_enforces_all_guards() {
+        let (_directory, store, cache) = test_store();
+        for (path, addrs) in [
+            ("ordered.lance", [10, 20, 30]),
+            ("unordered.lance", [30, 20, 10]),
+            ("duplicate.lance", [10, 10, 20]),
+        ] {
+            write_documents(
+                store.as_ref(),
+                path,
+                UInt64Array::from_iter_values(addrs),
+                UInt32Array::from_iter_values([2, 3, 5]),
+                Some("10"),
+            )
+            .await;
+        }
+
+        // Cold and loaded-but-unvalidated projections fail closed without I/O or scanning.
+        let ordered = open_documents(store.clone(), "ordered.lance", cache.as_ref(), None)
+            .await
+            .unwrap();
+        assert!(!ordered.has_resident_ordered_unremapped_addresses());
+        assert!(!ordered.projection_loaded());
+        let loaded = ordered.address_projection().await.unwrap();
+        assert!(!ordered.has_resident_ordered_unremapped_addresses());
+        assert_eq!(loaded.ordered_validation_visited_docs(), 0);
+        ordered.prewarm().await.unwrap();
+        assert!(ordered.has_resident_ordered_unremapped_addresses());
+
+        // Evicted shared buffer fails closed even while `Ordered` stays cached.
+        let no_cache = LanceCache::no_cache();
+        let evicted = open_documents(store.clone(), "ordered.lance", &no_cache, None)
+            .await
+            .unwrap();
+        {
+            let resident = evicted.address_projection().await.unwrap();
+            resident.try_ordered_row_addresses().unwrap();
+            assert!(evicted.has_resident_ordered_unremapped_addresses());
+        }
+        assert!(evicted.prewarm_status().ascending_addresses_ready);
+        assert!(!evicted.projection_resident());
+        assert!(!evicted.has_resident_ordered_unremapped_addresses());
+
+        // OutOfOrder and Duplicate projections are rejected.
+        for path in ["unordered.lance", "duplicate.lance"] {
+            let docs = open_documents(store.clone(), path, cache.as_ref(), None)
+                .await
+                .unwrap();
+            docs.prewarm().await.unwrap();
+            assert!(!docs.has_resident_ordered_unremapped_addresses(), "{path}");
+        }
+
+        // Sync/batch remappers and Owned/live_docs projections (even rebound without remapper) are rejected.
+        let remapper = Arc::new(TestRemapper {
+            mapping: HashMap::new(),
+        });
+        let sync: Arc<dyn RowIdRemapper> = remapper.clone();
+        let batch: Arc<dyn BatchRowIdRemapper> = remapper;
+        for remapping in [
+            DocumentRemapping::Sync(sync.clone()),
+            DocumentRemapping::Batch(batch),
+        ] {
+            assert!(
+                !ordered
+                    .with_store(store.clone(), Some(remapping))
+                    .has_resident_ordered_unremapped_addresses()
+            );
+        }
+        let remapped = open_documents(store.clone(), "ordered.lance", cache.as_ref(), Some(sync))
+            .await
+            .unwrap();
+        remapped.prewarm().await.unwrap();
+        assert!(
+            !remapped
+                .with_store(store, None)
+                .has_resident_ordered_unremapped_addresses()
+        );
     }
 }

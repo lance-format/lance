@@ -81,7 +81,7 @@ use crate::index::scalar::inverted::{
     indexed_fts_document_granularities, indexed_fts_index_params, resolve_fts_field,
 };
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 /// `_score` column name in FTS results — kept aligned with
 /// `lance_index::scalar::inverted::SCORE_COL` so this module doesn't
@@ -686,7 +686,7 @@ pub struct LsmFtsSearchPlanner {
     /// Session threaded into SSTable opens (shared caches).
     session: Option<Arc<Session>>,
     /// Store params for opening SSTables, reusing the base dataset's store.
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
     /// Cache of opened SSTable datasets.
     sstable_cache: Option<Arc<dyn DatasetCache>>,
     /// Optional warmer fired on first open of an SSTable.
@@ -761,7 +761,7 @@ impl LsmFtsSearchPlanner {
     }
 
     /// Set the store params used to open SSTables.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(store_params);
         self
     }
@@ -1611,6 +1611,7 @@ mod tests {
     use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
     use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
     use crate::dataset::{Dataset, WriteParams};
+    use crate::index::DatasetIndexExt;
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::cast::AsArray;
     use arrow_array::{
@@ -1619,7 +1620,8 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
-    use lance_index::scalar::inverted::query::{MatchQuery, Occur, Operator};
+    use lance_index::IndexType;
+    use lance_index::scalar::inverted::query::{MatchQuery, Occur, Operator, PhraseQuery};
     use std::collections::HashMap;
 
     fn fts_schema() -> Arc<ArrowSchema> {
@@ -4134,6 +4136,107 @@ mod tests {
             vec![1],
             "the phrase matches row 1 only; row 2 carries the terms reversed"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::maintained(true)]
+    #[case::transient(false)]
+    #[tokio::test]
+    async fn memwal_phrase_positions_match_flat(#[case] maintained: bool) {
+        let schema = fts_schema();
+        let batch = make_batch(
+            &schema,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[
+                "alpha beta beta delta gamma",
+                "alpha beta gamma",
+                "alpha beta delta gamma",
+                "alpha beta delta epsilon gamma",
+                "alpha beta alpha beta delta gamma",
+                "alpha beta delta beta delta gamma",
+                "alpha beta beta beta filler gamma",
+                "alpha beta gamma delta gamma",
+                "gamma beta alpha",
+            ],
+        );
+        let params = InvertedIndexParams::default().with_position(true);
+        let mut flat = write_dataset(
+            "memory://",
+            vec![make_batch(&schema, &[99], &["unrelated"])],
+        )
+        .await;
+        flat.create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        // Appended rows run through the flat scanner with the index's analyzer.
+        flat.append(
+            RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        if maintained {
+            indexes
+                .add_fts_with_params("text_fts".to_string(), 1, "text".to_string(), params)
+                .unwrap();
+        }
+        let (_, row_offset, batch_position) = batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, row_offset, Some(batch_position))
+            .unwrap();
+        let collector = LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: Arc::new(indexes),
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        for (phrase, slop, expected) in [
+            ("alpha beta gamma", 1, &[1, 2, 3, 5, 8][..]),
+            ("alpha beta gamma", 0, &[2, 8][..]),
+            ("alpha the beta gamma", 1, &[1, 5, 6, 7][..]),
+            ("alpha beta the the gamma", 0, &[1, 4, 8][..]),
+            ("beta beta gamma", 1, &[1, 5, 6, 7][..]),
+            ("beta gamma", 1, &[1, 2, 3, 5, 6, 7, 8][..]),
+            ("beta gamma", 0, &[2, 8][..]),
+        ] {
+            let query = IndexFtsQuery::Phrase(
+                PhraseQuery::new(phrase.to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_slop(slop),
+            );
+            let flat_batch = flat
+                .scan()
+                .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                .unwrap()
+                .project(&["id"])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let mut flat_ids = flat_batch["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .to_vec();
+            flat_ids.sort_unstable();
+            assert_eq!(flat_ids, expected, "flat: {phrase:?}, slop={slop}");
+            assert_eq!(
+                search_ids(&planner, query).await,
+                expected,
+                "MemWAL: {phrase:?}, slop={slop}"
+            );
+        }
     }
 
     /// A multi-match reaches the active memtable across every queried column,

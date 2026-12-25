@@ -18,15 +18,15 @@ use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore, uri_to_url};
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as OSError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend, UploadPart,
+};
+use lance_io::storage::{StorageParams, uri_to_url};
 use lance_table::format::{BasePath, Fragment, ROW_ID_FIELD_ID};
 use lance_table::io::deletion::write_deletion_file;
-use object_store::list::PaginatedListStore;
-use object_store::{
-    CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult, path::Path as ObjPath,
-};
 use rstest::rstest;
 use tokio::sync::Notify;
 
@@ -194,7 +194,7 @@ struct TrackedUpload {
 
 #[lance_derive::async_trait]
 impl MultipartUpload for TrackedUpload {
-    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
         self.inner.put_part(data)
     }
 
@@ -216,7 +216,7 @@ impl MultipartUpload for TrackedUpload {
 
 #[derive(Debug)]
 struct ProbeStore {
-    inner: Arc<dyn OSObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     counters: Arc<ProbeCounters>,
 }
 
@@ -227,7 +227,7 @@ impl fmt::Display for ProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for ProbeStore {
+impl StorageBackend for ProbeStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -332,6 +332,14 @@ impl OSObjectStore for ProbeStore {
         self.inner.list_with_offset(prefix, offset)
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, opts).await
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
@@ -348,24 +356,16 @@ impl OSObjectStore for ProbeStore {
 #[derive(Debug)]
 struct ProbeWrapper(Arc<ProbeCounters>);
 
-impl WrappingObjectStore for ProbeWrapper {
+impl BackendWrapper for ProbeWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn OSObjectStore>,
-    ) -> Arc<dyn OSObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(ProbeStore {
             inner: original,
             counters: self.0.clone(),
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn PaginatedListStore>,
-    ) -> Option<Arc<dyn PaginatedListStore>> {
-        None
     }
 }
 
@@ -473,10 +473,10 @@ async fn read_ids_and_payloads(table: &Table) -> Vec<(i64, Vec<u8>)> {
 }
 
 async fn open_with_probe(uri: &str, io_parallelism: usize, counters: Arc<ProbeCounters>) -> Table {
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         block_size: Some(64),
         io_parallelism: Some(io_parallelism),
-        object_store_wrapper: Some(Arc::new(ProbeWrapper(counters))),
+        backend_wrappers: vec![Arc::new(ProbeWrapper(counters))],
         ..Default::default()
     };
     TableBuilder::from_uri(uri)
@@ -532,7 +532,7 @@ async fn test_binary_copy_preflight_overlaps_and_cancels_early() {
     // fragment carries a deletion file under TryBinaryCopy.
     let mut fragments_with_del = table.fragments().as_ref().clone();
     let last = fragments_with_del.last_mut().unwrap();
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     last.deletion_file = write_deletion_file(
         &table.state.base,
         last.id,
@@ -558,16 +558,16 @@ async fn test_binary_copy_preflight_overlaps_and_cancels_early() {
     let base_uri = file_object_store_uri(base_dir.as_str());
     let primary_counters = Arc::new(ProbeCounters::default());
     let base_counters = Arc::new(ProbeCounters::default());
-    let primary_params = ObjectStoreParams {
+    let primary_params = StorageParams {
         block_size: Some(64),
         io_parallelism: Some(2),
-        object_store_wrapper: Some(Arc::new(ProbeWrapper(primary_counters.clone()))),
+        backend_wrappers: vec![Arc::new(ProbeWrapper(primary_counters.clone()))],
         ..Default::default()
     };
-    let base_params = ObjectStoreParams {
+    let base_params = StorageParams {
         block_size: Some(64),
         io_parallelism: Some(2),
-        object_store_wrapper: Some(Arc::new(ProbeWrapper(base_counters.clone()))),
+        backend_wrappers: vec![Arc::new(ProbeWrapper(base_counters.clone()))],
         ..Default::default()
     };
     let mut mixed_table = TableBuilder::from_uri(&uri)
@@ -587,8 +587,8 @@ async fn test_binary_copy_preflight_overlaps_and_cancels_early() {
         BasePath::new(3, uri.clone(), Some("primary-alias".to_string()), true),
     );
     mixed_table.manifest = Arc::new(manifest);
-    let primary_store = base_table.object_store(None).await.unwrap();
-    let reg_store = mixed_table.object_store(Some(1)).await.unwrap();
+    let primary_store = base_table.storage(None).await.unwrap();
+    let reg_store = mixed_table.storage(Some(1)).await.unwrap();
     let mut manifest = (*mixed_table.manifest).clone();
     let mut mixed_frags = (*manifest.fragments).clone();
     for (idx, frag) in mixed_frags.iter_mut().enumerate() {
@@ -632,12 +632,12 @@ async fn test_binary_copy_preflight_overlaps_and_cancels_early() {
     );
 
     // Direct StoreSlot deduplication check for two unwrapped base_ids cached
-    // through store_registry (no object_store_wrapper).
+    // through store_registry without backend wrappers.
     let mut unwrapped_table = TableBuilder::from_uri(&uri)
         .with_session(Arc::new(TableSession::default()))
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 block_size: Some(64),
                 io_parallelism: Some(2),
                 ..Default::default()
@@ -872,7 +872,7 @@ async fn test_row_lineage_carry_over_overlaps_versions_deletions_and_spills_with
     let mut expected_row_ids = Vec::with_capacity(live_count);
     let mut expected_created = Vec::with_capacity(live_count);
     let mut expected_updated = Vec::with_capacity(live_count);
-    let primary_store = table.object_store(None).await.unwrap();
+    let primary_store = table.storage(None).await.unwrap();
     let reg_base = manifest.base_paths[&1]
         .extract_path(table.session().store_registry())
         .unwrap();
@@ -885,7 +885,7 @@ async fn test_row_lineage_carry_over_overlaps_versions_deletions_and_spills_with
     let mut reg_setup_manifest = (*reg_setup_table.manifest).clone();
     reg_setup_manifest.base_paths = manifest.base_paths.clone();
     reg_setup_table.manifest = Arc::new(reg_setup_manifest);
-    let reg_store = reg_setup_table.object_store(Some(1)).await.unwrap();
+    let reg_store = reg_setup_table.storage(Some(1)).await.unwrap();
 
     for (idx, frag) in old_frags.iter_mut().enumerate() {
         let mut ids = (*load_row_id_sequence(&table, frag).await.unwrap()).clone();
@@ -978,18 +978,18 @@ async fn test_row_lineage_carry_over_overlaps_versions_deletions_and_spills_with
     let base_counters = Arc::new(ProbeCounters::default());
     let mut probed = TableBuilder::from_uri(&uri)
         .with_session(Arc::new(TableSession::default()))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(64),
             io_parallelism: Some(4),
-            object_store_wrapper: Some(Arc::new(ProbeWrapper(counters.clone()))),
+            backend_wrappers: vec![Arc::new(ProbeWrapper(counters.clone()))],
             ..Default::default()
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 block_size: Some(64),
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(ProbeWrapper(base_counters.clone()))),
+                backend_wrappers: vec![Arc::new(ProbeWrapper(base_counters.clone()))],
                 ..Default::default()
             },
         )
@@ -1080,18 +1080,18 @@ async fn test_row_lineage_carry_over_overlaps_versions_deletions_and_spills_with
     // reads, deletion reads, and spill writes stay strictly at concurrency == 1.
     let mut probed_constrained = TableBuilder::from_uri(&uri)
         .with_session(Arc::new(TableSession::default()))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             block_size: Some(64),
             io_parallelism: Some(4),
-            object_store_wrapper: Some(Arc::new(ProbeWrapper(counters.clone()))),
+            backend_wrappers: vec![Arc::new(ProbeWrapper(counters.clone()))],
             ..Default::default()
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 block_size: Some(64),
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(ProbeWrapper(base_counters.clone()))),
+                backend_wrappers: vec![Arc::new(ProbeWrapper(base_counters.clone()))],
                 ..Default::default()
             },
         )
@@ -1132,7 +1132,7 @@ async fn test_place_row_lineage_partial_failure_cleans_up_orphaned_files(
     let dir = TempStrDir::default();
     let uri = file_object_store_uri(dir.as_str());
     let base_table = write_fragments(&uri, 6, 64, 64, LanceFileVersion::V2_2, true).await;
-    let store = base_table.object_store(None).await.unwrap();
+    let store = base_table.storage(None).await.unwrap();
     let before_files: HashSet<String> = store
         .read_dir(base_table.data_dir())
         .await

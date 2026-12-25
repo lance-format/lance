@@ -359,6 +359,98 @@ def test_iter_rejects_null_integer_vector_rows(tmp_path, shaped_tensor):
     assert raw[0]["vec"][1].as_py() is None
 
 
+@pytest.mark.parametrize("layout", ["scalar", "list", "tensor"])
+@pytest.mark.parametrize(
+    "dtype,value,exact",
+    [
+        (pa.int64(), 2**53 + 1, False),
+        (pa.int64(), -(2**53 + 1), False),
+        (pa.int64(), 2**63 - 1, False),
+        (pa.uint64(), 2**64 - 1, False),
+        (pa.int64(), 2**54, True),
+        (pa.int64(), -(2**63), True),
+        (pa.uint64(), 2**63, True),
+        (pa.int64(), 2**63 - 1024, True),
+        (pa.uint64(), 2**64 - 2048, True),
+        (pa.int64(), 42, True),
+        (pa.int32(), 2**31 - 1, True),
+        (pa.uint32(), 2**32 - 1, True),
+    ],
+)
+def test_iter_nullable_integer_precision(tmp_path, layout, dtype, value, exact):
+    values = pa.array([value, None, 0, 2], type=dtype)
+    arr = values
+    if layout != "scalar":
+        arr = pa.FixedSizeListArray.from_arrays(values, 2)
+        if layout == "tensor":
+            arr = pa.ExtensionArray.from_storage(
+                pa.fixed_shape_tensor(dtype, [1, 2]), arr
+            )
+    ds = lance.write_dataset(pa.table({"feature": arr}), tmp_path)
+    raw = next(iter(LanceDataset(ds, batch_size=4, to_tensor_fn=None)))
+    assert raw["feature"].equals(arr)
+    loader = LanceDataset(ds, batch_size=4)
+    if exact:
+        actual = next(iter(loader)).flatten()
+        assert actual.dtype == torch.float64
+        assert int(actual[0].item()) == value
+        assert torch.isnan(actual[1])
+        assert actual[2:].tolist() == [0, 2]
+    else:
+        with pytest.raises(ValueError, match="integer.*precision.*to_tensor_fn"):
+            next(iter(loader))
+
+
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])
+def test_iter_nullable_integer_precision_inside_exact_bounds(tmp_path, dtype):
+    values = pa.array([2**54, 2**54 + 1, 2**55, None], type=dtype)
+    ds = lance.write_dataset(pa.table({"feature": values}), tmp_path)
+    with pytest.raises(ValueError, match="integer.*precision.*to_tensor_fn"):
+        next(iter(LanceDataset(ds, batch_size=4)))
+
+
+@pytest.mark.parametrize("shaped_tensor", [False, True], ids=["list", "tensor"])
+def test_iter_nullable_integer_precision_respects_slice(tmp_path, shaped_tensor):
+    values = pa.array([2**53 + 1, None, 2**54, None, 2**53 + 1, None])
+    vectors = pa.FixedSizeListArray.from_arrays(values, 2)
+    if shaped_tensor:
+        vectors = pa.ExtensionArray.from_storage(
+            pa.fixed_shape_tensor(pa.int64(), [1, 2]), vectors
+        )
+    batch = pa.record_batch({"feature": vectors})
+    ds = lance.write_dataset(batch, tmp_path)
+
+    def sampler(dataset, **kwargs):
+        yield batch.slice(1, 1)
+        yield batch.slice(2, 1)
+
+    it = iter(LanceDataset(ds, batch_size=1, sampler=sampler))
+    first = next(it).flatten()
+    assert int(first[0].item()) == 2**54
+    assert torch.isnan(first[1])
+    with pytest.raises(ValueError, match="integer.*precision.*to_tensor_fn"):
+        next(it)
+
+
+@pytest.mark.parametrize("layout", ["scalar", "list"])
+def test_iter_integer_precision_without_nulls_and_all_nulls(tmp_path, layout):
+    value = 2**53 + 1
+    values = pa.array([value, value + 2, None, None], type=pa.int64())
+    batch_size = 2
+    arr = values
+    if layout == "list":
+        arr = pa.FixedSizeListArray.from_arrays(values, 2)
+        batch_size = 1
+    ds = lance.write_dataset(
+        pa.table({"feature": arr}), tmp_path, max_rows_per_file=batch_size
+    )
+    first, second = list(LanceDataset(ds, batch_size=batch_size))
+    assert first.dtype == torch.int64
+    assert first.flatten().tolist() == [value, value + 2]
+    assert second.dtype == torch.float64
+    assert torch.isnan(second).all()
+
+
 def iter_over_dataset(tmp_path):
     ds = lance.dataset(tmp_path / "data.lance")
 
@@ -1487,6 +1579,166 @@ def test_safe_lance_dataset_worker_uses_dataset_options(tmp_path: Path):
     assert [r["id"] for r in rows] == [1, 2, 3], (
         "Worker reopened dataset without dataset_options (got version 2 data)"
     )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"filter": "id >= 0"},
+        {"shard_granularity": "fragment", "rank": 0, "world_size": 1},
+        {"shard_granularity": "batch", "rank": 0, "world_size": 1},
+        {
+            "shard_granularity": "batch",
+            "rank": 0,
+            "world_size": 1,
+            "filter": "id >= 0",
+        },
+        {"sampler": ShardedBatchSampler(0, 1, materialize_row_ids=True)},
+        {"samples": 12},
+        {"cache": True},
+    ],
+)
+@pytest.mark.filterwarnings("ignore:rank and world_size:DeprecationWarning")
+def test_nested_columns(tmp_path, options):
+    values = np.arange(24, dtype=np.float32).reshape(12, 2)
+    meta = pa.StructArray.from_arrays(
+        [
+            pa.FixedSizeListArray.from_arrays(pa.array(values.reshape(-1)), 2),
+            pa.array(range(100, 112)),
+        ],
+        names=["vec", "Score"],
+    )
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "Top Level": range(12), "meta": meta}),
+        tmp_path / "data.lance",
+        max_rows_per_file=5,
+    )
+    columns = ["Top Level", "meta.vec", "meta.Score"]
+    dataset = LanceDataset(ds, batch_size=4, columns=columns, **options)
+    assert dataset.schema.names == columns
+    batches = list(dataset)
+    assert all(list(batch) == columns for batch in batches)
+    order = torch.cat([batch["Top Level"] for batch in batches]).numpy()
+    assert sorted(order) == list(range(12))
+    vectors = torch.cat([batch["meta.vec"] for batch in batches]).numpy()
+    np.testing.assert_array_equal(vectors, values[order])
+    scores = torch.cat([batch["meta.Score"] for batch in batches]).numpy()
+    np.testing.assert_array_equal(scores, order + 100)
+
+
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_nested_column_names_with_sql_syntax(tmp_path, granularity):
+    # Read as SQL, `meta.score-1` is `meta.score` minus 1.
+    meta = [
+        {"score": 10, "score-1": 42 + i, "a b": 60 + i, "x.y": 80 + i} for i in range(6)
+    ]
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "meta": meta}),
+        tmp_path / "data.lance",
+        max_rows_per_file=4,
+    )
+    columns = ["id", "meta.score-1", "meta.a b", "meta.`x.y`"]
+    dataset = LanceDataset(
+        ds, batch_size=3, columns=columns, shard_granularity=granularity
+    )
+    batches = list(dataset)
+    for column, start in zip(columns, [0, 42, 60, 80]):
+        values = torch.cat([batch[column] for batch in batches]).tolist()
+        assert values == list(range(start, start + 6)), column
+
+
+def test_nested_partial_sample(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"meta": [{"a": i, "b": -i} for i in range(20)]}),
+        tmp_path / "data.lance",
+    )
+    dataset = LanceDataset(ds, batch_size=4, columns=["meta.a", "meta.b"], samples=6)
+    batches = list(dataset)
+    first = torch.cat([batch["meta.a"] for batch in batches])
+    assert len(set(first.tolist())) == 6
+    assert torch.equal(torch.cat([batch["meta.b"] for batch in batches]), -first)
+
+
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_metadata_columns(tmp_path, granularity):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "data.lance", max_rows_per_file=3
+    )
+    expected = ds.to_table(columns=["id", "_rowid", "_rowaddr"]).to_pydict()
+    dataset = LanceDataset(
+        ds,
+        batch_size=4,
+        columns=["id", "_rowid", "_rowaddr"],
+        shard_granularity=granularity,
+    )
+    batches = list(dataset)
+    for name, values in expected.items():
+        assert torch.cat([batch[name] for batch in batches]).tolist() == values
+
+
+def test_nested_columns_with_blobs(tmp_path):
+    payloads = [f"blob-{i}".encode() for i in range(4)]
+    ds = lance.write_dataset(
+        pa.Table.from_arrays(
+            [pa.array([{"x": i} for i in range(4)]), lance.blob_array(payloads)],
+            schema=pa.schema(
+                [
+                    pa.field("meta", pa.struct([pa.field("x", pa.int64())])),
+                    lance.blob_field("val"),
+                ]
+            ),
+        ),
+        tmp_path / "data.lance",
+        data_storage_version="2.2",
+    )
+    dataset = LanceDataset(
+        ds, batch_size=4, columns=["meta.x", "val"], to_tensor_fn=lambda b, **_: b
+    )
+    (batch,) = list(dataset)
+    assert batch["meta.x"].to_pylist() == list(range(4))
+    assert [blob.read() for blob in batch["val"]] == payloads
+
+
+def test_unknown_column_is_rejected_at_construction(tmp_path):
+    ds = lance.write_dataset(pa.table({"meta": [{"x": 1}]}), tmp_path / "data.lance")
+    for column in ("missing", "meta.missing"):
+        with pytest.raises(KeyError, match="missing"):
+            LanceDataset(ds, batch_size=4, columns=[column])
+
+
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_loader_shards_only_saved_filter(tmp_path, granularity):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=5)
+    view = lance.dataset(uri, default_scan_options={"filter": "id >= 7"})
+    batches = LanceDataset(
+        view, batch_size=2, columns=["id"], shard_granularity=granularity
+    )
+    rows = [row for batch in batches for row in batch.tolist()]
+    assert rows == [7, 8, 9, 10, 11]
+
+
+@pytest.mark.filterwarnings("ignore:rank and world_size:DeprecationWarning")
+@pytest.mark.parametrize("granularity", [None, "fragment"])
+def test_loader_shards_saved_window_by_fragment(tmp_path, granularity):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=3)
+    view = lance.dataset(uri, default_scan_options={"offset": 2, "limit": 7})
+    rows = [
+        row
+        for rank in range(2)
+        for batch in LanceDataset(
+            view,
+            batch_size=2,
+            columns=["id"],
+            rank=rank,
+            world_size=2,
+            shard_granularity=granularity,
+        )
+        for row in batch.tolist()
+    ]
+    assert sorted(rows) == list(range(2, 9))
 
 
 @pytest.mark.parametrize("samples", [0, 3, 12])

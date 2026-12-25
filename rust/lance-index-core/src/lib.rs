@@ -12,6 +12,7 @@ use std::convert::TryFrom;
 
 pub mod metrics;
 pub mod remapping;
+pub mod resources;
 pub mod scalar;
 
 /// The vector index version from which a segment stores physical row addresses

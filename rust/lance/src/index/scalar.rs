@@ -13,15 +13,14 @@ pub(crate) mod inverted;
 pub(crate) mod json;
 pub(crate) mod label_list;
 pub(crate) mod list_element;
+pub(in crate::index) mod merge;
 pub(crate) mod minhash_lsh;
 pub(crate) mod ngram;
-#[cfg(feature = "geo")]
-pub(crate) mod rtree;
 pub(crate) mod segment_merge;
 pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
-use super::frag_reuse::ResolvedRemapping;
+use super::frag_reuse::{ResolvedRemapping, SegmentRemappingPlan};
 #[doc(hidden)]
 pub use cursor_text::AdmittedFtsText;
 pub use inverted::{
@@ -43,7 +42,7 @@ use crate::{
     Dataset,
     dataset::{
         index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
-        scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap},
+        scanner::{ColumnOrdering, RowAddrTreeMap},
     },
 };
 use arrow_schema::DataType;
@@ -129,11 +128,13 @@ impl TrainingRequest {
             ))?;
 
         let mut fields = Vec::with_capacity(3);
-        fields.push(arrow_schema::Field::new(
-            VALUE_COLUMN_NAME,
-            column_field.data_type(),
-            true,
-        ));
+        // Keep the field metadata, as a scan does: it marks JSON columns, which
+        // full-text indices must recognize to pick their tokenizer.
+        fields.push(
+            arrow_schema::Field::from(column_field)
+                .with_name(VALUE_COLUMN_NAME)
+                .with_nullable(true),
+        );
         if criteria.needs_row_ids {
             fields.push(arrow_schema::Field::new(
                 ROW_ID,
@@ -173,19 +174,26 @@ tokio::task_local! {
 pub(crate) enum TrainingRows {
     /// Every row of these fragments.
     Fragments(Vec<Fragment>),
-    /// Exactly these rows, keyed like `_rowid`: by address, or by row id under
-    /// stable row ids. The fragments to open follow from the keys. A segment
-    /// merge uses this to re-read the rows an overlay replaced after a source
-    /// segment was built, together with the appended fragments, in one sorted
-    /// scan.
-    Rows(RowAddrTreeMap),
+    /// Physical offsets by fragment, including whole fragments selected in the same scan.
+    RowAddrs(RowAddrTreeMap),
 }
 
-/// Optional row selection, progress, and decode concurrency for a training scan.
+/// The fragments with these ids, in id order, erroring on an unknown id.
+fn fragments_by_id(dataset: &Dataset, ids: Vec<u32>) -> Result<Vec<Fragment>> {
+    let ids: Vec<u32> = ids.into_iter().sorted().dedup().collect();
+    ids.iter()
+        .zip(dataset.get_frags_from_ordered_ids(&ids))
+        .map(|(id, fragment)| {
+            fragment.map(|f| f.metadata().clone()).ok_or_else(|| {
+                Error::invalid_input_source(format!("No fragment with id {}", id).into())
+            })
+        })
+        .collect()
+}
+
+/// Progress and decode concurrency for a training scan.
 #[derive(Default)]
 pub(crate) struct TrainingScanOptions {
-    /// Restricts the scan to these physical rows.
-    physical_rows: Option<RowAddrTreeMap>,
     /// Progress total when the caller already knows the selected row count.
     expected_rows: Option<u64>,
     /// Decoded batches that may be in flight ahead of the consumer.
@@ -299,8 +307,8 @@ fn resolve_value_sorted_training_bounds(
 /// by value when the index type needs it. The scan goes through the regular
 /// reader, so deletions and data overlays are already applied to what it
 /// yields. `selection` restricts the rows read; `None` reads the whole dataset.
-/// `expected_rows`, when the caller knows how many rows the selection
-/// holds, is the progress total; otherwise the whole dataset is counted.
+/// Progress for a selection uses the supplied count or the selected fragments' known
+/// row counts. Without an exact total it reports only the rows processed.
 pub(crate) async fn scan_training_data(
     dataset: &Dataset,
     column: &str,
@@ -308,10 +316,21 @@ pub(crate) async fn scan_training_data(
     selection: Option<TrainingRows>,
     options: TrainingScanOptions,
 ) -> Result<SendableRecordBatchStream> {
-    let num_rows = match options.expected_rows {
-        Some(rows) => rows as usize,
-        None => dataset.count_all_rows().await?,
+    let expected_rows = match (options.expected_rows, &selection) {
+        (None, None) => Some(dataset.count_all_rows().await? as u64),
+        (None, Some(TrainingRows::Fragments(fragments)))
+            if dataset.manifest.writer_version.is_some() =>
+        {
+            fragments
+                .iter()
+                .map(|f| f.num_rows().map(|rows| rows as u64))
+                .sum()
+        }
+        (expected, _) => expected,
     };
+    let total = expected_rows
+        .map(|rows| format!("/{rows}"))
+        .unwrap_or_default();
 
     let mut exec_options = LanceExecutionOptions {
         use_spilling: true,
@@ -424,16 +443,12 @@ pub(crate) async fn scan_training_data(
         Some(TrainingRows::Fragments(fragments)) => {
             scan.with_fragments(fragments);
         }
-        // The sort above still applies to what is read.
-        Some(TrainingRows::Rows(rows)) => {
-            scan.with_row_id_prefilter(RowAddrMask::from_allowed(rows));
+        Some(TrainingRows::RowAddrs(rows)) => {
+            let ids = rows.iter().map(|(id, _)| *id).collect();
+            scan.with_fragments(fragments_by_id(dataset, ids)?)
+                .with_physical_row_addr_prefilter(rows);
         }
         None => {}
-    }
-    // A physical selection restricts the scan to these rows of the selected
-    // fragments (the two intersect); the caller includes every row it wants.
-    if let Some(physical_rows) = options.physical_rows {
-        scan.with_physical_row_addr_prefilter(physical_rows);
     }
 
     let batches = scan.try_into_dfstream(exec_options).await?;
@@ -446,15 +461,12 @@ pub(crate) async fn scan_training_data(
         "Starting index training job with id {} on column {}",
         training_uuid, column
     );
-    info!("Training index (job_id={}): 0/{}", training_uuid, num_rows);
+    info!("Training index (job_id={training_uuid}): 0{total}");
     let batches = batches.map_ok(move |batch| {
         rows_processed += batch.num_rows();
         if rows_processed >= next_update {
             next_update += TRAINING_UPDATE_FREQ;
-            info!(
-                "Training index (job_id={}): {}/{}",
-                training_uuid, rows_processed, num_rows
-            );
+            info!("Training index (job_id={training_uuid}): {rows_processed}{total}");
         }
         batch
     });
@@ -476,7 +488,7 @@ pub(crate) async fn load_training_data(
     dataset: &Dataset,
     column: &str,
     criteria: &TrainingCriteria,
-    fragments: Option<Vec<Fragment>>,
+    selection: Option<TrainingRows>,
     train: bool,
     fragment_ids: Option<Vec<u32>>,
     options: TrainingScanOptions,
@@ -494,29 +506,12 @@ pub(crate) async fn load_training_data(
     if train {
         // Use the training request to scan data with fragment filtering
         if let Some(ref fragment_ids) = training_request.fragment_ids {
-            let fragment_ids = fragment_ids
-                .clone()
-                .into_iter()
-                .sorted()
-                .dedup()
-                .collect_vec();
-            let frags = dataset.get_frags_from_ordered_ids(&fragment_ids);
-            let frags: Result<Vec<_>> = fragment_ids
-                .iter()
-                .zip(frags)
-                .map(|(id, frag)| {
-                    let Some(frag) = frag else {
-                        return Err(Error::invalid_input_source(
-                            format!("No fragment with id {}", id).into(),
-                        ));
-                    };
-                    Ok(frag.metadata().clone())
-                })
-                .collect();
-            let selection = Some(TrainingRows::Fragments(frags?));
+            let selection = Some(TrainingRows::Fragments(fragments_by_id(
+                dataset,
+                fragment_ids.clone(),
+            )?));
             scan_training_data(dataset, column, criteria, selection, options).await
         } else {
-            let selection = fragments.map(TrainingRows::Fragments);
             scan_training_data(dataset, column, criteria, selection, options).await
         }
     } else {
@@ -575,7 +570,7 @@ pub(crate) async fn load_fts_training_data(
     dataset: &Dataset,
     resolved: &inverted::ResolvedFtsField,
     criteria: &TrainingCriteria,
-    fragments: Option<Vec<Fragment>>,
+    selection: Option<TrainingRows>,
     train: bool,
     fragment_ids: Option<Vec<u32>>,
     params: &InvertedIndexParams,
@@ -608,7 +603,7 @@ pub(crate) async fn load_fts_training_data(
         &dataset,
         scan_column,
         criteria,
-        fragments,
+        selection,
         train,
         fragment_ids,
         TrainingScanOptions {
@@ -790,6 +785,7 @@ pub(super) async fn build_scalar_index(
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<BuiltScalarIndex> {
+    lance_index::resources::admission::check_unscoped_index_build("scalar build")?;
     let inverted_params = (params.index_type.eq_ignore_ascii_case("inverted")
         || params.index_type.eq_ignore_ascii_case("fts"))
     .then(|| serde_json::from_str::<InvertedIndexParams>(params.params.as_deref().unwrap_or("{}")))
@@ -1098,11 +1094,13 @@ pub async fn load_scalar_segment_params(
 
 async fn validate_label_list_index_compatibility(
     dataset: &Dataset,
-    column: &str,
     index: &IndexMetadata,
     index_store: &dyn IndexStore,
 ) -> Result<()> {
-    let Some(field) = dataset.schema().field(column) else {
+    let Some(field) = index
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+    else {
         return Ok(());
     };
 
@@ -1274,20 +1272,67 @@ pub(crate) async fn open_scalar_index_for_pruning(
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    let (opened, _) = open_scalar_index_for_pruning_admitted(
+        dataset,
+        column,
+        index,
+        stored,
+        plan,
+        shared,
+        || async {},
+        |_, _| {},
+    )
+    .await?;
+    Ok(opened)
+}
+
+/// Like [`open_scalar_index_for_pruning`], but gates cold cache misses with
+/// `admit_cold_load` and passes the decoded index to `on_cold_loaded` before
+/// returning the guard alongside the opened handle so callers can hold the
+/// admission until the handle is dropped. Warm `LanceCache` hits bypass
+/// `admit_cold_load` and return `None` for the guard.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_scalar_index_for_pruning_admitted<G, F, Fut, R>(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    plan: Option<&SegmentRemappingPlan>,
+    shared: Option<&IndexReadSchedulers>,
+    admit_cold_load: F,
+    on_cold_loaded: R,
+) -> Result<(Arc<dyn ScalarIndex>, Option<G>)>
+where
+    G: Send + 'static,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = G> + Send,
+    R: Fn(&mut G, &dyn ScalarIndex) + Send + Sync,
+{
     let metrics = &NoOpMetricsCollector;
     let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
         dataset,
         index,
         stored,
-        None,
+        plan,
         super::frag_reuse::OpenPurpose::Query,
         metrics,
     )
     .await?;
     let store = open_index_store(dataset, index, shared).await?;
-    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+    load_scalar_index_with_cold_admit(
+        dataset,
+        column,
+        index,
+        resolved,
+        metrics,
+        store,
+        admit_cold_load,
+        on_cold_loaded,
+    )
+    .await
 }
 
 pub(super) async fn open_scalar_index_with_remapping(
@@ -1309,7 +1354,37 @@ async fn load_scalar_index(
     metrics: &dyn MetricsCollector,
     store: LanceIndexStore,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let index_uuid = index.uuid;
+    let (opened, _) = load_scalar_index_with_cold_admit(
+        dataset,
+        column,
+        index,
+        resolved,
+        metrics,
+        store,
+        || async {},
+        |_, _| {},
+    )
+    .await?;
+    Ok(opened)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_scalar_index_with_cold_admit<G, F, Fut, R>(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    resolved: Option<(Uuid, ResolvedRemapping)>,
+    metrics: &dyn MetricsCollector,
+    store: LanceIndexStore,
+    admit_cold_load: F,
+    on_cold_loaded: R,
+) -> Result<(Arc<dyn ScalarIndex>, Option<G>)>
+where
+    G: Send + 'static,
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = G> + Send,
+    R: Fn(&mut G, &dyn ScalarIndex) + Send + Sync,
+{
     let index_store = Arc::new(store);
 
     let mut index_details = fetch_index_details(dataset, column, index).await?;
@@ -1323,6 +1398,11 @@ async fn load_scalar_index(
         frag_reuse_index,
         batch_remapping,
     } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+    let index_uuid = index.uuid;
+    let guard_slot: std::sync::Mutex<Option<G>> = std::sync::Mutex::new(None);
+    let guard_slot_ref = &guard_slot;
+    let admit_cold_load = &admit_cold_load;
+    let on_cold_loaded = &on_cold_loaded;
 
     // Runs only on a cold miss, and at most once even under concurrent opens
     // (the plugin coalesces). The compat check lives here because a warm hit was
@@ -1334,14 +1414,16 @@ async fn load_scalar_index(
         let index_cache = index_cache.clone();
         let index_details = index_details.clone();
         Box::pin(async move {
+            // Release any prior guard before acquiring a fresh admission (e.g.
+            // on a list-element rename reload) so we never double-hold a slot.
+            {
+                let _ = guard_slot_ref.lock().unwrap().take();
+            }
+            let mut guard = admit_cold_load().await;
+
             if index_details.type_url.ends_with("LabelListIndexDetails") {
-                validate_label_list_index_compatibility(
-                    dataset,
-                    column,
-                    index,
-                    index_store.as_ref(),
-                )
-                .await?;
+                validate_label_list_index_compatibility(dataset, index, index_store.as_ref())
+                    .await?;
             }
 
             let index_version = u32::try_from(index.index_version).unwrap_or(0);
@@ -1370,6 +1452,9 @@ async fn load_scalar_index(
                         .await?
                 }
             };
+
+            on_cold_loaded(&mut guard, index.as_ref());
+            *guard_slot_ref.lock().unwrap() = Some(guard);
 
             tracing::info!(target: TRACE_IO_EVENTS, index_uuid = %index_uuid, r#type = IO_TYPE_OPEN_SCALAR, index_type = index.index_type().to_string());
             metrics.record_index_load();
@@ -1408,9 +1493,12 @@ async fn load_scalar_index(
     // A list-element index cached before a rename reads its keys by their old
     // names. Searching does not use them, but updating does, so load it again.
     if list_element::has_other_key_names(opened.as_ref(), &index_details) {
-        return make_load().await;
+        let reloaded = make_load().await?;
+        let guard = guard_slot.into_inner().unwrap();
+        return Ok((reloaded, guard));
     }
-    Ok(opened)
+    let guard = guard_slot.into_inner().unwrap();
+    Ok((opened, guard))
 }
 
 fn partition_scope_cache_prefix(partition_ids: &[u64]) -> String {
@@ -1564,9 +1652,9 @@ impl<'a> AdmittedFtsSnapshot<'a> {
         let position = snapshot
             .index_section
             .ok_or_else(|| Error::index("dataset snapshot has no index metadata"))?;
-        let object_store = dataset.object_store(None).await?;
+        let storage = dataset.storage(None).await?;
         let section = lance_table_runtime::AdmittedIndexSection::open(
-            &object_store,
+            &storage,
             location,
             position,
             memory.as_ref(),
@@ -2045,17 +2133,20 @@ pub(crate) async fn infer_scalar_index_details(
             ))
         })?;
 
-    let object_store = dataset.object_store_for_index(index).await?;
+    let storage = dataset.storage_for_index(index).await?;
     let has_index_file = |file_name: &'static str| {
         let index_dir = index_dir.clone();
-        let object_store = &object_store;
+        let storage = &storage;
         async move {
             if let Some(files) = index.files.as_ref()
                 && !files.is_empty()
             {
                 return Ok::<bool, Error>(files.iter().any(|f| f.path == file_name));
             }
-            object_store.exists(&index_dir.join(file_name)).await
+            storage
+                .exists(&index_dir.join(file_name))
+                .await
+                .map_err(Into::into)
         }
     };
 
@@ -2822,6 +2913,64 @@ mod tests {
 
         assert_eq!(indices.len(), 8);
         assert_eq!(metrics.index_loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_current_source_preserves_compaction_rescan() {
+        let dataset = lance_datagen::gen_batch()
+            .col("values", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+            .await
+            .unwrap();
+        let mut source = make_index_metadata("values_idx", 0, Some(IndexType::BTree));
+        source.dataset_version = dataset.manifest.version;
+        source.fragment_bitmap = Some([0].into_iter().collect());
+        let rescan = [1].into_iter().collect::<roaring::RoaringBitmap>();
+        let refresh =
+            merge::RefreshScope::from_segments(&dataset, &[&source], None, rescan.clone()).unwrap();
+        assert_eq!(refresh.affected_fragments(), rescan);
+    }
+
+    #[tokio::test]
+    async fn test_selected_training_scan_skips_unrelated_file_with_unknown_row_count() {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("values", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(2))
+            .await
+            .unwrap();
+        let fragments = Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments);
+        fragments[1].physical_rows = None;
+        let unrelated_file = fragments[1].files[0].path.clone();
+        dataset.table_state.metadata_cache.clear().await;
+        dataset.table_state.storage.io_stats_incremental();
+
+        let batches = scan_training_data(
+            &dataset,
+            "values",
+            &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+            Some(TrainingRows::RowAddrs([1].into_iter().collect())),
+            TrainingScanOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0][ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[1]
+        );
+        let requests = dataset.table_state.storage.io_stats_incremental().requests;
+        assert!(
+            !requests
+                .iter()
+                .any(|read| read.path.as_ref().ends_with(&unrelated_file)),
+            "local training scan read {unrelated_file}: {requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -4646,6 +4795,8 @@ mod tests {
 
         const LIMIT_256M: u64 = 256 * 1024 * 1024;
         const KEY_12M: usize = 12 * 1024 * 1024;
+        const LIMIT_40M: u64 = 40 * 1024 * 1024;
+        const KEY_1400K: usize = 1400 * 1024;
 
         async fn scan_addrs_expr(
             ds: &Dataset,
@@ -4749,15 +4900,16 @@ mod tests {
         assert_eq!(idx_null.len(), 2);
         assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
 
-        // 2. Multi-fragment 8 distinct 12 MiB keys under 256 MiB constrained bounds
-        // (51.2 MiB sort pool): forces spill + intermediate merge across fragments!
+        // 2. Multi-fragment: a 40 MiB cgroup takes the constrained scan bounds (1 MiB
+        // batches, 4 MiB I/O buffer, one fragment at a time) with an 8 MiB sort pool,
+        // which can seat only a few of these 1.4 MiB keys per merge pass.
         let mut keys_8 = Vec::with_capacity(8);
         let mut batches_8 = Vec::with_capacity(8);
         for i in (0..8usize).rev() {
             let mut k = format!("k{i:02}_");
             k.extend(std::iter::repeat_n(
                 (b'a' + i as u8) as char,
-                KEY_12M - k.len(),
+                KEY_1400K - k.len(),
             ));
             let b = RecordBatch::try_new(
                 schema.clone(),
@@ -4769,7 +4921,7 @@ mod tests {
         }
         let mut ds8 = Dataset::write(
             RecordBatchIterator::new(batches_8, schema.clone()),
-            "memory://bitmap_12m_8x_spill_merge",
+            "memory://bitmap_8x_spill_merge",
             Some(WriteParams {
                 max_rows_per_file: 2,
                 ..Default::default()
@@ -4780,7 +4932,7 @@ mod tests {
         assert_eq!(ds8.get_fragments().len(), 4);
 
         super::TEST_TRAINING_MEMORY_LIMIT
-            .scope(LIMIT_256M, async {
+            .scope(LIMIT_40M, async {
                 ds8.create_index(
                     &["col"],
                     IndexType::Bitmap,
@@ -4797,7 +4949,7 @@ mod tests {
             let idx = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), true, true).await;
             let raw = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), false, false).await;
             assert_eq!(idx.len(), 1);
-            assert_eq!(idx, raw, "8x12MiB exact _rowaddr mismatch");
+            assert_eq!(idx, raw, "8x1.4MiB exact _rowaddr mismatch");
         }
     }
 }

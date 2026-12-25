@@ -16,6 +16,7 @@ package org.lance.memwal;
 import org.lance.Dataset;
 import org.lance.JniLoader;
 import org.lance.LockManager;
+import org.lance.ipc.ColumnOrdering;
 import org.lance.ipc.FullTextQuery;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -32,12 +33,12 @@ import java.util.Optional;
  * LSM-aware scanner covering all MemWAL data levels.
  *
  * <p>Results are deduplicated by primary key, always returning the newest version of each row
- * across the base table, SSTables, and (when created from a {@link ShardWriter}) the active
- * MemTable.
+ * across the base table, selected SSTables, and (when created from a {@link ShardWriter}) that
+ * writer's in-memory MemTables. Deleted keys are not returned.
  *
  * <p>The builder methods ({@link #project}, {@link #filter}, {@link #fullTextSearch}, {@link
- * #limit}, {@link #withRowAddress}, {@link #withMemtableGen}) mutate this scanner and return it for
- * chaining.
+ * #orderBy}, {@link #limit}, {@link #withRowAddress}, {@link #withMemtableGen}) mutate this scanner
+ * and return it for chaining.
  */
 public class LsmScanner implements Closeable {
   static {
@@ -134,6 +135,35 @@ public class LsmScanner implements Closeable {
   }
 
   private native void nativeFilter(String expr);
+
+  /**
+   * Sort visible rows across this scanner's sources before applying the offset and limit.
+   *
+   * <p>Keys are compared in list order and must name whole top-level fields in the output, with
+   * matching case. A {@link ColumnOrdering.Builder} defaults to ascending with nulls first. Include
+   * a unique final key for deterministic ordering of ties. Ordering cannot be combined with a
+   * full-text search.
+   *
+   * <pre>{@code
+   * ColumnOrdering.Builder key = new ColumnOrdering.Builder();
+   * key.setColumnName("id");
+   * scanner.orderBy(List.of(key.build())).limit(10);
+   * }</pre>
+   *
+   * @param orderings replacement sort keys, or an empty list to clear the ordering
+   * @return this scanner
+   * @throws IllegalArgumentException if a key is unknown; create a new scanner after this error
+   */
+  public LsmScanner orderBy(List<ColumnOrdering> orderings) {
+    Preconditions.checkNotNull(orderings, "orderings must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeLsmScannerHandle != 0, "LsmScanner is closed");
+      nativeOrderBy(List.copyOf(orderings));
+      return this;
+    }
+  }
+
+  private native void nativeOrderBy(List<ColumnOrdering> orderings);
 
   /**
    * Find rows matching a full-text search query across the base table, SSTables, and any attached

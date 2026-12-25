@@ -48,7 +48,7 @@ use tokio::sync::watch;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::{BatchStore, StoredBatch};
 use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_projected_columns};
-use crate::dataset::mem_wal::scanner::exec::compute_pk_hash;
+use crate::dataset::mem_wal::scanner::exec::PkHashBatch;
 
 /// Scans the active memtable newest-first and emits the newest-per-PK rows
 /// that satisfy the (optional) predicate. See the module doc.
@@ -157,8 +157,12 @@ impl MemTableDedupScanExec {
                     let Some(max_row) = max_row else {
                         return Ok(None);
                     };
+                    let batch = scan_record_batch(&stored.data)?;
+                    if batch.num_rows() == 0 {
+                        return Ok(None);
+                    }
                     let mut key = Vec::with_capacity(pk_indices.len());
-                    output.filter_batch(&stored.data, stored.row_offset, |batch, row| {
+                    output.filter_batch(&batch, stored.row_offset, |row| {
                         key.clear();
                         for &col in &pk_indices {
                             key.push(ScalarValue::try_from_array(batch.column(col), row)?);
@@ -209,9 +213,8 @@ impl DedupOutput {
         &self,
         batch: &RecordBatch,
         row_offset: u64,
-        mut is_newest: impl FnMut(&RecordBatch, usize) -> DataFusionResult<bool>,
+        mut is_newest: impl FnMut(usize) -> DataFusionResult<bool>,
     ) -> DataFusionResult<Option<RecordBatch>> {
-        let batch = scan_record_batch(batch)?;
         let rows = batch.num_rows();
         if rows == 0 {
             return Ok(None);
@@ -221,7 +224,7 @@ impl DedupOutput {
             .as_ref()
             .map(|predicate| {
                 predicate
-                    .evaluate(&batch)?
+                    .evaluate(batch)?
                     .into_array(rows)?
                     .as_any()
                     .downcast_ref::<BooleanArray>()
@@ -235,7 +238,7 @@ impl DedupOutput {
             .transpose()?;
         let mut keep = vec![false; rows];
         for row in (0..rows).rev() {
-            let newest = is_newest(&batch, row)?;
+            let newest = is_newest(row)?;
             keep[row] = newest
                 && predicate
                     .as_ref()
@@ -306,12 +309,15 @@ impl MemTableDedupScanStream {
         } = self;
         let pk_indices: &[usize] = pk_indices.as_slice();
         for stored in batches.by_ref() {
+            let batch = scan_record_batch(&stored.data)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let pk_hasher = PkHashBatch::new(&batch, pk_indices);
             let seen = &mut *seen;
-            if let Some(emitted) =
-                output.filter_batch(&stored.data, stored.row_offset, move |batch, row| {
-                    Ok(seen.insert(compute_pk_hash(batch, pk_indices, row)))
-                })?
-            {
+            if let Some(emitted) = output.filter_batch(&batch, stored.row_offset, |row| {
+                Ok(seen.insert(pk_hasher.hash_row(row)))
+            })? {
                 return Ok(Some(emitted));
             }
         }

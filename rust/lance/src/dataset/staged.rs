@@ -441,10 +441,7 @@ impl StagedTransaction {
             }
             Err(err) => {
                 artifacts
-                    .reclaim(
-                        &self.base.table_state.object_store,
-                        &self.base.table_state.base,
-                    )
+                    .reclaim(&self.base.table_state.storage, &self.base.table_state.base)
                     .await;
                 Err(err)
             }

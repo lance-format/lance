@@ -12,10 +12,11 @@ use lance::dataset::expire::{
     ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
+use lance_io::storage::{BackendWrapper, ObjectMeta, Path, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use lance_namespace::models::{
     AnalyzeTableQueryPlanRequest, ExplainTableQueryPlanRequest, FtsQuery as NamespaceFtsQuery,
     ListTableTagsResponse, MatchQuery, QueryTableRequestFullTextQuery, QueryTableRequestVector,
@@ -25,7 +26,6 @@ use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::{
     ExternalManifestCommitHandler, ExternalManifestStore,
 };
-use object_store::path::Path;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -343,11 +343,10 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     );
 
     // A storage-only handler would publish v2 without registering it in the catalog.
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let root = dataset.branch_location().path;
     let files = || {
         store
-            .inner
             .list(Some(&root))
             .map_ok(|file| file.location)
             .try_collect::<BTreeSet<_>>()
@@ -512,6 +511,69 @@ impl LanceNamespace for RegisteredVersion {
     }
 }
 
+#[rstest]
+#[case::pinned(Some(2))]
+#[case::latest(None)]
+#[tokio::test]
+async fn test_managed_branch_requires_storage_ref(#[case] version: Option<u64>) {
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write(batch(1), uri, None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    let location = &dev.manifest_location().path;
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion::new(2, location.to_string()),
+        listed_path: None,
+    });
+    let open = async || {
+        DatasetBuilder::from_namespace(namespace.clone(), vec!["t".into()])
+            .await
+            .unwrap()
+            .with_branch("dev", version)
+            .load()
+            .await
+    };
+
+    let expected = record_batch!(("id", Int32, [1, 7])).unwrap();
+    let opened = open().await.unwrap();
+    assert_eq!(opened.manifest_location().path, *location);
+    assert_eq!(opened.manifest.branch.as_deref(), Some("dev"));
+    assert_eq!(opened.version_id(), 2);
+    assert_eq!(opened.get_fragments().len(), 2);
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+
+    // Keep the same catalog record and manifest, hiding only the branch identity.
+    let store = main.storage(None).await.unwrap();
+    let root = main.branch_location().path;
+    let reference = lance::dataset::refs::branch_contents_path(&root, "dev");
+    let saved = root.join("saved-dev.json");
+    store.rename(&reference, &saved).await.unwrap();
+    assert!(store.exists(location).await.unwrap());
+    let error = open().await.unwrap_err();
+    assert!(
+        matches!(error.find_root(), lance_core::Error::RefNotFound { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("branch dev does not exist"),
+        "{error}"
+    );
+
+    store.rename(&saved, &reference).await.unwrap();
+    let restored = open().await.unwrap();
+    assert_eq!(
+        restored.branch_identifier().await.unwrap(),
+        dev.branch_identifier().await.unwrap()
+    );
+    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RegisteredSize {
     Omitted,
@@ -658,7 +720,7 @@ async fn test_registered_manifest_missing_before_append() {
     );
 
     written
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
         .copy(&canonical.path, &registered)
@@ -698,7 +760,7 @@ async fn test_registered_manifest_size_when_both_canonical_paths_are_missing() {
     };
     // A registered destination still prevents a clone from starting here.
     let latest = handler
-        .resolve_latest_location(&base, &ObjectStore::memory())
+        .resolve_latest_location(&base, &Storage::memory())
         .await
         .unwrap();
     assert_eq!(
@@ -744,19 +806,19 @@ async fn test_registered_manifest_size_on_refreshed_external_path(
             base.clone(),
         )),
     };
-    let mut objects = ObjectStore::memory();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut objects = Storage::memory();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "key-scoped-etag",
-        Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+        Arc::new(move |_: &str, mut meta: ObjectMeta| {
             meta.e_tag = store_etag.map(str::to_string);
             Ok(meta)
         }),
     );
-    objects.inner = Arc::new(ProxyObjectStore::new(
-        objects.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    let policy = Arc::new(Mutex::new(policy));
+    objects.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone()))
+    }));
     objects
         .put_payload(&canonical, b"old!".as_slice().into())
         .await
@@ -875,10 +937,9 @@ async fn test_dataset_commit_with_external_manifest_store() {
     // Verify version 2 was created using the dataset's object_store
     // List manifests in the versions directory to find the V2 named manifest
     let manifest_metas: Vec<_> = dataset
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
-        .inner
         .list(Some(&dataset.versions_dir()))
         .try_collect()
         .await
@@ -913,7 +974,7 @@ impl CommitHandler for ForwardCommit {
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: lance_table::io::commit::ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -976,23 +1037,11 @@ impl ExternalManifestStore for NoHistory {
 }
 
 #[derive(Debug)]
-struct CommitStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct CommitStore(Arc<Mutex<ProxyBackendPolicy>>);
 
-impl lance_io::object_store::WrappingObjectStore for CommitStore {
-    fn wrap(
-        &self,
-        _: &str,
-        store: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(store, self.0.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        store: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(store)
+impl BackendWrapper for CommitStore {
+    fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(store, self.0.clone()))
     }
 }
 
@@ -1063,7 +1112,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     let mut manifest = writer.manifest().clone();
     let transaction = manifest.transaction_file.clone().unwrap();
     Arc::make_mut(&mut manifest.fragments)[0].files[0].file_size_bytes = Default::default();
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     lance_table::io::commit::write_manifest_file_to_path(
         &store,
         &mut manifest,
@@ -1074,7 +1123,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     .await
     .unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let count = reads.clone();
     policy.set_before_policy(
         "transaction",
@@ -1092,8 +1141,8 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     );
     let mut reader = DatasetBuilder::from_uri(writer.uri())
         .with_commit_handler(writer.commit_handler())
-        .with_store_params(lance_io::object_store::ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(CommitStore(Arc::new(Mutex::new(policy))))),
+        .with_store_params(lance_io::storage::StorageParams {
+            backend_wrappers: vec![Arc::new(CommitStore(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         })
         .with_version(version)
@@ -1256,7 +1305,7 @@ async fn managed_commit_uses_registered_history(
             .unwrap();
         (CommitBuilder::new(dest), staged)
     };
-    let (mut commit, staged) = stage(base).await;
+    let (mut commit, mut staged) = stage(base).await;
     if !managed {
         commit = commit.with_commit_handler(writer.commit_handler());
     }
@@ -1303,7 +1352,7 @@ async fn managed_commit_uses_registered_history(
         .path
         .join("registered")
         .join(original.filename().unwrap());
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     store.rename(&original, &registered).await.unwrap();
     record.version.manifest_path = registered.to_string();
     if !matches!(history, CommitHistory::Republished) {
@@ -1333,14 +1382,40 @@ async fn managed_commit_uses_registered_history(
         assert!(message.contains("rebuild the transaction"), "{err}");
     };
     let before = catalog.create_table_version_calls();
+    let supplied = async || {
+        DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+            .await
+            .unwrap()
+            .with_serialized_manifest(&competing.manifest().serialized())
+            .unwrap()
+            .load()
+            .await
+            .unwrap()
+    };
     match history {
+        CommitHistory::Refreshed => {
+            let mut parent = supplied().await;
+            assert_eq!(
+                parent.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 99])).unwrap()
+            );
+            let (stale, wrong) = stage(parent.clone()).await;
+            parent.checkout_latest().await.unwrap();
+            assert_eq!(
+                parent.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 6])).unwrap()
+            );
+            // Refreshing one handle must not rebind a previously staged write.
+            assert_stale_base(stale.execute(wrong).await.unwrap_err());
+            assert_eq!(catalog.create_table_version_calls(), before);
+            (commit, staged) = stage(parent).await;
+        }
         CommitHistory::Unregistered
         | CommitHistory::Reconfigured
         | CommitHistory::Unkeyed
         | CommitHistory::Serialized
-        | CommitHistory::Refreshed
         | CommitHistory::Republished => {
-            let mut parent = match history {
+            let parent = match history {
                 CommitHistory::Reconfigured => competing
                     .reconfigure(DatasetRuntimeConfig {
                         commit_handler: Some(writer.commit_handler()),
@@ -1350,21 +1425,9 @@ async fn managed_commit_uses_registered_history(
                     .unwrap(),
                 // The registration still points at the original key, now containing [3, 99].
                 CommitHistory::Republished => writer.clone(),
-                CommitHistory::Serialized | CommitHistory::Refreshed => {
-                    DatasetBuilder::from_namespace(catalog.clone(), id.clone())
-                        .await
-                        .unwrap()
-                        .with_serialized_manifest(&competing.manifest().serialized())
-                        .unwrap()
-                        .load()
-                        .await
-                        .unwrap()
-                }
+                CommitHistory::Serialized => supplied().await,
                 _ => competing,
             };
-            if matches!(history, CommitHistory::Refreshed) {
-                parent.checkout_latest().await.unwrap();
-            }
             let (mut commit, mut wrong) = stage(parent).await;
             if matches!(
                 history,
@@ -1488,10 +1551,10 @@ async fn managed_commit_uses_registered_history(
         | CommitHistory::RetryRowIds => {
             // ETags identify generations within one key. Both v2 keys return the same token.
             let token = store.stat(&registered).await.unwrap().e_tag.unwrap();
-            let mut policy = ProxyObjectStorePolicy::new();
+            let mut policy = ProxyBackendPolicy::new();
             policy.set_obj_meta_policy(
                 "key-scoped-etag",
-                Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+                Arc::new(move |_: &str, mut meta: ObjectMeta| {
                     if meta.location == original {
                         meta.e_tag = Some(token.clone());
                     }
@@ -1502,8 +1565,8 @@ async fn managed_commit_uses_registered_history(
             let open = || {
                 DatasetBuilder::from_uri(writer.uri())
                     .with_commit_handler(writer.commit_handler())
-                    .with_store_params(lance_io::object_store::ObjectStoreParams {
-                        object_store_wrapper: Some(wrapper.clone()),
+                    .with_store_params(lance_io::storage::StorageParams {
+                        backend_wrappers: vec![wrapper.clone()],
                         ..Default::default()
                     })
                     .with_version(2)
@@ -1832,7 +1895,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .load()
         .await
         .unwrap();
-    assert_eq!(main.object_store(None).await.unwrap().block_size(), 8192);
+    assert_eq!(main.storage(None).await.unwrap().block_size(), 8192);
 
     let mut tag = TagContents::new(2, 0);
     tag.branch = Some("dev".into());
@@ -1900,7 +1963,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .indices_dir()
         .join("tagged-snapshots")
         .join(original.filename().unwrap());
-    main.object_store(None)
+    main.storage(None)
         .await
         .unwrap()
         .rename(&original, &registered)
@@ -1992,10 +2055,9 @@ async fn test_cleanup_staging_manifest_without_version_record(
         let dataset = dataset.clone();
         async move {
             dataset
-                .object_store(None)
+                .storage(None)
                 .await
                 .unwrap()
-                .inner
                 .list(Some(&dataset.versions_dir()))
                 .try_collect::<Vec<_>>()
                 .await

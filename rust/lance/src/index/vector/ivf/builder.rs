@@ -18,9 +18,9 @@ use lance_file::writer::FileWriterOptions;
 use lance_index::vector::PART_ID_COLUMN;
 use lance_index::vector::pq::ProductQuantizer;
 use lance_index::vector::{ivf::storage::IvfModel, transform::Transformer};
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStreamAdapter;
 use log::info;
-use object_store::path::Path;
 use tracing::instrument;
 
 use lance_core::{Error, ROW_ID, Result};

@@ -137,7 +137,7 @@ impl MemoryObservingProgress {
 
 #[async_trait]
 impl IndexBuildProgress for MemoryObservingProgress {
-    fn copy_observer(&self) -> Option<&dyn lance_io::object_store::CopyObserver> {
+    fn copy_observer(&self) -> Option<&dyn lance_io::storage::CopyObserver> {
         self.inner.copy_observer()
     }
 

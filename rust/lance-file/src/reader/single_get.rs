@@ -365,10 +365,10 @@ pub(super) mod tests {
     use lance_encoding::format::metadata::{MiniBlockLayout, PageLayout};
     use lance_encoding::format::pb;
     use lance_io::ReadBatchParams;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path as ObjPath;
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path as ObjPath;
 
     use crate::reader::{FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection};
     use crate::version::ConcreteFileVersion;
@@ -546,7 +546,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("fsl_struct_v22.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         let struct_fields = ArrowFields::from(vec![
             ArrowField::new("a", DataType::Int32, false),
@@ -665,7 +665,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("fullzip_utf8_v22.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::UInt64, false),
@@ -827,7 +827,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("proj_remap_v22.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("c0", DataType::UInt64, false),
@@ -1073,7 +1073,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("near_cap_65536.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         // 8 storage columns mirroring IVF_RQ's auxiliary.idx layout.
         let fields: Vec<ArrowField> = (0..8)
@@ -1300,7 +1300,7 @@ pub(super) mod tests {
 
         let _guard = ENV_LOCK.lock().await;
         let dir = TempStdDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let dim = 1024usize;
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("_rowid", DataType::UInt64, false),

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
 
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams};
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url};
-use object_store::path::Path;
 use wiremock::matchers::header;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -175,11 +175,11 @@ async fn run_s3_ddb_profile_child() {
         ("fixture-commits-ambient", None, None),
     ];
 
-    let object_store = ObjectStore::memory();
+    let storage = Storage::memory();
     for (table_name, profile, region) in cases {
         let handler = open_dynamodb_handler(&endpoint, profile, region, table_name).await;
         let _ = handler
-            .resolve_latest_location(&Path::from("db"), &object_store)
+            .resolve_latest_location(&Path::from("db"), &storage)
             .await;
     }
 }
@@ -197,7 +197,7 @@ async fn open_dynamodb_handler(
     if let Some(region) = region {
         options.insert("region".to_string(), region.to_string());
     }
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             options,
         ))),

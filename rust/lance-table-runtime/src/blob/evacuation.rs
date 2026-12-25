@@ -25,16 +25,16 @@ use lance_core::{
     utils::deletion::DeletionVector,
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_io::storage::Path;
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::Storage,
     stream::{BatchStream, RecordBatchStreamAdapter},
     traits::Reader,
 };
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::{DataFile, Fragment};
 use lance_table::transaction::DataReplacementGroup;
-use object_store::path::Path;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use super::{
@@ -150,12 +150,12 @@ struct Bases {
     // Resolve aliases once during planning. Slot rewrites are synchronous.
     identities: HashMap<Request, ObjectKey>,
     // Hold each resolved client while its address is used as an identity.
-    stores: HashMap<usize, Arc<ObjectStore>>,
+    stores: HashMap<usize, Arc<Storage>>,
     checked: HashSet<u32>,
 }
 
 impl Bases {
-    fn register(&mut self, store: Arc<ObjectStore>, path: Path) -> Request {
+    fn register(&mut self, store: Arc<Storage>, path: Path) -> Request {
         let id = Arc::as_ptr(&store) as usize;
         self.stores.insert(id, store);
         Request { store: id, path }
@@ -183,14 +183,14 @@ impl Bases {
         Ok(key)
     }
 
-    fn store(&self, id: usize) -> Result<&ObjectStore> {
+    fn store(&self, id: usize) -> Result<&Storage> {
         self.stores
             .get(&id)
             .map(AsRef::as_ref)
             .ok_or_else(|| Error::internal(format!("Missing Blob store {id}")))
     }
 
-    fn store_arc(&self, id: usize) -> Result<Arc<ObjectStore>> {
+    fn store_arc(&self, id: usize) -> Result<Arc<Storage>> {
         self.stores
             .get(&id)
             .cloned()
@@ -200,7 +200,7 @@ impl Bases {
     async fn resolve(&mut self, table: &Table, base: Option<u32>) -> Result<&Request> {
         if !self.roots.contains_key(&base) {
             let root = self.register(
-                table.object_store(base).await?,
+                table.storage(base).await?,
                 table.view().blob_base_path(base)?,
             );
             self.roots.insert(base, root);
@@ -253,7 +253,7 @@ struct StoreConcurrencyLimiter {
 }
 
 impl StoreConcurrencyLimiter {
-    fn register(&self, store: &ObjectStore) {
+    fn register(&self, store: &Storage) {
         self.register_with_cap(
             store.io_tracker().counter_id(),
             store.io_parallelism().max(1),
@@ -279,13 +279,13 @@ impl StoreConcurrencyLimiter {
         }
     }
 
-    fn semaphore_for(&self, store: &ObjectStore) -> Arc<Semaphore> {
+    fn semaphore_for(&self, store: &Storage) -> Arc<Semaphore> {
         self.register(store);
         let key = store.io_tracker().counter_id();
         self.semaphores.lock().unwrap()[&key].1.clone()
     }
 
-    async fn acquire(&self, store: &ObjectStore) -> Result<OwnedSemaphorePermit> {
+    async fn acquire(&self, store: &Storage) -> Result<OwnedSemaphorePermit> {
         self.semaphore_for(store)
             .acquire_owned()
             .await
@@ -294,8 +294,8 @@ impl StoreConcurrencyLimiter {
 
     /// Acquire one permit per distinct underlying store in ascending
     /// `counter_id` order to prevent multi-store lock-ordering deadlocks.
-    async fn acquire_many(&self, stores: &[&ObjectStore]) -> Result<Vec<OwnedSemaphorePermit>> {
-        let mut by_id: BTreeMap<usize, &ObjectStore> = BTreeMap::new();
+    async fn acquire_many(&self, stores: &[&Storage]) -> Result<Vec<OwnedSemaphorePermit>> {
+        let mut by_id: BTreeMap<usize, &Storage> = BTreeMap::new();
         for &store in stores {
             let id = store.io_tracker().counter_id();
             by_id
@@ -320,7 +320,7 @@ fn shared_read_config(
     ignore_deletions: bool,
     with_row_address: bool,
 ) -> FragReadConfig {
-    let primary = table.state.object_store.clone();
+    let primary = table.state.storage.clone();
     let scheduler = ScanScheduler::new(primary.clone(), SchedulerConfig::max_bandwidth(&primary));
     FragReadConfig::default()
         .with_ignore_deletions(ignore_deletions)
@@ -515,7 +515,7 @@ struct RetainedColumn {
 /// Physical objects and sidecar directories retained by other snapshots.
 #[derive(Default)]
 pub struct PinnedObjects {
-    stores: HashMap<usize, Arc<ObjectStore>>,
+    stores: HashMap<usize, Arc<Storage>>,
     visited: HashMap<SnapshotRoots, HashSet<RetainedColumn>>,
     objects: BTreeSet<ObjectKey>,
     producers: BTreeSet<ObjectKey>,
@@ -548,7 +548,7 @@ struct PinnedColumnTask {
     table: Arc<Table>,
     fragment: FileFragment,
     file: DataFile,
-    file_store: Arc<ObjectStore>,
+    file_store: Arc<Storage>,
     read_config: FragReadConfig,
     limiter: Arc<StoreConcurrencyLimiter>,
 }
@@ -612,10 +612,10 @@ impl<'a> PinnedScanner<'a> {
         let table = Arc::new(table);
         let leaves = blob_leaf_paths(table.schema());
         let read_config = shared_read_config(&table, false, false);
-        self.limiter.register(&table.state.object_store);
+        self.limiter.register(&table.state.storage);
         self.max_in_flight = self
             .max_in_flight
-            .max(table.state.object_store.io_parallelism().max(1))
+            .max(table.state.storage.io_parallelism().max(1))
             .min(MAX_PINNED_SCAN_CONCURRENCY);
 
         let mut bindings = table
@@ -748,13 +748,13 @@ pub async fn pinned_paths(table: &Table, pinned: &mut PinnedObjects) -> Result<(
 async fn resolve_cached_store(
     table: &Table,
     base_id: Option<u32>,
-    cache: &mut HashMap<Option<u32>, Arc<ObjectStore>>,
+    cache: &mut HashMap<Option<u32>, Arc<Storage>>,
     limiter: &StoreConcurrencyLimiter,
-) -> Result<Arc<ObjectStore>> {
+) -> Result<Arc<Storage>> {
     if let Some(store) = cache.get(&base_id) {
         return Ok(store.clone());
     }
-    let store = table.object_store(base_id).await?;
+    let store = table.storage(base_id).await?;
     limiter.register(&store);
     cache.insert(base_id, store.clone());
     Ok(store)
@@ -772,7 +772,7 @@ struct RewriteTask {
     blob_payloads: Option<BlobPayloadInventory>,
     read_config: FragReadConfig,
     limiter: Arc<StoreConcurrencyLimiter>,
-    stores: Vec<Arc<ObjectStore>>,
+    stores: Vec<Arc<Storage>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -788,7 +788,7 @@ async fn rewrite_column_isolated(task: RewriteTask) -> RewriteOutcome {
             result: Err(Error::internal("evacuation cancelled")),
         };
     }
-    let store_refs: Vec<&ObjectStore> = task.stores.iter().map(AsRef::as_ref).collect();
+    let store_refs: Vec<&Storage> = task.stores.iter().map(AsRef::as_ref).collect();
     let _permits = match task.limiter.acquire_many(&store_refs).await {
         Ok(permits) => permits,
         Err(error) => {
@@ -896,7 +896,7 @@ async fn rewrite_column_isolated(task: RewriteTask) -> RewriteOutcome {
     let written = match write_fragments_direct(
         task.table.manifest.data_storage_format.lance_file_format(),
         Some(&task.table),
-        task.table.state.object_store.clone(),
+        task.table.state.storage.clone(),
         &task.table.state.base,
         &schema,
         data,
@@ -1016,14 +1016,14 @@ pub async fn stage(
         return Ok((Vec::new(), metrics));
     }
 
-    let primary = &table.state.object_store;
+    let primary = &table.state.storage;
     let mut rewrite_parallelism = primary.io_parallelism().clamp(1, MAX_REWRITE_CONCURRENCY);
 
     let read_config = shared_read_config(table, true, true);
     let limiter = Arc::new(StoreConcurrencyLimiter::default());
-    limiter.register(&table.state.object_store);
+    limiter.register(&table.state.storage);
     let mut pending = VecDeque::with_capacity(columns.len());
-    let mut resolved_stores: HashMap<Option<u32>, Arc<ObjectStore>> = HashMap::new();
+    let mut resolved_stores: HashMap<Option<u32>, Arc<Storage>> = HashMap::new();
     for (idx, column) in columns.iter().copied().enumerate() {
         let mut stores = Vec::new();
         if let Some(fragment) = table.get_fragment(column.0 as usize) {
@@ -1059,7 +1059,7 @@ pub async fn stage(
         }
         // Always include the primary store because replacement files are written there.
         // `acquire_many` deduplicates aliases by `counter_id`.
-        stores.push(table.state.object_store.clone());
+        stores.push(table.state.storage.clone());
         pending.push_back((idx, column, stores));
     }
 
@@ -1069,7 +1069,7 @@ pub async fn stage(
         FuturesUnordered::new();
     let mut first_error: Option<Error> = None;
 
-    let make_task = |column: Column, stores: Vec<Arc<ObjectStore>>| RewriteTask {
+    let make_task = |column: Column, stores: Vec<Arc<Storage>>| RewriteTask {
         table: table.clone(),
         column,
         locations: locations.clone(),
@@ -1135,19 +1135,19 @@ struct UnchangedRefJob {
     fragment: FileFragment,
     file: DataFile,
     field: i32,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
 }
 
 struct TargetLeafJob {
     fragment: FileFragment,
     field: i32,
-    stores: Vec<Arc<ObjectStore>>,
+    stores: Vec<Arc<Storage>>,
 }
 
 struct FragmentScanJob {
     id: u64,
     fragment: FileFragment,
-    dv_store: Option<Arc<ObjectStore>>,
+    dv_store: Option<Arc<Storage>>,
     unchanged_ref_jobs: Vec<UnchangedRefJob>,
     target_leaf_jobs: Vec<TargetLeafJob>,
 }
@@ -1197,7 +1197,7 @@ async fn scan_target_leaf(
     read_config: FragReadConfig,
     limiter: Arc<StoreConcurrencyLimiter>,
 ) -> Result<FragmentSubScan> {
-    let store_refs: Vec<&ObjectStore> = job.stores.iter().map(AsRef::as_ref).collect();
+    let store_refs: Vec<&Storage> = job.stores.iter().map(AsRef::as_ref).collect();
     let _permits = limiter.acquire_many(&store_refs).await?;
     let leaves = blob_leaf_paths(table.schema());
     let (_, ancestry) = leaves
@@ -1335,7 +1335,7 @@ async fn candidates(table: &Table, options: &PackEvacuationOptions) -> Result<Pl
     let mut producers = BTreeMap::<ObjectKey, HashSet<Column>>::new();
 
     let limiter = Arc::new(StoreConcurrencyLimiter::default());
-    limiter.register(&table.state.object_store);
+    limiter.register(&table.state.storage);
     let mut frag_jobs = Vec::new();
     for fragment in table.get_fragments() {
         let id = fragment.metadata().id;
@@ -1421,7 +1421,7 @@ async fn candidates(table: &Table, options: &PackEvacuationOptions) -> Result<Pl
                 }
             }
             if stores.is_empty() {
-                stores.push(table.state.object_store.clone());
+                stores.push(table.state.storage.clone());
             }
             target_leaf_jobs.push(TargetLeafJob {
                 fragment: fragment.clone(),
@@ -1440,7 +1440,7 @@ async fn candidates(table: &Table, options: &PackEvacuationOptions) -> Result<Pl
 
     let max_in_flight = table
         .state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_CANDIDATE_SCAN_CONCURRENCY);
     let frag_count = frag_jobs.len().max(1);
@@ -1552,7 +1552,7 @@ struct EligibleObject {
     key: ObjectKey,
     candidate: Candidate,
     limit: u64,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
 }
 
 async fn size_object(
@@ -1563,8 +1563,8 @@ async fn size_object(
     let _permit = limiter.acquire(&item.store).await?;
     let size = match item.store.size(&item.candidate.request.path).await {
         Ok(size) => size,
-        Err(error) if item.candidate.ranges.is_empty() && error.is_not_found() => 0,
-        Err(error) => return Err(error),
+        Err(lance_io::storage::Error::NotFound { .. }) if item.candidate.ranges.is_empty() => 0,
+        Err(error) => return Err(error.into()),
     };
     if item
         .candidate
@@ -1825,7 +1825,7 @@ impl<T> Future for AbortOnDropHandle<T> {
 }
 
 struct LazyPackReader {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     path: Path,
     size: u64,
     reader: OnceCell<Arc<dyn Reader>>,
@@ -1929,7 +1929,7 @@ impl PackWriterState<'_> {
             self.pack_limit = u64::MAX;
         }
         if self.writer.is_none() {
-            let output = &self.table.state.object_store;
+            let output = &self.table.state.storage;
             let next =
                 ManagedBlobWriter::try_new((**output).clone(), self.table.state.base.clone(), None)
                     .await?;
@@ -1989,7 +1989,7 @@ async fn copy_selected(
     inventory: &BlobPayloadInventory,
 ) -> Result<Relocations> {
     let limiter = Arc::new(StoreConcurrencyLimiter::default());
-    limiter.register(&table.state.object_store);
+    limiter.register(&table.state.storage);
     let mut keys = Vec::with_capacity(selected.len());
     let mut moved_by_obj = Vec::with_capacity(selected.len());
     let mut pending = VecDeque::new();
@@ -2106,7 +2106,7 @@ async fn copy_selected(
             let obj_idx = fetched.obj_idx;
             // Rotating a pack can PUT to the primary while later GETs are
             // still in flight. The completed fetch already released its permit.
-            let _output = limiter.acquire(&table.state.object_store).await?;
+            let _output = limiter.acquire(&table.state.storage).await?;
             write_fetched_unit(&mut writer_state, fetched, &mut moved_by_obj[obj_idx]).await?;
             continue;
         }
@@ -2187,8 +2187,8 @@ mod tests {
     }
 
     #[cfg(feature = "aws")]
-    use lance_io::object_store::{
-        ObjectStoreParams, ObjectStoreRegistry, storage_options::StorageOptionsAccessor,
+    use lance_io::storage::{
+        StorageParams, StorageRegistry, storage_options::StorageOptionsAccessor,
     };
 
     #[cfg(feature = "aws")]
@@ -2199,14 +2199,14 @@ mod tests {
             ("skip_signature".into(), "true".into()),
             ("use_opendal".into(), "true".into()),
         ]);
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
             ..Default::default()
         };
-        let (store, _) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (store, _) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "s3://bucket/table",
             &params,
         )
@@ -2226,7 +2226,7 @@ mod tests {
         objects: Vec<(&str, Vec<Column>)>,
         producers: &[(&str, &[Column])],
     ) -> Vec<String> {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let mut plan = Plan {
             coverage: HashMap::from([(1, vec![1]), (2, vec![2]), (3, vec![3])]),
             ..Default::default()
@@ -2315,10 +2315,10 @@ mod tests {
     async fn pins_distinguish_stores_with_the_same_path() {
         let mut bases = Bases::default();
         let key = bases.register(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("_blobs/shared.blob"),
         );
-        let other = bases.register(Arc::new(ObjectStore::memory()), key.path.clone());
+        let other = bases.register(Arc::new(Storage::memory()), key.path.clone());
         let key = bases.identity(&key).await.unwrap();
         let other = bases.identity(&other).await.unwrap();
         let mut pinned = PinnedObjects::default();
@@ -2430,13 +2430,13 @@ mod tests {
 
     #[tokio::test]
     async fn store_concurrency_limiter_dedups_by_counter_id_and_takes_min_cap() {
-        let base = ObjectStore::memory().with_io_parallelism(4).unwrap();
+        let base = Storage::memory().with_io_parallelism(4).unwrap();
         let alias = base.with_block_size(128 * 1024);
         assert_eq!(
             base.io_tracker().counter_id(),
             alias.io_tracker().counter_id()
         );
-        let other = ObjectStore::memory().with_io_parallelism(2).unwrap();
+        let other = Storage::memory().with_io_parallelism(2).unwrap();
         assert_ne!(
             base.io_tracker().counter_id(),
             other.io_tracker().counter_id()

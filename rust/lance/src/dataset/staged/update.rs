@@ -100,7 +100,7 @@ impl<'a> StagedUpdateBuilder<'a> {
                 Err(err) => {
                     artifacts
                         .reclaim(
-                            &self.tx.base.table_state.object_store,
+                            &self.tx.base.table_state.storage,
                             &self.tx.base.table_state.base,
                         )
                         .await;
@@ -171,7 +171,7 @@ impl<'a> StagedUpdateBuilder<'a> {
                 Err(err) => {
                     artifacts
                         .reclaim(
-                            &self.tx.base.table_state.object_store,
+                            &self.tx.base.table_state.storage,
                             &self.tx.base.table_state.base,
                         )
                         .await;

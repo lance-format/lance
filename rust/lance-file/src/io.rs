@@ -121,8 +121,15 @@ impl EncodingsIo for LanceEncodingsIo {
         self.decode_reservation.clone()
     }
 
+    fn reserve_payload_workspace(
+        &self,
+        bytes: u64,
+    ) -> lance_core::Result<Option<Arc<dyn Send + Sync>>> {
+        self.scheduler.reserve_payload_workspace(bytes)
+    }
+
     fn with_decode_budget(&self, bytes: u64) -> lance_core::Result<Option<Arc<dyn EncodingsIo>>> {
-        let reservation = self.scheduler.reserve_payload_workspace(bytes)?;
+        let reservation = self.reserve_payload_workspace(bytes)?;
         Ok(reservation.map(|reservation| {
             // A detached decoder may still hold page metadata after the reader
             // is gone. Keep the file's metadata charge with the decode lease.
@@ -195,17 +202,11 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> lance_encoding::SubmittedIoRequest {
+        if let Err(err) = self.scheduler.validate_ranges(&ranges) {
+            return lance_encoding::SubmittedIoRequest::Ready(Err(err), None);
+        }
         let read_chunk_size = self.effective_read_chunk_size();
         for range in &ranges {
-            if range.start > range.end {
-                return lance_encoding::SubmittedIoRequest::Ready(
-                    Err(lance_core::Error::invalid_input(format!(
-                        "Invalid read range {}..{}: start is after end",
-                        range.start, range.end
-                    ))),
-                    None,
-                );
-            }
             // Empty ranges skip the I/O layer in submit_request (avoiding
             // coalescing across out-of-bounds empty ranges like [99..100, 101..101]),
             // and oversized ranges require chunk splitting + reassembly.
@@ -231,18 +232,15 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
+        // Splitting below allocates in proportion to the range sizes.
+        if let Err(err) = self.scheduler.validate_ranges(&ranges) {
+            return futures::future::ready(Err(err)).boxed();
+        }
         if self.scheduler.has_payload_read_budget() {
             // Let the scheduler split and reassemble large requests within its
             // reservation. A second reassembly here would copy the leased bytes
             // into an uncharged allocation.
             return self.scheduler.submit_request(ranges, priority).boxed();
-        }
-        if let Some(invalid) = ranges.iter().find(|range| range.start > range.end) {
-            return futures::future::ready(Err(lance_core::Error::invalid_input(format!(
-                "Invalid read range {}..{}: start is after end",
-                invalid.start, invalid.end
-            ))))
-            .boxed();
         }
         let mut split_ranges = Vec::new();
         let mut split_indices = Vec::new(); // Track which original range each split came from
@@ -345,12 +343,12 @@ mod tests {
 
     /// A registry with the opt-in `file+direct` scheme registered (Linux only).
     /// `file+direct` is deliberately absent from the default registry.
-    fn direct_registry() -> Arc<lance_io::object_store::ObjectStoreRegistry> {
-        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+    fn direct_registry() -> Arc<lance_io::storage::StorageRegistry> {
+        let registry = Arc::new(lance_io::storage::StorageRegistry::default());
         #[cfg(target_os = "linux")]
         registry.insert(
             "file+direct",
-            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+            Arc::new(lance_io::storage::providers::local::FileStoreProvider),
         );
         registry
     }
@@ -361,7 +359,7 @@ mod tests {
         // copy piece size, so every split boundary is exercised.
         let data: Vec<u8> = (0..13 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect();
         let fs = FsFixture::default();
-        fs.object_store.put(&fs.tmp_path, &data).await.unwrap();
+        fs.storage.put(&fs.tmp_path, &data).await.unwrap();
         let scheduler = fs
             .scheduler
             .open_file(&fs.tmp_path, &CachedFileSize::unknown())
@@ -382,6 +380,43 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_read_past_end_of_file_is_rejected_before_splitting(
+        #[values(false, true)] sync: bool,
+    ) {
+        let fs = FsFixture::default();
+        fs.storage.put(&fs.tmp_path, &[0; 100]).await.unwrap();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(scheduler).with_read_chunk_size(16);
+
+        // Splitting the second range into 16-byte chunks would exhaust memory.
+        let ranges = vec![0..10, 0..(1 << 62)];
+        let result = if sync {
+            match io.submit_request_or_sync(ranges, 0) {
+                lance_encoding::SubmittedIoRequest::Ready(res, _guard) => res,
+                lance_encoding::SubmittedIoRequest::Pending(fut) => fut.await,
+            }
+        } else {
+            io.submit_request(ranges, 0).await
+        };
+        let error = result.expect_err("a range past the end of the file must be rejected");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("past the end of the file (100 bytes)"),
+            "unexpected error: {error}"
+        );
+    }
+
     // A 32 MiB read (a Lance 2.0 page) is split into 8 MiB chunks, then 16 MiB
     // IOPs, on a buffered store, and read as one IOP on a direct-I/O store.
     #[rstest]
@@ -396,7 +431,7 @@ mod tests {
         std::fs::write(&file_path, &data).unwrap();
 
         let uri = format!("{scheme}://{}", file_path.display());
-        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+        let (store, path) = lance_io::storage::Storage::from_uri_and_params(
             direct_registry(),
             &uri,
             &Default::default(),
@@ -482,7 +517,7 @@ mod tests {
         drop(file);
 
         let uri = format!("{scheme}://{file_path}");
-        let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+        let (store, path) = lance_io::storage::Storage::from_uri_and_params(
             direct_registry(),
             &uri,
             &Default::default(),
@@ -541,12 +576,12 @@ mod tests {
     #[tokio::test]
     async fn test_submit_request_or_sync_mixed_empty_range_at_eof() {
         use bytes::Bytes;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::utils::CachedFileSize;
-        use object_store::path::Path;
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("hundred_bytes");
         let payload: Vec<u8> = (0u8..100).collect();
         store.put(&path, &payload).await.unwrap();
@@ -579,10 +614,10 @@ mod tests {
 
         use bytes::Bytes;
         use futures::future::BoxFuture;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::Reader;
-        use object_store::path::Path;
 
         #[derive(Debug)]
         struct AlwaysHitSyncReader {
@@ -607,14 +642,14 @@ mod tests {
             fn io_parallelism(&self) -> usize {
                 4
             }
-            fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
                 let len = self.data.len();
                 Box::pin(async move { Ok(len) })
             }
             fn try_get_range_sync(
                 &self,
                 range: std::ops::Range<u64>,
-            ) -> Option<object_store::Result<Bytes>> {
+            ) -> Option<lance_io::storage::Result<Bytes>> {
                 Some(Ok(self
                     .data
                     .slice(range.start as usize..range.end as usize)))
@@ -622,12 +657,12 @@ mod tests {
             fn get_range(
                 &self,
                 range: std::ops::Range<usize>,
-            ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
                 self.async_reads.fetch_add(1, Ordering::AcqRel);
                 let bytes = self.data.slice(range);
                 Box::pin(async move { Ok(bytes) })
             }
-            fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
                 let data = self.data.clone();
                 Box::pin(async move { Ok(data) })
             }
@@ -639,7 +674,7 @@ mod tests {
             path: Path::from("bp_enc_io"),
             async_reads: async_reads.clone(),
         });
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store, SchedulerConfig::new(1024));
         let file = scheduler.open_reader(reader).with_block_size(1);
         let io = LanceEncodingsIo::new(file);
@@ -693,10 +728,34 @@ mod tests {
 
     #[tokio::test]
     async fn test_lance_encodings_io_enables_cloud_burst_coalescing() {
-        use lance_io::object_store::{ObjectStore, uri_to_url};
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-        use object_store::path::Path;
+        use lance_io::storage::{BackendConfig, Path};
+        use lance_io::storage::{
+            Storage, StorageParams, StorageProvider, StorageRegistry,
+            providers::memory::MemoryStoreProvider,
+        };
         use std::ops::Range;
+
+        #[derive(Debug)]
+        struct CloudMemoryProvider;
+
+        #[async_trait::async_trait]
+        impl StorageProvider for CloudMemoryProvider {
+            async fn new_backend(
+                &self,
+                base_path: url::Url,
+                params: &StorageParams,
+            ) -> lance_core::Result<BackendConfig> {
+                let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+                config.scheme = "s3".to_string();
+                config.is_local = false;
+                config.is_remote = true;
+                config.block_size = 64 * 1024;
+                config.io_parallelism = 4;
+                config.list_is_lexically_ordered = true;
+                Ok(config)
+            }
+        }
 
         let num_ranges = 24usize;
         let range_len = 32 * 1024u64;
@@ -709,22 +768,18 @@ mod tests {
             .collect();
         let path = Path::from("encodings_burst_test.bin");
 
-        let mem = Arc::new(object_store::memory::InMemory::new());
-        let cloud_store = Arc::new(
-            ObjectStore::new(
-                mem,
-                uri_to_url("s3://test-bucket/").unwrap(),
-                None,
-                None,
-                false,
-                true,
-                4,
-                1,
-                None,
-            )
-            .with_io_parallelism(4)
-            .unwrap(),
-        );
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert("s3", Arc::new(CloudMemoryProvider));
+        let (cloud_store, _) = Storage::from_uri_and_params(
+            registry,
+            "s3://test-bucket/",
+            &StorageParams {
+                io_parallelism: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         cloud_store.put(&path, &payload).await.unwrap();
 
         let scheduler = ScanScheduler::new(

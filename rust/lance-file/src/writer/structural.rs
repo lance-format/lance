@@ -10,14 +10,23 @@ use std::{
     },
 };
 
-use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
-use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, OffsetSizeTrait,
+    RecordBatch, StructArray, make_array,
+};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::{FutureExt, StreamExt, stream::FuturesOrdered};
+use futures::{
+    FutureExt, Stream, StreamExt,
+    stream::{self, BoxStream, FuturesOrdered},
+};
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
-    utils::bit::pad_bytes,
+    utils::{
+        bit::pad_bytes,
+        tokio::{cpu_work_owner, get_num_compute_intensive_cpus, with_cpu_work_owner},
+    },
 };
 use lance_encoding::{
     decoder::PageEncoding,
@@ -28,9 +37,13 @@ use lance_encoding::{
     format::pb23::value_plane::Codec,
     repdef::RepDefBuilder,
 };
-use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
+use lance_io::storage::Path;
+use lance_io::{
+    spill::{SpillResources, SpillStore},
+    storage::Storage,
+    traits::Writer as ObjectWriter,
+};
 use log::{debug, warn};
-use object_store::path::Path;
 use prost::Message;
 use prost_types::Any;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -45,6 +58,11 @@ use crate::{
     },
 };
 
+use super::{
+    page_metadata::{MetadataSpill, ResourceMetadata, resident_page_bytes},
+    resources::DEFERRED_BATCH_RESERVATION,
+};
+
 mod page_buffer_tail;
 
 use page_buffer_tail::{DEFERRED_BUFFER_OFFSET, PageBufferTail};
@@ -55,12 +73,127 @@ const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
 // retained as a best-effort memory bound and is not a grammar decision.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
+// Pages encoded ahead of the writer, about 512 MiB at the default page size. Large
+// pages also split their compression across the CPU pool, so more slots add memory
+// faster than throughput on large hosts.
+const MAX_IN_FLIGHT_PAGES: usize = 16;
+
 // Total in-memory budget for serialized page metadata before spill.
 const DEFAULT_SPILL_BUFFER_LIMIT: usize = 256 * 1024;
 
+// Upper bounds on concurrently prefetched spilled metadata chunks and their
+// combined in-flight byte size.
+const MAX_SPILL_PREFETCH_CHUNKS: usize = 64;
+const MAX_SPILL_PREFETCH_BYTES: usize = 16 * 1024 * 1024;
+
+struct SpillChunkPrefetcher<'a> {
+    reader: &'a dyn lance_io::traits::Reader,
+    chunks: &'a [Vec<(u64, usize)>],
+    next_col: usize,
+    next_chunk: usize,
+    in_flight: FuturesOrdered<futures::future::BoxFuture<'static, (usize, Result<Bytes>)>>,
+    in_flight_bytes: usize,
+    max_concurrency: usize,
+    max_bytes: usize,
+}
+
+impl<'a> SpillChunkPrefetcher<'a> {
+    fn new(
+        reader: &'a dyn lance_io::traits::Reader,
+        chunks: &'a [Vec<(u64, usize)>],
+        io_parallelism: usize,
+    ) -> Self {
+        Self::with_limits(
+            reader,
+            chunks,
+            io_parallelism.clamp(1, MAX_SPILL_PREFETCH_CHUNKS),
+            MAX_SPILL_PREFETCH_BYTES,
+        )
+    }
+
+    fn with_limits(
+        reader: &'a dyn lance_io::traits::Reader,
+        chunks: &'a [Vec<(u64, usize)>],
+        max_concurrency: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            reader,
+            chunks,
+            next_col: 0,
+            next_chunk: 0,
+            in_flight: FuturesOrdered::new(),
+            in_flight_bytes: 0,
+            max_concurrency: max_concurrency.max(1),
+            max_bytes,
+        }
+    }
+
+    fn fill(&mut self) {
+        while self.in_flight.len() < self.max_concurrency {
+            let Some((offset, len)) = self.peek_next() else {
+                break;
+            };
+            if !self.in_flight.is_empty()
+                && self.in_flight_bytes.saturating_add(len) > self.max_bytes
+            {
+                break;
+            }
+            self.advance();
+            self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
+            let fut = self.reader.get_range_u64(offset..offset + len as u64);
+            self.in_flight.push_back(
+                async move {
+                    let result = fut.await.map_err(|error| Error::io_source(Box::new(error)));
+                    (len, result)
+                }
+                .boxed(),
+            );
+        }
+    }
+
+    fn peek_next(&mut self) -> Option<(u64, usize)> {
+        while self.next_col < self.chunks.len() {
+            if let Some(&entry) = self.chunks[self.next_col].get(self.next_chunk) {
+                return Some(entry);
+            }
+            self.next_col += 1;
+            self.next_chunk = 0;
+        }
+        None
+    }
+
+    fn advance(&mut self) {
+        self.next_chunk += 1;
+        if self.next_chunk >= self.chunks[self.next_col].len() {
+            self.next_col += 1;
+            self.next_chunk = 0;
+        }
+    }
+
+    async fn next_column_pages(
+        &mut self,
+        num_chunks: usize,
+    ) -> Result<Vec<pbfile::column_metadata::Page>> {
+        let mut pages = Vec::new();
+        for _ in 0..num_chunks {
+            self.fill();
+            let (len, result) = self
+                .in_flight
+                .next()
+                .await
+                .ok_or_else(|| Error::internal("spill chunk prefetcher exhausted early"))?;
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
+            let data = result?;
+            pages.extend(decode_spilled_chunk(&data)?);
+        }
+        Ok(pages)
+    }
+}
+
 struct PageMetadataSpill {
     writer: Box<dyn ObjectWriter>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     path: Path,
     position: u64,
     column_buffers: Vec<Vec<u8>>,
@@ -70,11 +203,11 @@ struct PageMetadataSpill {
 }
 
 impl PageMetadataSpill {
-    async fn new(object_store: Arc<ObjectStore>, path: Path, num_columns: usize) -> Result<Self> {
-        let writer = object_store.create(&path).await?;
+    async fn new(storage: Arc<Storage>, path: Path, num_columns: usize) -> Result<Self> {
+        let writer = storage.create(&path).await?;
         Ok(Self {
             writer,
-            object_store,
+            storage,
             path,
             position: 0,
             column_buffers: vec![Vec::new(); num_columns],
@@ -156,7 +289,7 @@ fn decode_spilled_chunk(data: &Bytes) -> Result<Vec<pbfile::column_metadata::Pag
 }
 
 enum PageSpillState {
-    Pending(Arc<ObjectStore>, Path),
+    Pending(Arc<Storage>, Path),
     Active(PageMetadataSpill),
 }
 
@@ -221,6 +354,7 @@ pub struct StructuralFileSink {
     active_gbo_stream: Option<ActiveGboStream>,
     page_spill: Option<PageSpillState>,
     page_buffer_tail: Option<PageBufferTail>,
+    resource_metadata: Option<ResourceMetadata>,
 }
 
 impl StructuralFileSink {
@@ -235,7 +369,33 @@ impl StructuralFileSink {
             active_gbo_stream: None,
             page_spill: None,
             page_buffer_tail: None,
+            resource_metadata: None,
         }
+    }
+
+    pub fn set_resources(
+        &mut self,
+        resources: Arc<dyn SpillResources>,
+        scratch: Option<Arc<dyn SpillStore>>,
+    ) {
+        self.page_buffer_tail = None;
+        self.resource_metadata = Some(ResourceMetadata {
+            resources,
+            leases: Vec::new(),
+            spill: scratch.map(MetadataSpill::new),
+        });
+    }
+
+    pub fn has_resources(&self) -> bool {
+        self.resource_metadata.is_some()
+    }
+
+    fn reserve_global_buffer_entry(&mut self) -> Result<()> {
+        if let Some(metadata) = &mut self.resource_metadata {
+            // Placement, Vec capacity growth and both final offset tables.
+            metadata.retain("global buffer metadata", 256)?;
+        }
+        Ok(())
     }
 
     pub fn check_no_active_gbo_stream(&self) -> Result<()> {
@@ -295,13 +455,20 @@ impl StructuralFileSink {
         self
     }
 
-    pub fn with_page_metadata_spill(&mut self, object_store: Arc<ObjectStore>, path: Path) {
-        self.page_spill = Some(PageSpillState::Pending(object_store, path));
+    pub fn with_page_metadata_spill(&mut self, storage: Arc<Storage>, path: Path) {
+        self.page_spill = Some(PageSpillState::Pending(storage, path));
     }
 
     pub fn initialize_columns(&mut self, num_columns: u32) {
         self.num_columns = num_columns;
         self.column_metadata = vec![initial_column_metadata(); num_columns as usize];
+        if let Some(spill) = self
+            .resource_metadata
+            .as_mut()
+            .and_then(|m| m.spill.as_mut())
+        {
+            spill.initialize(num_columns as usize);
+        }
     }
 
     pub fn initialize_with_external_metadata(
@@ -418,6 +585,19 @@ impl StructuralFileSink {
             priority: encoded_page.row_number,
         };
         let column_index = encoded_page.column_idx as usize;
+        if let Some(metadata) = &mut self.resource_metadata {
+            if let Some(spill) = &mut metadata.spill {
+                return spill
+                    .append(
+                        column_index,
+                        &page,
+                        &metadata.resources,
+                        &mut metadata.leases,
+                    )
+                    .await;
+            }
+            metadata.retain("resident page metadata", resident_page_bytes(&page)?)?;
+        }
         if matches!(&self.page_spill, Some(PageSpillState::Pending(..))) {
             let Some(PageSpillState::Pending(store, path)) = self.page_spill.take() else {
                 unreachable!()
@@ -437,7 +617,7 @@ impl StructuralFileSink {
     #[instrument(skip_all, level = "debug")]
     pub async fn write_pages(
         &mut self,
-        mut encoding_tasks: FuturesOrdered<EncodeTask>,
+        mut encoded_pages: impl Stream<Item = Result<EncodedPage>> + Unpin,
     ) -> Result<()> {
         self.check_no_active_gbo_stream()?;
         let guard = self.arm_poison_guard()?;
@@ -445,11 +625,11 @@ impl StructuralFileSink {
         // Dropping them on the first error would detach that work. Stop writes
         // after failure but retain and drain every accepted encoder join.
         let mut first_error = None;
-        while let Some(encoding_task) = encoding_tasks.next().await {
+        while let Some(encoded_page) = encoded_pages.next().await {
             if first_error.is_some() {
                 continue;
             }
-            let result = match encoding_task {
+            let result = match encoded_page {
                 Ok(page) => self.write_page(page).await,
                 Err(error) => Err(error),
             };
@@ -490,6 +670,7 @@ impl StructuralFileSink {
 
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         let position = self.align_to_64().await?;
         let len = buffer.len() as u64;
         self.write_aligned_buffer(&buffer).await?;
@@ -501,6 +682,7 @@ impl StructuralFileSink {
     pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.check_not_poisoned()?;
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         self.global_buffers
             .push(GlobalBufferPlacement::TailPending(buffer));
         Ok(self.global_buffers.len() as u32)
@@ -509,6 +691,7 @@ impl StructuralFileSink {
     pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
         self.check_not_poisoned()?;
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         let start = self.align_to_64().await?;
         self.active_gbo_stream = Some(ActiveGboStream { start, len: 0 });
         Ok(start)
@@ -604,33 +787,35 @@ impl StructuralFileSink {
     }
 
     pub async fn write_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        if self.has_resources() {
+            return self.write_charged_column_metadatas().await;
+        }
         const METADATA_FLUSH_THRESHOLD: usize = 256 * 1024;
         let guard = self.arm_poison_guard()?;
         let metadatas = std::mem::take(&mut self.column_metadata);
         let spill_state = self.page_spill.take();
-        let (spill_chunks, spill_reader) =
+        let (spill_chunks, spill_reader, spill_io_parallelism) =
             if let Some(PageSpillState::Active(mut spill)) = spill_state {
                 spill.shutdown_writer().await?;
-                let reader = spill.object_store.open(&spill.path).await?;
+                let reader = spill.storage.open(&spill.path).await?;
+                let io_parallelism = spill.storage.io_parallelism();
                 let chunks = std::mem::take(&mut spill.column_chunks);
-                (chunks, Some(reader))
+                (chunks, Some(reader), io_parallelism)
             } else {
-                (Vec::new(), None)
+                (Vec::new(), None, 1)
             };
+
+        let mut prefetcher = spill_reader
+            .as_deref()
+            .map(|reader| SpillChunkPrefetcher::new(reader, &spill_chunks, spill_io_parallelism));
 
         let mut metadata_positions = Vec::with_capacity(metadatas.len());
         let mut staged = Vec::with_capacity(METADATA_FLUSH_THRESHOLD.min(metadatas.len() * 256));
         for (column_index, mut metadata) in metadatas.into_iter().enumerate() {
-            if let Some(reader) = &spill_reader {
-                let mut pages = Vec::new();
-                for &(offset, len) in &spill_chunks[column_index] {
-                    let data = reader
-                        .get_range_u64(offset..offset + len as u64)
-                        .await
-                        .map_err(|error| Error::io_source(Box::new(error)))?;
-                    pages.extend(decode_spilled_chunk(&data)?);
-                }
-                metadata.pages = pages;
+            if let Some(prefetcher) = prefetcher.as_mut() {
+                metadata.pages = prefetcher
+                    .next_column_pages(spill_chunks[column_index].len())
+                    .await?;
             }
             if let Some(tail) = &self.page_buffer_tail {
                 tail.relocate(column_index as u32, &mut metadata.pages)?;
@@ -653,6 +838,35 @@ impl StructuralFileSink {
         self.page_buffer_tail = None;
         guard.disarm();
         Ok(metadata_positions)
+    }
+
+    async fn write_charged_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        let guard = self.arm_poison_guard()?;
+        let mut position = self.current_position().await?;
+        let pages = match self
+            .resource_metadata
+            .as_mut()
+            .and_then(|metadata| metadata.spill.as_mut())
+        {
+            Some(spill) => spill.seal().await?,
+            None => None,
+        };
+        let columns = std::mem::take(&mut self.column_metadata);
+        let mut offsets = Vec::with_capacity(columns.len());
+        for (index, column) in columns.into_iter().enumerate() {
+            let header = column.encode_to_vec();
+            self.writer.write_all(&header).await?;
+            let mut len = header.len() as u64;
+            drop(header);
+            if let Some(pages) = &pages {
+                len += pages.copy_column(index, self.writer.as_mut()).await?;
+            }
+            offsets.push((position, len));
+            position += len;
+        }
+        self.position = Some(position);
+        guard.disarm();
+        Ok(offsets)
     }
 
     pub async fn write_offset_table(&mut self, offsets: &[(u64, u64)]) -> Result<u64> {
@@ -810,14 +1024,14 @@ impl EncodingPipeline {
     /// `reachable` marks the slots a valid parent can actually see, or `None`
     /// at the top level where every slot is reachable.
     ///
-    /// A null struct or fixed-size-list slot leaves its children undefined, so
-    /// a child null there
-    /// says nothing about whether the child is nullable. Arrow draws the line
+    /// A null struct, fixed-size-list, variable-size-list, or map slot leaves
+    /// its children undefined, and slicing a variable-size list or map leaves
+    /// unreferenced entries in the backing child array. Arrow draws the line
     /// the same way -- `StructArray::try_new` rejects only nulls in a
     /// non-nullable child that the parent's null mask does not cover -- and a
     /// reader is free to hand back nulls under a null parent for a column this
-    /// writer produced with values there. Judging those would make a column
-    /// unwritable after a round trip.
+    /// writer produced with values there. Judging unreachable children would
+    /// make a column unwritable after slicing or a round trip.
     ///
     /// Nulls are read through `logical_nulls`, which is what Arrow validates
     /// against. A dictionary key pointing at a null value is a null the
@@ -855,8 +1069,33 @@ impl EncodingPipeline {
                 child_nulls.as_ref().map(NullBuffer::inner),
             );
         }
-        // Variable-size list children are addressed through offsets, so the
-        // parent's validity does not map directly onto their slots.
+        if let Some(parent) = array.as_any().downcast_ref::<ListArray>() {
+            return Self::verify_offset_list_nullability(
+                parent.offsets(),
+                parent.values().as_ref(),
+                &field.children[0],
+                nulls.as_ref(),
+                reachable,
+            );
+        }
+        if let Some(parent) = array.as_any().downcast_ref::<LargeListArray>() {
+            return Self::verify_offset_list_nullability(
+                parent.offsets(),
+                parent.values().as_ref(),
+                &field.children[0],
+                nulls.as_ref(),
+                reachable,
+            );
+        }
+        if let Some(parent) = array.as_any().downcast_ref::<MapArray>() {
+            return Self::verify_offset_list_nullability(
+                parent.offsets(),
+                parent.entries(),
+                &field.children[0],
+                nulls.as_ref(),
+                reachable,
+            );
+        }
         let Some(parent) = array.as_any().downcast_ref::<StructArray>() else {
             for (child_field, child_array) in
                 field.children.iter().zip(array.to_data().child_data())
@@ -887,6 +1126,51 @@ impl EncodingPipeline {
             )?;
         }
         Ok(())
+    }
+
+    fn verify_offset_list_nullability<O: OffsetSizeTrait>(
+        offsets: &[O],
+        values: &dyn Array,
+        child_field: &Field,
+        nulls: Option<&NullBuffer>,
+        reachable: Option<&BooleanBuffer>,
+    ) -> Result<()> {
+        if offsets.len() <= 1 {
+            return Ok(());
+        }
+        let start = offsets[0].as_usize();
+        let end = offsets[offsets.len() - 1].as_usize();
+        if start == end {
+            return Ok(());
+        }
+        let trimmed = values.slice(start, end - start);
+        if nulls.is_none_or(|n| n.null_count() == 0) && reachable.is_none() {
+            return Self::verify_field_nullability_where_reachable(
+                trimmed.as_ref(),
+                child_field,
+                None,
+            );
+        }
+        let mut child_reachable = BooleanBufferBuilder::new(end - start);
+        let mut any_reachable = false;
+        for (i, window) in offsets.windows(2).enumerate() {
+            let slot_len = window[1].as_usize() - window[0].as_usize();
+            if slot_len > 0 {
+                let slot_valid =
+                    nulls.is_none_or(|n| n.is_valid(i)) && reachable.is_none_or(|r| r.value(i));
+                any_reachable |= slot_valid;
+                child_reachable.append_n(slot_len, slot_valid);
+            }
+        }
+        if !any_reachable {
+            return Ok(());
+        }
+        let child_reachable = child_reachable.finish();
+        Self::verify_field_nullability_where_reachable(
+            trimmed.as_ref(),
+            child_field,
+            Some(&child_reachable),
+        )
     }
 
     /// Resolve each schema field's array from `batch` using the column indices
@@ -961,7 +1245,7 @@ impl EncodingPipeline {
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
         match self.schedule_batch(batch, sink, false, false).await? {
-            Some(encoding_tasks) => sink.write_pages(encoding_tasks).await,
+            Some(encoded_pages) => sink.write_pages(encoded_pages).await,
             None => Ok(()),
         }
     }
@@ -991,7 +1275,7 @@ impl EncodingPipeline {
         sink: &mut StructuralFileSink,
         pages_pending: bool,
         eager: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         self.schedule_batch_inner(batch, sink, pages_pending, eager, false)
             .await
     }
@@ -1003,7 +1287,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
         flush_tail_before_write: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         self.schedule_batch_inner(batch, sink, pages_pending, eager, flush_tail_before_write)
             .await
     }
@@ -1015,7 +1299,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
         flush_tail_before_write: bool,
-    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+    ) -> Result<Option<EncodedPages>> {
         sink.check_no_active_gbo_stream()?;
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
@@ -1033,6 +1317,11 @@ impl EncodingPipeline {
             .check_and_resolve_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
+            if sink.has_resources()
+                && let Some(expected_types) = &mut self.expected_types
+            {
+                expected_types.clear_batch();
+            }
             return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
@@ -1047,6 +1336,12 @@ impl EncodingPipeline {
         // exactly what the encoder writes.
         let field_arrays = Self::field_arrays_from_indices(schema, batch, resolved_indices)?;
         self.verify_nullability(&field_arrays)?;
+        if sink.has_resources() {
+            if let Some(expected_types) = &mut self.expected_types {
+                expected_types.clear_batch();
+            }
+            self.prepare_for_flush();
+        }
 
         if flush_tail_before_write {
             sink.flush_page_buffer_tail().await?;
@@ -1068,11 +1363,31 @@ impl EncodingPipeline {
         for external_buffer in external_buffers {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        let encoding_tasks = encoding_tasks
-            .into_iter()
-            .flatten()
-            .map(|task| if eager { spawn_eagerly(task) } else { task })
-            .collect::<FuturesOrdered<_>>();
+        let encoded_pages = if eager {
+            let owner = cpu_work_owner();
+            let tasks = encoding_tasks
+                .into_iter()
+                .flatten()
+                .map(|task| {
+                    let task = match &owner {
+                        Some(owner) => with_cpu_work_owner(owner.clone(), task).boxed(),
+                        None => task,
+                    };
+                    spawn_eagerly(task)
+                })
+                .collect::<FuturesOrdered<_>>();
+            // Keep the reservation with queued output after encoding. The
+            // invocation waits only for active work and can return before the
+            // caller drains or drops the writer.
+            let workspace = DEFERRED_BATCH_RESERVATION.try_with(Arc::clone).ok();
+            tasks
+                .inspect(move |_| {
+                    let _workspace = &workspace;
+                })
+                .boxed()
+        } else {
+            encode_in_order(encoding_tasks)
+        };
 
         if self.rows_written.checked_add(num_rows).is_none() {
             return Err(Error::invalid_input_source(format!(
@@ -1084,7 +1399,7 @@ impl EncodingPipeline {
             *field_rows += num_rows;
         }
         self.rows_written += num_rows;
-        Ok(Some(encoding_tasks))
+        Ok(Some(encoded_pages))
     }
 
     pub async fn write_column(
@@ -1129,16 +1444,12 @@ impl EncodingPipeline {
         for external_buffer in external_buffers.take_buffers() {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        let encoding_tasks = encoding_tasks
-            .into_iter()
-            .flatten()
-            .collect::<FuturesOrdered<_>>();
         for (field_index, array) in &fields {
             let new_total = self.field_rows_written[*field_index] + array.len() as u64;
             self.field_rows_written[*field_index] = new_total;
             self.rows_written = self.rows_written.max(new_total);
         }
-        sink.write_pages(encoding_tasks).await
+        sink.write_pages(encode_in_order(encoding_tasks)).await
     }
 
     pub async fn flush(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
@@ -1153,13 +1464,7 @@ impl EncodingPipeline {
         for external_buffer in external_buffers.take_buffers() {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
-        sink.write_pages(
-            encoding_tasks
-                .into_iter()
-                .flatten()
-                .collect::<FuturesOrdered<_>>(),
-        )
-        .await
+        sink.write_pages(encode_in_order(encoding_tasks)).await
     }
 
     pub async fn finish_encoders(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
@@ -1379,8 +1684,8 @@ mod tests {
 
     #[tokio::test]
     async fn flushed_page_buffers_are_no_longer_pending() {
-        let store = lance_io::object_store::ObjectStore::memory();
-        let path = object_store::path::Path::from("page-buffer-tail.lance");
+        let store = lance_io::storage::Storage::memory();
+        let path = lance_io::storage::Path::from("page-buffer-tail.lance");
         let mut writer = store.create(&path).await.unwrap();
         let mut tail = PageBufferTail::new(1024);
         writer.write_all(&[1]).await.unwrap();
@@ -1403,9 +1708,9 @@ mod tests {
 
     #[tokio::test]
     async fn page_encoder_failure_drains_remaining_work() {
-        let store = lance_io::object_store::ObjectStore::memory();
+        let store = lance_io::storage::Storage::memory();
         let writer = store
-            .create(&object_store::path::Path::from("failure.lance"))
+            .create(&lance_io::storage::Path::from("failure.lance"))
             .await
             .unwrap();
         let mut sink = super::StructuralFileSink::new(writer);
@@ -1439,8 +1744,8 @@ mod tests {
 
     #[tokio::test]
     async fn sparse_columns_share_the_metadata_spill_budget() {
-        let store = Arc::new(lance_io::object_store::ObjectStore::memory());
-        let path = object_store::path::Path::from("columns.spill");
+        let store = Arc::new(lance_io::storage::Storage::memory());
+        let path = lance_io::storage::Path::from("columns.spill");
         let mut spill = super::PageMetadataSpill::new(store.clone(), path.clone(), 4096)
             .await
             .unwrap();
@@ -1620,6 +1925,298 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn list_and_large_list_child_nulls_follow_slice_and_reachability() {
+        use arrow_array::{Int32Array, LargeListArray, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        let nullable_item = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        let non_null_item = Arc::new(ArrowField::new("item", DataType::Int32, false));
+
+        // 1. Sliced ListArray: row 0 is [1, 2], row 1 (outside slice) is [None].
+        let list = ListArray::new(
+            nullable_item.clone(),
+            OffsetBuffer::new(vec![0i32, 2, 3].into()),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None])),
+            None,
+        );
+        let list_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "xs",
+            DataType::List(non_null_item.clone()),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&list.slice(0, 1), &list_schema.fields[0])
+            .unwrap();
+        // Empty slice of a list whose backing values contain nulls is valid.
+        EncodingPipeline::verify_field_nullability(&list.slice(0, 0), &list_schema.fields[0])
+            .unwrap();
+        // Slicing onto the row containing None must still fail.
+        let err =
+            EncodingPipeline::verify_field_nullability(&list.slice(1, 1), &list_schema.fields[0])
+                .unwrap_err();
+        assert!(err.to_string().contains("`item`"), "{err}");
+
+        // 2. NULL list slot masking underlying [None] element; valid slot is [1, 2].
+        let list_with_null_slot = ListArray::new(
+            nullable_item.clone(),
+            OffsetBuffer::new(vec![0i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        EncodingPipeline::verify_field_nullability(&list_with_null_slot, &list_schema.fields[0])
+            .unwrap();
+        // Visible null in the non-null slot must still be rejected.
+        let list_with_visible_null = ListArray::new(
+            nullable_item.clone(),
+            OffsetBuffer::new(vec![0i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), None])),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let err = EncodingPipeline::verify_field_nullability(
+            &list_with_visible_null,
+            &list_schema.fields[0],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`item`"), "{err}");
+
+        // 3. NULL parent struct masking a non-null list slot containing [None].
+        let struct_with_list = StructArray::new(
+            Fields::from(vec![ArrowField::new(
+                "xs",
+                DataType::List(nullable_item.clone()),
+                true,
+            )]),
+            vec![Arc::new(ListArray::new(
+                nullable_item.clone(),
+                OffsetBuffer::new(vec![0i32, 1, 3].into()),
+                Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+                None,
+            ))],
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let struct_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Struct(Fields::from(vec![ArrowField::new(
+                "xs",
+                DataType::List(non_null_item.clone()),
+                true,
+            )])),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&struct_with_list, &struct_schema.fields[0])
+            .unwrap();
+
+        // 4. LargeListArray: sliced and NULL-masked cases.
+        let large_list = LargeListArray::new(
+            nullable_item,
+            OffsetBuffer::new(vec![0i64, 1, 3, 4].into()),
+            Arc::new(Int32Array::from(vec![None, Some(10), Some(20), None])),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let large_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "xs",
+            DataType::LargeList(non_null_item),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(
+            &large_list.slice(0, 2),
+            &large_schema.fields[0],
+        )
+        .unwrap();
+        let err = EncodingPipeline::verify_field_nullability(
+            &large_list.slice(1, 2),
+            &large_schema.fields[0],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`item`"), "{err}");
+    }
+
+    #[test]
+    fn map_and_nested_list_child_nulls_follow_slice_and_reachability() {
+        use arrow_array::{Int32Array, ListArray, MapArray, StringArray};
+        use arrow_buffer::OffsetBuffer;
+
+        // 1. MapArray: row 0 is NULL map masking a null value; row 1 is {"a": 1};
+        //    row 2 (outside slice) has a null value.
+        let entry_fields_nullable = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", DataType::Int32, true),
+        ]);
+        let entries = StructArray::new(
+            entry_fields_nullable.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0", "a", "k2"])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![None, Some(1), None])) as ArrayRef,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                DataType::Struct(entry_fields_nullable),
+                false,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2, 3].into()),
+            entries,
+            Some(NullBuffer::from(vec![false, true, true])),
+            false,
+        );
+        let map_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "m",
+            DataType::Map(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        ArrowField::new("key", DataType::Utf8, false),
+                        ArrowField::new("value", DataType::Int32, false),
+                    ])),
+                    false,
+                )),
+                false,
+            ),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&map.slice(0, 2), &map_schema.fields[0])
+            .unwrap();
+        let err =
+            EncodingPipeline::verify_field_nullability(&map.slice(1, 2), &map_schema.fields[0])
+                .unwrap_err();
+        assert!(err.to_string().contains("`value`"), "{err}");
+
+        // 2. Nested List<List<Int32 NOT NULL>> where outer row 0 is NULL masking an
+        //    inner list [None], and outer row 1 is [[1, 2]].
+        let inner_nullable = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        let inner = ListArray::new(
+            inner_nullable.clone(),
+            OffsetBuffer::new(vec![0i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+            None,
+        );
+        let outer = ListArray::new(
+            Arc::new(ArrowField::new(
+                "item",
+                DataType::List(inner_nullable),
+                true,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2].into()),
+            Arc::new(inner),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let nested_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "nested",
+            DataType::List(Arc::new(ArrowField::new(
+                "item",
+                DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, false))),
+                false,
+            ))),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&outer, &nested_schema.fields[0]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_2_writer_accepts_sliced_and_null_masked_non_null_lists_and_maps() {
+        use arrow_array::{Array, Int32Array, ListArray, MapArray, RecordBatch, StringArray};
+        use arrow_buffer::OffsetBuffer;
+        use lance_io::storage::{Path, Storage};
+
+        let storage = Storage::memory();
+        let target_arrow = ArrowSchema::new(vec![
+            ArrowField::new(
+                "xs",
+                DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, false))),
+                true,
+            ),
+            ArrowField::new(
+                "m",
+                DataType::Map(
+                    Arc::new(ArrowField::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Int32, false),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+        ]);
+        let lance_schema = Schema::try_from(&target_arrow).unwrap();
+
+        let list = ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0i32, 1, 3, 4].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), Some(2), None])),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let entry_fields = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", DataType::Int32, true),
+        ]);
+        let map = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                DataType::Struct(entry_fields.clone()),
+                false,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2, 3].into()),
+            StructArray::new(
+                entry_fields,
+                vec![
+                    Arc::new(StringArray::from(vec!["k0", "k1", "k2"])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![None, Some(42), None])) as ArrayRef,
+                ],
+                None,
+            ),
+            Some(NullBuffer::from(vec![false, true, true])),
+            false,
+        );
+        let full_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("xs", list.data_type().clone(), true),
+                ArrowField::new("m", map.data_type().clone(), true),
+            ])),
+            vec![Arc::new(list) as ArrayRef, Arc::new(map) as ArrayRef],
+        )
+        .unwrap();
+
+        // Slice to rows [0, 1]: row 0 has NULL list & NULL map masking underlying nulls;
+        // row 1 has valid [1, 2] & {"k1": 42}; row 2 (containing visible nulls) is outside the slice.
+        let valid_slice = full_batch.slice(0, 2);
+        let obj_writer = storage
+            .create(&Path::from("sliced_non_null_lists.lance"))
+            .await
+            .unwrap();
+        let mut writer = crate::versions::v2_2::Writer::try_new(
+            obj_writer,
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&valid_slice).await.unwrap();
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(summary.num_rows, 2);
+    }
+}
+
+/// Encoded pages in write order.
+pub type EncodedPages = BoxStream<'static, Result<EncodedPage>>;
+
+/// Encodes pages in write order. Finished pages waiting for an earlier page count
+/// towards the window, so a large batch cannot hold all of its pages in memory.
+fn encode_in_order(tasks: Vec<Vec<EncodeTask>>) -> EncodedPages {
+    let window = get_num_compute_intensive_cpus().clamp(1, MAX_IN_FLIGHT_PAGES);
+    stream::iter(tasks.into_iter().flatten())
+        .buffered(window)
+        .boxed()
 }
 
 /// Starts `task` on the runtime now and returns a task that waits for its result.
@@ -1648,7 +2245,9 @@ pub fn unusable_writer_error() -> Error {
 /// Called after a failed write so that no spawned encode outlives the call that
 /// failed (matching the care `write_pages` takes for the batch it was writing).
 /// Errors from the drained encodes are ignored; the caller returns the first error.
-pub async fn drain_pending_encodes(pending: &mut VecDeque<FuturesOrdered<EncodeTask>>) {
+pub async fn drain_pending_encodes(
+    pending: &mut VecDeque<impl Stream<Item = Result<EncodedPage>> + Unpin>,
+) {
     while let Some(mut tasks) = pending.pop_front() {
         while tasks.next().await.is_some() {}
     }
@@ -1662,6 +2261,42 @@ mod eager_tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn encode_in_order_bounds_started_pages() {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tasks = (0..5)
+            .map(|page| {
+                let (started, release) = (started.clone(), release.clone());
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if page == 0 {
+                        release.notified().await;
+                    }
+                    Err(Error::execution(page.to_string()))
+                }
+                .boxed()
+            })
+            .collect();
+        let limit = std::num::NonZeroUsize::new(2).unwrap();
+        let (mut pages, window) =
+            lance_core::utils::tokio::with_compute_concurrency(limit, async {
+                (
+                    encode_in_order(vec![tasks]),
+                    get_num_compute_intensive_cpus(),
+                )
+            })
+            .await;
+        assert!(futures::poll!(pages.next()).is_pending());
+        assert!(futures::poll!(pages.next()).is_pending());
+        assert_eq!(started.load(Ordering::SeqCst), window);
+        release.notify_one();
+        for page in 0..5 {
+            let error = pages.next().await.unwrap().err().unwrap();
+            assert!(error.to_string().contains(&page.to_string()));
+        }
+    }
 
     /// A lazy encode task starts only when polled; `spawn_eagerly` starts it at once.
     #[tokio::test]
@@ -1733,7 +2368,7 @@ mod eager_tests {
         use crate::reader::{FileReader, FileReaderOptions};
         use crate::writer::{FileWriter, FileWriterOptions};
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("prefixed.lance");
         let mut raw_writer = store.create(&path).await.unwrap();
         // Write a 64-byte prefix before handing the writer to FileWriter.
@@ -1773,10 +2408,8 @@ mod eager_tests {
         writer.write_batch(&batch).await.unwrap();
         writer.finish().await.unwrap();
 
-        let scheduler = ScanScheduler::new(
-            store,
-            SchedulerConfig::max_bandwidth(&ObjectStore::memory()),
-        );
+        let scheduler =
+            ScanScheduler::new(store, SchedulerConfig::max_bandwidth(&Storage::memory()));
         let file_scheduler = scheduler
             .open_file(&path, &CachedFileSize::unknown())
             .await
@@ -1874,7 +2507,7 @@ mod eager_tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("tail_fail.lance");
         let inner = store.create(&path).await.unwrap();
         let fail_next_write = Arc::new(AtomicBool::new(false));
@@ -1935,14 +2568,14 @@ mod eager_tests {
         use std::task::{Context, Poll};
 
         use lance_derive::async_trait;
-        use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::Writer as ObjectWriterTrait;
-        use object_store::path::Path;
 
         // 1) Dropping/cancelling `write_pages` while awaiting a pending encode task
         // must poison the sink so subsequent metadata writes / finish fail.
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let writer = store
             .create(&Path::from("cancel_pages.lance"))
             .await
@@ -2014,7 +2647,7 @@ mod eager_tests {
         let mut sink =
             super::StructuralFileSink::new(Box::new(FailFlushWriter { inner, fail_flush }));
         sink.initialize_columns(1);
-        let flush_err = sink.write_pages(FuturesOrdered::new()).await.unwrap_err();
+        let flush_err = sink.write_pages(stream::empty()).await.unwrap_err();
         assert!(
             flush_err
                 .to_string()
@@ -2031,10 +2664,10 @@ mod eager_tests {
     #[tokio::test]
     async fn test_metadata_spill_failure_poisons_sink_against_retry() {
         use lance_encoding::buffer::LanceBuffer;
-        use lance_io::object_store::ObjectStore;
-        use object_store::path::Path;
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let file_path = Path::from("spill_fail.lance");
         let spill_path = Path::from("spill_sidecar.tmp");
         let writer = store.create(&file_path).await.unwrap();
@@ -2080,10 +2713,10 @@ mod eager_tests {
         use arrow_array::Int32Array;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance_derive::async_trait;
-        use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
+        use lance_io::storage::Path;
+        use lance_io::storage::Storage;
         use lance_io::traits::Writer as ObjectWriterTrait;
-        use object_store::path::Path;
 
         struct PendingFlushWriter {
             inner: Box<dyn ObjectWriterTrait>,
@@ -2128,7 +2761,7 @@ mod eager_tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let inner = store
             .create(&Path::from("cancel_write_pending.lance"))
             .await
@@ -2167,5 +2800,196 @@ mod eager_tests {
 
         // Retrying `write_pending()` must fail rather than returning Ok(()).
         assert!(writer.write_pending().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_spill_chunk_prefetcher_order_bounds_and_errors() {
+        use std::ops::Range;
+        use std::sync::atomic::AtomicUsize;
+
+        use bytes::Bytes;
+        use futures::future::BoxFuture;
+        use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
+        use lance_io::storage::{Error as StorageError, Path, Result as StorageResult};
+        use lance_io::traits::Reader;
+
+        #[derive(Debug)]
+        struct FakeSpillReader {
+            data: Bytes,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+            fail_offset: Option<u64>,
+            delay: std::time::Duration,
+        }
+
+        impl DeepSizeOf for FakeSpillReader {
+            fn deep_size_of_children(&self, _ctx: &mut DeepSizeContext) -> usize {
+                0
+            }
+        }
+
+        impl Reader for FakeSpillReader {
+            fn path(&self) -> &Path {
+                unreachable!()
+            }
+
+            fn block_size(&self) -> usize {
+                1024
+            }
+
+            fn io_parallelism(&self) -> usize {
+                8
+            }
+
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+                let len = self.data.len();
+                async move { Ok(len) }.boxed()
+            }
+
+            fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+                self.get_range_u64(range.start as u64..range.end as u64)
+            }
+
+            fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+                let data = self.data.clone();
+                let in_flight = self.in_flight.clone();
+                let max_in_flight = self.max_in_flight.clone();
+                let fail_offset = self.fail_offset;
+                let delay = self.delay;
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    if fail_offset == Some(range.start) {
+                        return Err(StorageError::Generic {
+                            store: "fake",
+                            source: Box::new(std::io::Error::other("injected chunk read error")),
+                        });
+                    }
+                    Ok(data.slice(range.start as usize..range.end as usize))
+                }
+                .boxed()
+            }
+
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+                unreachable!()
+            }
+        }
+
+        fn assert_send<F: std::future::Future + Send>(_f: &F) {}
+
+        // Build 3 columns with empty column in the middle and interleaved chunks.
+        let mut raw = Vec::new();
+        let mut chunks: Vec<Vec<(u64, usize)>> = vec![Vec::new(); 4];
+        let encode_page = |buf: &mut Vec<u8>, row_offset: u64| {
+            let page = pbfile::column_metadata::Page {
+                buffer_offsets: vec![row_offset],
+                buffer_sizes: vec![16],
+                length: 1,
+                encoding: None,
+                priority: row_offset,
+            };
+            page.encode_length_delimited(buf).unwrap();
+        };
+
+        let mut push_chunk = |col: usize, priorities: &[u64]| {
+            let start = raw.len() as u64;
+            for &p in priorities {
+                encode_page(&mut raw, p);
+            }
+            let len = raw.len() - start as usize;
+            chunks[col].push((start, len));
+        };
+
+        // col 0: 3 chunks, col 1: empty, col 2: 2 chunks, col 3: 1 chunk
+        push_chunk(0, &[1, 2]);
+        push_chunk(2, &[10]);
+        push_chunk(0, &[3]);
+        push_chunk(3, &[100, 101]);
+        push_chunk(2, &[11, 12]);
+        push_chunk(0, &[4, 5]);
+        let data = Bytes::from(raw);
+
+        // 1) Normal bounded concurrency across columns + exact ordering + Send check.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let reader = FakeSpillReader {
+            data: data.clone(),
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            fail_offset: None,
+            delay: std::time::Duration::from_millis(5),
+        };
+        let mut prefetcher = super::SpillChunkPrefetcher::with_limits(&reader, &chunks, 4, 1024);
+        {
+            let fut = prefetcher.next_column_pages(chunks[0].len());
+            assert_send(&fut);
+            let col0 = fut.await.unwrap();
+            assert_eq!(
+                col0.iter().map(|p| p.priority).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4, 5]
+            );
+        }
+        assert!(
+            prefetcher
+                .next_column_pages(chunks[1].len())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let col2 = prefetcher.next_column_pages(chunks[2].len()).await.unwrap();
+        assert_eq!(
+            col2.iter().map(|p| p.priority).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        let col3 = prefetcher.next_column_pages(chunks[3].len()).await.unwrap();
+        assert_eq!(
+            col3.iter().map(|p| p.priority).collect::<Vec<_>>(),
+            vec![100, 101]
+        );
+        assert!(
+            max_in_flight.load(Ordering::Acquire) >= 2
+                && max_in_flight.load(Ordering::Acquire) <= 4,
+            "expected bounded concurrent prefetch, got max_in_flight={}",
+            max_in_flight.load(Ordering::Acquire)
+        );
+
+        // 2) Byte budget = 1 throttles concurrency to 1 while still admitting oversized chunks.
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let reader = FakeSpillReader {
+            data: data.clone(),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: max_in_flight.clone(),
+            fail_offset: None,
+            delay: std::time::Duration::from_millis(2),
+        };
+        let mut prefetcher = super::SpillChunkPrefetcher::with_limits(&reader, &chunks, 8, 1);
+        let col0 = prefetcher.next_column_pages(chunks[0].len()).await.unwrap();
+        assert_eq!(col0.len(), 5);
+        assert_eq!(max_in_flight.load(Ordering::Acquire), 1);
+
+        // 3) Chunk read error propagates and fails cleanly.
+        let fail_offset = chunks[2][0].0;
+        let reader = FakeSpillReader {
+            data,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            fail_offset: Some(fail_offset),
+            delay: std::time::Duration::from_millis(1),
+        };
+        let mut prefetcher = super::SpillChunkPrefetcher::with_limits(&reader, &chunks, 4, 1024);
+        assert!(prefetcher.next_column_pages(chunks[0].len()).await.is_ok());
+        assert!(prefetcher.next_column_pages(chunks[1].len()).await.is_ok());
+        let err = prefetcher
+            .next_column_pages(chunks[2].len())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected chunk read error"),
+            "unexpected: {err}"
+        );
     }
 }

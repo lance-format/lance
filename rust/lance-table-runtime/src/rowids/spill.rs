@@ -226,15 +226,12 @@ pub(super) async fn read_spilled_column(
 ) -> Result<DecodedLineage> {
     let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
     let column_index = projection.column_indices[0];
-    let (object_store, path) = ctx
+    let (storage, path) = ctx
         .storage()
         .resolve_data_file_location(data_file, ctx.base_paths())
         .await?;
     let scheduler = scheduler.unwrap_or_else(|| {
-        ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(&object_store),
-        )
+        ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage))
     });
     let file = scheduler
         .open_file(&path, &data_file.file_size_bytes)
@@ -243,13 +240,16 @@ pub(super) async fn read_spilled_column(
         .file_reader_options()
         .map(|o| o.as_ref().clone())
         .unwrap_or_default();
-    let cache = ctx.storage().metadata_cache.file_metadata_cache(&path);
+    let cache = ctx
+        .storage()
+        .metadata_cache
+        .data_file_metadata_cache(&storage.store_prefix, &path);
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
     let file_version = data_file.file_version()?;
     if field_id == ROW_ID_FIELD_ID
         && file_version == ConcreteFileVersion::V2_2
-        && object_store.scheme() == "s3"
+        && storage.scheme() == "s3"
         && ctx.read_budget().is_none()
         && let Some(metadata_size) =
             FileFragment::full_metadata_read_size(data_file, file.io_buffer_size())
@@ -343,15 +343,15 @@ pub async fn open_spilled_column(
     read_config: &FragReadConfig,
 ) -> Result<ProjectedFileReader> {
     let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
-    let (object_store, path) = ctx
+    let (storage, path) = ctx
         .storage()
         .resolve_data_file_location(data_file, ctx.base_paths())
         .await?;
-    let (scheduler, priority) = read_config.scheduler_for_file(data_file.base_id, &object_store);
+    let (scheduler, priority) = read_config.scheduler_for_file(data_file.base_id, &storage);
     let file_size = data_file.file_size_bytes.get().map(|value| value.get());
     // The small-file reader caches the entire object, including other
     // columns. A sparse replay should only fetch its projected ranges.
-    let range_reader = object_store.open_range_reader(&path, file_size).await?;
+    let range_reader = storage.open_range_reader(&path, file_size).await?;
     let file = scheduler
         .open_reader(range_reader.into())
         .with_priority(u64::from(priority))
@@ -606,10 +606,10 @@ mod tests {
     use lance_core::utils::deletion::DeletionVector;
     use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
     use lance_file::writer::FileWriterOptions;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_io::traits::Reader;
     use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, segment::U64Segment};
-    use object_store::path::Path;
 
     #[derive(Debug)]
     struct ReorderedPageReader {
@@ -640,21 +640,21 @@ mod tests {
         }
 
         #[allow(deprecated)]
-        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
             self.inner.size()
         }
 
         fn get_range(
             &self,
             range: Range<usize>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
             self.get_range_u64(range.start as u64..range.end as u64)
         }
 
         fn get_range_u64(
             &self,
             range: Range<u64>,
-        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
             let is_first = range == self.first;
             let is_second = range == self.second;
             let second_ready = self.second_ready.clone();
@@ -666,7 +666,7 @@ mod tests {
                     second_ready.notified().await;
                 }
                 let result = if reject {
-                    Err(object_store::Error::NotFound {
+                    Err(lance_io::storage::Error::NotFound {
                         path,
                         source: Box::new(std::io::Error::other("second row-ID page failed")),
                     })
@@ -681,7 +681,7 @@ mod tests {
             .boxed()
         }
 
-        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
             self.inner.get_all()
         }
     }
@@ -819,7 +819,7 @@ mod tests {
     #[tokio::test]
     async fn aligned_row_id_pages_read_one_range_per_page(#[case] direct: bool) {
         const PAGE_ROWS: usize = 4_096;
-        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, _) = Storage::from_uri("memory://").await.unwrap();
         let path = Path::from("spilled-row-ids.lance");
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new(ROW_ID, DataType::UInt64, false).with_metadata(

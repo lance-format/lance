@@ -175,6 +175,13 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             The schema of the data.  This only needs to be supplied whenever the data
             source is some kind of generator.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this merge. If ``retryable``
+            is true, call :meth:`LanceDataset.checkout_latest` on the target
+            dataset and rebuild the merge before trying again.
+
         Notes
         -----
         Repeatable sources provide fresh readers for conflict retries.
@@ -241,7 +248,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
 
         A partial struct updates only the supplied children of a matched row.
         To clear the struct itself, pass a null struct with all its children
-        in the source schema.
+        in the source schema. A partial struct that omits a non-nullable child
+        cannot update a row whose struct is null, so supply every child of the
+        struct for such rows.
 
         An optional condition may be specified.  This should be an SQL filter
         and, if present, then only matched rows that also satisfy this filter will
@@ -319,11 +328,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         Set the timeout used to limit retries.
 
-        This is the maximum time to spend on the operation before giving up. At
-        least one attempt will be made, regardless of how long it takes to complete.
-        Subsequent attempts will be cancelled once this timeout is reached. If
-        the timeout has been reached during the first attempt, the operation
-        will be cancelled immediately before making a second attempt.
+        The first attempt is always allowed to finish. If it uses the whole
+        budget, no further attempt is made. On later attempts the timeout limits
+        execution and backoff. Once a commit starts, it finishes and returns its
+        result even if the timeout expires.
 
         The default is 30 seconds.
         """
@@ -418,8 +426,8 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             raises if the merge cannot be expressed that way, which requires
             updating matched rows only (no inserts, no matched deletes, no
             delete-by-source) with a source that omits at least one dataset
-            column, carries at least one column besides the join key, and
-            carries no blob column.
+            column or struct field, carries at least one column besides the
+            join key, and carries no blob column.
 
         Returns
         -------

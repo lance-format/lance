@@ -6,10 +6,23 @@ use std::sync::Arc;
 use arrow_schema::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datafusion::physical_plan::SendableRecordBatchStream as DataFusionRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter as DataFusionStreamAdapter;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::json::{convert_lance_json_to_arrow, has_json_fields, lance_json_to_arrow_json};
-pub use lance_table_runtime::rowids::{CapturedRowIds, make_rowid_capture_stream};
+pub use lance_table_runtime::rowids::{CapturedRowIds, capture_unordered_rowids};
 pub use lance_table_runtime::write::SchemaAdapter;
+
+/// Drop the dictionary entries that the keys of a caller's batches do not address.
+///
+/// A join and the writer rebuild the rows, and arrow panics on a dictionary with
+/// such entries.
+pub fn trim_source_dictionaries(
+    stream: DataFusionRecordBatchStream,
+) -> DataFusionRecordBatchStream {
+    let schema = stream.schema();
+    let trimmed = stream.map_ok(trim_batch_dictionaries);
+    Box::pin(DataFusionStreamAdapter::new(schema, trimmed))
+}
 
 fn requires_logical_conversion(schema: &ArrowSchemaRef) -> bool {
     schema.fields().iter().any(|field| has_json_fields(field))

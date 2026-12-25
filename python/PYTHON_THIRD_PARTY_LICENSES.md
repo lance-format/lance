@@ -39,7 +39,7 @@
 | numpy                          | 2.3.3       | BSD License                                       | https://numpy.org                                                    |
 | packaging                      | 25.0        | Apache Software License; BSD License              | https://github.com/pypa/packaging                                    |
 | pandas                         | 2.3.3       | BSD License                                       | https://pandas.pydata.org                                            |
-| pillow                         | 11.3.0      | MIT-CMU                                           | https://python-pillow.github.io                                      |
+| pillow                         | 13.0.0      | MIT-CMU                                           | https://python-pillow.github.io                                      |
 | pluggy                         | 1.6.0       | MIT License                                       | UNKNOWN                                                              |
 | polars                         | 1.34.0      | MIT License                                       | https://www.pola.rs/                                                 |
 | polars-runtime-32              | 1.34.0      | MIT License                                       | https://www.pola.rs/                                                 |

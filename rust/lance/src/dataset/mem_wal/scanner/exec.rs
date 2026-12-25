@@ -32,11 +32,11 @@ pub use first_by_pk::FirstByPkExec;
 pub use generation_tag::{MEMTABLE_GEN_COLUMN, MemtableGenTagExec};
 pub use ordered_concat::OrderedConcatExec;
 pub use pk::{
-    ROW_ADDRESS_COLUMN, compute_pk_hash, is_supported_pk_type, resolve_pk_indices,
+    PkHashBatch, ROW_ADDRESS_COLUMN, compute_pk_hash, is_supported_pk_type, resolve_pk_indices,
     validate_pk_types,
 };
 pub use pk_block_filter::PkBlockFilterExec;
-pub(super) use pk_block_filter::filter_batch as filter_blocked_keys;
+pub(super) use pk_block_filter::{filter_batch as filter_blocked_keys, probe_blocked_keys};
 pub(crate) use reconcile::ReconcileExec;
 pub use schema_relabel::SchemaRelabelExec;
 pub(super) use search_refill::SearchRefillExec;

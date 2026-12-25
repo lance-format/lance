@@ -47,6 +47,16 @@ impl BoundingBox {
         }
     }
 
+    /// Build from bounds that are already known, without reordering them.
+    pub(crate) fn from_bounds(minx: f64, miny: f64, maxx: f64, maxy: f64) -> Self {
+        Self {
+            minx,
+            miny,
+            maxx,
+            maxy,
+        }
+    }
+
     pub fn new_with_coords(coords: &[impl CoordTrait<T = f64>]) -> Self {
         let mut new_rect = Self::new();
         for coord in coords {

@@ -24,12 +24,14 @@ from typing import (
 )
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import lance
 from lance._dataset.cache import CachedDataset
 from lance.dependencies import _check_for_numpy, torch
 from lance.dependencies import numpy as np
 
+from ..lance import _parse_field_path
 from ..sampler import (
     FullScanSampler,
     Sampler,
@@ -114,6 +116,32 @@ def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
     return tensor
 
 
+def _numeric_to_numpy(arr: pa.Array) -> np.ndarray:
+    values = arr.to_numpy(zero_copy_only=False)
+    # Arrow promotes nullable integer arrays to float64 to represent nulls as
+    # NaN. Only int64 and uint64 can contain integers that do not fit exactly.
+    if (pa.types.is_int64(arr.type) or pa.types.is_uint64(arr.type)) and (
+        0 < arr.null_count < len(arr)
+    ):
+        bounds = pc.min_max(arr).as_py()
+        minimum, maximum = bounds["min"], bounds["max"]
+        if minimum < -(2**53) or maximum > 2**53:
+            # Check the bounds before casting back: a rounded integer maximum
+            # can lie outside its original type, where casts may saturate.
+            exact_bounds = (
+                int(float(minimum)) == minimum and int(float(maximum)) == maximum
+            )
+            if not exact_bounds or not arr.equals(
+                pa.array(values, from_pandas=True).cast(arr.type)
+            ):
+                raise ValueError(
+                    "The default tensor converter cannot represent nullable "
+                    "integer values without losing precision. Use to_tensor_fn=None "
+                    "to read Arrow batches or provide a custom to_tensor_fn."
+                )
+    return values
+
+
 # Convert an Arrow FSL array into a 2D torch tensor
 def _fsl_to_tensor(arr: pa.FixedSizeListArray, dimension: int) -> torch.Tensor:
     has_null_rows = arr.null_count > 0
@@ -128,7 +156,7 @@ def _fsl_to_tensor(arr: pa.FixedSizeListArray, dimension: int) -> torch.Tensor:
     if _is_bfloat16_type(values.type):
         tensor = _bf16_to_tensor(values).view(-1, dimension)
     else:
-        nparr = values.to_numpy(zero_copy_only=False).reshape(-1, dimension)
+        nparr = _numeric_to_numpy(values).reshape(-1, dimension)
         tensor = torch.from_numpy(nparr)
     if has_null_rows:
         # Child validity does not include the list's parent validity.
@@ -193,7 +221,7 @@ def _to_tensor(
             or pa.types.is_floating(arr.type)
             or pa.types.is_boolean(arr.type)
         ):
-            tensor = torch.from_numpy(arr.to_numpy(zero_copy_only=False))
+            tensor = torch.from_numpy(_numeric_to_numpy(arr))
 
             if uint64_as_int64 and tensor.dtype == torch.uint64:
                 tensor = tensor.to(torch.int64)
@@ -317,7 +345,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
             Batch size to yield for each iteration.
         columns : list of str, optional
             The names of the column to read, by default None, which means reading all
-            columns.
+            columns. A nested field is named by its path, such as ``"meta.score"``.
         samples : int, optional
             Target number of sampled rows. Zero or None leaves selection to the
             sampler. A positive value cannot be combined with an explicit sampler.
@@ -363,6 +391,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
             argument, plus optional keyword arguments ``hf_converter`` and
             ``use_blob_api``. The default converter fills null rows in floating
             point vectors with NaNs and rejects null rows in integer vectors.
+            Integer arrays containing null elements are promoted to float64
+            with NaNs only if the non-null values are exactly representable.
             Pass None to yield Arrow batches with their original validity.
         auto_detect_rank: bool = True, optional
             If set true, the rank and world_size will be detected automatically.
@@ -492,6 +522,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
         if isinstance(self.columns, dict):
             return self.dataset.scanner(columns=self.columns).projected_schema
         schema = self.dataset.schema
+        if any(col not in schema.names for col in self.columns):
+            # Nested paths and metadata columns are not top-level fields.
+            return self.dataset.scanner(columns=self.columns).projected_schema
         fields = [schema.field(col) for col in self.columns]
         return pa.schema(fields, metadata=schema.metadata)
 
@@ -562,7 +595,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         dataset = self.dataset
         use_blob_api = bool(self._blob_columns)
-        projected_columns = self.columns or dataset.schema.names
+        projected_columns = self._projection() or dataset.schema.names
         if use_blob_api:
             if isinstance(projected_columns, dict):
                 projected_columns = {
@@ -656,6 +689,31 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
+    def _projection(self) -> Optional[Union[List[str], Dict[str, str]]]:
+        """The columns to read, with nested paths as expressions.
+
+        A scan returns the nested column ``"a.b"`` as a column of that name, but
+        ``take``, which the batch samplers use, returns the struct ``a`` holding
+        only ``b``. Reading the path as an expression gives the same column on
+        both paths.
+        """
+        if not self.columns or isinstance(self.columns, dict):
+            return self.columns
+        names = self.dataset.schema.names
+        if not any("." in col and col not in names for col in self.columns):
+            return self.columns
+
+        def expression(col: str) -> str:
+            # A blob column is matched by name and read through the blob API.
+            if col in self._blob_columns:
+                return col
+            # Quote every name, which may hold SQL syntax such as the "-" in
+            # "meta.score-1".
+            segments = [col] if col in names else _parse_field_path(col)
+            return ".".join(f"`{name.replace('`', '``')}`" for name in segments)
+
+        return {col: expression(col) for col in self.columns}
+
     def _blob_columns(self, schema: pa.Schema) -> Dict[str, str]:
         """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
@@ -664,10 +722,19 @@ class LanceDataset(torch.utils.data.IterableDataset):
         if not isinstance(cols, dict):
             cols = {col: col for col in cols}
         blob_cols = {}
+        if not isinstance(self.columns, dict) and any(
+            col not in schema.names for col in cols
+        ):
+            # Let the scanner resolve nested paths and metadata columns such as
+            # ``_rowid``, and reject columns that do not exist.
+            try:
+                self.dataset.scanner(columns=list(cols)).projected_schema
+            except ValueError as e:
+                raise KeyError(f"Cannot select columns {list(cols)}: {e}") from e
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
             # expression that is a bare column name can select a blob column.
-            if isinstance(self.columns, dict) and source not in schema.names:
+            if source not in schema.names:
                 continue
             if _is_blob_column(schema.field(source)):
                 logging.debug("Column %s is a Blob column", col)

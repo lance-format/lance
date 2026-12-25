@@ -196,24 +196,24 @@ async fn budgeted_cursor_text_retains_nullable_page_output(
     )
     .await
     .unwrap();
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let unbudgeted_err = unbudgeted_reader
         .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
         .await
         .unwrap_err();
     assert!(unbudgeted_err.is_backpressure(), "{unbudgeted_err}");
-    assert_eq!(fs.object_store.io_stats_incremental().read_iops, 0);
+    assert_eq!(fs.storage.io_stats_incremental().read_iops, 0);
     drop(unbudgeted_reader);
 
     let metadata_charge = budget.live.load(Relaxed);
     budget.limit.store(metadata_charge + 4095, Relaxed);
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let error = reader
         .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
         .await
         .unwrap_err();
     assert!(error.is_backpressure(), "{error}");
-    assert_eq!(fs.object_store.io_stats_incremental().read_iops, 0);
+    assert_eq!(fs.storage.io_stats_incremental().read_iops, 0);
     assert_eq!(budget.live.load(Relaxed), metadata_charge);
 
     budget.limit.store(32 << 20, Relaxed);
@@ -226,7 +226,7 @@ async fn budgeted_cursor_text_retains_nullable_page_output(
         assert_eq!(page.buffer_offsets_and_sizes.len(), 2);
         let (start, size) = page.buffer_offsets_and_sizes[0];
         assert!(
-            fs.object_store
+            fs.storage
                 .io_stats_incremental()
                 .requests
                 .into_iter()
@@ -269,7 +269,7 @@ async fn budgeted_cursor_text_retains_nullable_page_output(
             core: reader.core.clone(),
             metadata: Arc::new(bad_meta),
         };
-        fs.object_store.io_stats_incremental();
+        fs.storage.io_stats_incremental();
         let bad_err = bad_reader
             .read_cursor_text_page(13..19, projection.clone(), 16 << 20)
             .await
@@ -277,7 +277,7 @@ async fn budgeted_cursor_text_retains_nullable_page_output(
         assert!(bad_err.is_backpressure(), "{bad_err}");
         assert!(bad_err.to_string().contains("cannot bound"), "{bad_err}");
         assert_eq!(
-            fs.object_store.io_stats_incremental().read_iops,
+            fs.storage.io_stats_incremental().read_iops,
             2,
             "unsupported codec must fail on first slice read without halving retries"
         );
@@ -720,7 +720,7 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
     )
     .await;
     let reader = open_integer_bitpacking_file(&fs).await;
-    let file = fs.object_store.read_one_all(&fs.tmp_path).await.unwrap();
+    let file = fs.storage.read_one_all(&fs.tmp_path).await.unwrap();
     let pages = &reader.metadata().column_infos[0].page_infos;
     assert_eq!(pages.len(), 3);
     let max_chunk_values = (*MAX_MINIBLOCK_VALUES).min(1024);
@@ -873,6 +873,63 @@ async fn scattered_take_matches_arrow(#[case] version: ConcreteFileVersion, #[ca
             concat_batches(&all.schema(), &batches).unwrap(),
             arrow_select::take::take_record_batch(&all, &indices).unwrap()
         );
+    }
+}
+
+#[tokio::test]
+async fn test_v2_0_dictionary_nulls_stay_in_indices() {
+    // 2.0 files store null rows as a null dictionary value. Reads must return them as
+    // null indices over the written values: pandas cannot convert null categories.
+    let values = StringArray::from(vec!["a", "b"]);
+    let keys = Int8Array::from(vec![Some(0), Some(1), None, Some(0), None]);
+    let dictionary = DictionaryArray::<Int8Type>::new(keys, Arc::new(values.clone()));
+    let batch =
+        RecordBatch::try_from_iter([("c", Arc::new(dictionary.clone()) as ArrayRef)]).unwrap();
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &fs,
+        ConcreteFileVersion::V2_0,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+
+    let scanned = reader
+        .read_stream(
+            ReadBatchParams::RangeFull,
+            1024,
+            16,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let take = UInt32Array::from(vec![1, 2, 4]);
+    let tasks = reader
+        .read_tasks(
+            ReadBatchParams::Indices(take.clone()),
+            1024,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap();
+    let taken = collect_read_tasks(tasks, 1).await;
+    let expected_take = arrow_select::take::take(&dictionary, &take, None).unwrap();
+
+    for (read, expected) in [
+        (&scanned, &dictionary as &dyn Array),
+        (&taken, expected_take.as_ref()),
+    ] {
+        assert_eq!(read.len(), 1);
+        let column = read[0].column(0);
+        assert_eq!(column.as_ref(), expected);
+        let column = column.as_dictionary::<Int8Type>();
+        assert_eq!(column.values().as_ref(), &values as &dyn Array);
+        assert_eq!(column.keys().nulls(), expected.logical_nulls().as_ref());
     }
 }
 
@@ -1178,7 +1235,7 @@ async fn test_list_structure_multiple_pages_omit_payload(
         },
     )
     .await;
-    let raw = fs.object_store.read_one_all(&fs.tmp_path).await.unwrap();
+    let raw = fs.storage.read_one_all(&fs.tmp_path).await.unwrap();
     let payload_ranges = payloads
         .iter()
         .map(|payload| {
@@ -1189,10 +1246,10 @@ async fn test_list_structure_multiple_pages_omit_payload(
             start as u64..(start + payload.len()) as u64
         })
         .collect::<Vec<_>>();
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let scheduler = fs
         .scheduler
-        .open_reader(fs.object_store.open(&fs.tmp_path).await.unwrap().into());
+        .open_reader(fs.storage.open(&fs.tmp_path).await.unwrap().into());
     let field_id = written.schema.field("images").unwrap().id;
     let cache = test_cache();
     let options = FileReaderOptions {
@@ -1232,7 +1289,7 @@ async fn test_list_structure_multiple_pages_omit_payload(
     for batch in batches {
         assert_eq!(batch.column(0).as_list::<i32>().value_length(0), 1);
     }
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert!(stats.read_iops > 0);
     for request in stats.requests {
         if let Some(range) = request.range {
@@ -1266,7 +1323,7 @@ async fn test_list_structure_multiple_pages_omit_payload(
         3
     );
     assert_eq!(
-        fs.object_store.io_stats_incremental().read_iops,
+        fs.storage.io_stats_incremental().read_iops,
         0,
         "repeated structural reads should reuse cached metadata without retaining payloads"
     );
@@ -1327,7 +1384,7 @@ async fn test_list_structure_long_rows(
         FileWriterOptions::default(),
     )
     .await;
-    let raw = fs.object_store.read_one_all(&fs.tmp_path).await.unwrap();
+    let raw = fs.storage.read_one_all(&fs.tmp_path).await.unwrap();
     let payload_ranges = [0, 1024, 2999].map(|index| {
         let start = raw
             .windows(32)
@@ -1335,10 +1392,10 @@ async fn test_list_structure_long_rows(
             .unwrap();
         start as u64..(start + 32) as u64
     });
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let scheduler = fs
         .scheduler
-        .open_reader(fs.object_store.open(&fs.tmp_path).await.unwrap().into());
+        .open_reader(fs.storage.open(&fs.tmp_path).await.unwrap().into());
     let options = FileReaderOptions {
         decoder_config: DecoderConfig {
             list_structure: Arc::new(BTreeMap::from([(
@@ -1409,7 +1466,7 @@ async fn test_list_structure_long_rows(
                 .collect::<Vec<_>>()
         );
     }
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert!(stats.read_iops > 0);
     for request in stats.requests {
         if let Some(range) = request.range {
@@ -1623,7 +1680,7 @@ async fn read_corrupt_flat_index_file(
     assert_eq!(index_bytes, num_chunks * 16);
 
     let mut file = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -1640,7 +1697,7 @@ async fn read_corrupt_flat_index_file(
         let offset = index_start as usize + position * 8;
         file[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
     }
-    fs.object_store
+    fs.storage
         .put(&fs.tmp_path, &Bytes::from(file))
         .await
         .unwrap();
@@ -1772,7 +1829,7 @@ async fn test_dense_repetition_index_metadata_only(#[case] has_dictionary: bool)
     // arrive in its entirety during file open.
     let scheduler = fs
         .scheduler
-        .open_reader(fs.object_store.open(&fs.tmp_path).await.unwrap().into());
+        .open_reader(fs.storage.open(&fs.tmp_path).await.unwrap().into());
     let reader = FileReader::try_open(
         scheduler,
         None,
@@ -1818,7 +1875,7 @@ async fn test_dense_repetition_index_metadata_only(#[case] has_dictionary: bool)
     assert_eq!(page.buffer_offsets_and_sizes.len(), index_ordinal + 1);
     assert_eq!(page.buffer_offsets_and_sizes[index_ordinal].1, 0);
 
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let start = num_rows as usize - 3;
     let actual = reader
         .read_stream(
@@ -1833,7 +1890,7 @@ async fn test_dense_repetition_index_metadata_only(#[case] has_dictionary: bool)
         .await
         .unwrap();
     assert_eq!(&actual[0]["lists"], &batch.slice(start, 3)["lists"]);
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     let reads_buffer = |ordinal: usize| {
         let (offset, size) = page.buffer_offsets_and_sizes[ordinal];
         stats.requests.iter().any(|request| {
@@ -2756,6 +2813,177 @@ async fn test_estimate_read(
     );
 }
 
+/// Column shapes whose read estimates are checked against what reads load.
+#[derive(Clone, Copy, Debug)]
+enum EstimatedShape {
+    Int,
+    Utf8,
+    VarBinary,
+    FixedBinary,
+    ListOfBinary,
+    Vector,
+    Struct,
+    /// Values of 256 KiB to 1 MiB, past the per-value compression threshold.
+    LargeBinary,
+    /// Few distinct strings, dictionary encoded.
+    LowCardinality,
+    AllNull,
+}
+
+impl EstimatedShape {
+    /// The column's generator and the rows of a file of a few MB.
+    fn generator(self) -> (Box<dyn lance_datagen::ArrayGenerator>, u64) {
+        match self {
+            Self::Int => (array::step::<Int32Type>(), 64 * 1024),
+            Self::Utf8 => (array::rand_utf8(ByteCount::from(100), false), 16 * 1024),
+            Self::VarBinary => (
+                array::rand_varbin(ByteCount::from(1), ByteCount::from(8192)),
+                2048,
+            ),
+            Self::FixedBinary => (array::rand_fixedbin(ByteCount::from(2048), true), 4096),
+            Self::ListOfBinary => (
+                array::rand_list_any(array::rand_fixedbin(ByteCount::from(4096), true), false),
+                1024,
+            ),
+            Self::Vector => (array::rand_vec::<Float32Type>(128.into()), 8192),
+            Self::Struct => (
+                array::rand_struct(Fields::from(vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Utf8, true),
+                ])),
+                16 * 1024,
+            ),
+            Self::LowCardinality => (
+                array::cycle_utf8_literals(&["red", "green", "blue", "yellow"]),
+                64 * 1024,
+            ),
+            Self::AllNull => (
+                array::rand_utf8(ByteCount::from(100), false).with_random_nulls(1.0),
+                16 * 1024,
+            ),
+            Self::LargeBinary => (
+                array::rand_varbin(ByteCount::from(256 * 1024), ByteCount::from(1024 * 1024)),
+                64,
+            ),
+        }
+    }
+}
+
+/// The estimate a budgeted read reserves covers what the read loads, for every
+/// file version, column shape and page size, whole files and parts of them.
+#[rstest]
+#[tokio::test]
+async fn test_estimate_covers_bytes_read(
+    #[values(
+        ConcreteFileVersion::V2_0,
+        ConcreteFileVersion::V2_1,
+        ConcreteFileVersion::V2_2,
+        ConcreteFileVersion::V2_3
+    )]
+    version: ConcreteFileVersion,
+    #[values(
+        EstimatedShape::Int,
+        EstimatedShape::Utf8,
+        EstimatedShape::VarBinary,
+        EstimatedShape::FixedBinary,
+        EstimatedShape::ListOfBinary,
+        EstimatedShape::Vector,
+        EstimatedShape::Struct,
+        EstimatedShape::LargeBinary,
+        EstimatedShape::LowCardinality,
+        EstimatedShape::AllNull
+    )]
+    shape: EstimatedShape,
+    #[values(None, Some(64 * 1024))] max_page_bytes: Option<u64>,
+) {
+    let (generator, rows) = shape.generator();
+    let fs = FsFixture::default();
+    let data = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("value", generator)
+        .into_reader_rows(RowCount::from(rows), BatchCount::from(1));
+    let options = FileWriterOptions {
+        max_page_bytes,
+        data_cache_bytes: max_page_bytes,
+        ..Default::default()
+    };
+    let written = write_lance_file(data, &fs, version, options).await;
+    let field_id_mapping = written
+        .field_id_mapping
+        .iter()
+        .copied()
+        .collect::<BTreeMap<_, _>>();
+    let unit = rows / 16;
+    let cases: Vec<(&str, Vec<std::ops::Range<u64>>)> = vec![
+        ("whole", vec![0..rows]),
+        ("first unit", vec![0..unit]),
+        ("middle unit", vec![rows / 2..rows / 2 + unit]),
+        (
+            "scattered",
+            (0..rows - 2)
+                .step_by((rows / 40).max(3) as usize)
+                .map(|row| row..row + 2)
+                .collect(),
+        ),
+    ];
+    for (name, ranges) in cases {
+        // A fresh reader and cache per case, so no case finds pages another
+        // loaded already cached.
+        let reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let projection = versions::reader_projection_from_field_ids(
+            reader.metadata().version(),
+            &written.schema.project(&["value"]).unwrap(),
+            &field_id_mapping,
+        )
+        .unwrap();
+        fs.storage.io_stats_incremental();
+        let estimate = reader
+            .estimate_read(&ranges, Some(projection.clone()))
+            .await
+            .unwrap()
+            .bytes as f64;
+        // Estimates come from metadata the reader already holds.
+        assert_eq!(
+            fs.storage.io_stats_incremental().read_iops,
+            0,
+            "{name}: estimating issued reads"
+        );
+        let _: Vec<RecordBatch> = reader
+            .read_stream_projected(
+                ReadBatchParams::Ranges(ranges.into()),
+                1024,
+                4,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read = fs.storage.io_stats_incremental().read_bytes as f64;
+        assert!(
+            read <= 1.5 * estimate,
+            "{name}: reads {read} bytes but estimates {estimate}"
+        );
+        // Stable formats are estimated closely enough not to hold back reads.
+        if matches!(
+            version,
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+        ) {
+            assert!(
+                estimate <= 1.5 * read + 4096.0,
+                "{name}: estimates {estimate} bytes but reads {read}"
+            );
+        }
+    }
+}
+
 type Transformer = Box<dyn Fn(&RecordBatch) -> RecordBatch>;
 
 pub(super) async fn verify_expected(
@@ -2842,7 +3070,7 @@ async fn read_file_with_mutated_bytes(
     .await;
 
     let mut bytes = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -2859,7 +3087,7 @@ async fn read_file_with_mutated_bytes(
     );
     let patch_start = matches[0] + patch_offset;
     bytes[patch_start..patch_start + patch.len()].copy_from_slice(patch);
-    fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
+    fs.storage.put(&fs.tmp_path, &bytes).await.unwrap();
 
     let file_scheduler = fs
         .scheduler
@@ -2905,7 +3133,7 @@ async fn test_reader_rejects_excess_miniblock_row_counts() {
     .await;
 
     let mut bytes = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -2913,7 +3141,7 @@ async fn test_reader_rejects_excess_miniblock_row_counts() {
     // V2.1 places this column's first mini-block metadata word at byte zero.
     // The issue's mutation makes its non-final item count exceed the page total.
     bytes[0] ^= 0xf7;
-    fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
+    fs.storage.put(&fs.tmp_path, &bytes).await.unwrap();
 
     let file_scheduler = fs
         .scheduler
@@ -3135,7 +3363,7 @@ async fn test_read_legacy_wrapped_bitpacked_levels(#[case] batch_size_bytes: Opt
     use arrow_array::{Array, Float16Array, Int64Array, LargeListArray};
 
     let fs = FsFixture::default();
-    fs.object_store
+    fs.storage
         .put(
             &fs.tmp_path,
             include_bytes!("../../../../test_data/v6.0.1/wrapped_bitpacked_levels.lance"),
@@ -3224,9 +3452,9 @@ async fn test_round_trip() {
 
     let WrittenFile { data, .. } = create_some_file(&fs, ConcreteFileVersion::V2_0).await;
 
-    let file_size = fs.object_store.size(&fs.tmp_path).await.unwrap();
+    let file_size = fs.storage.size(&fs.tmp_path).await.unwrap();
     let footer = fs
-        .object_store
+        .storage
         .open(&fs.tmp_path)
         .await
         .unwrap()
@@ -3236,7 +3464,7 @@ async fn test_round_trip() {
     assert_eq!(footer_version(&footer), (0, 3));
     assert_eq!(
         crate::determine_file_version(
-            &fs.object_store,
+            &fs.storage,
             &fs.tmp_path,
             Some(usize::try_from(file_size).unwrap())
         )
@@ -3513,20 +3741,20 @@ async fn binary_slices_file_reader_crosses_pages_and_preserves_fallback(
     .await
     .unwrap();
     assert!(reader.metadata().column_infos[1].page_infos.len() >= 2);
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let slices = [120..137, 0..0, 3..11, 5..9];
     for row in [0, 2, 5] {
         let selected = reader.try_prepare_binary_value(1, row).await.unwrap();
         if encoding == STRUCTURAL_ENCODING_MINIBLOCK && version != ConcreteFileVersion::V2_0 {
             let value = selected.expect("current binary mini-block must support byte reads");
             assert_eq!(value.len(), values[row as usize].len() as u64);
-            let before = fs.object_store.io_stats_snapshot();
+            let before = fs.storage.io_stats_snapshot();
             let again = reader
                 .try_prepare_binary_value(1, row)
                 .await
                 .unwrap()
                 .unwrap();
-            let after = fs.object_store.io_stats_snapshot();
+            let after = fs.storage.io_stats_snapshot();
             assert_eq!(again.len(), value.len());
             assert_eq!(
                 before.read_iops, after.read_iops,
@@ -3552,7 +3780,7 @@ async fn binary_slices_file_reader_crosses_pages_and_preserves_fallback(
             );
         }
     }
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert!(
         stats.read_bytes < 8192,
         "byte selections must not read a complete value: {}",
@@ -3595,7 +3823,7 @@ async fn binary_slices_file_reader_uses_physical_column_row_domain() {
     ]);
     let fs = FsFixture::default();
     let mut writer = versions::v2_3::create_writer(
-        fs.object_store.create(&fs.tmp_path).await.unwrap(),
+        fs.storage.create(&fs.tmp_path).await.unwrap(),
         Schema::try_from(&schema).unwrap(),
         FileWriterOptions::default(),
     )
@@ -3698,13 +3926,13 @@ async fn test_read_batches_page_reads_into_one_request() {
     // The first read also initializes the page metadata; the cache keeps
     // it, so the second read is data I/O only.
     read_all().await;
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let batches = read_all().await;
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
         100_000
     );
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert_eq!(
         stats.read_iops, 1,
         "{num_pages} adjacent pages must be read together, not one request each"
@@ -3893,9 +4121,9 @@ async fn test_take_batches_column_reads_into_one_request(
     // The first take also initializes the page metadata; the cache keeps
     // it, so the second take is data I/O only.
     take(3).await;
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     let batches = take(200).await;
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert_eq!(
         stats.read_iops, 1,
         "one row across 16 adjacent column pages must be one request, not one per column"

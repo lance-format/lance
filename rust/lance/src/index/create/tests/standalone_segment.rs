@@ -202,7 +202,7 @@ async fn test_index_segment_builder_skips_manifest_collision_and_frag_reuse_for_
     );
     let fallible = dataset
         .clone()
-        .with_object_store_wrappers([faults as Arc<dyn WrappingObjectStore>]);
+        .with_backend_wrappers([faults as Arc<dyn lance_io::storage::BackendWrapper>]);
 
     // Building an uncommitted scalar segment on `id` succeeds without checking logical
     // name collisions against `id_idx` and without opening `frag_reuse_index`.

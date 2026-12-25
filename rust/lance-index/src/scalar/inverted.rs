@@ -175,6 +175,11 @@ pub use combined::{
     flat_combined_fields_search_with_scorer_stream, prepare_combined_fields_admitted,
     prepare_combined_fields_admitted_with_residual, validate_combined_tokenizers,
 };
+#[doc(hidden)]
+pub use compound::{
+    FtsGlobalStatisticsAccumulator, FtsGlobalStatisticsSegmentPlan, SegmentStatsDelta,
+    validate_fts_global_statistics_query,
+};
 pub use compound::{
     PreparedFtsGlobalStatistics, PreparedFtsQueryLeaf, compound_search,
     compound_search_prepared_leaves, compound_search_prepared_leaves_with_score_floor,
@@ -485,9 +490,10 @@ fn sync_df_enabled_from_value(value: Option<&str>) -> bool {
     })
 }
 
-static LANCE_FTS_SYNC_DF_ENABLED: LazyLock<bool> = LazyLock::new(|| {
-    sync_df_enabled_from_value(std::env::var(LANCE_FTS_SYNC_DF_ENV).ok().as_deref())
-});
+pub(in crate::scalar::inverted) static LANCE_FTS_SYNC_DF_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| {
+        sync_df_enabled_from_value(std::env::var(LANCE_FTS_SYNC_DF_ENV).ok().as_deref())
+    });
 
 /// A global scorer plus each segment's partition-major token ids for the
 /// scored terms, which the statistics had to resolve anyway.
@@ -1010,6 +1016,7 @@ impl InvertedIndexPlugin {
         progress: Arc<dyn IndexBuildProgress>,
         index_version: u32,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FTS training")?;
         params.validate_format_version()?;
         let legacy_version = Self::legacy_index_version(&params);
         if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
@@ -1163,6 +1170,7 @@ impl BasicTrainer for InvertedIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<InvertedIndexTrainingRequest>()
             .map_err(|_| {
@@ -1528,7 +1536,7 @@ mod tests {
     };
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::{ROW_ID, utils::tempfile::TempDir};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
 
     #[test]
@@ -1655,7 +1663,7 @@ mod tests {
             let cache = Arc::new(LanceCache::no_cache());
             let directory = TempDir::default();
             let store = Arc::new(LanceIndexStore::new(
-                ObjectStore::local().into(),
+                Storage::local().into(),
                 directory.obj_path(),
                 cache.clone(),
             ));

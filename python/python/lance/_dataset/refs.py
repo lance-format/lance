@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import operator
 from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, cast
 
@@ -28,6 +29,13 @@ class Branch(TypedDict):
     create_at: int
     manifest_size: int
     metadata: Dict[str, str]
+
+
+class BranchDeletionBlockers(TypedDict):
+    """References and the versions they pin on the branch under inspection."""
+
+    branches: list[tuple[str, int]]
+    tags: list[tuple[str, int]]
 
 
 class Version(TypedDict):
@@ -58,8 +66,33 @@ def _convert_version_timestamp(version: Version) -> Version:
     return version
 
 
+class TransactionSummary(TypedDict):
+    """A retained version and selected transaction properties."""
+
+    version: int
+    timestamp: int | datetime
+    operation: str | None
+    transaction_properties: dict[str, str]
+
+
+class TransactionHistoryPage(TypedDict):
+    """Descending retained versions and inclusive gaps in the scanned interval."""
+
+    entries: list[TransactionSummary]
+    gaps: list[tuple[int, int]]
+
+
 class VersionRef(TypedDict):
     version: int
+
+
+def _page_limit(limit: int) -> int:
+    if isinstance(limit, bool):
+        raise TypeError("limit must be an integer, got bool")
+    limit = operator.index(limit)
+    if limit < 0:
+        raise ValueError(f"limit must be non-negative, got {limit}")
+    return limit
 
 
 class Tags:
@@ -150,6 +183,34 @@ class Tags:
             the other record has an escaped key accepted by :meth:`get`.
         """
         return self._ds.tags()
+
+    def list_page(
+        self, limit: int, *, start_after: str | None = None
+    ) -> tuple[dict[str, Tag], str | None]:
+        """Read up to ``limit`` tags in ascending name order.
+
+        Return a dictionary and an exclusive continuation key. Pass the key
+        unchanged as ``start_after`` until it is ``None``. Keys include escaped
+        selectors for historical tags, as in :meth:`list`. If a selected tag
+        disappears before it can be read, the request fails.
+
+        Each call lists current names and reads metadata only for the selected
+        keys. Concurrent changes can affect later pages. A zero limit returns
+        an empty page and no continuation without listing names.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1]}), "memory://")
+        >>> ds.tags.create("beta", 1)
+        >>> ds.tags.create("alpha", 1)
+        >>> first, cursor = ds.tags.list_page(1)
+        >>> last, cursor = ds.tags.list_page(1, start_after=cursor)
+        >>> list(first), list(last), cursor
+        (['alpha'], ['beta'], None)
+        """
+        return self._ds.tags_page(_page_limit(limit), start_after)
 
     def get_version(self, tag: str) -> int:
         """
@@ -275,6 +336,41 @@ class Branches:
     def __init__(self, dataset: _Dataset):
         self._ds = dataset
 
+    def get(self, branch: str) -> Branch:
+        """
+        Get metadata for a named branch without listing all branches.
+
+        Parameters
+        ----------
+        branch : str
+            Name of the branch.
+
+        Returns
+        -------
+        Branch
+            Branch metadata with the same fields as the values returned by
+            :meth:`list`. The ``parent_version`` field identifies the version
+            of the parent branch from which this branch was created.
+
+        Raises
+        ------
+        ValueError
+            If the branch does not exist, its name is invalid, or it is
+            ``"main"``, which has no branch metadata file.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1, 2]}), uri)
+        ...     dev = ds.create_branch("dev", metadata={"owner": "analytics"})
+        ...     ds.branches.get("dev")["metadata"]["owner"]
+        'analytics'
+        """
+        return self._ds.get_branch(branch)
+
     def list(self) -> dict[str, Branch]:
         """
         List all dataset branches.
@@ -286,11 +382,67 @@ class Branches:
         """
         return self._ds.branches()
 
+    def list_page(
+        self, limit: int, *, start_after: str | None = None
+    ) -> tuple[dict[str, Branch], str | None]:
+        """Read up to ``limit`` named branches in ascending name order.
+
+        Return a dictionary and an exclusive continuation key. Pass the key
+        unchanged as ``start_after`` until it is ``None``, even if the page is
+        empty. A branch can disappear between listing and reading its metadata.
+        If multiple paths represent one branch, the native listing selects a
+        single record, preferring the current storage adapter's write path.
+
+        Each call lists current names and reads metadata only for the selected
+        keys. Concurrent changes can affect later pages. A zero limit returns
+        an empty page and no continuation without listing names.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1]}), "memory://")
+        >>> dev = ds.create_branch("feature/dev")
+        >>> page, cursor = ds.branches.list_page(10)
+        >>> list(page), cursor
+        (['feature/dev'], None)
+        """
+        return self._ds.branches_page(_page_limit(limit), start_after)
+
     def list_ordered(self, order: Optional[str] = None) -> List[Tuple[str, Branch]]:
         """
         List all dataset branches ordered by parent version.
         """
         return self._ds.branches_ordered(order)
+
+    def deletion_blockers(self, branch: str) -> BranchDeletionBlockers:
+        """List descendants and tags that prevent deleting a named branch.
+
+        Both lists contain pairs of a name and a version of ``branch``, including
+        indirect descendants. The two metadata listings can observe different
+        instants. An empty result does not guarantee that deletion will succeed.
+
+        Raises
+        ------
+        ValueError
+            If the branch is missing, invalid, or the default branch.
+        OSError
+            If reference metadata cannot be read or records for the same
+            branch name disagree on its ancestry.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     dev = ds.create_branch("dev")
+        ...     ds.tags.create("release", ("dev", 1))
+        ...     ds.branches.deletion_blockers("dev")
+        {'branches': [], 'tags': [('release', 1)]}
+        """
+        return self._ds.branch_deletion_blockers(branch)
 
     def delete(self, branch: str) -> None:
         """

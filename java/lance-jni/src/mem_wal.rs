@@ -46,10 +46,12 @@ use lance_linalg::distance::DistanceType;
 use uuid::Uuid;
 
 use crate::arrow_compat::{
-    reject_java_narrow_decimals, reject_java_narrow_decimals_in_type, widen_reader_for_java,
-    widen_stream_for_java, widened_schema,
+    narrow_reader_for_lance, narrowed_batch_error, reject_java_narrow_decimals,
+    reject_java_narrow_decimals_in_type, widen_reader_for_java, widen_stream_for_java,
+    widened_schema,
 };
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
+use crate::blocking_scanner::read_column_orderings;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{
@@ -174,7 +176,14 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativePut(
 ) {
     ok_or_throw_without_return!(
         env,
-        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::put)
+        inner_write(
+            &mut env,
+            this,
+            stream_addr,
+            max_bytes,
+            true,
+            ShardWriter::put
+        )
     );
 }
 
@@ -187,7 +196,14 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
 ) {
     ok_or_throw_without_return!(
         env,
-        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::delete)
+        inner_write(
+            &mut env,
+            this,
+            stream_addr,
+            max_bytes,
+            false,
+            ShardWriter::delete
+        )
     );
 }
 
@@ -196,6 +212,8 @@ fn inner_write(
     this: JObject,
     stream_addr: jlong,
     max_bytes: jlong,
+    // Delete reads only primary keys, which cannot be decimals, so only rows are narrowed.
+    is_row_write: bool,
     write: impl AsyncFnOnce(&ShardWriter, Vec<RecordBatch>) -> lance::Result<WriteResult>,
 ) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
@@ -204,13 +222,21 @@ fn inner_write(
     let max_bytes = usize::try_from(max_bytes)
         .map_err(|_| Error::input_error(format!("maxBytes must be positive, got {max_bytes}")))?;
     // Do not hold the writer lock across callbacks into the Java reader.
-    let mut buffer = {
+    let (mut buffer, target) = {
         let guard =
             unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-        WriteBatchBuffer::new(guard.writer.config(), max_bytes)?
+        (
+            WriteBatchBuffer::new(guard.writer.config(), max_bytes)?,
+            // The dataset the writer was opened on, so the types match the writer's.
+            is_row_write.then(|| ArrowSchema::from(guard.dataset.schema())),
+        )
+    };
+    let reader: Box<dyn RecordBatchReader + Send> = match target {
+        Some(target) => narrow_reader_for_lance(Box::new(reader), &target)?,
+        None => Box::new(reader),
     };
     for batch in reader {
-        buffer.push_copy(&batch?)?;
+        buffer.push_copy(&batch.map_err(narrowed_batch_error)?)?;
     }
     let batches = buffer.into_batches();
     if !batches.is_empty() {
@@ -524,6 +550,19 @@ pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeFilter(
 fn inner_scanner_filter(env: &mut JNIEnv, this: JObject, expr: JString) -> Result<()> {
     let expr: String = env.get_string(&expr)?.into();
     with_lsm_scanner(env, &this, |scanner| Ok(scanner.filter(&expr)?))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_LsmScanner_nativeOrderBy(
+    mut env: JNIEnv,
+    this: JObject,
+    orderings: JObject,
+) {
+    let keys = ok_or_throw_without_return!(env, read_column_orderings(&mut env, &orderings));
+    ok_or_throw_without_return!(
+        env,
+        with_lsm_scanner(&mut env, &this, |scanner| Ok(scanner.order_by(Some(keys))?))
+    );
 }
 
 #[unsafe(no_mangle)]

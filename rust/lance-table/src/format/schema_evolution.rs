@@ -4,7 +4,7 @@
 //! Pure metadata rules for schema evolution (`drop_columns` and metadata-only `alter_columns`).
 
 use arrow_schema::DataType;
-use lance_arrow::DataTypeExt;
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, DataTypeExt};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -50,12 +50,43 @@ impl ColumnAlteration {
     }
 }
 
+const EXTENSION_METADATA_KEYS: [&str; 2] = [ARROW_EXT_NAME_KEY, ARROW_EXT_META_KEY];
+
+/// Returns the outermost strict ancestor carrying Arrow extension metadata,
+/// along with the matching metadata key.
+///
+/// Extension types bind their logical meaning to the storage schema under them,
+/// so dropping or renaming a descendant would leave the surviving extension
+/// column with a mismatched storage layout.
+fn extension_ancestor(schema: &Schema, field_id: i32) -> Option<(&Field, &'static str)> {
+    let ancestry = schema.field_ancestry_by_id(field_id)?;
+    let (_, strict_ancestors) = ancestry.split_last()?;
+    strict_ancestors.iter().find_map(|&ancestor| {
+        EXTENSION_METADATA_KEYS
+            .into_iter()
+            .find(|&key| ancestor.metadata.contains_key(key))
+            .map(|key| (ancestor, key))
+    })
+}
+
 #[doc(hidden)]
 pub fn apply_column_metadata_alteration<'a>(
     new_schema: &'a mut Schema,
     field_id: i32,
     alteration: &ColumnAlteration,
 ) -> Result<&'a mut Field> {
+    if let Some(rename) = &alteration.rename
+        && let Some(field) = new_schema.field_by_id(field_id)
+        && *rename != field.name
+        && let Some((ancestor, key)) = extension_ancestor(new_schema, field_id)
+    {
+        let ancestor_path = new_schema.field_path(ancestor.id)?;
+        return Err(Error::invalid_input(format!(
+            "Cannot rename column \"{}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
+             renaming a child field would break the extension type's storage layout",
+            alteration.path
+        )));
+    }
     let field_dest = new_schema.mut_field_by_id(field_id).ok_or_else(|| {
         Error::invalid_input(format!(
             "Column \"{}\" was already modified by an earlier type change. \
@@ -190,16 +221,17 @@ pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Resu
             .zip(file.column_indices.iter())
             .find(|&(id, &index)| index >= 0 && partial_drops.contains(id))
         {
-            let version = file.file_version()?;
-            if matches!(
-                version,
-                ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
-            ) {
-                let path = manifest.schema.field_path(id)?;
-                return Err(Error::not_supported(format!(
-                    "Cannot drop part of packed struct '{}' in Lance {} data file '{}'. Drop the entire packed struct instead.",
-                    path, version, file.path
-                )));
+            match file.file_version()? {
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => {}
+                version @ (ConcreteFileVersion::V2_1
+                | ConcreteFileVersion::V2_2
+                | ConcreteFileVersion::V2_3) => {
+                    let path = manifest.schema.field_path(id)?;
+                    return Err(Error::not_supported(format!(
+                        "Cannot drop part of packed struct '{}' in Lance {} data file '{}'. Drop the entire packed struct instead.",
+                        path, version, file.path
+                    )));
+                }
             }
         }
     }
@@ -208,18 +240,19 @@ pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Resu
 
 /// Compute and validate the resulting schema for dropping `columns` from `manifest`.
 pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema> {
-    let ids = columns
+    let targets = columns
         .iter()
-        .map(|col| {
+        .map(|&col| {
             manifest
                 .schema
                 .field(col)
-                .map(|field| field.id)
+                .map(|field| (col, field.id))
                 .ok_or_else(|| {
                     Error::invalid_input(format!("Column {} does not exist in the dataset", col))
                 })
         })
         .collect::<Result<Vec<_>>>()?;
+    let ids: Vec<i32> = targets.iter().map(|&(_, id)| id).collect();
 
     // Selected by field id, not with `Schema::project`, which reads a whole map
     // for any path through it: dropping `m.entries.value.x` drops only `x`.
@@ -279,15 +312,31 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
         ));
     }
 
+    // Checked on the result: dropping every child of an extension column
+    // drops the column too, which leaves no layout to break.
+    for &(col, id) in &targets {
+        if let Some((ancestor, key)) = extension_ancestor(&manifest.schema, id)
+            && new_schema.field_by_id(ancestor.id).is_some()
+        {
+            let ancestor_path = manifest.schema.field_path(ancestor.id)?;
+            return Err(Error::invalid_input(format!(
+                "Cannot drop column \"{col}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
+                 dropping a child field would break the extension type's storage layout. \
+                 Drop the extension column instead"
+            )));
+        }
+    }
     validate_packed_struct_drop(manifest, &new_schema)?;
     Ok(new_schema)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
@@ -489,5 +538,316 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn extension_test_schema(ext_meta: &[(&str, &str)]) -> Schema {
+        let point_fields = || {
+            Fields::from(vec![
+                ArrowField::new("x", DataType::Float64, true),
+                ArrowField::new("y", DataType::Float64, true),
+            ])
+        };
+        let point_meta: HashMap<String, String> = ext_meta
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let meta_with_name = |name: &str| -> HashMap<String, String> {
+            ext_meta
+                .iter()
+                .map(|(k, v)| {
+                    let value = if *k == ARROW_EXT_NAME_KEY { name } else { *v };
+                    ((*k).to_string(), value.to_string())
+                })
+                .collect()
+        };
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("point", DataType::Struct(point_fields()), true)
+                .with_metadata(point_meta.clone()),
+            ArrowField::new(
+                "wrapper",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("point", DataType::Struct(point_fields()), true)
+                        .with_metadata(point_meta),
+                    ArrowField::new("note", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+            ArrowField::new(
+                "line",
+                DataType::List(Arc::new(ArrowField::new(
+                    "item",
+                    DataType::Struct(point_fields()),
+                    true,
+                ))),
+                true,
+            )
+            .with_metadata(meta_with_name("geoarrow.linestring")),
+            ArrowField::new(
+                "attrs",
+                DataType::Map(
+                    Arc::new(ArrowField::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Struct(point_fields()), true),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            )
+            .with_metadata(meta_with_name("example.map")),
+        ]);
+        Schema::try_from(&arrow).unwrap()
+    }
+
+    #[rstest]
+    #[case::struct_ext_name_and_meta(
+        &[(ARROW_EXT_META_KEY, "{}"), (ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        "point.x",
+        "lon",
+        "point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::struct_ext_meta_only(
+        &[(ARROW_EXT_META_KEY, "{}")],
+        "point.x",
+        "lon",
+        "point",
+        ARROW_EXT_META_KEY
+    )]
+    #[case::case_only_rename(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        "point.x",
+        "X",
+        "point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::nested_struct_ext(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        "wrapper.point.x",
+        "lon",
+        "wrapper.point",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::list_struct_ext(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        "line.item.x",
+        "lon",
+        "line",
+        ARROW_EXT_NAME_KEY
+    )]
+    #[case::map_struct_ext(
+        &[(ARROW_EXT_NAME_KEY, "geoarrow.point")],
+        "attrs.entries.value.x",
+        "lon",
+        "attrs",
+        ARROW_EXT_NAME_KEY
+    )]
+    fn test_extension_child_drop_and_rename_rejected(
+        #[case] ext_meta: &[(&str, &str)],
+        #[case] target_path: &str,
+        #[case] new_name: &str,
+        #[case] ancestor_path: &str,
+        #[case] expected_key: &str,
+    ) {
+        let schema = extension_test_schema(ext_meta);
+        let manifest = Manifest::new(
+            schema.clone(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_2),
+            Default::default(),
+        );
+        let expected_field =
+            format!("field \"{ancestor_path}\" has metadata key \"{expected_key}\"");
+
+        let drop_err = plan_drop_columns(&manifest, &[target_path]).unwrap_err();
+        assert!(matches!(drop_err, Error::InvalidInput { .. }), "{drop_err}");
+        let drop_msg = drop_err.to_string();
+        assert!(
+            drop_msg.contains(&format!("Cannot drop column \"{target_path}\"")),
+            "{drop_msg}"
+        );
+        assert!(drop_msg.contains(&expected_field), "{drop_msg}");
+
+        let rename_err = plan_metadata_alter_columns(
+            &schema,
+            &[ColumnAlteration::new(target_path.into()).rename(new_name.into())],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(rename_err, Error::InvalidInput { .. }),
+            "{rename_err}"
+        );
+        let rename_msg = rename_err.to_string();
+        assert!(
+            rename_msg.contains(&format!("Cannot rename column \"{target_path}\"")),
+            "{rename_msg}"
+        );
+        assert!(rename_msg.contains(&expected_field), "{rename_msg}");
+    }
+
+    #[test]
+    fn test_plan_drop_columns_allows_dropping_extension_column_itself() {
+        let schema = extension_test_schema(&[(ARROW_EXT_NAME_KEY, "geoarrow.point")]);
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_2),
+            Default::default(),
+        );
+        let dropped =
+            plan_drop_columns(&manifest, &["point", "wrapper.point", "line", "attrs"]).unwrap();
+        assert!(dropped.field("point").is_none());
+        assert!(dropped.field("wrapper.point").is_none());
+        assert!(dropped.field("wrapper.note").is_some());
+        assert!(dropped.field("line").is_none());
+        assert!(dropped.field("attrs").is_none());
+
+        // Dropping an extension column and its child in the same call drops the whole column.
+        let with_child = plan_drop_columns(&manifest, &["point", "point.x"]).unwrap();
+        assert!(with_child.field("point").is_none());
+
+        let with_enclosing = plan_drop_columns(&manifest, &["wrapper", "wrapper.point.x"]).unwrap();
+        assert!(with_enclosing.field("wrapper").is_none());
+
+        // Dropping every child drops the extension column with them.
+        let all_children = plan_drop_columns(
+            &manifest,
+            &["point.x", "point.y", "wrapper.point.x", "wrapper.point.y"],
+        )
+        .unwrap();
+        assert!(all_children.field("point").is_none());
+        assert!(all_children.field("wrapper.point").is_none());
+        assert!(all_children.field("wrapper.note").is_some());
+
+        // Files before 2.2 cannot drop part of a list, so the whole column goes.
+        let older_files = Manifest::new(
+            manifest.schema,
+            Arc::new(vec![]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_1),
+            Default::default(),
+        );
+        let list_child = plan_drop_columns(&older_files, &["line.item.x"]).unwrap();
+        assert!(list_child.field("line").is_none());
+    }
+
+    #[test]
+    fn test_plan_metadata_alter_columns_allows_renaming_extension_column_itself() {
+        let schema = extension_test_schema(&[(ARROW_EXT_NAME_KEY, "geoarrow.point")]);
+        let updated = plan_metadata_alter_columns(
+            &schema,
+            &[
+                ColumnAlteration::new("point".into()).rename("loc".into()),
+                ColumnAlteration::new("wrapper.point".into()).rename("loc".into()),
+                ColumnAlteration::new("wrapper".into()).rename("outer".into()),
+            ],
+        )
+        .unwrap();
+        assert!(updated.field("loc").is_some());
+        assert!(updated.field("outer.loc").is_some());
+
+        // Same-name rename and nullability changes keep the child layout intact.
+        let unchanged = plan_metadata_alter_columns(
+            &schema,
+            &[ColumnAlteration::new("point.x".into())
+                .rename("x".into())
+                .set_nullable(true)],
+        )
+        .unwrap();
+        assert!(unchanged.field("point.x").is_some());
+    }
+
+    fn packed_struct_schema(meta_key: &str) -> Schema {
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, false),
+                    ArrowField::new("b", DataType::Int32, false),
+                ])),
+                false,
+            )
+            .with_metadata(HashMap::from([(meta_key.into(), "true".into())])),
+        ]);
+        Schema::try_from(&arrow).unwrap()
+    }
+
+    #[rstest]
+    #[case::v2_1(ConcreteFileVersion::V2_1, "packed")]
+    #[case::v2_2(ConcreteFileVersion::V2_2, "packed")]
+    #[case::v2_3_legacy_key(ConcreteFileVersion::V2_3, "packed")]
+    #[case::v2_3_encoding_key(ConcreteFileVersion::V2_3, "lance-encoding:packed")]
+    fn test_packed_struct_partial_drop_rejected_for_v2_1_through_v2_3(
+        #[case] version: ConcreteFileVersion,
+        #[case] meta_key: &str,
+    ) {
+        let schema = packed_struct_schema(meta_key);
+        let id_col = schema.field("id").unwrap().id;
+        let packed_id = schema.field("s").unwrap().id;
+        let mut manifest = Manifest::new(
+            schema.clone(),
+            Arc::new(vec![
+                Fragment {
+                    files: vec![DataFile::new(
+                        "older.lance",
+                        vec![id_col, packed_id],
+                        vec![0, 1],
+                        ConcreteFileVersion::V2_0,
+                        None,
+                        None,
+                    )],
+                    ..Fragment::new(0)
+                },
+                Fragment {
+                    files: vec![DataFile::new(
+                        "packed.lance",
+                        vec![id_col, packed_id],
+                        vec![0, 1],
+                        version,
+                        None,
+                        None,
+                    )],
+                    ..Fragment::new(1)
+                },
+            ]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        // Partial drop is rejected both during planning and commit validation.
+        let plan_err = plan_drop_columns(&manifest, &["s.a"]).unwrap_err();
+        assert!(matches!(plan_err, Error::NotSupported { .. }), "{plan_err}");
+        assert!(
+            plan_err
+                .to_string()
+                .contains(&format!("in Lance {version} data file 'packed.lance'")),
+            "{plan_err}"
+        );
+
+        let partial_schema =
+            exclude_schema(version, &schema, &schema.project(&["s.a"]).unwrap()).unwrap();
+        let commit_err = crate::transaction::validate_operation(
+            Some(&manifest),
+            &crate::transaction::Operation::Project {
+                schema: partial_schema,
+                preserves_nullability: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(commit_err.to_string(), plan_err.to_string());
+
+        // Dropping the entire packed struct remains supported.
+        let full_drop = plan_drop_columns(&manifest, &["s"]).unwrap();
+        assert!(full_drop.field("s").is_none());
+        assert!(full_drop.field("id").is_some());
+
+        // Without the V2.1+ packed file (V2.0 only), partial drop succeeds.
+        Arc::make_mut(&mut manifest.fragments).truncate(1);
+        let v20_drop = plan_drop_columns(&manifest, &["s.a"]).unwrap();
+        assert!(v20_drop.field("s.a").is_none());
+        assert!(v20_drop.field("s.b").is_some());
     }
 }

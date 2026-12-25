@@ -990,7 +990,7 @@ impl AddressFilterState {
             return Ok(resolved);
         }
         let has_writer_version = self.dataset.manifest.writer_version.is_some();
-        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = self.dataset.table_state.storage.io_parallelism();
         let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
             .map(|frag_id| {
                 let dataset = self.dataset.clone();

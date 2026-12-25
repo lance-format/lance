@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 import lance
+import lance.mem_wal
 import pyarrow as pa
 import pyarrow.dataset as pa_ds
 import pyarrow.parquet as pq
@@ -168,12 +169,22 @@ def test_write_sliced_nested_struct(tmp_path, column):
     assert dataset.to_table().to_pylist() == expected.to_pylist()
 
 
-def test_write_nested_struct_reader_with_small_batches(tmp_path):
-    expected = _nested_struct_table()
+@pytest.mark.parametrize(
+    "columns", [["id", "nested"], ["nested", "id", "deep", "pair"]]
+)
+def test_write_nested_struct_reader_with_small_batches(tmp_path, columns):
+    expected = _nested_struct_table().select(columns)
+    index = columns.index("nested")
+    field = expected.field(index).with_metadata({"source": "features"})
+    expected = expected.set_column(index, field, expected.column(index))
     reader = pa.RecordBatchReader.from_batches(
         expected.schema, expected.to_batches(max_chunksize=5)
     )
-    dataset = lance.write_dataset(reader, tmp_path / "t", data_storage_version="2.2")
+    dataset = lance.write_dataset(
+        reader, tmp_path / "t", data_storage_version="2.2", max_rows_per_file=6
+    )
+    assert len(dataset.get_fragments()) == 2
+    assert dataset.schema.field("nested").metadata == field.metadata
     assert dataset.to_table().to_pylist() == expected.to_pylist()
 
 
@@ -235,3 +246,94 @@ def test_file_writer_sliced_nested_struct(tmp_path):
             writer.write_batch(batch)
     actual = LanceFileReader(path).read_all().to_table()
     assert actual.to_pylist() == expected.to_pylist()
+
+
+@pytest.mark.parametrize("kind", ["table", "batch", "reader"])
+def test_sql_register_arrow_sliced_nested_struct(tmp_path, kind):
+    base = _nested_struct_table(10).select(["id", "nested"])
+    ds = lance.write_dataset(base, tmp_path / "base")
+    sliced = base.slice(2, 6)
+    unoffset = pa.Table.from_pylist(sliced.to_pylist(), schema=sliced.schema)
+
+    data = {
+        "table": sliced,
+        "batch": sliced.to_batches()[0],
+        "reader": sliced.to_reader(),
+    }[kind]
+    actual = pa.Table.from_batches(
+        ds.sql("SELECT * FROM tbl")
+        .register_arrow("tbl", data)
+        .build()
+        .to_batch_records()
+    )
+    expected = pa.Table.from_batches(
+        ds.sql("SELECT * FROM tbl")
+        .register_arrow("tbl", unoffset)
+        .build()
+        .to_batch_records()
+    )
+    assert actual.to_pylist() == expected.to_pylist()
+
+
+@pytest.mark.parametrize("as_table", [True, False], ids=["table", "batch"])
+def test_overlay_writer_sliced_nested_struct(tmp_path, monkeypatch, as_table):
+    monkeypatch.setenv("LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES", "1")
+    source = _nested_struct_table(10).select(["id", "nested"])
+    nested_type = source.schema.field("nested").type
+    base = pa.table(
+        {
+            "id": source["id"],
+            "nested": pa.array(
+                [{"point": {"x": -1, "name": "old"}, "tag": "old"}] * 10,
+                type=nested_type,
+            ),
+        }
+    )
+    ds_sliced = lance.write_dataset(base, tmp_path / "sliced")
+    ds_plain = lance.write_dataset(base, tmp_path / "plain")
+    addrs = ds_sliced.to_table(with_row_address=True)["_rowaddr"].to_pylist()
+
+    full_ov = pa.table(
+        {"_rowaddr": pa.array(addrs, pa.uint64()), "nested": source["nested"]}
+    )
+    sliced_ov = full_ov.slice(2, 6)
+    unoffset_ov = pa.Table.from_pylist(sliced_ov.to_pylist(), schema=sliced_ov.schema)
+    if not as_table:
+        sliced_ov = sliced_ov.to_batches()[0]
+        unoffset_ov = unoffset_ov.to_batches()[0]
+
+    for ds, payload in [(ds_sliced, sliced_ov), (ds_plain, unoffset_ov)]:
+        read_version = ds.version
+        with ds.get_fragment(0).write_overlay(["nested"]) as writer:
+            writer.write_batch(payload)
+            group = writer.finish()
+        assert group is not None
+        lance.LanceDataset.commit(
+            ds, lance.LanceOperation.DataOverlay([group]), read_version=read_version
+        )
+
+    assert lance.dataset(ds_sliced.uri).to_table().to_pylist() == (
+        lance.dataset(ds_plain.uri).to_table().to_pylist()
+    )
+
+
+def test_evaluate_sharding_spec_sliced_nested_struct(tmp_path):
+    base = _nested_struct_table(10).select(["id", "nested"])
+    ds = lance.write_dataset(base, tmp_path / "base")
+    spec = lance.mem_wal.ShardingSpec(
+        spec_id=1,
+        fields=[
+            lance.mem_wal.ShardingField(
+                field_id="shard_id",
+                source_ids=[0],
+                transform="identity",
+                result_type="int64",
+            )
+        ],
+    )
+    sliced = base.to_batches()[0].slice(2, 6)
+    unoffset = pa.RecordBatch.from_pylist(sliced.to_pylist(), schema=sliced.schema)
+
+    actual = lance.evaluate_sharding_spec(sliced, spec, ds.lance_schema)
+    expected = lance.evaluate_sharding_spec(unoffset, spec, ds.lance_schema)
+    assert actual.to_pydict() == expected.to_pydict()

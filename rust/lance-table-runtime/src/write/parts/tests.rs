@@ -13,10 +13,11 @@ use std::{
 use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::stream;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::ObjectStoreParams;
-use object_store::throttle::{ThrottleConfig, ThrottledStore};
+use lance_io::storage::StorageParams;
+use lance_io::utils::testing::{
+    DelayConfig, DelayedBackend, ProxyBackend, ProxyBackendPolicy, TestBackendWrapper,
+};
 use rstest::rstest;
 
 use super::{DataFilePart, DataFileTarget};
@@ -30,7 +31,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
     let batch = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
     let params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_2),
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             block_size: Some(block_size),
             ..Default::default()
         }),
@@ -61,7 +62,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
         parts.push(part);
     }
 
-    assert_eq!(dataset.state.object_store.block_size(), block_size);
+    assert_eq!(dataset.state.storage.block_size(), block_size);
     assert!(parts.iter().all(|part| if block_size == 64 {
         part.size_bytes() > block_size as u64
     } else {
@@ -73,7 +74,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
     let requests = Arc::new(AtomicUsize::new(0));
     let completed = Mutex::new(HashSet::new());
     let active = active_opens.clone();
-    let mut completed_policy = ProxyObjectStorePolicy::new();
+    let mut completed_policy = ProxyBackendPolicy::new();
     completed_policy.set_before_policy(
         "complete_part_open_request",
         Arc::new(move |method, path| {
@@ -95,44 +96,49 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
             Ok(metadata)
         }),
     );
-    let delayed = Arc::new(ThrottledStore::new(
-        Arc::new(ProxyObjectStore::new(
-            dataset.state.object_store.inner.clone(),
-            Arc::new(Mutex::new(completed_policy)),
-        )),
-        ThrottleConfig::default(),
-    ));
+    let completed_policy = Arc::new(Mutex::new(completed_policy));
     let first_part = parts[0].file_name.clone();
-    let started = Mutex::new(HashSet::new());
-    let mut policy = ProxyObjectStorePolicy::new();
     let active = active_opens.clone();
     let peak = peak_opens.clone();
     let request_count = requests.clone();
-    let throttle = delayed.clone();
-    policy.set_before_policy(
-        "observe_part_open_requests",
-        Arc::new(move |method, path| {
-            if method == "get_opts" {
-                request_count.fetch_add(1, Ordering::SeqCst);
-                // Force later parts to finish opening before the first input.
-                throttle.config_mut(|config| {
-                    config.wait_get_per_call = if path.as_ref().ends_with(&first_part) {
-                        Duration::from_millis(15)
-                    } else {
-                        Duration::from_millis(1)
-                    };
-                });
-                // Observe the first size-validation request for each part.
-                if started.lock().unwrap().insert(path.clone()) {
-                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(count, Ordering::SeqCst);
-                }
-            }
-            Ok(())
-        }),
-    );
-    Arc::make_mut(&mut dataset.state.object_store).inner =
-        Arc::new(ProxyObjectStore::new(delayed, Arc::new(Mutex::new(policy))));
+    Arc::make_mut(&mut dataset.state.storage).apply_wrapper(&TestBackendWrapper::new(
+        move |backend| {
+            let delayed = Arc::new(DelayedBackend::new(
+                Arc::new(ProxyBackend::new(backend, completed_policy.clone())),
+                DelayConfig::default(),
+            ));
+            let started = Mutex::new(HashSet::new());
+            let mut policy = ProxyBackendPolicy::new();
+            let active = active.clone();
+            let peak = peak.clone();
+            let request_count = request_count.clone();
+            let first_part = first_part.clone();
+            let throttle = delayed.clone();
+            policy.set_before_policy(
+                "observe_part_open_requests",
+                Arc::new(move |method, path| {
+                    if method == "get_opts" {
+                        request_count.fetch_add(1, Ordering::SeqCst);
+                        // Force later parts to finish opening before the first input.
+                        throttle.config_mut(|config| {
+                            config.wait_get_per_call = if path.as_ref().ends_with(&first_part) {
+                                Duration::from_millis(15)
+                            } else {
+                                Duration::from_millis(1)
+                            };
+                        });
+                        // Observe the first size-validation request for each part.
+                        if started.lock().unwrap().insert(path.clone()) {
+                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(count, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(())
+                }),
+            );
+            Arc::new(ProxyBackend::new(delayed, Arc::new(Mutex::new(policy))))
+        },
+    ));
 
     let opened = DataFilePart::open_all(&dataset, &target, &parts)
         .await
@@ -153,7 +159,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
     }
     let peak = peak_opens.load(Ordering::SeqCst);
     assert!(
-        peak > 1 || dataset.state.object_store.io_parallelism() == 1,
+        peak > 1 || dataset.state.storage.io_parallelism() == 1,
         "independent part opens stayed serial"
     );
     assert!(

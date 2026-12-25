@@ -49,6 +49,7 @@ use inserted_rows::KeyExistenceFilter;
 use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::{
     Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
     dataset::transaction::Transaction, io::exec::Planner,
@@ -111,6 +112,7 @@ mod exec;
 mod job;
 mod logical_plan;
 mod merger;
+mod route;
 mod row_ids;
 mod update_fragments;
 
@@ -252,6 +254,18 @@ pub fn create_duplicate_row_error(
     ))))
 }
 
+/// Error for a source row that matched a target row under `WhenMatched::Fail`.
+fn create_matched_row_error(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "Merge insert failed: found matching row with key values: {}",
+        format_key_values_on_columns(batch, row_idx, on_columns)
+    ))
+}
+
 /// Tracks non-null join keys for source rows that will be inserted.
 ///
 /// NULL join keys are deliberately not tracked because merge insert uses SQL
@@ -329,8 +343,8 @@ pub enum MergeInsertWriteMode {
     ///
     /// Errors if the merge cannot be expressed this way: it must update matched
     /// rows only (no inserts, no matched deletes, no delete-by-source) with a
-    /// source that omits at least one dataset column, carries at least one
-    /// column besides the join key, and carries no blob column.
+    /// source that omits at least one dataset column or struct field, carries
+    /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
 }
 
@@ -511,6 +525,14 @@ struct MergeInsertParams {
 }
 
 impl MergeInsertParams {
+    /// Whether new data files are routed to registered bases rather than the
+    /// dataset's primary storage.
+    fn routes_to_target_bases(&self) -> bool {
+        self.target_bases.is_some()
+            || self.target_base_names_or_paths.is_some()
+            || self.target_all_bases.is_some()
+    }
+
     fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
@@ -525,7 +547,8 @@ impl MergeInsertParams {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -641,10 +664,7 @@ async fn resolve_target_bases(
     dataset: &Dataset,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
-    if params.target_bases.is_none()
-        && params.target_base_names_or_paths.is_none()
-        && params.target_all_bases.is_none()
-    {
+    if !params.routes_to_target_bases() {
         return Ok(None);
     }
     // Reuse the normal write path resolution (validation, name/path lookup,
@@ -662,16 +682,11 @@ async fn resolve_target_bases(
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         dataset.uri(),
     )
     .await
-}
-
-enum SchemaComparison {
-    FullCompatible,
-    Subschema,
 }
 
 /// Wrap a one-shot stream in a non-replayable [`StreamingTable`] provider.
@@ -680,6 +695,8 @@ enum SchemaComparison {
 /// underlying stream), so it must not be used where retries may re-scan it.
 fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableProvider>> {
     let schema = stream.schema();
+    // Not a wrapper around the provider: planning tells sources apart by their provider type.
+    let stream = trim_source_dictionaries(stream);
     let partition = Arc::new(OneShotPartitionStream::new(stream));
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }
@@ -1164,7 +1181,7 @@ pub struct MergeInsertAnalysis {
 }
 
 /// Resolved physical write behavior, distinct from the caller's rewrite policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeInsertWriteStrategy {
     /// Write whole rows, replacing matched rows or appending unmatched inserts.
     /// An insert-only merge also reports this strategy, even though it only appends.
