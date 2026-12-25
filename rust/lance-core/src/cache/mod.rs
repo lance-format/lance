@@ -824,13 +824,6 @@ impl LanceCache {
         })
     }
 
-    async fn read_resident_entry(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
-        match self.state.backend.get_resident_immediate(key) {
-            ImmediateCacheRead::Ready(entry) => entry,
-            ImmediateCacheRead::Deferred => self.state.backend.get_resident(key).await,
-        }
-    }
-
     fn try_get_immediate_hit(
         &self,
         key: &InternalCacheKey,
@@ -853,29 +846,42 @@ impl LanceCache {
         context: CacheOperationContext,
     ) -> Result<(CacheEntry, CacheLoadOutcome)> {
         if self.admission_disabled() {
-            return match self.read_resident_entry(key).await {
-                Some(value) => Ok((value, CacheLoadOutcome::ResidentHit)),
-                None => load
-                    .await
-                    .map(|(value, _)| (value, CacheLoadOutcome::Loaded)),
+            let deferred = match self.state.backend.get_resident_immediate(key) {
+                ImmediateCacheRead::Ready(Some(value)) => {
+                    return Ok((value, CacheLoadOutcome::ResidentHit));
+                }
+                ImmediateCacheRead::Ready(None) => false,
+                ImmediateCacheRead::Deferred => true,
             };
+            if deferred && let Some(value) = self.state.backend.get_resident(key).await {
+                return Ok((value, CacheLoadOutcome::ResidentHit));
+            }
+            return load
+                .await
+                .map(|(value, _)| (value, CacheLoadOutcome::Loaded));
         }
         if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
             scope.check_error()?;
-            let result = if let Some(value) = self.read_resident_entry(key).await {
-                Ok((value, CacheLoadOutcome::ResidentHit))
-            } else {
-                let (value, size) = load.await?;
-                self.state
-                    .backend
-                    .admit_prewarm(key, value, size, codec, context, &scope.policy)
-                    .await
-                    .map(|value| (value, CacheLoadOutcome::Loaded))
+            let deferred = match self.state.backend.get_resident_immediate(key) {
+                ImmediateCacheRead::Ready(Some(value)) => {
+                    scope.record_resident(*key);
+                    return Ok((value, CacheLoadOutcome::ResidentHit));
+                }
+                ImmediateCacheRead::Ready(None) => false,
+                ImmediateCacheRead::Deferred => true,
             };
-            if result.is_ok() {
+            if deferred && let Some(value) = self.state.backend.get_resident(key).await {
                 scope.record_resident(*key);
+                return Ok((value, CacheLoadOutcome::ResidentHit));
             }
-            result
+            let (value, size) = load.await?;
+            let value = self
+                .state
+                .backend
+                .admit_prewarm(key, value, size, codec, context, &scope.policy)
+                .await?;
+            scope.record_resident(*key);
+            Ok((value, CacheLoadOutcome::Loaded))
         } else {
             self.state
                 .backend
@@ -1080,7 +1086,11 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(cache_key);
-        let entry = self.read_resident_entry(&key).await;
+        if let ImmediateCacheRead::Ready(entry) = self.state.backend.get_resident_immediate(&key) {
+            self.record_prewarm_hit(key, entry.is_some());
+            return self.lookup_result(entry, by_type, K::stable_type_id(), false);
+        }
+        let entry = self.state.backend.get_resident(&key).await;
         self.record_prewarm_hit(key, entry.is_some());
         self.lookup_result(entry, by_type, K::stable_type_id(), false)
     }
@@ -1364,8 +1374,24 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        self.get_or_insert_sized_inner(cache_key, expected_size_bytes, loader)
-            .await
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let codec = cache_key.codec_for_key();
+        drop(cache_key);
+        if let Some(entry) = self.try_get_immediate_hit(&key, codec) {
+            return self
+                .finish_sized_lookup::<K>(Ok((entry, CacheLoadOutcome::ResidentHit)), by_type)
+                .map(|(value, _)| value);
+        }
+        let result = {
+            let mut context = self.operation_context(K::stable_type_id());
+            context.expected_size_bytes = expected_size_bytes;
+            let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+            self.load_entry(&key, load, codec, context)
+        }
+        .await;
+        self.finish_sized_lookup::<K>(result, by_type)
             .map(|(value, _)| value)
     }
 
@@ -1450,34 +1476,21 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        self.get_or_insert_sized_inner(cache_key, None, loader)
-            .await
-    }
-
-    async fn get_or_insert_sized_inner<K, F, Fut>(
-        &self,
-        cache_key: K,
-        expected_size_bytes: Option<usize>,
-        loader: F,
-    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
-    where
-        K: CacheKey,
-        K::ValueType: DeepSizeOf + Send + Sync + 'static,
-        F: FnOnce() -> Fut + Send,
-        Fut: Future<Output = Result<K::ValueType>> + Send,
-    {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(&cache_key);
         let codec = cache_key.codec_for_key();
+        drop(cache_key);
         if let Some(entry) = self.try_get_immediate_hit(&key, codec) {
             return self
                 .finish_sized_lookup::<K>(Ok((entry, CacheLoadOutcome::ResidentHit)), by_type);
         }
-        let mut context = self.operation_context(K::stable_type_id());
-        context.expected_size_bytes = expected_size_bytes;
-        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
-        let result = self.load_entry(&key, load, codec, context).await;
+        let result = {
+            let context = self.operation_context(K::stable_type_id());
+            let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+            self.load_entry(&key, load, codec, context)
+        }
+        .await;
         self.finish_sized_lookup::<K>(result, by_type)
     }
 
@@ -1639,41 +1652,45 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.unsized_key(&cache_key);
+        drop(cache_key);
         if let Some(entry) = self.try_get_immediate_hit(&key, None) {
             return self
                 .finish_unsized_lookup::<K>(Ok((entry, CacheLoadOutcome::ResidentHit)), by_type);
         }
-        let state = &self.state;
-        let origin = self.origin;
-        let typed_loader = async move {
-            #[cfg(feature = "metrics")]
-            state
-                .type_activity
-                .note_event(by_type, state.cache_kind, state.backend_kind);
-            let guard = state.activity.start_load(
-                state.type_activity.activity(by_type),
-                state.type_activity.event_metric_keys(by_type),
-                origin,
-            );
-            let result = loader().await;
-            guard.finish(result.is_ok());
-            let value = result?;
-            let size = state.entry_size(&value);
-            if origin == CacheLoadOrigin::Warm {
-                state.activity.record_warm_load_bytes(
+        let result = {
+            let state = &self.state;
+            let origin = self.origin;
+            let typed_loader = async move {
+                #[cfg(feature = "metrics")]
+                state
+                    .type_activity
+                    .note_event(by_type, state.cache_kind, state.backend_kind);
+                let guard = state.activity.start_load(
                     state.type_activity.activity(by_type),
                     state.type_activity.event_metric_keys(by_type),
-                    size.try_into().unwrap_or(u64::MAX),
+                    origin,
                 );
-            }
-            Ok((Arc::new(value) as CacheEntry, size))
-        };
+                let result = loader().await;
+                guard.finish(result.is_ok());
+                let value = result?;
+                let size = state.entry_size(&value);
+                if origin == CacheLoadOrigin::Warm {
+                    state.activity.record_warm_load_bytes(
+                        state.type_activity.activity(by_type),
+                        state.type_activity.event_metric_keys(by_type),
+                        size.try_into().unwrap_or(u64::MAX),
+                    );
+                }
+                Ok((Arc::new(value) as CacheEntry, size))
+            };
 
-        let context = self
-            .operation_context(K::stable_type_id())
-            .with_holder_probe(unsized_holder_probe::<K::ValueType>);
-        let load = self.source_loader(key, typed_loader, context);
-        let result = self.load_entry(&key, load, None, context).await;
+            let context = self
+                .operation_context(K::stable_type_id())
+                .with_holder_probe(unsized_holder_probe::<K::ValueType>);
+            let load = self.source_loader(key, typed_loader, context);
+            self.load_entry(&key, load, None, context)
+        }
+        .await;
         self.finish_unsized_lookup::<K>(result, by_type)
     }
 
@@ -1706,28 +1723,17 @@ impl LanceCache {
         Ok((entry.as_ref().clone(), outcome))
     }
 
-    pub async fn get_unsized_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    fn finish_unsized_get<K>(
+        &self,
+        key: InternalCacheKey,
+        entry: Option<CacheEntry>,
+        by_type: diagnostics::TypeActivityHandle,
+    ) -> Option<Arc<K::ValueType>>
     where
         K: UnsizedCacheKey,
-        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        K::ValueType: Send + Sync + 'static,
     {
-        let by_type = self.state.type_activity.get(K::stable_type_id());
-        self.state.record_warm_attempt(by_type, self.origin);
-        let key = self.unsized_key(cache_key);
-        let Some(entry) = (match self.state.backend.get_immediate(&key, None) {
-            ImmediateCacheRead::Ready(entry) => entry,
-            ImmediateCacheRead::Deferred => {
-                self.state
-                    .backend
-                    .get_with_context(
-                        &key,
-                        None,
-                        CacheOperationContext::new(K::stable_type_id(), self.origin)
-                            .with_holder_probe(unsized_holder_probe::<K::ValueType>),
-                    )
-                    .await
-            }
-        }) else {
+        let Some(entry) = entry else {
             self.state.record_miss(by_type);
             return None;
         };
@@ -1751,6 +1757,30 @@ impl LanceCache {
                 None
             }
         }
+    }
+
+    pub async fn get_unsized_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: UnsizedCacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.unsized_key(cache_key);
+        if let ImmediateCacheRead::Ready(entry) = self.state.backend.get_immediate(&key, None) {
+            return self.finish_unsized_get::<K>(key, entry, by_type);
+        }
+        let entry = self
+            .state
+            .backend
+            .get_with_context(
+                &key,
+                None,
+                CacheOperationContext::new(K::stable_type_id(), self.origin)
+                    .with_holder_probe(unsized_holder_probe::<K::ValueType>),
+            )
+            .await;
+        self.finish_unsized_get::<K>(key, entry, by_type)
     }
 
     /// Remove a single entry from the cache by its exact logical key.
