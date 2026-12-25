@@ -88,6 +88,7 @@ import org.apache.arrow.vector.util.DictionaryUtility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -1510,6 +1511,40 @@ public class DatasetTest {
             }
           }
         }
+      }
+    }
+  }
+
+  @Test
+  void testMissingFragmentAndClosedDataset(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("missing_fragment").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        ArrowArrayStream source = ArrowArrayStream.allocateNew(allocator)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      Dataset written = testDataset.write(1, 5);
+      assertEquals(0, written.getFragment(0).getId());
+      for (Executable missing :
+          List.<Executable>of(() -> written.getFragment(7), () -> new Fragment(written, 7))) {
+        assertEquals(
+            "Fragment 7 does not exist",
+            assertThrows(NullPointerException.class, missing).getMessage());
+      }
+
+      written.close();
+      List<String> columns = List.of("id");
+      MergeInsertParams merge = new MergeInsertParams(columns);
+      for (Executable call :
+          List.<Executable>of(
+              () -> written.getFragment(0),
+              () -> written.take(List.of(0L), columns),
+              () -> written.takeRows(List.of(0L), columns),
+              () -> written.sample(1, columns, Optional.empty()),
+              () -> written.mergeInsert(merge, source),
+              () -> written.analyzeMergeInsert(merge, source))) {
+        assertEquals(
+            "Dataset is closed", assertThrows(IllegalArgumentException.class, call).getMessage());
       }
     }
   }
