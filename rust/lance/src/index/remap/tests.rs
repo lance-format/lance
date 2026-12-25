@@ -18,6 +18,7 @@ use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::DatasetIndexExt;
 use crate::index::segment::index_type_is_known;
 use crate::index::vector::VectorIndexParams;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::utils::test::copy_test_data_to_tmp;
 
 #[rstest]

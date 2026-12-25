@@ -36,7 +36,6 @@ use crate::index::scalar::{
     IndexDetails, TrainingScanOptions, fetch_index_details, load_training_data,
 };
 use crate::index::vector::bounded_partition_stream::SharedDecodedBudget;
-use crate::index::vector::coarse_quantizer::{CoarseQuantizerFingerprint, with_fingerprint};
 use crate::index::vector::details::vector_index_details_default;
 use crate::index::vector::remap_vector_index_with_opened_and_budget;
 use crate::{Dataset, Error, Result};
@@ -263,16 +262,10 @@ pub(crate) async fn remap_index_with_budget(
         )
         .await?;
 
-        // Only row addresses change. Rebind validated identities and preserve
-        // opaque legacy details when the source does not supply one.
-        let details = match CoarseQuantizerFingerprint::from_metadata(matched) {
-            Some(fp) => with_fingerprint(matched.index_details.as_deref(), new_id, Some(fp))?,
-            None => matched
-                .index_details
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(vector_index_details_default),
-        };
+        let details = matched
+            .remapped_index_details(new_id)
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_else(vector_index_details_default);
         (details, index_version, files)
     } else {
         let generic = match dataset
