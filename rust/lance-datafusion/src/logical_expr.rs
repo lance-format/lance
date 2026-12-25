@@ -619,13 +619,22 @@ pub fn coerce_expr(expr: &Expr, dtype: &DataType) -> Result<Expr> {
         // As a `Float32`, `1e-50` is zero and `1e39` is infinity, which a column
         // may hold. DataFusion widens the column to compare it with such a double.
         Expr::Literal(ScalarValue::Float64(Some(value)), _)
-            if *dtype == DataType::Float32 && !fits_float32(*value) =>
+            if is_float32(dtype) && !fits_float32(*value) =>
         {
             Ok(expr.clone())
         }
         literal_expr @ Expr::Literal(..) => Ok(resolve_value(literal_expr, dtype)?),
         Expr::Cast(_) => Ok(narrow_double_literal(expr, dtype).unwrap_or_else(|| expr.clone())),
         _ => Ok(expr.clone()),
+    }
+}
+
+/// Whether a column of type `dtype` holds `Float32` values, plain or in a
+/// dictionary.
+fn is_float32(dtype: &DataType) -> bool {
+    match dtype {
+        DataType::Dictionary(_, value_type) => **value_type == DataType::Float32,
+        _ => *dtype == DataType::Float32,
     }
 }
 
@@ -1115,10 +1124,19 @@ mod tests {
     #[case::overflow_lt("x < 1e39", [true, true, true, true, false])]
     #[case::between("x BETWEEN 1e-50 AND 1e39", [false, false, true, true, false])]
     #[case::in_list("x IN (1e-50, 0.1, 1e39)", [false, false, true, false, false])]
-    fn test_double_outside_float32_range(#[case] sql: &str, #[case] expected: [bool; 5]) {
-        let batch =
-            arrow_array::record_batch!(("x", Float32, [0.0, -0.0, 0.1, f32::MAX, f32::INFINITY]))
-                .unwrap();
+    fn test_double_outside_float32_range(
+        #[case] sql: &str,
+        #[case] expected: [bool; 5],
+        #[values(false, true)] is_dictionary: bool,
+    ) {
+        let values = arrow_array::Float32Array::from(vec![0.0, -0.0, 0.1, f32::MAX, f32::INFINITY]);
+        let x: arrow_array::ArrayRef = if is_dictionary {
+            let keys = arrow_array::Int32Array::from_iter_values(0..5);
+            Arc::new(arrow_array::DictionaryArray::new(keys, Arc::new(values)))
+        } else {
+            Arc::new(values)
+        };
+        let batch = RecordBatch::try_from_iter([("x", x)]).unwrap();
         let planner = crate::planner::Planner::new(batch.schema());
         let expr = planner
             .optimize_expr(planner.parse_filter(sql).unwrap())
