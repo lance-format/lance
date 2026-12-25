@@ -8384,7 +8384,10 @@ class LanceDataset(pa.dataset.Dataset):
               ``data file``, ``deletion file``, ``transaction file``,
               ``index file``, ``blob file``
 
-            Output order is non-deterministic.
+            Output order is non-deterministic. Read to completion before using
+            the inventory. A named branch can be deleted or recreated during
+            the scan, even after some batches arrive. Discard all rows on
+            error. Progress alone does not signal success.
         """
         return self._ds.tracked_files(min_version=min_version, progress=progress)
 
