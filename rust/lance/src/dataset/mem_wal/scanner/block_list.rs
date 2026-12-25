@@ -500,15 +500,14 @@ fn path_cache_uuid(path: &str) -> Uuid {
 
 /// Resolve the tightest backing-store `io_parallelism` across all SSTable roots.
 ///
-/// Returns `1` for zero or one SSTable so the common single-SSTable path skips
-/// URI parsing and store-registry lookups.
-async fn sstable_open_parallelism(
+/// Returns `usize::MAX` when `paths` is empty.
+pub(super) async fn sstable_io_parallelism_cap(
     paths: &[&str],
     session: Option<&Arc<Session>>,
     store_params: Option<&StorageParams>,
 ) -> Result<usize> {
-    if paths.len() <= 1 {
-        return Ok(1);
+    if paths.is_empty() {
+        return Ok(usize::MAX);
     }
     let registry = session.map(|s| s.store_registry()).unwrap_or_default();
     let default_params = StorageParams::default();
@@ -527,7 +526,25 @@ async fn sstable_open_parallelism(
             cap = cap.min(store.io_parallelism().max(1));
         }
     }
-    Ok(cap.min(paths.len()).max(1))
+    Ok(cap.max(1))
+}
+
+/// Resolve the tightest backing-store `io_parallelism` across all SSTable roots.
+///
+/// Returns `1` for zero or one SSTable so the common single-SSTable path skips
+/// URI parsing and store-registry lookups.
+async fn sstable_open_parallelism(
+    paths: &[&str],
+    session: Option<&Arc<Session>>,
+    store_params: Option<&StorageParams>,
+) -> Result<usize> {
+    if paths.len() <= 1 {
+        return Ok(1);
+    }
+    Ok(sstable_io_parallelism_cap(paths, session, store_params)
+        .await?
+        .min(paths.len())
+        .max(1))
 }
 
 async fn open_pk_index(
