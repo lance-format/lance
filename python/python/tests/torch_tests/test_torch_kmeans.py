@@ -220,6 +220,47 @@ def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
     assert sorted(assigned) == row_ids
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("num_rows", [300, 900])
+def test_accelerated_index_build_ignores_distributed_rank(
+    tmp_path, monkeypatch, rank, num_rows
+):
+    # Training for two partitions samples 512 rows, so 900 rows are sampled and
+    # 300 rows are read in full. All rows are in one fragment, which leaves
+    # nothing for rank 1 if the training reads are sharded.
+    dim = 4
+    values = np.random.default_rng(0).standard_normal((num_rows, dim), dtype=np.float32)
+    table = pa.table(
+        {
+            "id": np.arange(num_rows),
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), dim),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path / "source")
+
+    # As in one process of a two-process torchrun job.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *_: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: rank)
+
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=torch.device("cpu"),
+    )
+
+    query = {"column": "vector", "q": values[0], "nprobes": 2}
+    hits = ds.to_table(nearest={**query, "k": num_rows}, columns=["id"])
+    assert sorted(hits["id"].to_pylist()) == list(range(num_rows))
+    hits = ds.to_table(
+        nearest={**query, "k": 10, "refine_factor": num_rows}, columns=["id"]
+    )
+    expected = np.argsort(((values - values[0]) ** 2).sum(axis=1))[:10]
+    assert hits["id"].to_pylist() == expected.tolist()
+
+
 @pytest.mark.parametrize("scope", ["filter", "limit", "fragments"])
 def test_accelerated_index_of_saved_scan_covers_every_row(tmp_path, scope):
     dim = 4
