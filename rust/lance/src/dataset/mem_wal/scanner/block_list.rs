@@ -273,6 +273,37 @@ pub type SourceBlockLists = HashMap<(Option<Uuid>, LsmGeneration), Vec<GenMember
 /// A shard's generations paired with their membership, before sorting.
 type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
 
+/// [`compute_source_block_lists`] for a read keyed by `pk_columns`.
+///
+/// Without a primary key nothing supersedes a row, and a flush writes no
+/// primary-key index to open, so the lists are empty.
+pub(super) async fn source_block_lists(
+    sources: &[LsmDataSource],
+    pk_columns: &[String],
+    session: Option<&Arc<Session>>,
+    store_params: Option<&StorageParams>,
+    sstable_cache: Option<&Arc<dyn DatasetCache>>,
+) -> Result<SourceBlockLists> {
+    if !pk_columns.is_empty() {
+        return compute_source_block_lists(sources, session, store_params, sstable_cache).await;
+    }
+    let mut seen = HashSet::new();
+    for source in sources {
+        if let Some(shard) = source.shard_id()
+            && !seen.insert((shard, source.generation()))
+        {
+            return Err(duplicate_source(shard, source.generation()));
+        }
+    }
+    Ok(HashMap::new())
+}
+
+fn duplicate_source(shard: Uuid, generation: LsmGeneration) -> Error {
+    Error::invalid_input(format!(
+        "duplicate LSM sources for shard {shard} generation {generation:?}"
+    ))
+}
+
 /// Per-source `NEWER(G)`, keyed by `(shard_id, generation)`. Generations are
 /// per-shard, so a source is superseded only by strictly-newer generations of
 /// the **same** shard — it never appears in its own blocked list. The base table
@@ -344,10 +375,7 @@ pub async fn compute_source_block_lists(
         // Newest-first: a gen's blocked list is its own shard's newer gens.
         gens.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
         if let Some(pair) = gens.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(Error::invalid_input(format!(
-                "duplicate LSM sources for shard {} generation {:?}",
-                shard, pair[0].0
-            )));
+            return Err(duplicate_source(shard, pair[0].0));
         }
         let mut newer: Vec<GenMembership> = Vec::new();
         for (generation, membership) in gens {

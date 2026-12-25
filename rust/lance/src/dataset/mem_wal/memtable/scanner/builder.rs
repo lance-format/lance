@@ -663,7 +663,7 @@ impl MemTableScanner {
             }
         }
         // Only set projection if there are non-special columns
-        if !filtered_columns.is_empty() || self.with_row_id {
+        if !filtered_columns.is_empty() || self.with_row_id || self.with_row_address {
             self.projection = Some(filtered_columns);
         }
         Ok(self)
