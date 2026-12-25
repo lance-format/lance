@@ -72,6 +72,24 @@ def test_kmeans_fit_sliced_fixed_size_list():
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
 
 
+def test_kmeans_float64_centroid_precision():
+    # These meter coordinates are distinct in float64 but occupy one float32 bin.
+    rows = torch.tensor(
+        [[6000000.0], [6000000.0625], [6000000.125], [6000000.1875]],
+        dtype=torch.float64,
+    )
+    model = KMeans(2, centroids=rows[[0, 2]], max_iters=1, device="cpu")
+
+    # The regression is in the centroid update, outside the distance kernel.
+    with torch._dynamo.config.patch(disable=True):
+        model.fit(rows)
+        assignments = model.transform(rows)
+
+    expected = torch.stack([rows[:2].mean(0), rows[2:].mean(0)])
+    assert torch.equal(model.centroids, expected)
+    assert assignments.tolist() == [0, 0, 1, 1]
+
+
 def test_kmeans_float16_total_distance():
     # Each squared distance fits in float16, but their sum does not.
     data = torch.tensor([[128, 0], [-128, 0], [0, 128], [0, -128]], dtype=torch.float16)
