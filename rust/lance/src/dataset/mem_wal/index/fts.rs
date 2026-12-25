@@ -12,6 +12,9 @@
 //! - **Many readers** (`search*`, `expand_fuzzy`, `to_index_builder`)
 //!   in parallel with the writer. Reads are lock-free aside from a brief
 //!   tokenizer-pool checkout.
+//! - **Background workers** build frozen tails into partitions and merge
+//!   partitions. A freeze and a partition publish each store a new
+//!   [`IndexState`] under one lock, so neither loses the other's update.
 //! - **Per-batch monotonic visibility**: a reader either sees every row of
 //!   batch `b` or none of them. A reader never sees a batch numbered above
 //!   the published `visible_count`. BM25 statistics observed by a reader
@@ -24,11 +27,14 @@
 //! `tail` ([`TailIndex`]). Each partition holds a frozen slice of inserts as
 //! on-disk-shaped posting lists and is queried with block-max WAND in
 //! ≈O(matches). The tail accumulates recent inserts in a per-batch-chunk
-//! layout and is searched in place; the writer freezes it into a new
-//! partition once it crosses `freeze_threshold_rows`. The `{partitions, tail}`
-//! pair lives behind one [`ArcSwap`] ([`IndexState`]) so a freeze publishes
-//! atomically — a reader never sees a doc twice or misses one across a
-//! freeze.
+//! layout and is searched in place. Once it crosses `freeze_threshold_rows`
+//! the writer moves it to a short queue of frozen tails and starts a fresh
+//! one; a background worker builds each frozen tail into a new partition and
+//! publishes it in the frozen tail's place, so a put never waits for the
+//! build. The `{partitions, frozen, tail}` triple lives behind one
+//! [`ArcSwap`] ([`IndexState`]) and every document is in exactly one of them,
+//! so a reader never sees a doc twice or misses one across a freeze or a
+//! publish.
 //!
 //! Within the tail, visibility is published atomically by replacing a single
 //! `Snapshot` via `ArcSwap`. The writer first installs all term chunks into
@@ -36,7 +42,7 @@
 //! `Snapshot` whose `visible_count` covers the new batch. Readers load the
 //! `Snapshot` first and filter every term chunk by `batch_position <
 //! snapshot.visible_count`. Frozen partitions are fully visible by
-//! construction.
+//! construction, and a frozen tail's snapshot no longer changes.
 //!
 //! # On-disk format
 //!
@@ -49,8 +55,11 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use arrow_array::{Array, RecordBatch, UInt64Array};
@@ -231,9 +240,10 @@ pub struct SearchOptions {
     /// Whether to also search the mutable tail (rows written since the last
     /// freeze). `true` (default) is read-your-writes: every completed batch is
     /// visible, at the cost of scanning the un-indexed tail on each query.
-    /// `false` searches only the immutable frozen partitions — the Lucene
-    /// model (a reader sees only flushed segments), which removes the tail
-    /// scan from the hot path. Trades read-recency for query latency.
+    /// `false` searches only frozen rows — the immutable partitions and any
+    /// frozen tail whose partition is still being built — the Lucene model (a
+    /// reader sees only flushed segments), which removes the tail scan from
+    /// the hot path. Trades read-recency for query latency.
     pub include_tail: bool,
     /// Whether to skip the whole tail scan when its score upper bound cannot
     /// beat the current top-k threshold (block-max-style tail pruning). `true`
@@ -1353,16 +1363,23 @@ impl TailIndex {
     }
 }
 
-/// Atomically-published index state: the immutable partitions plus the live
-/// mutable tail. The pair lives behind one `ArcSwap` so a freeze (which both
-/// appends a partition and resets the tail) is observed atomically.
+/// Atomically-published index state: the immutable partitions, the frozen
+/// tails whose partitions are still being built, and the live mutable tail.
+/// They live behind one `ArcSwap` so a freeze (which queues the tail and
+/// resets it) and a publish (which replaces a frozen tail with its partition)
+/// are each observed atomically.
 struct IndexState {
     partitions: Arc<[Arc<Partition>]>,
+    /// Oldest first. The writer no longer appends to these, so they count as
+    /// frozen data: every search and every corpus statistic includes them,
+    /// whether or not it includes the live tail.
+    frozen: Arc<[Arc<TailIndex>]>,
     tail: Arc<TailIndex>,
 }
 
-/// Pin both the immutable partitions and the visible prefix of the mutable tail
-/// for vocabulary selection, document frequencies and posting traversal.
+/// Pin the immutable partitions, the frozen tails and the visible prefix of the
+/// mutable tail for vocabulary selection, document frequencies and posting
+/// traversal.
 struct IndexSnapshot<'a> {
     state: &'a IndexState,
     tail: Arc<Snapshot>,
@@ -1370,15 +1387,29 @@ struct IndexSnapshot<'a> {
 
 impl IndexSnapshot<'_> {
     fn contains_term(&self, term: &str, include_tail: bool) -> bool {
-        (include_tail
-            && self.state.tail.terms.get(term).is_some_and(|entry| {
-                has_visible_chunk(&entry.value().load(), self.tail.visible_count)
-            }))
-            || self
-                .state
-                .partitions
-                .iter()
-                .any(|partition| partition.contains_token(term))
+        self.tails(include_tail).any(|(tail, snap)| {
+            tail.terms
+                .get(term)
+                .is_some_and(|entry| has_visible_chunk(&entry.value().load(), snap.visible_count))
+        }) || self
+            .state
+            .partitions
+            .iter()
+            .any(|partition| partition.contains_token(term))
+    }
+
+    /// The non-empty tails a search scans, each with the snapshot to read it
+    /// through: every frozen tail, then the live tail when `include_tail`.
+    fn tails(&self, include_tail: bool) -> impl Iterator<Item = (&TailIndex, Arc<Snapshot>)> {
+        let frozen = self
+            .state
+            .frozen
+            .iter()
+            .map(|tail| (tail.as_ref(), tail.snapshot()));
+        let live = include_tail.then(|| (self.state.tail.as_ref(), self.tail.clone()));
+        frozen
+            .chain(live)
+            .filter(|(_, snap)| snap.visible_count > 0)
     }
 }
 
@@ -1393,8 +1424,14 @@ impl IndexState {
     fn empty() -> Arc<Self> {
         Arc::new(Self {
             partitions: Arc::from(Vec::<Arc<Partition>>::new().into_boxed_slice()),
+            frozen: Arc::from(Vec::<Arc<TailIndex>>::new().into_boxed_slice()),
             tail: TailIndex::new(),
         })
+    }
+
+    /// Every tail holding documents: the frozen ones, then the live one.
+    fn all_tails(&self) -> impl Iterator<Item = &Arc<TailIndex>> {
+        self.frozen.iter().chain(std::iter::once(&self.tail))
     }
 }
 
@@ -1411,9 +1448,10 @@ pub struct FtsMemIndex {
     /// can take `&self`. Single-writer assumption means this is uncontested.
     writer_tokenizer: Mutex<Box<dyn LanceTokenizer>>,
 
-    /// `{partitions, tail}` published atomically. The tail mutates in place
-    /// between freezes; the whole state is swapped on freeze.
-    state: ArcSwap<IndexState>,
+    /// `{partitions, frozen, tail}` published atomically. The tail mutates in
+    /// place between freezes; the whole state is swapped on a freeze and when
+    /// the background worker publishes a frozen tail's partition.
+    state: Arc<ArcSwap<IndexState>>,
 
     /// The tail freezes into a partition once it reaches this many docs.
     freeze_threshold_rows: usize,
@@ -1425,10 +1463,13 @@ pub struct FtsMemIndex {
 
     /// Background tiered-merge slot. `None` = idle; `Some` with `result: None`
     /// = a merge is running on a worker thread; `Some` with `result: Some` =
-    /// the merged partition is ready for the writer to install. Only the
-    /// writer mutates `state`; the worker is read-only and just fills `result`,
-    /// so the single-writer / lock-free-reader contract is preserved.
+    /// the merged partition is ready to install with the next published
+    /// partition. The merge worker is read-only and just fills `result`.
     merge: Arc<Mutex<Option<PendingMerge>>>,
+
+    /// Background build of frozen tails into partitions. Every `state` store
+    /// happens under its lock.
+    freezer: Arc<Freezer>,
 }
 
 /// Query-owned term-only postings for one residual scan.
@@ -1543,10 +1584,11 @@ impl QueryLocalFtsIndex {
                 resolved_field,
                 tokenizer_pool: self.inner.tokenizer_pool.clone(),
                 writer_tokenizer: Mutex::new(self.inner.tokenizer_pool.acquire()),
-                state: ArcSwap::from(IndexState::empty()),
+                state: Arc::new(ArcSwap::from(IndexState::empty())),
                 freeze_threshold_rows: self.inner.freeze_threshold_rows,
                 background_maintenance: false,
                 merge: Arc::new(Mutex::new(None)),
+                freezer: Arc::default(),
             },
         }
     }
@@ -1605,6 +1647,152 @@ fn publish_pending_merge(slot: &Mutex<Option<PendingMerge>>, merged: Result<Part
     }
 }
 
+/// Builds frozen tails into partitions on one background worker thread, so the
+/// writer only moves a full tail into `IndexState::frozen` and goes on.
+///
+/// Every `state` store happens under `worker_running`'s lock and from the state
+/// current under it: the writer's freeze changes only `frozen` and `tail`, the
+/// worker's publish only `partitions` and `frozen`, and neither loses the
+/// other's update.
+#[derive(Default)]
+struct Freezer {
+    /// Whether a worker thread is building the queued frozen tails. The worker
+    /// clears it, under the lock, only once the queue is empty or a build
+    /// failed.
+    worker_running: Mutex<bool>,
+    /// Signalled after every publish and when the worker stops.
+    progress: Condvar,
+    #[cfg(test)]
+    hooks: FreezeTestHooks,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FreezeTestHooks {
+    /// While set, each background build first waits for a message, so a test
+    /// can hold the worker. Dropping the sender releases every build.
+    hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Makes every partition build, background or synchronous, fail.
+    fail: AtomicBool,
+}
+
+impl Freezer {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
+        self.worker_running
+            .lock()
+            .map_err(|_| Error::internal("FTS freeze mutex poisoned"))
+    }
+
+    fn wait<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, bool>,
+    ) -> Result<std::sync::MutexGuard<'a, bool>> {
+        self.progress
+            .wait(guard)
+            .map_err(|_| Error::internal("FTS freeze mutex poisoned"))
+    }
+
+    /// Build `tail` into a partition. The background worker builds serially:
+    /// fanning out on the global rayon pool would queue the put path's
+    /// tokenizer tasks behind the build.
+    fn build(&self, tail: &TailIndex, parallel: bool) -> Result<Option<Partition>> {
+        #[cfg(test)]
+        if self.hooks.fail.load(Ordering::Relaxed) {
+            return Err(Error::internal("injected FTS partition build failure"));
+        }
+        Partition::from_tail(tail, parallel)
+    }
+
+    /// Body of the background worker: build the oldest frozen tail and publish
+    /// its partition in its place, until the queue is empty.
+    fn run(
+        self: Arc<Self>,
+        state: Arc<ArcSwap<IndexState>>,
+        merge: Arc<Mutex<Option<PendingMerge>>>,
+    ) {
+        loop {
+            // Only this worker removes frozen tails, so the oldest one stays put
+            // while it builds.
+            let Some(tail) = state.load().frozen.first().cloned() else {
+                return self.stop();
+            };
+            #[cfg(test)]
+            if let Ok(hold) = self.hooks.hold.lock()
+                && let Some(hold) = hold.as_ref()
+            {
+                let _ = hold.recv();
+            }
+            let started = Instant::now();
+            let built =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build(&tail, false)))
+                    .unwrap_or_else(|_| Err(Error::internal("FTS partition build panicked")));
+            let built = match built {
+                Ok(built) => built,
+                Err(error) => {
+                    // The tail stays frozen: still searched, still flushed. The
+                    // writer retries on its next freeze, or freezes
+                    // synchronously once the queue is full.
+                    tracing::error!(?error, "background FTS partition build failed");
+                    return self.stop();
+                }
+            };
+            let build_ms = started.elapsed().as_secs_f64() * 1e3;
+            let Ok(mut running) = self.lock() else {
+                return;
+            };
+            let cur = state.load_full();
+            if !cur
+                .frozen
+                .first()
+                .is_some_and(|oldest| Arc::ptr_eq(oldest, &tail))
+            {
+                tracing::error!("FTS frozen tail changed during its background build");
+                *running = false;
+                self.progress.notify_all();
+                return;
+            }
+            let published = FtsMemIndex::publish_partitions(
+                &state,
+                &merge,
+                &cur,
+                built.into_iter().map(Arc::new).collect(),
+                Arc::from(&cur.frozen[1..]),
+                cur.tail.clone(),
+            );
+            let remaining = cur.frozen.len() - 1;
+            drop(cur);
+            if let Err(error) = published {
+                tracing::error!(?error, "failed to publish a background FTS partition");
+                *running = false;
+                self.progress.notify_all();
+                return;
+            }
+            tracing::debug!(
+                rows = tail.doc_count(),
+                build_ms,
+                remaining,
+                "published an FTS partition built from a frozen tail"
+            );
+            self.progress.notify_all();
+            if remaining == 0 {
+                *running = false;
+                return;
+            }
+            drop(running);
+            // `tail` is dropped here, after the publish: whoever drops the
+            // last reference frees the whole tail, and that must not be the
+            // writer.
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut running) = self.lock() {
+            *running = false;
+        }
+        self.progress.notify_all();
+    }
+}
+
 impl std::fmt::Debug for FtsMemIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let st = self.state.load();
@@ -1613,6 +1801,7 @@ impl std::fmt::Debug for FtsMemIndex {
             .field("column", &self.column_name())
             .field("doc_count", &self.doc_count())
             .field("partitions", &st.partitions.len())
+            .field("frozen_tails", &st.frozen.len())
             .field("params", &self.params)
             .finish()
     }
@@ -1717,6 +1906,11 @@ impl FtsMemIndex {
     /// unaffected.
     const MERGE_FACTOR: usize = 8;
 
+    /// Most frozen tails waiting for their background partition build: one
+    /// building and the next one queued. A freeze that finds the queue full
+    /// waits for the build, which bounds the rows held in unbuilt tails.
+    const MAX_FROZEN_TAILS: usize = 2;
+
     /// Create a new FTS index for the given field with default parameters.
     pub fn new(field_id: i32, column_name: String) -> Self {
         Self::with_params(field_id, column_name, InvertedIndexParams::default())
@@ -1769,10 +1963,11 @@ impl FtsMemIndex {
             resolved_field: OnceLock::new(),
             tokenizer_pool: Arc::new(pool),
             writer_tokenizer: Mutex::new(writer_tokenizer),
-            state: ArcSwap::from(IndexState::empty()),
+            state: Arc::new(ArcSwap::from(IndexState::empty())),
             freeze_threshold_rows: Self::DEFAULT_FREEZE_THRESHOLD_ROWS,
             background_maintenance,
             merge: Arc::new(Mutex::new(None)),
+            freezer: Arc::default(),
         }
     }
 
@@ -1814,37 +2009,43 @@ impl FtsMemIndex {
         self.params.get_document_granularity()
     }
 
-    /// Number of visible documents across all partitions and the tail.
+    /// Number of visible documents across all partitions and tails.
     pub fn doc_count(&self) -> usize {
         let st = self.state.load();
-        st.partitions.iter().map(|p| p.doc_count()).sum::<usize>() + st.tail.doc_count() as usize
+        st.partitions.iter().map(|p| p.doc_count()).sum::<usize>()
+            + st.all_tails()
+                .map(|t| t.doc_count() as usize)
+                .sum::<usize>()
     }
 
     /// Whether there are any visible documents.
     pub fn is_empty(&self) -> bool {
         let st = self.state.load();
-        st.partitions.is_empty() && st.tail.doc_count() == 0
+        st.partitions.is_empty() && st.all_tails().all(|t| t.doc_count() == 0)
     }
 
     /// Total number of visible (term, doc) postings.
     pub fn entry_count(&self) -> usize {
         let st = self.state.load_full();
         let part: usize = st.partitions.iter().map(|p| p.entry_count()).sum();
-        let visible = st.tail.visible_count();
-        let tail: usize = st
-            .tail
-            .terms
-            .iter()
-            .map(|e| {
-                e.value()
-                    .load()
-                    .chunks()
-                    .filter(|c| c.batch_position < visible)
-                    .map(|c| c.doc_count())
+        let tails: usize = st
+            .all_tails()
+            .map(|tail| {
+                let visible = tail.visible_count();
+                tail.terms
+                    .iter()
+                    .map(|e| {
+                        e.value()
+                            .load()
+                            .chunks()
+                            .filter(|c| c.batch_position < visible)
+                            .map(|c| c.doc_count())
+                            .sum::<usize>()
+                    })
                     .sum::<usize>()
             })
             .sum();
-        part + tail
+        part + tails
     }
 
     /// Estimated bytes of heap memory held by this index.
@@ -1858,7 +2059,7 @@ impl FtsMemIndex {
             .iter()
             .map(|p| p.resident_bytes())
             .sum::<usize>();
-        total += st.tail.resident_bytes();
+        total += st.all_tails().map(|t| t.resident_bytes()).sum::<usize>();
         total
     }
 
@@ -1872,11 +2073,14 @@ impl FtsMemIndex {
                 .iter()
                 .map(|p| p.resident_bytes())
                 .sum::<usize>()
-            + st.tail.resident_bytes_cached()
+            + st.all_tails()
+                .map(|t| t.resident_bytes_cached())
+                .sum::<usize>()
     }
 
     /// Component memory breakdown (bytes), for diagnostics:
-    /// `(num_partitions, term_strings, postings_meta, block_meta, doc_freq, pos, docs, tail)`.
+    /// `(num_partitions, term_strings, postings_meta, block_meta, doc_freq, pos, docs, tail)`,
+    /// where `tail` includes frozen tails whose partitions are still being built.
     pub fn memory_breakdown(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
         let st = self.state.load_full();
         let (mut terms, mut postings, mut blocks, mut df, mut pos, mut docs) = (0, 0, 0, 0, 0, 0);
@@ -1896,7 +2100,7 @@ impl FtsMemIndex {
             df,
             pos,
             docs,
-            st.tail.resident_bytes(),
+            st.all_tails().map(|t| t.resident_bytes()).sum(),
         )
     }
 
@@ -1964,8 +2168,11 @@ impl FtsMemIndex {
         row_position: impl Fn(usize) -> Result<u64>,
         allowed_terms: Option<&FxHashSet<String>>,
     ) -> Result<QueryLocalFtsStats> {
-        let st = self.state.load_full();
-        let document_position_start = st.tail.doc_count();
+        // Hold only the live tail: holding the whole state could leave the
+        // writer dropping the last reference to a frozen tail the background
+        // worker has just replaced with its partition.
+        let tail = self.state.load().tail.clone();
+        let document_position_start = tail.doc_count();
         let resolved = self.resolve_field(batch)?;
         let extracted_documents = resolved.documents_from_batch(batch)?;
 
@@ -2057,8 +2264,8 @@ impl FtsMemIndex {
         // across the snapshot install.
         drop(tok_guard);
 
-        let batch_position = st.tail.next_position();
-        st.tail.append_batch(
+        let batch_position = tail.next_position();
+        tail.append_batch(
             batch_position,
             document_position_start,
             documents,
@@ -2067,8 +2274,8 @@ impl FtsMemIndex {
             self.params.has_positions(),
         );
 
-        if self.background_maintenance && st.tail.doc_count() >= self.freeze_threshold_rows as u64 {
-            self.freeze(&st)?;
+        if self.background_maintenance && tail.doc_count() >= self.freeze_threshold_rows as u64 {
+            self.freeze()?;
         }
         Ok(query_local_stats)
     }
@@ -2256,14 +2463,15 @@ impl FtsMemIndex {
     /// Merge one batch's tokenized runs at the tail's next document position
     /// and publish them as a single batch — the serial path's tail step.
     fn publish_runs(&self, runs: Vec<TokenizedRun>) -> Result<()> {
-        let st = self.state.load_full();
-        let document_position_start = st.tail.doc_count();
+        // Only the live tail; see `insert_batch_with_keys`.
+        let tail = self.state.load().tail.clone();
+        let document_position_start = tail.doc_count();
         let merged = TokenizedRun::concat(runs, document_position_start);
         if merged.documents.is_empty() {
             return Ok(());
         }
-        let batch_position = st.tail.next_position();
-        st.tail.append_batch(
+        let batch_position = tail.next_position();
+        tail.append_batch(
             batch_position,
             document_position_start,
             merged.documents,
@@ -2271,8 +2479,8 @@ impl FtsMemIndex {
             merged.term_builders,
             self.params.has_positions(),
         );
-        if self.background_maintenance && st.tail.doc_count() >= self.freeze_threshold_rows as u64 {
-            self.freeze(&st)?;
+        if self.background_maintenance && tail.doc_count() >= self.freeze_threshold_rows as u64 {
+            self.freeze()?;
         }
         Ok(())
     }
@@ -2401,35 +2609,55 @@ impl FtsMemIndex {
         Ok(leaves)
     }
 
-    /// Freeze the current tail into a new immutable partition and publish a
+    /// Queue the full live tail for a background partition build and start a
     /// fresh empty tail. Only the writer calls this; readers snapshotting the
-    /// old `IndexState` keep a consistent view across the freeze.
-    fn freeze(&self, st: &IndexState) -> Result<()> {
-        let Some(partition) = Partition::from_tail(&st.tail)? else {
-            return Ok(());
-        };
-        let mut partitions: Vec<Arc<Partition>> = st.partitions.iter().cloned().collect();
-        partitions.push(Arc::new(partition));
-        // Fold in any completed background merge before re-evaluating tiers.
-        self.install_pending_merge(&mut partitions)?;
-        if partitions.len() > Self::MAX_PARTITIONS {
-            partitions = vec![Arc::new(Partition::merge(&partitions)?)];
+    /// old `IndexState` keep a consistent view across the freeze. Waits only
+    /// when `MAX_FROZEN_TAILS` tails are already queued.
+    fn freeze(&self) -> Result<()> {
+        let mut running = self.freezer.lock()?;
+        loop {
+            let cur = self.state.load_full();
+            if cur.tail.visible_count() == 0 {
+                return Ok(());
+            }
+            if cur.frozen.len() < Self::MAX_FROZEN_TAILS {
+                let frozen: Vec<Arc<TailIndex>> = cur.all_tails().cloned().collect();
+                tracing::debug!(
+                    rows = cur.tail.doc_count(),
+                    frozen = frozen.len(),
+                    "queued an FTS tail for a background partition build"
+                );
+                self.state.store(Arc::new(IndexState {
+                    partitions: cur.partitions.clone(),
+                    frozen: Arc::from(frozen.into_boxed_slice()),
+                    tail: TailIndex::new(),
+                }));
+                if !*running {
+                    self.start_worker(&mut running);
+                }
+                return Ok(());
+            }
+            if !*running {
+                // A build failed, so nothing drains the full queue: freeze
+                // synchronously, as before background builds.
+                return self.freeze_now();
+            }
+            // Holding `cur` across the wait could leave this thread freeing a
+            // frozen tail the worker publishes meanwhile.
+            drop(cur);
+            tracing::debug!("waiting for a background FTS partition build");
+            running = self.freezer.wait(running)?;
         }
-        self.state.store(Arc::new(IndexState {
-            partitions: Arc::from(partitions.into_boxed_slice()),
-            tail: TailIndex::new(),
-        }));
-        // Kick off a background merge if a size tier is now over-full.
-        self.maybe_start_merge()?;
-        Ok(())
     }
 
     /// Install a completed background merge into `partitions` (in place):
     /// drop the merged-away source partitions and append the merged one.
     /// No-op while a merge is still running or none is pending.
-    fn install_pending_merge(&self, partitions: &mut Vec<Arc<Partition>>) -> Result<()> {
-        let mut guard = self
-            .merge
+    fn install_pending_merge(
+        merge: &Mutex<Option<PendingMerge>>,
+        partitions: &mut Vec<Arc<Partition>>,
+    ) -> Result<()> {
+        let mut guard = merge
             .lock()
             .map_err(|_| Error::internal("FTS merge slot mutex poisoned"))?;
         let Some(pending) = guard.as_mut() else {
@@ -2455,18 +2683,20 @@ impl FtsMemIndex {
         Ok(())
     }
 
-    /// If no merge is in flight and some size tier holds at least
-    /// `MERGE_FACTOR` partitions, dispatch their merge to a background thread.
-    fn maybe_start_merge(&self) -> Result<()> {
-        let mut guard = self
-            .merge
+    /// If no merge is in flight and some size tier of `partitions` holds at
+    /// least `MERGE_FACTOR` partitions, dispatch their merge to a background
+    /// thread.
+    fn maybe_start_merge(
+        merge: &Arc<Mutex<Option<PendingMerge>>>,
+        partitions: &[Arc<Partition>],
+    ) -> Result<()> {
+        let mut guard = merge
             .lock()
             .map_err(|_| Error::internal("FTS merge slot mutex poisoned"))?;
         if guard.is_some() {
             return Ok(()); // one merge at a time
         }
-        let partitions = self.state.load();
-        let Some(group) = select_merge_group(&partitions.partitions, Self::MERGE_FACTOR) else {
+        let Some(group) = select_merge_group(partitions, Self::MERGE_FACTOR) else {
             return Ok(());
         };
         let sources: Vec<usize> = group.iter().map(|p| Arc::as_ptr(p) as usize).collect();
@@ -2475,15 +2705,84 @@ impl FtsMemIndex {
             result: None,
         });
         drop(guard);
-        let slot = Arc::clone(&self.merge);
-        // Read-only merge off the writer thread; the writer installs the result
-        // on a later freeze. The worker shares ownership of `slot` (and, via
-        // `group`, the source partitions), so it is safe even if the index is
-        // dropped mid-merge.
+        let slot = Arc::clone(merge);
+        // Read-only merge off the writer thread; the result is installed with
+        // the next published partition. The worker shares ownership of `slot`
+        // (and, via `group`, the source partitions), so it is safe even if the
+        // index is dropped mid-merge.
         std::thread::spawn(move || {
             publish_pending_merge(slot.as_ref(), Partition::merge(&group));
         });
         Ok(())
+    }
+
+    fn start_worker(&self, running: &mut bool) {
+        let freezer = self.freezer.clone();
+        let state = self.state.clone();
+        let merge = self.merge.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lance-fts-freeze".to_string())
+            .spawn(move || freezer.run(state, merge));
+        match spawned {
+            Ok(_) => *running = true,
+            // The queued tail stays searchable; a later freeze retries.
+            Err(error) => tracing::warn!(?error, "failed to start the FTS freeze worker"),
+        }
+    }
+
+    /// Build every frozen tail and the live tail into partitions on this
+    /// thread and publish them with a fresh empty tail. Call under the freezer
+    /// lock with no worker running.
+    fn freeze_now(&self) -> Result<()> {
+        let cur = self.state.load_full();
+        let mut built = Vec::new();
+        for tail in cur.all_tails() {
+            if let Some(partition) = self.freezer.build(tail, true)? {
+                built.push(Arc::new(partition));
+            }
+        }
+        Self::publish_partitions(
+            &self.state,
+            &self.merge,
+            &cur,
+            built,
+            Arc::from(Vec::<Arc<TailIndex>>::new().into_boxed_slice()),
+            TailIndex::new(),
+        )
+    }
+
+    /// Store `{cur.partitions + built, frozen, tail}`, folding in a finished
+    /// tiered merge and collapsing past `MAX_PARTITIONS`, then start a merge if
+    /// a size tier is over-full. Call under the freezer lock.
+    fn publish_partitions(
+        state: &ArcSwap<IndexState>,
+        merge: &Arc<Mutex<Option<PendingMerge>>>,
+        cur: &IndexState,
+        built: Vec<Arc<Partition>>,
+        frozen: Arc<[Arc<TailIndex>]>,
+        tail: Arc<TailIndex>,
+    ) -> Result<()> {
+        let mut partitions: Vec<Arc<Partition>> = cur.partitions.iter().cloned().collect();
+        partitions.extend(built);
+        Self::install_pending_merge(merge, &mut partitions)?;
+        if partitions.len() > Self::MAX_PARTITIONS {
+            partitions = vec![Arc::new(Partition::merge(&partitions)?)];
+        }
+        let partitions: Arc<[Arc<Partition>]> = Arc::from(partitions.into_boxed_slice());
+        state.store(Arc::new(IndexState {
+            partitions: partitions.clone(),
+            frozen,
+            tail,
+        }));
+        Self::maybe_start_merge(merge, &partitions)
+    }
+
+    #[cfg(test)]
+    fn wait_for_freezes(&self) {
+        let mut running = self.freezer.lock().unwrap();
+        while *running {
+            running = self.freezer.wait(running).unwrap();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2517,13 +2816,22 @@ impl FtsMemIndex {
 
     /// Freeze the current mutable tail into an immutable partition, so a
     /// subsequent `include_tail = false` search sees all rows written so far
-    /// (the analogue of a Lucene commit/flush before opening a reader). No-op
-    /// when the tail is empty. Writer-side: callers hold the single-writer role.
+    /// (the analogue of a Lucene commit/flush before opening a reader). Waits
+    /// for pending background builds first. No-op when the tail is empty.
+    /// Writer-side: callers hold the single-writer role.
     pub fn flush(&self) {
-        let st = self.state.load_full();
-        if st.tail.visible_count() > 0
-            && let Err(error) = self.freeze(&st)
-        {
+        let flushed = self.freezer.lock().and_then(|mut running| {
+            while *running {
+                running = self.freezer.wait(running)?;
+            }
+            let st = self.state.load();
+            if st.frozen.is_empty() && st.tail.visible_count() == 0 {
+                return Ok(());
+            }
+            drop(st);
+            self.freeze_now()
+        });
+        if let Err(error) = flushed {
             tracing::error!(?error, "failed to freeze the FTS MemWAL tail");
         }
     }
@@ -2596,12 +2904,10 @@ impl FtsMemIndex {
         if tokens.is_empty() {
             return Vec::new();
         }
-        // Snapshot the tail once so the scorer's stats and the scanned tail
-        // postings are from the same visibility point.
+        // The view pinned the tail once, so the scorer's stats and the scanned
+        // tail postings are from the same visibility point.
         let st = view.state;
-        let tail_snap = &view.tail;
-        let scan_tail = options.include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, tail_snap, tokens, options.include_tail);
+        let scorer = build_scorer(view, tokens, options.include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
@@ -2615,15 +2921,15 @@ impl FtsMemIndex {
                 for p in st.partitions.iter() {
                     p.or_topk_into(tokens, &scorer, &mut topk);
                 }
-                if scan_tail {
+                for (tail, snap) in view.tails(options.include_tail) {
                     let theta = if options.tail_skip {
                         topk.threshold()
                     } else {
                         f32::NEG_INFINITY
                     };
                     for e in score_terms(
-                        tail_snap,
-                        &st.tail.terms,
+                        &snap,
+                        &tail.terms,
                         tokens,
                         Operator::Or,
                         &scorer,
@@ -2640,10 +2946,10 @@ impl FtsMemIndex {
                 for p in st.partitions.iter() {
                     results.extend(p.search_match(tokens, operator, &scorer));
                 }
-                if scan_tail {
+                for (tail, snap) in view.tails(options.include_tail) {
                     results.extend(score_terms(
-                        tail_snap,
-                        &st.tail.terms,
+                        &snap,
+                        &tail.terms,
                         tokens,
                         operator,
                         &scorer,
@@ -2709,20 +3015,21 @@ impl FtsMemIndex {
         if tokens.is_empty() {
             return Vec::new();
         }
-        let tail = st.tail.snapshot();
         let mut results = Vec::new();
         for partition in st.partitions.iter() {
             results.extend(partition.search_match(tokens, operator, scorer));
         }
-        results.extend(score_terms(
-            &tail,
-            &st.tail.terms,
-            tokens,
-            operator,
-            scorer,
-            f32::NEG_INFINITY,
-            true,
-        ));
+        for (tail, snap) in st.snapshot().tails(true) {
+            results.extend(score_terms(
+                &snap,
+                &tail.terms,
+                tokens,
+                operator,
+                scorer,
+                f32::NEG_INFINITY,
+                true,
+            ));
+        }
         results
     }
 
@@ -2804,9 +3111,7 @@ impl FtsMemIndex {
         let has_grouped_terms = groups.iter().any(|group| group.tokens.len() > 1);
         let tokens = position_groups_to_tokens(&groups);
         let st = view.state;
-        let tail_snap = &view.tail;
-        let scan_tail = include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, tail_snap, &tokens, include_tail);
+        let scorer = build_scorer(view, &tokens, include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
@@ -2818,19 +3123,19 @@ impl FtsMemIndex {
                 results.extend(p.search_phrase(&tokens, &groups, slop, &scorer));
             }
         }
-        if scan_tail {
+        for (tail, snap) in view.tails(include_tail) {
             if has_grouped_terms {
                 results.extend(phrase_search_tail_groups(
-                    tail_snap,
-                    &st.tail.terms,
+                    &snap,
+                    &tail.terms,
                     &groups,
                     slop,
                     &scorer,
                 ));
             } else {
                 results.extend(phrase_search_tail(
-                    tail_snap,
-                    &st.tail.terms,
+                    &snap,
+                    &tail.terms,
                     &tokens,
                     &groups,
                     slop,
@@ -2868,7 +3173,6 @@ impl FtsMemIndex {
         }
         let has_grouped_terms = groups.iter().any(|group| group.tokens.len() > 1);
         let tokens = position_groups_to_tokens(&groups);
-        let tail = st.tail.snapshot();
         let mut results = Vec::new();
         for partition in st.partitions.iter() {
             if has_grouped_terms {
@@ -2877,23 +3181,25 @@ impl FtsMemIndex {
                 results.extend(partition.search_phrase(&tokens, &groups, slop, scorer));
             }
         }
-        if has_grouped_terms {
-            results.extend(phrase_search_tail_groups(
-                &tail,
-                &st.tail.terms,
-                &groups,
-                slop,
-                scorer,
-            ));
-        } else {
-            results.extend(phrase_search_tail(
-                &tail,
-                &st.tail.terms,
-                &tokens,
-                &groups,
-                slop,
-                scorer,
-            ));
+        for (tail, snap) in st.snapshot().tails(true) {
+            if has_grouped_terms {
+                results.extend(phrase_search_tail_groups(
+                    &snap,
+                    &tail.terms,
+                    &groups,
+                    slop,
+                    scorer,
+                ));
+            } else {
+                results.extend(phrase_search_tail(
+                    &snap,
+                    &tail.terms,
+                    &tokens,
+                    &groups,
+                    slop,
+                    scorer,
+                ));
+            }
         }
         results
     }
@@ -2990,8 +3296,8 @@ impl FtsMemIndex {
         }
     }
 
-    /// Expand `term` against every partition's dictionary (and the visible tail,
-    /// when `include_tail`), keeping the `max_expansions` lexicographically
+    /// Expand `term` against every partition's and frozen tail's dictionary (and
+    /// the visible tail, when `include_tail`), keeping the `max_expansions` lexicographically
     /// smallest matches, as the committed index does.
     fn expand_fuzzy_term(
         &self,
@@ -3013,19 +3319,20 @@ impl FtsMemIndex {
             };
         }
         let st = view.state;
-        let tail_snap = &view.tail;
         let mut matches: BTreeMap<String, u32> = BTreeMap::new();
-        for entry in st.tail.terms.iter() {
-            if !include_tail || !has_visible_chunk(&entry.value().load(), tail_snap.visible_count) {
-                continue;
-            }
-            let key: &Arc<str> = entry.key();
-            if !key.starts_with(prefix) {
-                continue;
-            }
-            let dist = levenshtein_distance(term, key);
-            if dist <= max_distance {
-                matches.insert(key.to_string(), dist);
+        for (tail, snap) in view.tails(include_tail) {
+            for entry in tail.terms.iter() {
+                if !has_visible_chunk(&entry.value().load(), snap.visible_count) {
+                    continue;
+                }
+                let key: &Arc<str> = entry.key();
+                if !key.starts_with(prefix) {
+                    continue;
+                }
+                let dist = levenshtein_distance(term, key);
+                if dist <= max_distance {
+                    matches.insert(key.to_string(), dist);
+                }
             }
         }
         // A partition's dictionary is an FST, so a Levenshtein automaton
@@ -3308,17 +3615,20 @@ impl FtsMemIndex {
             );
 
         // Step 1: collect (document key, num_tokens) for every doc across all
-        // immutable partitions and the visible tail.
+        // immutable partitions, the frozen tails and the visible tail.
         let mut all_docs: Vec<(DocumentKey, u32)> = Vec::new();
         for p in st.partitions.iter() {
             for (doc_id, (_, num_tokens)) in p.docs.iter().enumerate() {
                 all_docs.push((doc_set_key(&p.docs, doc_id as u32), *num_tokens));
             }
         }
-        let tail_snap = st.tail.snapshot();
-        for batch in tail_snap.batches.iter().take(tail_snap.visible_count) {
-            for document in &batch.documents {
-                all_docs.push((document.key.clone(), document.num_tokens));
+        let view = st.snapshot();
+        let tails: Vec<(&TailIndex, Arc<Snapshot>)> = view.tails(true).collect();
+        for (_, tail_snap) in &tails {
+            for batch in tail_snap.batches.iter().take(tail_snap.visible_count) {
+                for document in &batch.documents {
+                    all_docs.push((document.key.clone(), document.num_tokens));
+                }
             }
         }
         if all_docs.is_empty() {
@@ -3357,7 +3667,7 @@ impl FtsMemIndex {
             original_to_doc_id.insert(key.clone(), doc_id);
         }
 
-        // Step 3: merge per-term postings across every partition and the tail.
+        // Step 3: merge per-term postings across every partition and tail.
         let mut term_postings: HashMap<String, Vec<(u32, u32, Option<Vec<u32>>)>> = HashMap::new();
         for p in st.partitions.iter() {
             for (term_id, term) in p.collect_terms().into_iter().enumerate() {
@@ -3378,33 +3688,35 @@ impl FtsMemIndex {
                 }
             }
         }
-        for entry in st.tail.terms.iter() {
-            let token: &Arc<str> = entry.key();
-            let slice = entry.value().load();
-            let bucket = term_postings.entry(token.to_string()).or_default();
-            for chunk in slice.chunks() {
-                if chunk.batch_position >= tail_snap.visible_count {
-                    continue;
-                }
-                for (i, document_position) in chunk.row_positions.iter().enumerate() {
-                    let Some(document) = lookup_document(&tail_snap, *document_position) else {
+        for (tail, tail_snap) in &tails {
+            for entry in tail.terms.iter() {
+                let token: &Arc<str> = entry.key();
+                let slice = entry.value().load();
+                let bucket = term_postings.entry(token.to_string()).or_default();
+                for chunk in slice.chunks() {
+                    if chunk.batch_position >= tail_snap.visible_count {
                         continue;
-                    };
-                    let Some(&doc_id) = original_to_doc_id.get(&document.key) else {
-                        continue;
-                    };
-                    let pos = if with_position {
-                        Some(
-                            chunk
-                                .positions
-                                .as_ref()
-                                .map(|p| p.doc_positions(i).to_vec())
-                                .unwrap_or_default(),
-                        )
-                    } else {
-                        None
-                    };
-                    bucket.push((doc_id, chunk.frequencies[i], pos));
+                    }
+                    for (i, document_position) in chunk.row_positions.iter().enumerate() {
+                        let Some(document) = lookup_document(tail_snap, *document_position) else {
+                            continue;
+                        };
+                        let Some(&doc_id) = original_to_doc_id.get(&document.key) else {
+                            continue;
+                        };
+                        let pos = if with_position {
+                            Some(
+                                chunk
+                                    .positions
+                                    .as_ref()
+                                    .map(|p| p.doc_positions(i).to_vec())
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            None
+                        };
+                        bucket.push((doc_id, chunk.frequencies[i], pos));
+                    }
                 }
             }
         }
@@ -3740,24 +4052,18 @@ fn find_doc_in_chunks(
 
 /// Build a corpus-wide BM25 scorer for the (deduplicated) query tokens. A
 /// single scorer makes partition-WAND scores and tail-scan scores directly
-/// comparable. The corpus stats span exactly what the caller searches: the
-/// frozen partitions always, plus the tail when `include_tail` is set (in
-/// which case `tail_snap` must be the *same* snapshot the caller scans, so the
-/// stats and the scanned postings stay mutually consistent).
-fn build_scorer(
-    st: &IndexState,
-    tail_snap: &Snapshot,
-    tokens: &[String],
-    include_tail: bool,
-) -> MemBM25Scorer {
-    let (mut total_tokens, mut num_docs) = if include_tail {
-        (
-            tail_snap.cumulative_total_tokens,
-            tail_snap.cumulative_doc_count as usize,
-        )
-    } else {
-        (0, 0)
-    };
+/// comparable. The corpus stats span exactly what the caller searches through
+/// `view`: the partitions and frozen tails always, plus the live tail when
+/// `include_tail` is set, read through the snapshot `view` pinned, so the stats
+/// and the scanned postings stay mutually consistent.
+fn build_scorer(view: &IndexSnapshot<'_>, tokens: &[String], include_tail: bool) -> MemBM25Scorer {
+    let st = view.state;
+    let tails: Vec<(&TailIndex, Arc<Snapshot>)> = view.tails(include_tail).collect();
+    let (mut total_tokens, mut num_docs) = (0, 0);
+    for (_, snap) in &tails {
+        total_tokens += snap.cumulative_total_tokens;
+        num_docs += snap.cumulative_doc_count as usize;
+    }
     for p in st.partitions.iter() {
         total_tokens += p.total_tokens();
         num_docs += p.doc_count();
@@ -3767,11 +4073,10 @@ fn build_scorer(
         if token_docs.contains_key(token) {
             continue;
         }
-        let mut df = if include_tail {
-            tail_token_df(&st.tail.terms, token, tail_snap.visible_count)
-        } else {
-            0
-        };
+        let mut df: usize = tails
+            .iter()
+            .map(|(tail, snap)| tail_token_df(&tail.terms, token, snap.visible_count))
+            .sum();
         for p in st.partitions.iter() {
             df += p.token_df(token);
         }
@@ -5001,9 +5306,10 @@ impl Partition {
             + self.docs.len() * (std::mem::size_of::<u64>() + 2 * std::mem::size_of::<u32>())
     }
 
-    /// Freeze the visible contents of `tail` into a new partition. Returns
-    /// `None` if the tail has no visible docs.
-    fn from_tail(tail: &TailIndex) -> Result<Option<Self>> {
+    /// Freeze the visible contents of `tail` into a new partition, building the
+    /// per-term posting lists on the rayon pool when `parallel`. Returns `None`
+    /// if the tail has no visible docs.
+    fn from_tail(tail: &TailIndex, parallel: bool) -> Result<Option<Self>> {
         let snap = tail.snapshot();
         if snap.visible_count == 0 {
             return Ok(None);
@@ -5029,41 +5335,46 @@ impl Partition {
             return Ok(None);
         }
         // Snapshot the term slices (a cheap sequential skip-list walk of Arc
-        // clones), then build each term's sorted posting list in parallel — the
-        // per-term work (chunk traversal + sort) dominates the freeze and is
-        // independent across terms. `pos_to_doc`/`snap` are shared read-only.
+        // clones), then build each term's sorted posting list — the per-term
+        // work (chunk traversal + sort) dominates the freeze and is independent
+        // across terms. `pos_to_doc`/`snap` are shared read-only.
         let term_slices: Vec<(Arc<str>, Arc<TermSlice>)> = tail
             .terms
             .iter()
             .map(|e| (e.key().clone(), e.value().load_full()))
             .collect();
-        let entries: Vec<(Arc<str>, Vec<(u32, u32, Vec<u32>)>)> = term_slices
-            .into_par_iter()
-            .filter_map(|(key, slice)| {
-                let mut docs_for_term: Vec<(u32, u32, Vec<u32>)> = Vec::new();
-                for chunk in slice.chunks() {
-                    if chunk.batch_position >= snap.visible_count {
+        let term_postings = |(key, slice): (Arc<str>, Arc<TermSlice>)| {
+            let mut docs_for_term: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+            for chunk in slice.chunks() {
+                if chunk.batch_position >= snap.visible_count {
+                    continue;
+                }
+                for (i, rp) in chunk.row_positions.iter().enumerate() {
+                    let Some(&doc_id) = pos_to_doc.get(rp) else {
                         continue;
-                    }
-                    for (i, rp) in chunk.row_positions.iter().enumerate() {
-                        let Some(&doc_id) = pos_to_doc.get(rp) else {
-                            continue;
-                        };
-                        let pos = chunk
-                            .positions
-                            .as_ref()
-                            .map(|p| p.doc_positions(i).to_vec())
-                            .unwrap_or_default();
-                        docs_for_term.push((doc_id, chunk.frequencies[i], pos));
-                    }
+                    };
+                    let pos = chunk
+                        .positions
+                        .as_ref()
+                        .map(|p| p.doc_positions(i).to_vec())
+                        .unwrap_or_default();
+                    docs_for_term.push((doc_id, chunk.frequencies[i], pos));
                 }
-                if docs_for_term.is_empty() {
-                    return None;
-                }
-                docs_for_term.sort_by_key(|(d, _, _)| *d);
-                Some((key, docs_for_term))
-            })
-            .collect();
+            }
+            if docs_for_term.is_empty() {
+                return None;
+            }
+            docs_for_term.sort_by_key(|(d, _, _)| *d);
+            Some((key, docs_for_term))
+        };
+        let entries: Vec<(Arc<str>, Vec<(u32, u32, Vec<u32>)>)> = if parallel {
+            term_slices
+                .into_par_iter()
+                .filter_map(term_postings)
+                .collect()
+        } else {
+            term_slices.into_iter().filter_map(term_postings).collect()
+        };
         Ok(Some(build_partition(entries, docs)))
     }
 
@@ -6300,6 +6611,7 @@ mod tests {
         );
 
         index.insert(&batch, 8).unwrap();
+        index.wait_for_freezes();
         let state = index.state.load_full();
         assert_eq!(state.partitions.len(), 2);
         let merged = Partition::merge(&state.partitions).unwrap();
@@ -6525,7 +6837,7 @@ mod tests {
                 let state = index.state.load_full();
                 let tokens = index.analyze_for_search(query);
                 let terms = query_tokens_to_vec(&tokens);
-                let scorer = build_scorer(&state, &state.tail.snapshot(), &terms, true);
+                let scorer = build_scorer(&state.snapshot(), &terms, true);
                 for (operator, expected) in
                     [(Operator::And, expected_and), (Operator::Or, expected_or)]
                 {
@@ -6795,7 +7107,7 @@ mod tests {
 
                 let st = index.state.load_full();
                 let tokens = query_tokens_to_vec(&index.analyze_for_search(&text));
-                let scorer = build_scorer(&st, &st.tail.snapshot(), &tokens, true);
+                let scorer = build_scorer(&st.snapshot(), &tokens, true);
                 let query = FtsQuery::Phrase(PhraseQuery::new(text).with_slop(slop));
                 let leaves = index.exact_leaf_results(&query, &scorer).unwrap();
                 let mut leaf_rows = leaves[0].iter().map(|(row, _)| *row).collect::<Vec<_>>();
@@ -6833,9 +7145,8 @@ mod tests {
 
         assert_eq!(index.doc_count(), 1);
         let st = index.state.load_full();
-        let tail_snap = st.tail.snapshot();
         let tokens = vec!["hello".to_string()];
-        let tail_scorer = build_scorer(&st, &tail_snap, &tokens, true);
+        let tail_scorer = build_scorer(&st.snapshot(), &tokens, true);
         let expected_scorer = MemBM25Scorer::new(1, 1, HashMap::from([("hello".to_string(), 1)]));
         assert_eq!(tail_scorer.total_tokens, 1);
         assert_eq!(tail_scorer.num_docs(), 1);
@@ -6864,7 +7175,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(5, 1)]
         );
-        let frozen_scorer = build_scorer(&st, &st.tail.snapshot(), &tokens, true);
+        let frozen_scorer = build_scorer(&st.snapshot(), &tokens, true);
         assert_eq!(frozen_scorer.total_tokens, 1);
         assert_eq!(frozen_scorer.num_docs(), 1);
         assert_eq!(frozen_scorer.num_docs_containing_token("hello"), 1);
@@ -7015,6 +7326,7 @@ mod tests {
         let schema = create_test_schema();
         let index = FtsMemIndex::new(1, "description".to_string()).with_freeze_threshold_rows(1);
         index.insert(&create_test_batch(&schema), 0).unwrap();
+        index.wait_for_freezes();
 
         assert_eq!(index.search("hello").len(), 2);
         assert!(
@@ -7028,6 +7340,7 @@ mod tests {
         // With positions enabled the same phrase matches.
         let with_pos = position_index(1, "description").with_freeze_threshold_rows(1);
         with_pos.insert(&create_test_batch(&schema), 0).unwrap();
+        with_pos.wait_for_freezes();
         assert_eq!(with_pos.search_phrase("hello world", 0).len(), 1);
         let (_, _, _, _, _, pos2, _, _) = with_pos.memory_breakdown();
         assert!(pos2 > 0, "positions stored when with_position = true");
@@ -7505,6 +7818,7 @@ mod tests {
             .unwrap();
         index.freeze_threshold_rows = usize::MAX;
         index.insert(&batch(rows[2]), 2).unwrap();
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), 2);
 
@@ -8319,6 +8633,7 @@ mod tests {
             };
             index.insert(&batch, round * 100).unwrap();
 
+            index.wait_for_freezes();
             let st = index.state.load();
             assert_eq!(
                 st.tail.resident_bytes_cached(),
@@ -8506,6 +8821,7 @@ mod tests {
         )
         .unwrap();
         index.insert(&batch, 100).unwrap();
+        index.wait_for_freezes();
         index
     }
 
@@ -8538,15 +8854,14 @@ mod tests {
         let index = build_test_partition_index();
         let st = index.state.load_full();
         let p = &st.partitions[0];
-        let tail_snap = st.tail.snapshot();
         let apple = index.tokenize_for_search("apple").pop().unwrap();
         // "apple" is present -> an OR search over it matches.
-        let or_scorer = build_scorer(&st, &tail_snap, std::slice::from_ref(&apple), true);
+        let or_scorer = build_scorer(&st.snapshot(), std::slice::from_ref(&apple), true);
         let or_hits = p.search_match(std::slice::from_ref(&apple), Operator::Or, &or_scorer);
         assert_eq!(or_hits.len(), 3);
         // Adding an absent term to an AND query short-circuits to nothing.
         let and_tokens = vec![apple, "definitely_missing".to_string()];
-        let and_scorer = build_scorer(&st, &tail_snap, &and_tokens, true);
+        let and_scorer = build_scorer(&st.snapshot(), &and_tokens, true);
         let and_hits = p.search_match(&and_tokens, Operator::And, &and_scorer);
         assert!(and_hits.is_empty());
     }
@@ -8562,6 +8877,7 @@ mod tests {
                 .insert(&create_test_batch(&schema), (i * 100) as u64)
                 .unwrap();
         }
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), 5, "every batch should have frozen");
         assert_eq!(st.tail.visible_count(), 0);
@@ -8592,6 +8908,7 @@ mod tests {
         index.insert(&create_test_batch(&schema), 0).unwrap();
         index.insert(&create_test_batch(&schema), 100).unwrap();
         index.insert(&create_test_batch(&schema), 200).unwrap();
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), 1, "the first two batches froze");
         assert_eq!(st.tail.visible_count(), 1, "the third batch is in the tail");
@@ -8610,6 +8927,7 @@ mod tests {
         index.insert(&create_test_batch(&schema), 0).unwrap();
         index.insert(&create_test_batch(&schema), 100).unwrap();
         index.insert(&create_test_batch(&schema), 200).unwrap();
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), 1);
         assert_eq!(st.tail.visible_count(), 1);
@@ -8635,6 +8953,7 @@ mod tests {
                 .insert(&create_test_batch(&schema), (i * 100) as u64)
                 .unwrap();
         }
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), 4);
         // The phrase must be found in every partition.
@@ -8674,6 +8993,7 @@ mod tests {
         )
         .unwrap();
         index.insert(&batch, 0).unwrap();
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), partitions);
 
@@ -8710,6 +9030,7 @@ mod tests {
                 .insert(&create_test_batch(&schema), (i * 100) as u64)
                 .unwrap();
         }
+        index.wait_for_freezes();
         let st = index.state.load_full();
         assert!(
             st.partitions.len() <= FtsMemIndex::MAX_PARTITIONS,
@@ -8889,6 +9210,7 @@ mod tests {
                 .insert(&make_batch(b * 100, 100), (b * 100) as u64)
                 .unwrap();
         }
+        index.wait_for_freezes();
         assert!(index.state.load_full().partitions.len() >= 2);
 
         // Sweep every common+common and common+rare pair/triple so the lanes have
@@ -8927,7 +9249,7 @@ mod tests {
     fn test_background_tiered_merge_reduces_partition_count() {
         // 16 single-batch freezes (freeze_threshold_rows = 1) make 16 tiny
         // same-tier partitions. The tiered merge (MERGE_FACTOR = 8) runs in the
-        // background and the writer installs it on a later freeze. Total inserts
+        // background and is installed with a later published partition. Total inserts
         // stay below MAX_PARTITIONS (32), so any reduction is from the tier
         // merge — not the synchronous safety-net collapse.
         let schema = create_test_schema();
@@ -8999,6 +9321,261 @@ mod tests {
         assert_eq!(index.search("world").len(), 120);
     }
 
+    /// Hold `index`'s background partition builds: each waits for a message on
+    /// the returned sender, and dropping the sender releases them all.
+    fn hold_freezes(index: &FtsMemIndex) -> std::sync::mpsc::Sender<()> {
+        let (release, hold) = std::sync::mpsc::channel();
+        *index.freezer.hooks.hold.lock().unwrap() = Some(hold);
+        release
+    }
+
+    /// The postings and documents a flush of `index` writes, without the token
+    /// map (a `HashMap`, whose `Debug` order varies).
+    fn flushed_postings(index: &FtsMemIndex, total_rows: usize) -> String {
+        let builder = format!("{:?}", index.to_index_builder(0, total_rows).unwrap());
+        builder.split_once("posting_lists:").unwrap().1.to_string()
+    }
+
+    #[test]
+    fn test_freeze_does_not_wait_for_partition_build() {
+        let schema = create_test_schema();
+        // threshold 5 with 3-row batches: batch@100 fills the tail, which is
+        // frozen while its build is held; batch@200 goes to a fresh tail.
+        let index = position_index(1, "description").with_freeze_threshold_rows(5);
+        let reference = position_index(1, "description").with_freeze_threshold_rows(usize::MAX);
+        let release = hold_freezes(&index);
+        for offset in [0, 100, 200] {
+            index.insert(&create_test_batch(&schema), offset).unwrap();
+            reference
+                .insert(&create_test_batch(&schema), offset)
+                .unwrap();
+        }
+        let st = index.state.load_full();
+        assert!(st.partitions.is_empty(), "the build is held");
+        assert_eq!(st.frozen.len(), 1);
+        assert_eq!(st.frozen[0].doc_count(), 6);
+        assert_eq!(st.tail.doc_count(), 3);
+        drop(st);
+
+        let hello = FtsQueryExpr::match_query("hello");
+        let partition_only = SearchOptions::new().with_include_tail(false);
+        let scores = |index: &FtsMemIndex| -> Vec<(u64, f32)> {
+            let mut entries: Vec<(u64, f32)> = index
+                .search("hello")
+                .into_iter()
+                .map(|e| (e.row_position, e.score))
+                .collect();
+            entries.sort_by_key(|(row, _)| *row);
+            entries
+        };
+        let expected_scores = scores(&reference);
+        let check = |stage: &str| {
+            // Every document once, scored with the same corpus statistics.
+            let got = scores(&index);
+            assert_eq!(got.len(), expected_scores.len(), "{stage}");
+            for ((row, score), (want_row, want_score)) in got.iter().zip(&expected_scores) {
+                assert_eq!(row, want_row, "{stage}");
+                assert!((score - want_score).abs() <= 1e-5 * want_score, "{stage}");
+            }
+            assert_eq!(
+                rows(index.search_phrase("hello world", 0)),
+                vec![0, 100, 200],
+                "{stage}"
+            );
+            // Frozen rows count as frozen even before their partition exists.
+            assert_eq!(
+                rows(index.search_with_options(&hello, partition_only.clone())),
+                vec![0, 2, 100, 102],
+                "{stage}"
+            );
+            assert_eq!(
+                flushed_postings(&index, 203),
+                flushed_postings(&reference, 203),
+                "{stage}"
+            );
+            assert_eq!(index.doc_count(), 9, "{stage}");
+            assert_eq!(index.entry_count(), reference.entry_count(), "{stage}");
+        };
+        check("pending");
+
+        drop(release);
+        index.wait_for_freezes();
+        let st = index.state.load_full();
+        assert_eq!(st.partitions.len(), 1);
+        assert!(st.frozen.is_empty());
+        drop(st);
+        check("published");
+    }
+
+    #[test]
+    fn test_search_across_pending_freezes_with_concurrent_readers() {
+        let schema = create_test_schema();
+        let index =
+            Arc::new(FtsMemIndex::new(1, "description".to_string()).with_freeze_threshold_rows(6));
+        let release = hold_freezes(&index);
+        let inserted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (index, inserted, stop) = (index.clone(), inserted.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut checks = 0;
+                    while checks == 0 || !stop.load(Ordering::SeqCst) {
+                        let done = inserted.load(Ordering::SeqCst) as u64;
+                        // "world" is in docs 0 and 1 of every batch.
+                        let found = rows(index.search("world"));
+                        let distinct: BTreeSet<u64> = found.iter().copied().collect();
+                        assert_eq!(distinct.len(), found.len(), "a document came back twice");
+                        assert!(found.iter().all(|row| row % 100 < 2));
+                        for batch in 0..done {
+                            assert!(
+                                distinct.contains(&(batch * 100))
+                                    && distinct.contains(&(batch * 100 + 1)),
+                                "batch {batch} is missing"
+                            );
+                        }
+                        checks += 1;
+                    }
+                    checks
+                })
+            })
+            .collect();
+        let insert = |batch: u64| {
+            index
+                .insert(&create_test_batch(&schema), batch * 100)
+                .unwrap();
+            inserted.fetch_add(1, Ordering::SeqCst);
+        };
+        // Two freezes queue behind the held build while the readers run.
+        for batch in 0..5 {
+            insert(batch);
+        }
+        assert_eq!(index.state.load().frozen.len(), 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(release);
+        for batch in 5..60 {
+            insert(batch);
+        }
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+        index.wait_for_freezes();
+        assert!(index.state.load().frozen.is_empty());
+        assert_eq!(index.doc_count(), 180);
+        assert_eq!(index.search("world").len(), 120);
+    }
+
+    #[test]
+    fn test_background_freeze_publish_installs_finished_merge() {
+        let schema = create_test_schema();
+        let index = FtsMemIndex::new(1, "description".to_string()).with_freeze_threshold_rows(1);
+        // Eight same-tier partitions: publishing the eighth starts a tiered
+        // merge.
+        for batch in 0..8 {
+            index
+                .insert(&create_test_batch(&schema), batch * 100)
+                .unwrap();
+            index.wait_for_freezes();
+        }
+        assert_eq!(index.state.load().partitions.len(), 8);
+        assert!(index.merge.lock().unwrap().is_some());
+
+        // A freeze queued while the merge runs; the merge finishes first.
+        let release = hold_freezes(&index);
+        index.insert(&create_test_batch(&schema), 800).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while index
+            .merge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|merge| merge.result.is_none())
+        {
+            assert!(Instant::now() < deadline, "the tiered merge did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let expected: Vec<u64> = (0..9).flat_map(|b| [b * 100, b * 100 + 2]).collect();
+        assert_eq!(rows(index.search("hello")), expected);
+
+        // Publishing the frozen tail's partition installs the merge with it.
+        drop(release);
+        index.wait_for_freezes();
+        let st = index.state.load_full();
+        assert_eq!(
+            st.partitions.len(),
+            2,
+            "the merged partition and the new one"
+        );
+        assert!(st.frozen.is_empty());
+        drop(st);
+        assert!(index.merge.lock().unwrap().is_none());
+        assert_eq!(rows(index.search("hello")), expected);
+        assert_eq!(index.doc_count(), 27);
+    }
+
+    #[test]
+    fn test_full_freeze_queue_falls_back_when_builds_fail() {
+        let schema = create_test_schema();
+        let index =
+            Arc::new(FtsMemIndex::new(1, "description".to_string()).with_freeze_threshold_rows(3));
+        let release = hold_freezes(&index);
+        // Two freezes fill the queue without waiting for the held build.
+        index.insert(&create_test_batch(&schema), 0).unwrap();
+        index.insert(&create_test_batch(&schema), 100).unwrap();
+        assert_eq!(index.state.load().frozen.len(), 2);
+
+        // A third freeze waits while the worker is still running...
+        let writer = {
+            let index = index.clone();
+            let batch = create_test_batch(&schema);
+            std::thread::spawn(move || index.insert(&batch, 200))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !writer.is_finished(),
+            "a freeze must wait while the queue is full"
+        );
+        // ...and once the build fails, freezes synchronously, which fails too.
+        index.freezer.hooks.fail.store(true, Ordering::Relaxed);
+        release.send(()).unwrap();
+        let err = writer.join().unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected FTS partition build failure"),
+            "{err}"
+        );
+
+        // Nothing is lost: both frozen tails and the new batch stay searchable.
+        let st = index.state.load_full();
+        assert!(st.partitions.is_empty());
+        assert_eq!(st.frozen.len(), 2);
+        assert_eq!(st.tail.doc_count(), 3);
+        drop(st);
+        let expected = vec![0, 2, 100, 102, 200, 202];
+        assert_eq!(rows(index.search("hello")), expected);
+        let hello = FtsQueryExpr::match_query("hello");
+        let partition_only = SearchOptions::new().with_include_tail(false);
+        assert_eq!(
+            rows(index.search_with_options(&hello, partition_only.clone())),
+            vec![0, 2, 100, 102]
+        );
+
+        // Once builds succeed again, a flush folds every tail into partitions.
+        index.freezer.hooks.fail.store(false, Ordering::Relaxed);
+        index.flush();
+        let st = index.state.load_full();
+        assert_eq!(st.partitions.len(), 3);
+        assert!(st.frozen.is_empty());
+        assert_eq!(st.tail.visible_count(), 0);
+        drop(st);
+        assert_eq!(
+            rows(index.search_with_options(&hello, partition_only)),
+            expected
+        );
+        assert_eq!(index.doc_count(), 9);
+    }
+
     #[test]
     fn test_limited_search_returns_exact_top_k_across_partitions() {
         // Regression: a limited `search_with_options` over many partitions
@@ -9025,6 +9602,7 @@ mod tests {
             .unwrap();
             index.insert(&batch, (b * 100) as u64).unwrap();
         }
+        index.wait_for_freezes();
         assert_eq!(index.state.load_full().partitions.len(), 4);
 
         // Exact full ranking via the unbounded search path.
@@ -9061,6 +9639,7 @@ mod tests {
             .unwrap();
             index.insert(&batch, i).unwrap();
         }
+        index.wait_for_freezes();
         assert!(index.state.load_full().partitions.len() >= 2);
 
         // Exact ranking from the unbounded path.
@@ -9329,6 +9908,7 @@ mod parallel_insert_tests {
     }
 
     fn dump(index: &FtsMemIndex) -> IndexDump {
+        index.wait_for_freezes();
         let st = index.state.load_full();
         let partitions = st
             .partitions
