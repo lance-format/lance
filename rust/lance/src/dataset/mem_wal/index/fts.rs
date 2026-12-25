@@ -5900,7 +5900,35 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
     }
 
     async fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<ResolvedIndex> {
-        Self::resolve_from_metadata(ctx.name, ctx.schema, ctx.index_meta)
+        let mut resolved = Self::resolve_from_metadata(ctx.name, ctx.schema, ctx.index_meta)?;
+        let mut fts = (resolved.params.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FtsParams>()
+            .cloned()
+            .ok_or_else(|| {
+                Error::internal(format!("FTS index '{}' has no FTS parameters", ctx.name))
+            })?;
+        // The manifest entry omits custom stop words and the document tokenizer.
+        match crate::index::scalar::inverted::load_segment_training_params(
+            ctx.dataset,
+            &resolved.columns[0],
+            ctx.index_meta,
+            fts.params.get_document_granularity(),
+        )
+        .await
+        {
+            Ok(params) => {
+                fts.params = params;
+                resolved.params = Arc::new(fts);
+            }
+            // Writes must not depend on the base index files. Search compares
+            // the settings and skips an index that does not match.
+            Err(error) => tracing::warn!(
+                %error,
+                index = ctx.name,
+                "failed to read the FTS index settings; using the manifest entry"
+            ),
+        }
+        Ok(resolved)
     }
 
     fn validate(&self, ctx: &MemIndexBuildContext<'_>) -> Result<()> {

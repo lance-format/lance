@@ -82,11 +82,11 @@ use lance_datafusion::projection::{
     ProjectionPlan, inline_derived_columns, parse_schema_with_derived_columns,
 };
 use lance_file::reader::FileReaderOptions;
-use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::query::{FtsQuery, FtsQueryNode, fill_fts_query_column};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
 use lance_index::vector::{ProbeParams, Query};
 use lance_io::stream::RecordBatchStream;
 // Re-exported so callers of `Scanner::with_row_id_prefilter` can name the mask
@@ -630,6 +630,9 @@ pub struct Scanner {
 
     /// Logical FTS binding, cached independently of the segments searched by a plan.
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
+    /// Columns where FTS bypasses any on-disk inverted index and scans flat
+    /// with the supplied tokenizer settings, keyed by resolved final field ID.
+    flat_fts_params: Option<Arc<HashMap<i32, InvertedIndexParams>>>,
 
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.
