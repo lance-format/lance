@@ -35,6 +35,7 @@ use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_fie
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::write::merge_insert::MergeInsertBuilder;
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use arrow::array::as_struct_array;
 use arrow::compute::concat_batches;
@@ -521,7 +522,10 @@ async fn test_with_backend_wrappers_wraps_base_store_params() {
     let _ = existing_tracker.incremental_stats();
     let _ = request_tracker.incremental_stats();
 
-    base_store.read_range(&base_location, 0..1).await.unwrap();
+    base_store
+        .read_range_raw(&base_location, 0..1)
+        .await
+        .unwrap();
 
     assert!(existing_tracker.incremental_stats().read_iops > 0);
     assert!(request_tracker.incremental_stats().read_iops > 0);
@@ -582,7 +586,7 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
         .join("data")
         .join("probe.lance");
     base_store.put(&probe, b"hello").await.unwrap();
-    let read = base_store.read_range(&probe, 0..5).await.unwrap();
+    let read = base_store.read_range_raw(&probe, 0..5).await.unwrap();
     assert_eq!(read.as_ref(), b"hello");
 }
 
@@ -2855,7 +2859,7 @@ async fn test_deep_clone(
     let mut copied_bytes = 0;
     for prefix in ["data", "_indices", "_deletions"] {
         let root = dst_root.clone().join(prefix);
-        let mut files = store.read_dir_all(&root, None);
+        let mut files = store.list(Some(&root));
         while let Some(meta) = files.next().await.transpose().unwrap() {
             copied_bytes += meta.size;
         }
@@ -3016,7 +3020,7 @@ async fn test_deep_clone_copies_blob_v2_sidecars(#[values(false, true)] managed_
     let mut copied_bytes = 0;
     for prefix in ["data", "_indices", "_blobs"] {
         let root = cloned.table_state.base.clone().join(prefix);
-        let mut files = cloned.table_state.storage.read_dir_all(&root, None);
+        let mut files = cloned.table_state.storage.list(Some(&root));
         while let Some(meta) = files.next().await.transpose().unwrap() {
             copied_files += 1;
             copied_bytes += meta.size;
@@ -4123,7 +4127,7 @@ async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
 async fn count_files(store: &Storage, root: &Path, prefix: &str) -> usize {
     use futures::StreamExt;
     let dir = root.clone().join(prefix);
-    let mut stream = store.read_dir_all(&dir, None);
+    let mut stream = store.list(Some(&dir));
     let mut count: usize = 0;
     while stream.next().await.transpose().unwrap().is_some() {
         count += 1;
@@ -4367,6 +4371,80 @@ async fn test_shallow_clone_multiple_times(
     // Verify original dataset row count, fragment count, base_path count
     let original = Dataset::open(&test_uri).await.unwrap();
     validate_dataset(&original, 36, 1, 0).await;
+}
+
+/// A clone or branch registers its source as base ID 0, which writes reserve
+/// for primary storage. Targeting it used to commit files that no reader finds.
+#[rstest]
+#[tokio::test]
+async fn test_write_rejects_clone_source_as_target_base(
+    #[values(false, true)] is_branch: bool,
+    #[values("append", "overwrite", "merge")] operation: &str,
+) {
+    let source_dir = TempStrDir::default();
+    let clone_dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let reader = |ids: Vec<i32>| {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let mut source = Dataset::write(reader(vec![1, 2]), source_dir.as_str(), None)
+        .await
+        .unwrap();
+    let version = source.version().version;
+    let target = if is_branch {
+        source.create_branch("dev", version, None).await.unwrap()
+    } else {
+        source
+            .shallow_clone(clone_dir.as_str(), version, None)
+            .await
+            .unwrap()
+    };
+    let source_path = target.manifest.base_paths[&0].path.clone();
+    let target_uri = target.uri().to_string();
+    let count_source_files = || {
+        std::fs::read_dir(std::path::Path::new(source_dir.as_str()).join("data"))
+            .unwrap()
+            .count()
+    };
+    let source_files = count_source_files();
+
+    let result = if operation == "merge" {
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(target), vec!["id".to_string()]).unwrap();
+        builder.target_base_names_or_paths(vec![source_path.clone()]);
+        let job = builder.try_build().unwrap();
+        job.execute_reader(reader(vec![3])).await.map(|_| ())
+    } else {
+        let mode = if operation == "append" {
+            WriteMode::Append
+        } else {
+            WriteMode::Overwrite
+        };
+        let params = WriteParams {
+            mode,
+            ..Default::default()
+        }
+        .with_target_base_names_or_paths(vec![source_path.clone()]);
+        Dataset::write(reader(vec![3]), Arc::new(target), Some(params))
+            .await
+            .map(|_| ())
+    };
+
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains(&source_path), "{error}");
+    assert_eq!(count_source_files(), source_files);
+    let reopened = Dataset::open(&target_uri).await.unwrap();
+    assert_eq!(
+        reopened.scan().try_into_batch().await.unwrap().num_rows(),
+        2
+    );
 }
 
 /// A chained shallow clone (A -> B -> C) must not restamp an index entry that

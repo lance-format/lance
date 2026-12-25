@@ -596,8 +596,8 @@ impl U64Segment {
                 if !range.contains(&val) {
                     return false;
                 }
-                // Check if the value is not in the holes
-                !holes.iter().any(|hole| hole == val)
+                // Holes are unique and sorted, so binary search matches `position()`.
+                holes.binary_search(val).is_err()
             }
             Self::RangeWithBitmap { range, bitmap } => {
                 if !range.contains(&val) {
@@ -1046,6 +1046,19 @@ impl SegmentCursorState {
         selection: Range<usize>,
         values: &mut Vec<u64>,
     ) {
+        while selection.start >= self.ones_before && self.byte_idx + 8 <= bitmap_bytes.len() {
+            let chunk: [u8; 8] = bitmap_bytes[self.byte_idx..self.byte_idx + 8]
+                .try_into()
+                .unwrap();
+            let ones = u64::from_le_bytes(chunk).count_ones() as usize;
+            if ones <= selection.start - self.ones_before {
+                self.ones_before += ones;
+                self.byte_idx += 8;
+            } else {
+                break;
+            }
+        }
+
         while let Some(&byte) = bitmap_bytes.get(self.byte_idx) {
             let ones = byte.count_ones() as usize;
             let ones_after_byte = self.ones_before + ones;
@@ -1271,6 +1284,233 @@ mod test {
         let mut partial = Vec::new();
         state.extend_dense_range(&segment, 9..20, &mut partial);
         assert_eq!(partial, expected[9..20]);
+    }
+
+    fn extend_dense_bitmap_range_oracle(
+        state: &mut SegmentCursorState,
+        range_start: u64,
+        bitmap_bytes: &[u8],
+        selection: Range<usize>,
+        values: &mut Vec<u64>,
+    ) {
+        while let Some(&byte) = bitmap_bytes.get(state.byte_idx) {
+            let ones = byte.count_ones() as usize;
+            let ones_after_byte = state.ones_before + ones;
+            if selection.start >= ones_after_byte {
+                state.ones_before = ones_after_byte;
+                state.byte_idx += 1;
+                continue;
+            }
+
+            let includes_entire_byte =
+                selection.start <= state.ones_before && selection.end >= ones_after_byte;
+            if includes_entire_byte && ones >= 6 {
+                let byte_start = range_start + (state.byte_idx * 8) as u64;
+                if byte == u8::MAX {
+                    values.extend(byte_start..byte_start + 8);
+                } else {
+                    let mut remaining_bits = byte;
+                    let mut bit_offset = 0_u64;
+                    while remaining_bits != 0 {
+                        let zeros = remaining_bits.trailing_zeros();
+                        remaining_bits >>= zeros;
+                        bit_offset += u64::from(zeros);
+                        let run = remaining_bits.trailing_ones();
+                        values.extend(
+                            (byte_start + bit_offset)..(byte_start + bit_offset + u64::from(run)),
+                        );
+                        remaining_bits >>= run;
+                        bit_offset += u64::from(run);
+                    }
+                }
+                state.ones_before = ones_after_byte;
+                state.byte_idx += 1;
+                if state.ones_before >= selection.end {
+                    return;
+                }
+                continue;
+            }
+
+            let mut remaining_bits = byte;
+            let mut rank = state.ones_before;
+            while remaining_bits != 0 {
+                if rank >= selection.end {
+                    return;
+                }
+                let bit = remaining_bits.trailing_zeros() as usize;
+                if rank >= selection.start {
+                    values.push(range_start + (state.byte_idx * 8 + bit) as u64);
+                }
+                remaining_bits &= remaining_bits - 1;
+                rank += 1;
+            }
+
+            state.ones_before = ones_after_byte;
+            state.byte_idx += 1;
+            if state.ones_before >= selection.end {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn test_range_with_holes_contains_boundary_and_scale() {
+        let range_start = 100_u64;
+        for hole_count in [0_usize, 1, 2, 16, 1024] {
+            let span = (hole_count as u64).max(1) * 64;
+            let range = range_start..(range_start + span);
+            let holes_vec: Vec<u64> = (0..hole_count)
+                .map(|i| range.start + 1 + (i as u64) * 32)
+                .collect();
+            let segment = U64Segment::RangeWithHoles {
+                range: range.clone(),
+                holes: EncodedU64Array::from(holes_vec.clone()),
+            };
+
+            let mut probes = vec![
+                0,
+                range.start.saturating_sub(1),
+                range.start,
+                range.end - 1,
+                range.end,
+                u64::MAX,
+            ];
+            if let Some(&first) = holes_vec.first() {
+                probes.extend([first.saturating_sub(1), first, first + 1]);
+            }
+            if let Some(&mid) = holes_vec.get(holes_vec.len() / 2) {
+                probes.extend([mid.saturating_sub(1), mid, mid + 1]);
+            }
+            if let Some(&last) = holes_vec.last() {
+                probes.extend([last.saturating_sub(1), last, last + 1]);
+            }
+
+            for val in probes {
+                let expected = range.contains(&val) && !holes_vec.contains(&val);
+                assert_eq!(
+                    segment.contains(val),
+                    expected,
+                    "hole_count={hole_count}, val={val}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_extend_dense_bitmap_range_matches_oracle() {
+        let lengths = [0_usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 128];
+        for len in lengths {
+            let patterns: Vec<(&str, Vec<u8>)> = vec![
+                ("all_zero", vec![0x00; len]),
+                ("all_ones", vec![0xFF; len]),
+                (
+                    "alternating",
+                    (0..len)
+                        .map(|i| if i % 2 == 0 { 0xAA } else { 0x55 })
+                        .collect(),
+                ),
+                (
+                    "sparse_words",
+                    (0..len)
+                        .map(|i| {
+                            if i % 16 == 7 || i % 16 == 8 {
+                                0b1001_0010
+                            } else {
+                                0
+                            }
+                        })
+                        .collect(),
+                ),
+            ];
+
+            for (name, bytes) in patterns {
+                let total_ones: usize = bytes.iter().map(|b| b.count_ones() as usize).sum();
+                let mut starts = vec![
+                    0,
+                    1,
+                    3,
+                    7,
+                    8,
+                    9,
+                    63,
+                    64,
+                    65,
+                    total_ones / 2,
+                    total_ones.saturating_sub(1),
+                    total_ones,
+                    total_ones + 5,
+                ];
+                starts.sort_unstable();
+                starts.dedup();
+
+                for &start in &starts {
+                    for end in [start, start + 1, start + 13, total_ones, total_ones + 7] {
+                        if end < start {
+                            continue;
+                        }
+                        let mut actual_state = SegmentCursorState::default();
+                        let mut oracle_state = SegmentCursorState::default();
+                        let mut actual_vals = Vec::new();
+                        let mut oracle_vals = Vec::new();
+                        actual_state.extend_dense_bitmap_range(
+                            10_000,
+                            &bytes,
+                            start..end,
+                            &mut actual_vals,
+                        );
+                        extend_dense_bitmap_range_oracle(
+                            &mut oracle_state,
+                            10_000,
+                            &bytes,
+                            start..end,
+                            &mut oracle_vals,
+                        );
+                        assert_eq!(
+                            actual_vals, oracle_vals,
+                            "values mismatch: len={len}, pattern={name}, sel={start}..{end}"
+                        );
+                        assert_eq!(
+                            (actual_state.byte_idx, actual_state.ones_before),
+                            (oracle_state.byte_idx, oracle_state.ones_before),
+                            "state mismatch: len={len}, pattern={name}, sel={start}..{end}"
+                        );
+                    }
+                }
+
+                // Multi-call cursor progression crossing byte and 8-byte boundaries.
+                let mut actual_state = SegmentCursorState::default();
+                let mut oracle_state = SegmentCursorState::default();
+                let mut actual_vals = Vec::new();
+                let mut oracle_vals = Vec::new();
+                let mut pos = 0_usize;
+                for step in [0_usize, 3, 5, 8, 17, 64, 100] {
+                    let end = (pos + step).min(total_ones + 2);
+                    actual_state.extend_dense_bitmap_range(
+                        20_000,
+                        &bytes,
+                        pos..end,
+                        &mut actual_vals,
+                    );
+                    extend_dense_bitmap_range_oracle(
+                        &mut oracle_state,
+                        20_000,
+                        &bytes,
+                        pos..end,
+                        &mut oracle_vals,
+                    );
+                    assert_eq!(
+                        actual_vals, oracle_vals,
+                        "multi-call values mismatch: len={len}, pattern={name}, sel={pos}..{end}"
+                    );
+                    assert_eq!(
+                        (actual_state.byte_idx, actual_state.ones_before),
+                        (oracle_state.byte_idx, oracle_state.ones_before),
+                        "multi-call state mismatch: len={len}, pattern={name}, sel={pos}..{end}"
+                    );
+                    pos = end;
+                }
+            }
+        }
     }
 
     #[test]

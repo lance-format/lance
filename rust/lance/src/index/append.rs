@@ -36,7 +36,10 @@ use uuid::Uuid;
 
 use super::provenance::plain_fts_merge_source_coverage;
 use super::segment::{merged_minor_version, needs_deletion_cleanup, written_minor_version};
-use super::vector::ivf::{IVFIndex, inspect_vector_segment_query_summary, optimize_vector_indices};
+use super::vector::ivf::{
+    IVFIndex, VectorIndexInput, VectorIndexOptimizeResult, inspect_vector_segment_query_summary,
+    optimize_vector_indices,
+};
 use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
 use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
@@ -764,7 +767,8 @@ pub(super) async fn rebuild_scalar_segment_from_rows<'a>(
 /// older segments that need deletion cleanup also join the merge when a fragment
 /// they cover has a deletion vector. The deletion check is conservative for
 /// those segments because it cannot tell whether they were built after the
-/// deletions.
+/// deletions. A merge count from `segment_size_ratio` is taken as it is: a
+/// large segment with a few deleted rows waits until its size selects it.
 pub fn select_segments_to_merge<'a>(
     dataset: &Dataset,
     old_indices: &[&'a IndexMetadata],
@@ -776,9 +780,13 @@ pub fn select_segments_to_merge<'a>(
         .min(old_indices.len());
     let tail_start = old_indices.len() - num_to_merge;
 
-    // Append mode defers cleanup. Only an SRID table with segments outside
-    // the requested tail can need any additional segments.
-    if num_to_merge == 0 || tail_start == 0 || !dataset.manifest.uses_stable_row_ids() {
+    // Append mode and size tiers defer cleanup. Only an SRID table with
+    // segments outside the requested tail can need any additional segments.
+    if num_to_merge == 0
+        || options.segment_size_ratio.is_some()
+        || tail_start == 0
+        || !dataset.manifest.uses_stable_row_ids()
+    {
         return old_indices[tail_start..].to_vec();
     }
 
@@ -1692,9 +1700,20 @@ pub async fn append_vector_segment<'a>(
     append_options.num_indices_to_merge = Some(0);
     append_options.enable_partition_rebalancing = false;
     append_options.retrain = false;
-    let (new_uuid, indices_merged, files) = optimize_vector_indices(
+    let VectorIndexOptimizeResult {
+        uuid: new_uuid,
+        indices_merged,
+        files,
+        ..
+    } = optimize_vector_indices(
         dataset.clone(),
-        Some(new_data_stream),
+        Some(VectorIndexInput {
+            data: new_data_stream,
+            fragments: fragments
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect(),
+        }),
         field_path,
         &reference_ivf_view,
         &append_options,
@@ -2152,12 +2171,19 @@ async fn merge_indices_impl<'a>(
                         vec![(selected_metadata, selected_index)],
                     )?;
                     let selected_ivf_view = selected_logical_index.as_ivf()?;
-                    let (new_uuid, indices_merged, files) = Box::pin(optimize_vector_indices(
+                    let VectorIndexOptimizeResult {
+                        uuid: new_uuid,
+                        indices_merged,
+                        files,
+                        refreshed_at,
+                    } = Box::pin(optimize_vector_indices(
                         dataset.as_ref().clone(),
                         Option::<
-                            lance_io::stream::RecordBatchStreamAdapter<
-                                futures::stream::Empty<
-                                    lance_core::Result<arrow_array::RecordBatch>,
+                            VectorIndexInput<
+                                lance_io::stream::RecordBatchStreamAdapter<
+                                    futures::stream::Empty<
+                                        lance_core::Result<arrow_array::RecordBatch>,
+                                    >,
                                 >,
                             >,
                         >::None,
@@ -2166,7 +2192,6 @@ async fn merge_indices_impl<'a>(
                         options,
                     ))
                     .await?;
-                    drop(selected_logical_index);
                     if indices_merged == 0 {
                         return Ok(None);
                     }
@@ -2176,7 +2201,17 @@ async fn merge_indices_impl<'a>(
                     // the segment's stored provenance: publish that provenance,
                     // as a merge does, not stored ∩ live, which is empty for
                     // retired sources and would turn indexed rows into scans.
-                    let new_fragment_bitmap = if tagged_coverage.is_some() {
+                    let new_fragment_bitmap = if refreshed_at.is_some() {
+                        selected_logical_index
+                            .metadatas()
+                            .filter_map(|metadata| {
+                                metadata
+                                    .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                            })
+                            .fold(RoaringBitmap::new(), |coverage, fragments| {
+                                coverage | fragments
+                            })
+                    } else if tagged_coverage.is_some() {
                         removed_segment.fragment_bitmap.clone().unwrap_or_default()
                     } else {
                         removed_segment
@@ -2185,6 +2220,7 @@ async fn merge_indices_impl<'a>(
                             .unwrap_or_default()
                     };
 
+                    drop(selected_logical_index);
                     Ok((
                         new_uuid,
                         vec![removed_segment],
@@ -2198,7 +2234,7 @@ async fn merge_indices_impl<'a>(
                             removed_segment.index_version as u32,
                             files,
                         ),
-                        removed_segment.dataset_version,
+                        refreshed_at.unwrap_or(removed_segment.dataset_version),
                     ))
                 }
                 VectorWritePlan::Merge {
@@ -2239,8 +2275,8 @@ async fn merge_indices_impl<'a>(
                     let new_data_stream = if unindexed.is_empty() {
                         None
                     } else {
-                        Some(
-                            scan_vector_fragments(
+                        Some(VectorIndexInput {
+                            data: scan_vector_fragments(
                                 dataset.as_ref(),
                                 &field_path,
                                 column.nullable,
@@ -2248,10 +2284,16 @@ async fn merge_indices_impl<'a>(
                                 results_are_row_addrs,
                             )
                             .await?,
-                        )
+                            fragments: base_unindexed_bitmap.clone(),
+                        })
                     };
 
-                    let (new_uuid, indices_merged, files) = optimize_vector_indices(
+                    let VectorIndexOptimizeResult {
+                        uuid: new_uuid,
+                        indices_merged,
+                        files,
+                        refreshed_at,
+                    } = optimize_vector_indices(
                         dataset.as_ref().clone(),
                         new_data_stream,
                         &field_path,
@@ -2263,11 +2305,13 @@ async fn merge_indices_impl<'a>(
 
                     let removed_indices =
                         old_indices[old_indices.len() - indices_merged..].to_vec();
-                    let new_dataset_version = removed_indices
-                        .iter()
-                        .map(|index| index.dataset_version)
-                        .min()
-                        .unwrap_or(dataset.manifest.version);
+                    let new_dataset_version = refreshed_at.unwrap_or_else(|| {
+                        removed_indices
+                            .iter()
+                            .map(|index| index.dataset_version)
+                            .min()
+                            .unwrap_or(dataset.manifest.version)
+                    });
                     // Metadata must come from an actual merge source. Older incompatible
                     // segments outside the selected suffix may describe a different model.
                     let (reference_metadata, reference_is_legacy) = {
@@ -2283,21 +2327,34 @@ async fn merge_indices_impl<'a>(
                             reference_index.as_any().is::<IVFIndex>(),
                         )
                     };
+                    if refreshed_at.is_some() {
+                        for metadata in merge_logical_index
+                            .metadatas()
+                            .skip(merge_logical_index.num_segments() - indices_merged)
+                        {
+                            if let Some(live) = metadata
+                                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                            {
+                                frag_bitmap |= live;
+                            }
+                        }
+                    } else {
+                        for removed in &removed_indices {
+                            let stored = removed.fragment_bitmap.as_ref().ok_or_else(|| {
+                                Error::index(format!(
+                                    "Vector index merge: segment {} is missing fragment coverage",
+                                    removed.uuid
+                                ))
+                            })?;
+                            frag_bitmap |= stored;
+                        }
+                        // Tagged histories need the source IDs for translation. Legacy IVF_PQ
+                        // copies retired row addresses, so its bitmap must still reserve those IDs.
+                        if tagged_coverage.is_none() && !reference_is_legacy {
+                            frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
+                        }
+                    }
                     drop(merge_logical_index);
-                    for removed in &removed_indices {
-                        let stored = removed.fragment_bitmap.as_ref().ok_or_else(|| {
-                            Error::index(format!(
-                                "Vector index merge: segment {} is missing fragment coverage",
-                                removed.uuid
-                            ))
-                        })?;
-                        frag_bitmap |= stored;
-                    }
-                    // Tagged histories need the source IDs for translation. Legacy IVF_PQ
-                    // copies retired row addresses, so its bitmap must still reserve those IDs.
-                    if tagged_coverage.is_none() && !reference_is_legacy {
-                        frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
-                    }
                     let index_details = removed_indices
                         .iter()
                         .rev()

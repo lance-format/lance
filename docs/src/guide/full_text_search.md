@@ -425,6 +425,21 @@ The payload is opaque bytes. Keep it associated with the original query,
 dataset version, and snapshot identity when passing it between processes.
 Exporting statistics does not run a distributed search.
 
+### Reconstruct indexed searches across processes
+
+Pin the same snapshot on the coordinator and executors. With stable row IDs,
+the first row of a second fragment might have logical ID `4` and physical
+address `4294967296` (fragment `1`, offset `0`). Treating one as the other
+can silently discard a match.
+
+When rebuilding a Rust FTS plan, preserve the scalar mask's `mask_domain` tag
+and the identity column names of filtered batches. Pass dataset row IDs to
+`with_external_mask` and `with_overlay_block`. Indexed search nodes return
+scores with physical `_rowaddr` values. Leave those addresses intact so the
+scanner can derive `_rowid` on request. See the
+[FTS execution contract](https://github.com/lance-format/lance/blob/main/rust/lance/src/io/exec/fts.rs)
+for per-input rules and rolling upgrades.
+
 ## Phrase Queries
 
 Phrase queries require an index built with `with_position=True`:

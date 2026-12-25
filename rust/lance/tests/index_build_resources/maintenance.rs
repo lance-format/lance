@@ -767,6 +767,11 @@ async fn check_pq_training(bounded: bool) {
         let (_held, before) = hold_full_grant(Arc::new(LocalSpillStore::default())).await;
         let mut quantizer = ProductQuantizer::build(&vectors, DistanceType::L2, &supplied).unwrap();
         assert_eq!(&quantizer.codebook, &vectors);
+        let build = ProductQuantizer::prepare_build(Arc::new(supplied)).unwrap();
+        assert_eq!(
+            &build(&vectors, DistanceType::L2).unwrap().codebook,
+            &vectors
+        );
         assert_eq!(lance::index_build_process_stats().unwrap(), before);
         for params in [&params, &seeded] {
             assert_unsupported(
@@ -779,6 +784,10 @@ async fn check_pq_training(bounded: bool) {
             ProductQuantizer::build(&vectors, DistanceType::L2, &params).unwrap_err(),
             "PQ training",
         );
+        let error = ProductQuantizer::prepare_build(Arc::new(params))
+            .err()
+            .expect("preparing PQ training must enforce admission");
+        assert_unsupported(error, "PQ training");
         assert_eq!(lance::index_build_process_stats().unwrap(), before);
         assert_unsupported(quantizer.retrain(&vectors).unwrap_err(), "PQ training");
         assert_eq!(&quantizer.codebook, &vectors);
@@ -819,7 +828,7 @@ async fn check_partition_artifact(from_uri: bool, bounded: bool) {
             panic!("IVF partition artifact builder bypassed admission");
         };
         assert_unsupported(error, "IVF partition artifact build");
-        assert!(store.list(Some(root)).try_next().await.unwrap().is_none());
+        assert!(store.list(Some(&root)).try_next().await.unwrap().is_none());
         assert_eq!(
             index_build_admission_stats().unwrap().granted_memory_bytes,
             0

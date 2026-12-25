@@ -161,8 +161,9 @@ fn unpack_follower_index(packed: u32, shift: u32, mask: usize) -> (usize, usize)
 /// Per-query scratch of the wide window, allocated by its first window.
 pub(super) struct WideState {
     docs: Vec<u32>,
-    // Clause-major columns of `MAX_POSTING_BLOCK_SIZE` rows, one row per
-    // candidate.
+    // Physical-group columns (`0..num_phys`) of `MAX_POSTING_BLOCK_SIZE` rows,
+    // one row per candidate. Duplicate logical clauses share their physical
+    // representative's column instead of copying or compacting redundant data.
     freq: Vec<u32>,
     // Phrase queries only: the absolute posting index the position check
     // reads, and for followers the candidate's position delta start (high
@@ -175,26 +176,31 @@ pub(super) struct WideState {
     // Per-clause PackedDelta seeks for the candidate currently under the
     // phrase check. Filled from `phint` and used only for that call.
     seeks: Vec<Option<PackedDeltaSeek>>,
-    // Per follower: the (block, position) where its next probe starts.
+    // Per physical follower: the (block, position) where its next probe starts.
     fcur: SmallVec<[(usize, usize); 8]>,
-    // Per clause `frequency_bound_lut`, built once a floor exists.
-    lut: Vec<f32>,
+    // Per physical group `frequency_bound_lut` scaled by group multiplicity,
+    // built once a floor exists.
+    lut: Vec<f64>,
+    // Whether physical group 0's `lut` is non-decreasing across buckets,
+    // enabling a single integer `min_freq` cutoff on the first follower.
+    lead_lut_monotone: bool,
     lens: Vec<u32>,
     norms: Vec<u8>,
 }
 
 impl WideState {
-    pub(super) fn new(num_lists: usize, phrase: bool) -> Self {
+    pub(super) fn new(num_phys: usize, num_lists: usize, phrase: bool) -> Self {
         let cap = MAX_POSTING_BLOCK_SIZE;
-        let phrase_rows = if phrase { cap * num_lists } else { 0 };
+        let phrase_rows = if phrase { cap * num_phys } else { 0 };
         Self {
             docs: Vec::with_capacity(cap),
-            freq: vec![0; cap * num_lists],
+            freq: vec![0; cap * num_phys],
             pidx: vec![0; phrase_rows],
             phint: vec![NO_POSITION_HINT; phrase_rows],
             seeks: vec![None; if phrase { num_lists } else { 0 }],
-            fcur: std::iter::repeat_n((usize::MAX, 0), num_lists).collect(),
+            fcur: std::iter::repeat_n((usize::MAX, 0), num_phys).collect(),
             lut: Vec::new(),
+            lead_lut_monotone: false,
             lens: Vec::with_capacity(cap),
             norms: Vec::with_capacity(cap),
         }
@@ -221,20 +227,31 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         reuse: Option<&PostingReuse>,
     ) -> Result<(u64, bool)> {
         let num_lists = self.lead.len();
+        let num_phys = reuse.map_or(num_lists, PostingReuse::physical_count);
         let cap = MAX_POSTING_BLOCK_SIZE;
         let factor = score_sum_upper_bound_factor(num_lists);
         let mode = self.floor_mode;
         let target32 = target as u32;
         let wide_end32 = u32::try_from(wide_end).unwrap_or(u32::MAX);
         let phrase = params.phrase_slop.is_some();
+        let mut mult = SmallVec::<[u32; 8]>::new();
+        mult.resize(num_phys, 0);
+        if let Some(reuse) = reuse {
+            for c in 0..num_lists {
+                mult[reuse.physical_of(c)] += 1;
+            }
+        } else {
+            mult.fill(1);
+        }
 
         // A narrow window may have moved a follower's block cursor past the wide
         // cursor; then the block cursor is the better start. Both only move
         // forward.
-        for j in 1..num_lists {
-            let start = self.lead[j].block_idx;
-            if st.fcur[j].0 == usize::MAX || start > st.fcur[j].0 {
-                st.fcur[j] = (start, 0);
+        for p in 1..num_phys {
+            let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
+            let start = self.lead[rep].block_idx;
+            if st.fcur[p].0 == usize::MAX || start > st.fcur[p].0 {
+                st.fcur[p] = (start, 0);
             }
         }
 
@@ -275,17 +292,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut n = st.docs.len();
 
         // (b) Pruning uses the floor the narrow path uses and, like it, waits
-        // for a positive floor. A window whose lead block bound plus the
-        // followers' list-wide bounds cannot beat it retires before any
-        // frequency is decoded.
+        // for a positive floor. A window whose lead block bound (including any
+        // lead duplicates) plus the followers' list-wide bounds cannot beat it
+        // retires before any frequency is decoded.
         let floor = self.threshold;
         let mut prunable = floor > 0.0;
         let mut suffix = SmallVec::<[f64; 8]>::new();
+        let mut prefix_bound = 0.0_f64;
         if prunable {
-            suffix.resize(num_lists + 1, 0.0);
-            for j in (0..num_lists).rev() {
-                let posting = &self.lead[j];
-                let bound = if j == 0 {
+            suffix.resize(num_phys + 1, 0.0);
+            for p in (0..num_phys).rev() {
+                let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
+                let posting = &self.lead[rep];
+                let bound = if p == 0 {
                     posting.block_bound_at(lead_block, &self.scorer)
                 } else {
                     posting.global_upper_bound(&self.scorer)
@@ -294,18 +313,33 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     prunable = false;
                     break;
                 }
-                suffix[j] = next_up_f64(f64::from(bound) + suffix[j + 1]);
+                // `mult[p] <= SHARED_AND_MAX_LOGICAL_CLAUSES (16)`, so scaling
+                // an `f32` bound in `f64` is exact (24 + 5 <= 53 mantissa bits).
+                let scaled = f64::from(bound) * f64::from(mult[p]);
+                if p == 0 {
+                    prefix_bound = scaled;
+                }
+                suffix[p] = next_up_f64(scaled + suffix[p + 1]);
             }
         }
         if prunable {
             if score_sum_cannot_compete(0.0, suffix[0], floor, factor, mode) {
                 return Ok((wide_end + 1, wide_end >= u32::MAX as u64));
             }
-            if st.lut.is_empty() {
-                st.lut.reserve(num_lists * FREQ_LUT_BUCKETS);
-                for posting in &self.lead {
-                    st.lut.extend(posting.frequency_bound_lut(&self.scorer));
+            if num_phys > 1 && st.lut.is_empty() {
+                st.lut.reserve(num_phys * FREQ_LUT_BUCKETS);
+                for p in 0..num_phys {
+                    let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
+                    let scale = f64::from(mult[p]);
+                    st.lut.extend(
+                        self.lead[rep]
+                            .frequency_bound_lut(&self.scorer)
+                            .into_iter()
+                            .map(|bound| f64::from(bound) * scale),
+                    );
                 }
+                st.lead_lut_monotone =
+                    (0..FREQ_LUT_BUCKETS - 1).all(|f| st.lut[f] <= st.lut[f + 1]);
             }
         }
 
@@ -326,57 +360,24 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // most fail on score first and the second decode stays rare.
         let hints = phrase && !prunable;
         // Pure AND without a usable competitive floor intersects document ids
-        // only. Earlier follower `freq` columns hold packed posting indices
-        // until every follower has filtered. The last physical follower has no
-        // later probe that can reject a hit, so it takes frequencies on first
-        // hit. Phrase queries keep frequency, `pidx` and `phint` writes on the
-        // hit path. The last representative is chosen once per window.
+        // only. Earlier physical follower `freq` columns hold packed posting
+        // indices until every follower has filtered. The last physical follower
+        // has no later probe that can reject a hit, so it takes frequencies on
+        // first hit. Phrase queries keep frequency, `pidx` and `phint` writes
+        // on the hit path.
         let late_ids = !phrase && !prunable;
-        let last_late_follower = late_ids
-            .then(|| {
-                (1..num_lists)
-                    .rev()
-                    .find(|&j| reuse.is_none_or(|reuse| reuse.is_representative(j)))
-            })
-            .flatten();
+        let last_late_follower = (late_ids && num_phys > 1).then_some(num_phys - 1);
 
-        // (c) Filter the candidates by one follower at a time. A follower block
-        // is decoded only when a candidate that can still compete falls into
-        // it, and survivors are compacted in place with all their columns.
+        // (c) Filter the candidates by one physical follower at a time. A
+        // follower block is decoded only when a candidate that can still
+        // compete falls into it, and survivors are compacted in place across
+        // physical columns `0..p` only.
         let mut max_next: u64 = 0;
         let mut query_done = false;
         let mut pruned = [false; MAX_POSTING_BLOCK_SIZE];
-        for j in 1..num_lists {
-            if let Some(reuse) = reuse
-                && !reuse.is_representative(j)
-            {
-                // Duplicate columns reuse the representative probe. Without a
-                // floor the lead column still holds block offsets, so a later
-                // resolve copies frequencies into those columns.
-                let src = reuse.representative(j);
-                if src == 0 {
-                    for i in 0..n {
-                        st.freq[j * cap + i] = st.freq[i];
-                        if phrase {
-                            st.pidx[j * cap + i] = st.pidx[i];
-                        }
-                    }
-                } else {
-                    for i in 0..n {
-                        st.freq[j * cap + i] = st.freq[src * cap + i];
-                        if phrase {
-                            st.pidx[j * cap + i] = st.pidx[src * cap + i];
-                        }
-                        if hints {
-                            st.phint[j * cap + i] = st.phint[src * cap + i];
-                        }
-                    }
-                    st.fcur[j] = st.fcur[src];
-                }
-                self.lead[j].block_idx = self.lead[src].block_idx;
-                continue;
-            }
-            let posting = &self.lead[j];
+        for p in 1..num_phys {
+            let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
+            let posting = &self.lead[rep];
             let PostingList::Compressed(ref list) = posting.list else {
                 unreachable!("bulk AND requires compressed postings");
             };
@@ -384,17 +385,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let shift = list.block_shift();
             // Earlier late-id followers pack posting indices. The last physical
             // follower writes frequencies, matching the prune and phrase paths.
-            let pack_ids = late_ids && last_late_follower != Some(j);
+            let pack_ids = late_ids && last_late_follower != Some(p);
             // Frequency one is the weakest a posting can be: when even that
             // competes, no candidate can be pruned against this follower block.
             let weakest = if prunable {
-                (0..j)
-                    .map(|c| f64::from(st.lut[c * FREQ_LUT_BUCKETS + 1]))
+                (0..p)
+                    .map(|q| st.lut[q * FREQ_LUT_BUCKETS + 1])
                     .sum::<f64>()
             } else {
                 0.0
             };
-            let (mut fb, mut fpos) = st.fcur[j];
+            let mut cached_min_freq: Option<(u64, u32)> = None;
+            let mut max_hit_block_bound = 0.0_f32;
+            let (mut fb, mut fpos) = st.fcur[p];
             let mut i = 0usize;
             let mut out = 0usize;
             let mut max_next_j: u64 = 0;
@@ -411,43 +414,146 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     u32::MAX
                 };
                 let i_end = i + st.docs[i..n].partition_point(|&doc| doc <= segment_end_doc);
+                let seg_len = i_end - i;
                 // The cursor must skip the whole block, not just its last
                 // survivor, so remember this before any compaction.
                 let segment_last = st.docs[i_end - 1];
-                pruned[i..i_end].fill(false);
-                let mut keep = i_end - i;
+                let fb_bound = if prunable {
+                    posting.block_bound_at(fb, &self.scorer)
+                } else {
+                    0.0
+                };
+                let mut has_pruned = false;
                 if prunable {
-                    let rem = next_up_f64(
-                        f64::from(posting.block_bound_at(fb, &self.scorer)) + suffix[j + 1],
-                    );
-                    if score_sum_cannot_compete(0.0, weakest + rem, floor, factor, mode) {
-                        // The index addresses the candidate columns and the
-                        // marks alike.
-                        #[allow(clippy::needless_range_loop)]
-                        for x in i..i_end {
-                            let bound = (0..j)
-                                .map(|c| {
+                    let rem = next_up_f64(f64::from(fb_bound) * f64::from(mult[p]) + suffix[p + 1]);
+                    if (seg_len >= 4 || mult[p] > 1)
+                        && score_sum_cannot_compete(
+                            0.0,
+                            next_up_f64(prefix_bound + rem),
+                            floor,
+                            factor,
+                            mode,
+                        )
+                    {
+                        #[cfg(test)]
+                        {
+                            self.and_window_stats.wide_blocks_skipped += 1;
+                        }
+                        i = i_end;
+                        continue;
+                    }
+                    if score_sum_cannot_compete(
+                        0.0,
+                        next_up_f64(weakest + rem),
+                        floor,
+                        factor,
+                        mode,
+                    ) {
+                        let mut keep = seg_len;
+                        if p == 1 && st.lead_lut_monotone {
+                            let rem_bits = rem.to_bits();
+                            let cutoff = cached_min_freq
+                                .filter(|&(bits, _)| bits == rem_bits)
+                                .map(|(_, cached)| cached)
+                                .or_else(|| {
+                                    (seg_len >= 8).then(|| {
+                                        // Bucket 1 (`weakest`) already failed to
+                                        // compete, so the first competing bucket
+                                        // lies in `2..=FREQ_LUT_BUCKETS`.
+                                        let mut lo = 2usize;
+                                        let mut hi = FREQ_LUT_BUCKETS;
+                                        while lo < hi {
+                                            let mid = lo + (hi - lo) / 2;
+                                            if score_sum_cannot_compete(
+                                                0.0,
+                                                next_up_f64(st.lut[mid] + rem),
+                                                floor,
+                                                factor,
+                                                mode,
+                                            ) {
+                                                lo = mid + 1;
+                                            } else {
+                                                hi = mid;
+                                            }
+                                        }
+                                        let computed = lo as u32;
+                                        cached_min_freq = Some((rem_bits, computed));
+                                        computed
+                                    })
+                                });
+                            if let Some(cutoff) = cutoff {
+                                if cutoff >= FREQ_LUT_BUCKETS as u32 {
+                                    #[cfg(test)]
+                                    {
+                                        self.and_window_stats.wide_blocks_skipped += 1;
+                                    }
+                                    i = i_end;
+                                    continue;
+                                }
+                                for (pruned_slot, &freq) in
+                                    pruned[i..i_end].iter_mut().zip(&st.freq[i..i_end])
+                                {
+                                    let drop = freq < cutoff;
+                                    *pruned_slot = drop;
+                                    keep -= usize::from(drop);
+                                }
+                            } else {
+                                // Short uncached segment (`seg_len < 8`, common
+                                // on unquantized 128-doc blocks): direct LUT
+                                // checks avoid a 6-step binary search for a
+                                // handful of candidates.
+                                for (pruned_slot, &freq) in
+                                    pruned[i..i_end].iter_mut().zip(&st.freq[i..i_end])
+                                {
+                                    let bound = st.lut[(freq as usize).min(FREQ_LUT_BUCKETS - 1)];
+                                    let drop = score_sum_cannot_compete(
+                                        0.0,
+                                        next_up_f64(bound + rem),
+                                        floor,
+                                        factor,
+                                        mode,
+                                    );
+                                    *pruned_slot = drop;
+                                    keep -= usize::from(drop);
+                                }
+                            }
+                        } else {
+                            // The index addresses the candidate columns and the
+                            // marks alike. `factor` covers >10^8x of any f64
+                            // summation rounding across `<=15` physical groups,
+                            // so accumulate in plain `f64` and apply a single
+                            // `next_up_f64` at the final bound check.
+                            #[allow(clippy::needless_range_loop)]
+                            for x in i..i_end {
+                                let mut bound = 0.0_f64;
+                                for q in 0..p {
                                     let freq =
-                                        (st.freq[c * cap + x] as usize).min(FREQ_LUT_BUCKETS - 1);
-                                    f64::from(st.lut[c * FREQ_LUT_BUCKETS + freq])
-                                })
-                                .sum::<f64>();
-                            if score_sum_cannot_compete(0.0, bound + rem, floor, factor, mode) {
-                                pruned[x] = true;
-                                keep -= 1;
+                                        (st.freq[q * cap + x] as usize).min(FREQ_LUT_BUCKETS - 1);
+                                    bound += st.lut[q * FREQ_LUT_BUCKETS + freq];
+                                }
+                                let drop = score_sum_cannot_compete(
+                                    0.0,
+                                    next_up_f64(bound + rem),
+                                    floor,
+                                    factor,
+                                    mode,
+                                );
+                                pruned[x] = drop;
+                                keep -= usize::from(drop);
                             }
                         }
+                        if keep == 0 {
+                            // The bound covers the whole block, so it is
+                            // neither decoded nor passed by the cursor.
+                            #[cfg(test)]
+                            {
+                                self.and_window_stats.wide_blocks_skipped += 1;
+                            }
+                            i = i_end;
+                            continue;
+                        }
+                        has_pruned = keep < seg_len;
                     }
-                }
-                if keep == 0 {
-                    // The bound covers the whole block, so it is neither decoded
-                    // nor passed by the cursor.
-                    #[cfg(test)]
-                    {
-                        self.and_window_stats.wide_blocks_skipped += 1;
-                    }
-                    i = i_end;
-                    continue;
                 }
                 let (docs_b, len_b) = {
                     // SAFETY: bulk AND requires compressed postings; the
@@ -464,61 +570,57 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // With hints: the block's position delta total, and the delta
                 // sum up to `delta_pos`; hits arrive in posting order.
                 let (mut block_deltas, mut delta_pos, mut delta_sum) = (0u64, 0usize, 0u64);
+                let seg_out_start = out;
                 #[allow(clippy::needless_range_loop)]
                 for x in i..i_end {
-                    if pruned[x] {
+                    if has_pruned && pruned[x] {
                         continue;
                     }
+                    let doc = st.docs[x];
                     // SAFETY: docs_b points at `len_b` live decoded document
                     // ids, and fpos stays within that block.
-                    fpos = unsafe { find_next_geq(docs_b, fpos, len_b, st.docs[x]) };
+                    fpos = unsafe { find_next_geq(docs_b, fpos, len_b, doc) };
                     // SAFETY: `find_next_geq` returns an index in `[0, len_b]`,
                     // and `docs_b` still points at that live decoded follower
                     // block, so `fpos < len_b` makes `docs_b.add(fpos)` readable.
-                    if fpos < len_b && unsafe { *docs_b.add(fpos) } == st.docs[x] {
-                        if !pack_ids {
-                            match freqs {
-                                Some(_) => {}
-                                None => {
-                                    // SAFETY: the follower block's doc ids are
-                                    // already decoded; this adds its frequencies.
-                                    // `decompress_frequencies` keeps `doc_ids`,
-                                    // so `docs_b` stays valid for the rest of
-                                    // this block.
-                                    let state =
-                                        unsafe { &*posting.ensure_compressed_block_ptr(list, fb) };
-                                    if hints {
-                                        block_deltas =
-                                            state.freqs.iter().map(|&freq| u64::from(freq)).sum();
-                                    }
-                                    freqs = Some(state.freqs.as_slice());
-                                }
+                    if fpos < len_b && unsafe { *docs_b.add(fpos) } == doc {
+                        if !pack_ids && freqs.is_none() {
+                            // SAFETY: the follower block's doc ids are
+                            // already decoded; this adds its frequencies.
+                            // `decompress_frequencies` keeps `doc_ids`,
+                            // so `docs_b` stays valid for the rest of
+                            // this block.
+                            let state = unsafe { &*posting.ensure_compressed_block_ptr(list, fb) };
+                            if hints {
+                                block_deltas =
+                                    state.freqs.iter().map(|&freq| u64::from(freq)).sum();
                             }
+                            freqs = Some(state.freqs.as_slice());
                         }
                         if out != x {
-                            st.docs[out] = st.docs[x];
-                            for c in 0..j {
-                                st.freq[c * cap + out] = st.freq[c * cap + x];
+                            st.docs[out] = doc;
+                            for q in 0..p {
+                                st.freq[q * cap + out] = st.freq[q * cap + x];
                             }
                             if phrase {
-                                for c in 0..j {
-                                    st.pidx[c * cap + out] = st.pidx[c * cap + x];
+                                for q in 0..p {
+                                    st.pidx[q * cap + out] = st.pidx[q * cap + x];
                                 }
                             }
                             if hints {
-                                for c in 1..j {
-                                    st.phint[c * cap + out] = st.phint[c * cap + x];
+                                for q in 1..p {
+                                    st.phint[q * cap + out] = st.phint[q * cap + x];
                                 }
                             }
                         }
                         if pack_ids {
-                            st.freq[j * cap + out] =
+                            st.freq[p * cap + out] =
                                 pack_follower_index(fb, shift, list.block_mask(), fpos, num_blocks);
                         } else {
                             let freqs = freqs.expect("frequency path decodes on the first hit");
-                            st.freq[j * cap + out] = freqs[fpos];
+                            st.freq[p * cap + out] = freqs[fpos];
                             if phrase {
-                                st.pidx[j * cap + out] =
+                                st.pidx[p * cap + out] =
                                     u32::try_from((fb << shift) | fpos).unwrap_or(u32::MAX);
                             }
                             if hints {
@@ -527,15 +629,34 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     .map(|&freq| u64::from(freq))
                                     .sum::<u64>();
                                 delta_pos = fpos;
-                                st.phint[j * cap + out] = position_hint(delta_sum, block_deltas);
+                                st.phint[p * cap + out] = position_hint(delta_sum, block_deltas);
                             }
                         }
                         out += 1;
                     }
                 }
+                if prunable && out > seg_out_start {
+                    if !fb_bound.is_finite() {
+                        max_hit_block_bound = f32::INFINITY;
+                    } else if fb_bound > max_hit_block_bound {
+                        max_hit_block_bound = fb_bound;
+                    }
+                }
+                if i_end < n {
+                    // Non-final segment: `st.docs[i_end] >= block_least_doc_id(fb + 1)`
+                    // guarantees the next iteration moves to `fb + 1` or beyond,
+                    // and every doc in block `fb` is below `wide_end + 1`.
+                    fb += 1;
+                    fpos = 0;
+                    i = i_end;
+                    continue;
+                }
+                if segment_last == u32::MAX {
+                    query_done = true;
+                    break;
+                }
                 // SAFETY: docs_b still addresses the live decoded block.
-                fpos =
-                    unsafe { find_next_geq(docs_b, fpos, len_b, segment_last.saturating_add(1)) };
+                fpos = unsafe { find_next_geq(docs_b, fpos, len_b, segment_last + 1) };
                 if fpos < len_b {
                     // SAFETY: `find_next_geq` returns an index in `[0, len_b]`,
                     // and `docs_b` still points at that live decoded follower
@@ -553,16 +674,27 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 i = i_end;
             }
-            st.fcur[j] = (fb, fpos);
+            st.fcur[p] = (fb, fpos);
             // Only a decoded block moves the clause's block cursor, and only
             // forward: the block holding the next target is at or after it.
             if let Some(block) = last_decoded {
-                self.lead[j].block_idx = self.lead[j].block_idx.max(block);
+                self.lead[rep].block_idx = self.lead[rep].block_idx.max(block);
+                if let Some(reuse) = reuse {
+                    for c in (rep + 1)..num_lists {
+                        if reuse.physical_of(c) == p {
+                            self.lead[c].block_idx = self.lead[c].block_idx.max(block);
+                        }
+                    }
+                }
             }
             max_next = max_next.max(max_next_j);
             n = out;
             if n == 0 {
                 break;
+            }
+            if prunable {
+                prefix_bound =
+                    next_up_f64(prefix_bound + f64::from(max_hit_block_bound) * f64::from(mult[p]));
             }
         }
 
@@ -574,16 +706,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 self.resolve_lead_freqs(lead_block, &mut st.freq[..n]);
             }
             if late_ids {
-                self.resolve_late_follower_freqs(st, n, num_lists, reuse, last_late_follower);
-            }
-            if let Some(reuse) = reuse {
-                for j in 1..num_lists {
-                    if reuse.representative(j) == 0 {
-                        for i in 0..n {
-                            st.freq[j * cap + i] = st.freq[i];
-                        }
-                    }
-                }
+                self.resolve_late_follower_freqs(st, n, num_phys, reuse, last_late_follower);
             }
             if !*norm_k_initialized {
                 *norm_k = self.norm_k_cache();
@@ -628,7 +751,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // when a floor can skip it; otherwise a candidate that fails
                 // the check never pays for its score.
                 let early_score = (self.threshold > 0.0).then(|| {
-                    self.wide_candidate_score(st, i, score_order, norm_addend, doc_length)
+                    self.wide_candidate_score(st, i, score_order, norm_addend, doc_length, reuse)
                 });
                 if let Some(slop) = params.phrase_slop {
                     if early_score
@@ -640,8 +763,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     // candidate.
                     st.seeks.fill(None);
                     for (c, posting) in self.lead.iter_mut().enumerate() {
-                        let index = st.pidx[c * cap + i] as usize;
-                        let frequency = st.freq[c * cap + i];
+                        let col = reuse.map_or(c, |reuse| reuse.physical_of(c));
+                        let index = st.pidx[col * cap + i] as usize;
+                        let frequency = st.freq[col * cap + i];
                         posting.index = index;
                         posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
                             doc_id: doc,
@@ -651,8 +775,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // Duplicate clauses keep their own compressed state:
                         // a copied seek lets PackedDelta skip a second decode,
                         // otherwise this iterator prepares its own block.
-                        if hints && c > 0 && st.phint[c * cap + i] != NO_POSITION_HINT {
-                            let hint = st.phint[c * cap + i];
+                        if hints && col > 0 && st.phint[col * cap + i] != NO_POSITION_HINT {
+                            let hint = st.phint[col * cap + i];
                             let start = (hint >> 32) as usize;
                             st.seeks[c] = Some(PackedDeltaSeek {
                                 delta_start: start,
@@ -673,13 +797,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     }
                 }
                 let score = early_score.unwrap_or_else(|| {
-                    self.wide_candidate_score(st, i, score_order, norm_addend, doc_length)
+                    self.wide_candidate_score(st, i, score_order, norm_addend, doc_length, reuse)
                 });
                 if candidates.insert(
                     ScoredDoc::new(document_key, score),
                     doc_length,
                     u64::from(doc),
-                    (0..num_lists).map(|c| (self.lead[c].term_index(), st.freq[c * cap + i])),
+                    (0..num_lists).map(|c| {
+                        let col = reuse.map_or(c, |reuse| reuse.physical_of(c));
+                        (self.lead[c].term_index(), st.freq[col * cap + i])
+                    }),
                 )? && let Some(kth) = candidates.kth_score_if_full()
                 {
                     self.update_threshold(kth, params.wand_factor);
@@ -704,10 +831,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         score_order: &[usize],
         norm_addend: Option<f32>,
         doc_length: u32,
+        reuse: Option<&PostingReuse>,
     ) -> f32 {
         let mut score = 0.0_f32;
         for &c in score_order {
-            let freq = st.freq[c * MAX_POSTING_BLOCK_SIZE + row];
+            let col = reuse.map_or(c, |reuse| reuse.physical_of(c));
+            let freq = st.freq[col * MAX_POSTING_BLOCK_SIZE + row];
             score += match norm_addend {
                 Some(addend) => self.lead[c].query_weight * bm25_doc_weight_with_norm(freq, addend),
                 None => self.lead[c].score(&self.scorer, freq, doc_length),
@@ -749,32 +878,28 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     }
 
     /// Replace packed follower posting indices with frequencies for the `n`
-    /// surviving rows. Only representative columns decode; a duplicate column
-    /// copies `PostingReuse::representative` after that decode. The last
-    /// physical follower already wrote frequencies on first hit, so this loop
-    /// skips that column. Survivors stay in document order, so each remaining
-    /// follower block is decoded once and reused. Intersection cursors already
-    /// sit on the last probed block; this restore may revisit an earlier block
-    /// of the same iterator and leaves `posting.block_idx` at the intersection
-    /// cursor.
+    /// surviving rows across physical columns `1..num_phys`. The last physical
+    /// follower already wrote frequencies on first hit, so this loop skips that
+    /// column. Survivors stay in document order, so each remaining follower
+    /// block is decoded once and reused. Intersection cursors already sit on
+    /// the last probed block; this restore may revisit an earlier block of the
+    /// same iterator and leaves `posting.block_idx` at the intersection cursor.
     fn resolve_late_follower_freqs(
         &mut self,
         st: &mut WideState,
         n: usize,
-        num_lists: usize,
+        num_phys: usize,
         reuse: Option<&PostingReuse>,
         last_late_follower: Option<usize>,
     ) {
         let cap = MAX_POSTING_BLOCK_SIZE;
         debug_assert!(n > 0);
-        for j in 1..num_lists {
-            if reuse.is_some_and(|reuse| reuse.representative(j) != j) {
+        for p in 1..num_phys {
+            if last_late_follower == Some(p) {
                 continue;
             }
-            if last_late_follower == Some(j) {
-                continue;
-            }
-            let posting = &self.lead[j];
+            let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
+            let posting = &self.lead[rep];
             let PostingList::Compressed(ref list) = posting.list else {
                 unreachable!("bulk AND requires compressed postings");
             };
@@ -783,7 +908,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let num_blocks = list.blocks.len();
             let mut i = 0usize;
             while i < n {
-                let packed = st.freq[j * cap + i];
+                let packed = st.freq[p * cap + i];
                 let (block, _) = unpack_follower_index(packed, shift, mask);
                 debug_assert!(block < num_blocks);
                 // SAFETY: intersection has released its decoded-state borrows.
@@ -792,25 +917,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let state = unsafe { &*posting.ensure_compressed_block_ptr(list, block) };
                 let freqs = state.freqs.as_slice();
                 while i < n {
-                    let packed = st.freq[j * cap + i];
+                    let packed = st.freq[p * cap + i];
                     let (row_block, offset) = unpack_follower_index(packed, shift, mask);
                     if row_block != block {
                         break;
                     }
                     debug_assert!(offset <= mask);
                     debug_assert!(offset < freqs.len());
-                    st.freq[j * cap + i] = freqs[offset];
+                    st.freq[p * cap + i] = freqs[offset];
                     i += 1;
-                }
-            }
-        }
-        if let Some(reuse) = reuse {
-            for j in 1..num_lists {
-                let src = reuse.representative(j);
-                if src != j && src != 0 {
-                    for i in 0..n {
-                        st.freq[j * cap + i] = st.freq[src * cap + i];
-                    }
                 }
             }
         }

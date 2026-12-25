@@ -1214,7 +1214,7 @@ pub async fn list_index_files_with_sizes(
     index_dir: &Path,
 ) -> Result<Vec<IndexFile>> {
     let mut files = Vec::new();
-    let mut stream = storage.read_dir_all(index_dir, None);
+    let mut stream = storage.list(Some(index_dir));
     while let Some(meta) = stream.next().await {
         let meta = meta?;
         // Get relative path by stripping the index_dir prefix

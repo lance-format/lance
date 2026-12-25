@@ -3742,6 +3742,16 @@ impl Dataset {
         Ok(crate::bitmap::PyBitmap::new(candidates))
     }
 
+    fn serialize_partial_state(
+        &self,
+        py: Python<'_>,
+        slices: Vec<(u32, u64, u64)>,
+    ) -> PyResult<Vec<u8>> {
+        let slices = crate::scanner::fragment_slices(slices);
+        py.detach(|| self.ds.serialize_partial_state(&slices))
+            .infer_error()
+    }
+
     fn num_small_files(&self, max_rows_per_group: usize) -> PyResult<usize> {
         rt().block_on(None, self.ds.num_small_files(max_rows_per_group))
             .map_err(|err| PyIOError::new_err(err.to_string()))

@@ -15,6 +15,7 @@ import pyarrow as pa
 import pytest
 from lance._dataset.scanner import serialize_row_addrs
 from lance.sampler import (
+    FullScanSampler,
     ShardedBatchSampler,
     ShardedFixedBatchSampler,
     ShardedFragmentSampler,
@@ -1785,6 +1786,25 @@ def test_fragment_sampler_saved_window_with_repeated_fragment(tmp_path, limit):
     assert Counter(actual) == Counter(expected)
 
 
+@pytest.mark.parametrize("window", [{"limit": 7}, {"offset": 390}])
+def test_fragment_sampler_saved_window_of_unordered_scan(tmp_path, window):
+    # An unordered legacy scan can pick a different window each time it runs,
+    # so the ranks must all read the scan in order to agree on its rows.
+    lance.write_dataset(
+        pa.table({"id": range(400)}),
+        tmp_path,
+        max_rows_per_file=40,
+        data_storage_version="legacy",
+    )
+    view = lance.dataset(
+        tmp_path, default_scan_options={**window, "scan_in_order": False}
+    )
+    expected = view.to_table(columns=["id"], scan_in_order=True)["id"].to_pylist()
+    for _ in range(20):
+        actual = _sharded_ids(view, 3, columns=["id"], batch_size=7)
+        assert Counter(actual) == Counter(expected)
+
+
 @pytest.mark.parametrize("search", ["nearest", "full_text_query", "full_text_search"])
 def test_maybe_sample_saved_search(tmp_path, search, preserve_numpy_state):
     data = pa.table(
@@ -1852,6 +1872,167 @@ def test_dataset_sample_reads_only_saved_scan(
         assert full["twice"].to_pylist() != [2 * i for i in eligible]
     else:
         assert view.sample(20, randomize_order=False).equals(view.to_table())
+
+
+@pytest.mark.parametrize(
+    "stable_ids,coverage,binary_kind",
+    [
+        (False, "none", "binary"),
+        (True, "none", "large_binary"),
+        (False, "full", "fixed_binary"),
+        (True, "full", "binary"),
+        (False, "partial", "large_binary"),
+        (True, "partial", "fixed_binary"),
+    ],
+)
+def test_dataset_ordered_saved_sample_reads_selected_binary(
+    tmp_path, stable_ids, coverage, binary_kind, preserve_numpy_state
+):
+    rows, width = 128, 32 * 1024
+    values = np.random.default_rng(5).integers(
+        0, 256, size=(rows, width), dtype=np.uint8
+    )
+    payload_type = {
+        "binary": pa.binary(),
+        "large_binary": pa.large_binary(),
+        "fixed_binary": pa.binary(width),
+    }[binary_kind]
+    payload = pa.array(
+        [None if i % 11 == 0 else values[i].tobytes() for i in range(rows)],
+        type=payload_type,
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32()),
+            pa.field("label", pa.int32()),
+            pa.field("payload", payload_type, metadata={b"purpose": b"image"}),
+        ],
+        metadata={b"dataset": b"annotations"},
+    )
+    data = pa.Table.from_arrays(
+        [
+            pa.array(range(rows), type=pa.int32()),
+            pa.array(np.arange(rows, dtype=np.int32) % 2),
+            payload,
+        ],
+        schema=schema,
+    )
+    ds = lance.write_dataset(
+        data.slice(0, 64) if coverage == "partial" else data,
+        tmp_path,
+        max_rows_per_file=32,
+        enable_stable_row_ids=stable_ids,
+        data_storage_version="2.2",
+    )
+    if coverage != "none":
+        ds.create_scalar_index("label", "BITMAP")
+    if coverage == "partial":
+        ds = lance.write_dataset(
+            data.slice(64), tmp_path, mode="append", max_rows_per_file=32
+        )
+    ds.delete("id IN (7, 51, 100)")
+
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "filter": "label = 1 AND id >= 5",
+            "columns": ["id", "payload"],
+        },
+    )
+    view.io_stats_incremental()
+    full = view.to_table()
+    full_bytes = view.io_stats_incremental().read_bytes
+    n = 4
+    # Independently choose the smallest seeded random priorities in scan order.
+    np.random.seed(7)
+    priorities = np.random.random(len(full))
+    expected = full.take(np.sort(np.argpartition(priorities, n - 1)[:n]))
+    expected_state = _copy_numpy_state()
+
+    np.random.seed(7)
+    view.io_stats_incremental()
+    sample = view.sample(n, randomize_order=False)
+    sample_bytes = view.io_stats_incremental().read_bytes
+    assert sample.equals(expected, check_metadata=True)
+    _assert_numpy_state(_copy_numpy_state(), expected_state)
+    assert sample_bytes * 4 < full_bytes
+    assert sample["payload"].null_count > 0
+
+    # Explicit physical columns replace the saved projection without changing it.
+    np.random.seed(7)
+    reordered = view.sample(n, columns=["payload", "id"], randomize_order=False)
+    assert reordered.equals(expected.select(["payload", "id"]), check_metadata=True)
+    assert view.to_table().column_names == ["id", "payload"]
+    assert view.sample(0, randomize_order=False).schema.equals(
+        full.schema, check_metadata=True
+    )
+    assert view.sample(len(full), randomize_order=False).equals(
+        full, check_metadata=True
+    )
+
+    # Keep the default shuffled scan and its original batch-dependent ordering.
+    np.random.seed(7)
+    view.io_stats_incremental()
+    shuffled = view.sample(n)
+    shuffled_bytes = view.io_stats_incremental().read_bytes
+    assert shuffled.sort_by("id").equals(expected, check_metadata=True)
+    assert shuffled_bytes > full_bytes // 2
+
+    # A later append must not change the snapshot used to select and fetch rows.
+    if stable_ids and coverage == "partial":
+        version = view.version
+        extra = pa.Table.from_arrays(
+            [
+                pa.array([rows], type=pa.int32()),
+                pa.array([1], type=pa.int32()),
+                payload.slice(0, 1),
+            ],
+            schema=schema,
+        )
+        newer = lance.write_dataset(extra, tmp_path, mode="append")
+        assert newer.version > version
+        np.random.seed(7)
+        assert view.sample(n, randomize_order=False).equals(
+            expected, check_metadata=True
+        )
+
+
+@pytest.mark.parametrize("projection_kind", ["computed", "window", "row_id"])
+def test_dataset_ordered_sample_binary_special_scan_fallback(
+    tmp_path, projection_kind, preserve_numpy_state
+):
+    rows, width = 32, 8 * 1024
+    values = np.random.default_rng(9).integers(
+        0, 256, size=(rows, width), dtype=np.uint8
+    )
+    data = pa.table(
+        {"id": range(rows), "payload": pa.array([v.tobytes() for v in values])}
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=8)
+    defaults = {"filter": "id % 2 = 0"}
+    columns = None
+    if projection_kind == "computed":
+        columns = {"twice": "id * 2", "payload": "payload"}
+    elif projection_kind == "window":
+        defaults["offset"] = 2
+        defaults["limit"] = 8
+    else:
+        defaults["with_row_id"] = True
+    view = lance.dataset(tmp_path, default_scan_options=defaults)
+    view.io_stats_incremental()
+    full = view.to_table(columns=columns)
+    full_bytes = view.io_stats_incremental().read_bytes
+
+    np.random.seed(5)
+    priorities = np.random.random(len(full))
+    expected = full.take(np.sort(np.argpartition(priorities, 1)[:2]))
+    expected_state = _copy_numpy_state()
+    np.random.seed(5)
+    view.io_stats_incremental()
+    actual = view.sample(2, columns=columns, randomize_order=False)
+    assert actual.equals(expected, check_metadata=True)
+    assert view.io_stats_incremental().read_bytes > full_bytes // 2
+    _assert_numpy_state(_copy_numpy_state(), expected_state)
 
 
 def test_dataset_sample_saved_scan_arguments(tmp_path, preserve_numpy_state):
@@ -1923,3 +2104,47 @@ def test_dataset_sample_saved_search_and_deleted_rows(tmp_path, preserve_numpy_s
     everything = deleted.sample(20, columns=["id"])
     assert sorted(everything["id"].to_pylist()) == list(range(20))
     assert everything.column_names == ["id", "_rowid"]
+
+
+_SCANNER_SAMPLERS = ["full", "fragment", "fragment-window", "batch-filter"]
+
+
+def _scanner_sampler_case(tmp_path, kind, options, **call_kwargs):
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "v": range(10, 16)}), tmp_path, max_rows_per_file=2
+    )
+    ds.delete("id = 1")
+    opts = {**options, "limit": 4} if kind == "fragment-window" else options
+    view = lance.dataset(tmp_path, default_scan_options=opts)
+    filt = "id >= 0" if kind == "batch-filter" else None
+    if kind == "full":
+        samplers = [FullScanSampler()]
+    elif kind == "batch-filter":
+        samplers = [ShardedBatchSampler(rank, 2) for rank in range(2)]
+    else:
+        samplers = [ShardedFragmentSampler(rank, 2) for rank in range(2)]
+    batches = [b for s in samplers for b in s(view, filter=filt, **call_kwargs)]
+    actual = pa.Table.from_batches(batches).sort_by("id")
+    expected = view.to_table(filter=filt, **call_kwargs).sort_by("id")
+    return actual, expected
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+def test_samplers_preserve_saved_deleted_rows(tmp_path, kind):
+    opts = {"include_deleted_rows": True, "with_row_id": True}
+    actual, expected = _scanner_sampler_case(tmp_path, kind, opts)
+    assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+def test_samplers_keep_saved_row_id(tmp_path, kind):
+    opts = {"columns": ["id"], "with_row_id": True}
+    actual, expected = _scanner_sampler_case(tmp_path, kind, opts)
+    assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+def test_samplers_explicit_with_row_id_false_wins(tmp_path, kind):
+    opts = {"columns": ["id"], "with_row_id": True}
+    actual, expected = _scanner_sampler_case(tmp_path, kind, opts, with_row_id=False)
+    assert actual.equals(expected)

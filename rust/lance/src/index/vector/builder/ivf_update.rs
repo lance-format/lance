@@ -22,6 +22,22 @@ pub(in crate::index::vector) enum IvfUpdate {
 }
 
 impl IvfUpdate {
+    pub(in crate::index::vector) fn num_indices_to_merge(
+        &self,
+        options: Option<&OptimizeOptions>,
+        available: usize,
+    ) -> usize {
+        if self.merges_all() || options.is_some_and(|options| options.retrain) {
+            available
+        } else {
+            options
+                .map_or(available, |options| {
+                    options.num_indices_to_merge.unwrap_or(0)
+                })
+                .min(available)
+        }
+    }
+
     pub(super) fn reassign_ids(&self) -> RoaringTreemap {
         match self {
             Self::Split { reassign_ids, .. } => reassign_ids.clone(),

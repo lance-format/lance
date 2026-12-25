@@ -1627,6 +1627,7 @@ async fn commit_transaction_inner(
             durability_barrier,
         )
         .await;
+        let attempt_elapsed = attempt_start.elapsed();
         // A retry can fail before submission, including at the durability barrier.
         #[cfg(feature = "metrics")]
         if submitted && !conditional_commit && !strict_overwrite {
@@ -1748,10 +1749,11 @@ async fn commit_transaction_inner(
                     // We add 10% buffer here, to allow concurrent writes to complete.
                     // We pass the first attempt's time to the backoff so it's used
                     // as the unit for backoff time slots. The catch-up before the
-                    // attempt is excluded: it is not the window in which concurrent
-                    // writers collide with this one.
+                    // attempt and the verification and cleanup after it are
+                    // excluded: they are not the window in which concurrent writers
+                    // collide with this one.
                     // See SlotBackoff implementation for more details on how this works.
-                    backoff = backoff.with_unit(slot_backoff_unit(attempt_start.elapsed()));
+                    backoff = backoff.with_unit(slot_backoff_unit(attempt_elapsed));
                 }
 
                 let versions_advanced = dataset

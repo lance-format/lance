@@ -24,7 +24,7 @@ use super::{
     one_shot_provider, resolve_target_bases, source_in_table_representation, target_blob_handling,
 };
 use super::{analysis, row_ids};
-use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE};
+use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE, bound_sort_input};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{CommitArtifacts, CommitBuilder, write_fragments_internal_impl};
@@ -85,9 +85,9 @@ use lance_core::{
 };
 use lance_datafusion::{
     exec::{
-        ExecutionAnalysis, ExecutionOutcome, HardCapBatchSizeExec, LanceExecutionOptions,
-        OneShotExec, analyze_plan_report_with_error, analyze_plan_with_context,
-        new_session_context, new_session_context_with_memory_tracking, provider_to_stream,
+        ExecutionAnalysis, ExecutionOutcome, LanceExecutionOptions, OneShotExec,
+        analyze_plan_report_with_error, analyze_plan_with_context, new_session_context,
+        new_session_context_with_memory_tracking, provider_to_stream,
     },
     membership::protect_memberships,
     spill::materialize_stream,
@@ -221,7 +221,7 @@ impl MergeInsertJob {
                 .dataset
                 .load_scalar_index(
                     IndexCriteria::default()
-                        .for_column(col)
+                        .for_column(&format_field_path(&[col.as_str()]))
                         // Unclear if this would work if the index does not support exact equality
                         .supports_exact_equality(),
                 )
@@ -256,11 +256,16 @@ impl MergeInsertJob {
         &self,
         indexed_keys: &[(String, IndexMetadata)],
     ) -> Result<IndexVisibility> {
+        let paths = indexed_keys
+            .iter()
+            .map(|(column, _)| format_field_path(&[column.as_str()]))
+            .collect::<Vec<_>>();
         IndexVisibility::for_scalar_indices(
             self.dataset.clone(),
             &indexed_keys
                 .iter()
-                .map(|(column, index)| (column.as_str(), index.name.as_str()))
+                .zip(&paths)
+                .map(|((_, index), path)| (path.as_str(), index.name.as_str()))
                 .collect::<Vec<_>>(),
             self.dataset.fragments(),
             None,
@@ -390,7 +395,9 @@ impl MergeInsertJob {
 
         let lookups = indexed_keys
             .iter()
-            .map(|(col, idx)| IndexLookup::new(col.clone(), idx.name.clone()))
+            .map(|(col, idx)| {
+                IndexLookup::new(format_field_path(&[col.as_str()]), idx.name.clone())
+            })
             .collect::<Vec<_>>();
         let storage_version = self
             .dataset
@@ -595,7 +602,9 @@ impl MergeInsertJob {
 
         // HashJoinExec cannot spill its build side. Sort both inputs instead,
         // capping oversized batches so the sorts and the join can spill within
-        // the configured fair memory pool.
+        // the configured fair memory pool. Small batches are joined first: a sort
+        // that spills merges one run per batch, and goes over all of them for
+        // every batch it returns.
         let sort_options = vec![SortOptions::default(); on_keys.len()];
         let mut source_ordering = on_keys
             .iter()
@@ -632,8 +641,8 @@ impl MergeInsertJob {
                 "indexed merge-insert target must have exactly one partition before sorting, got {target_partition_count}"
             )));
         }
-        let source_input = Arc::new(HardCapBatchSizeExec::new(source_input, budget.batch_bytes));
-        let target = Arc::new(HardCapBatchSizeExec::new(target, budget.batch_bytes));
+        let source_input = bound_sort_input(source_input, budget.batch_bytes);
+        let target = bound_sort_input(target, budget.batch_bytes);
         // A sort spilled to several runs keeps a merge reservation until its output is read,
         // and that reservation grows with the number of runs, up to the whole pool. Finish
         // the source sort first, so that each sort has the pool to itself.
@@ -686,12 +695,8 @@ impl MergeInsertJob {
             .fields()
             .iter()
             .map(|f| {
-                // Need to "quote" the column name so it gets interpreted case-sensitively
-                logical_expr::col(format!("\"{}\"", f.name())).alias(format!(
-                    "{}{}",
-                    prefix,
-                    f.name()
-                ))
+                // `ident` keeps the name as it is: `col` would parse it as SQL
+                logical_expr::ident(f.name()).alias(format!("{}{}", prefix, f.name()))
             })
             .collect::<Vec<_>>();
         df.select(columns).unwrap()
@@ -754,14 +759,14 @@ impl MergeInsertJob {
             .params
             .on // columns to join on
             .iter()
-            .map(|c| format!("\"{}\"", c))
+            .map(|c| quoted_join_column(c))
             .collect::<Vec<_>>();
         let join_cols = join_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let target_cols = self
             .params
             .on
             .iter()
-            .map(|c| format!("\"target_{}\"", c))
+            .map(|c| quoted_join_column(&format!("target_{c}")))
             .collect::<Vec<_>>();
         let target_cols = target_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
@@ -1290,7 +1295,7 @@ impl MergeInsertJob {
             .params
             .on
             .iter()
-            .map(|name| format!("\"{}\"", name))
+            .map(|name| quoted_join_column(name))
             .collect::<Vec<_>>();
         let on_cols_refs = on_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let source_skipped_duplicates = inputs.source_skipped_duplicates.clone();
@@ -2961,6 +2966,12 @@ impl TargetScanBudget {
             batch_rows: target_scan_batch_rows(&job.dataset, scan_bytes / decode_fan_out),
         }
     }
+}
+
+/// A column name as `DataFrame::join` reads it. It parses names as SQL, which
+/// lowercases them and splits them at dots unless they are quoted.
+fn quoted_join_column(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The session a merge plans and executes in: the job's session with

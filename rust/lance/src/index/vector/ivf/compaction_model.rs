@@ -21,13 +21,15 @@ use lance_index::vector::DISTANCE_TYPE_KEY;
 use lance_index::vector::flat::index::{FlatIndex, FlatMetadata};
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::storage::{IVF_METADATA_KEY, IvfModel};
+use lance_index::vector::pq::storage::ProductQuantizationMetadata;
+use lance_index::vector::quantizer::QuantizerMetadata;
 use lance_index::vector::sq::storage::ScalarQuantizationMetadata;
 use lance_index::vector::storage::STORAGE_METADATA_KEY;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexMetadata, pb,
 };
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
@@ -51,14 +53,35 @@ const COMPACTION_HEADER_READ_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompactionQuantizer {
-    Flat { dim: usize },
+    Flat {
+        dim: usize,
+    },
     Scalar(ScalarQuantizationMetadata),
+    /// The codebook is kept as part of a digest, because many segments are
+    /// inspected at once. The merge compares the codebooks themselves again.
+    Product {
+        dim: usize,
+        digest: [u8; 32],
+    },
 }
 
 impl CompactionQuantizer {
+    /// `None` if the metadata has no codebook, so nothing shows whether two
+    /// segments share it.
+    pub(super) fn product(metadata: &ProductQuantizationMetadata) -> Option<Self> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&metadata.nbits.to_le_bytes());
+        hasher.update(&(metadata.num_sub_vectors as u64).to_le_bytes());
+        hasher.update(&hash_fixed_size_list(metadata.codebook.as_ref()?));
+        Some(Self::Product {
+            dim: metadata.dimension,
+            digest: hasher.finalize().into(),
+        })
+    }
+
     fn dim(&self) -> usize {
         match self {
-            Self::Flat { dim } => *dim,
+            Self::Flat { dim } | Self::Product { dim, .. } => *dim,
             Self::Scalar(meta) => meta.dim,
         }
     }
@@ -71,6 +94,10 @@ impl CompactionQuantizer {
                 num_bits: meta.num_bits,
                 bounds_start_bits: canonical_f64_bits(meta.bounds.start)?,
                 bounds_end_bits: canonical_f64_bits(meta.bounds.end)?,
+            }),
+            Self::Product { dim, digest } => Some(CompactionQuantizerKey::Product {
+                dim: *dim,
+                digest: *digest,
             }),
         }
     }
@@ -86,6 +113,10 @@ enum CompactionQuantizerKey {
         num_bits: u16,
         bounds_start_bits: u64,
         bounds_end_bits: u64,
+    },
+    Product {
+        dim: usize,
+        digest: [u8; 32],
     },
 }
 
@@ -159,7 +190,7 @@ impl CompactionVectorModel {
             Some(
                 *self
                     .centroids_digest
-                    .get_or_insert_with(|| hash_centroids_fsl(centroids)),
+                    .get_or_insert_with(|| hash_fixed_size_list(centroids)),
             )
         } else {
             None
@@ -182,14 +213,14 @@ impl CompactionVectorModel {
     }
 }
 
-fn hash_centroids_fsl(centroids: &FixedSizeListArray) -> [u8; 32] {
+fn hash_fixed_size_list(vectors: &FixedSizeListArray) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    let list_size = centroids.value_length() as usize;
-    hasher.update(&(centroids.len() as u64).to_le_bytes());
-    hasher.update(&(centroids.value_length() as i64).to_le_bytes());
-    hasher.update(&(centroids.null_count() as u64).to_le_bytes());
+    let list_size = vectors.value_length() as usize;
+    hasher.update(&(vectors.len() as u64).to_le_bytes());
+    hasher.update(&(vectors.value_length() as i64).to_le_bytes());
+    hasher.update(&(vectors.null_count() as u64).to_le_bytes());
 
-    if let DataType::FixedSizeList(field, _) = centroids.data_type() {
+    if let DataType::FixedSizeList(field, _) = vectors.data_type() {
         hasher.update(&(field.name().len() as u64).to_le_bytes());
         hasher.update(field.name().as_bytes());
         hasher.update(&[u8::from(field.is_nullable())]);
@@ -211,13 +242,13 @@ fn hash_centroids_fsl(centroids: &FixedSizeListArray) -> [u8; 32] {
         }
     }
 
-    let slice_start = centroids.offset() * list_size;
-    let slice_len = centroids.len() * list_size;
-    let sliced_values = centroids.values().slice(slice_start, slice_len);
+    let slice_start = vectors.offset() * list_size;
+    let slice_len = vectors.len() * list_size;
+    let sliced_values = vectors.values().slice(slice_start, slice_len);
     let sliced_data = sliced_values.to_data();
     let byte_width = sliced_data.data_type().primitive_width();
 
-    if centroids.null_count() == 0
+    if vectors.null_count() == 0
         && sliced_values.null_count() == 0
         && let Some(width) = byte_width
     {
@@ -226,8 +257,8 @@ fn hash_centroids_fsl(centroids: &FixedSizeListArray) -> [u8; 32] {
         hasher.update(&sliced_data.buffers()[0].as_slice()[byte_start..byte_end]);
     } else if let Some(width) = byte_width {
         let raw = sliced_data.buffers()[0].as_slice();
-        for row in 0..centroids.len() {
-            let valid = centroids.is_valid(row);
+        for row in 0..vectors.len() {
+            let valid = vectors.is_valid(row);
             hasher.update(&[u8::from(valid)]);
             if valid {
                 for j in 0..list_size {
@@ -307,6 +338,7 @@ fn permits_for_bytes(bytes: u64, budget_kib: usize) -> u32 {
 enum ExpectedAuxQuantizer {
     Flat,
     Scalar,
+    Product,
     Unmergeable,
 }
 
@@ -387,7 +419,11 @@ fn parse_index_header(
             validate_sub_meta(FlatIndex::metadata_key())?;
             ExpectedAuxQuantizer::Scalar
         }
-        "IVF_PQ" | "IVF_RQ" => {
+        "IVF_PQ" => {
+            validate_sub_meta(FlatIndex::metadata_key())?;
+            ExpectedAuxQuantizer::Product
+        }
+        "IVF_RQ" => {
             validate_sub_meta(FlatIndex::metadata_key())?;
             ExpectedAuxQuantizer::Unmergeable
         }
@@ -411,12 +447,23 @@ fn parse_index_header(
     })
 }
 
-fn parse_and_validate_aux_schema(
-    aux_schema: &lance_core::datatypes::Schema,
-    aux_buffers: &[BufferDescriptor],
+/// The header of an auxiliary file, and the file to read more of it.
+struct AuxHeader {
+    schema: lance_core::datatypes::Schema,
+    buffers: Vec<BufferDescriptor>,
+    file: FileScheduler,
+}
+
+async fn read_quantizer(
+    aux: &AuxHeader,
     index_meta: &TableIndexMetadata,
     expected: ExpectedAuxQuantizer,
 ) -> Result<Option<CompactionQuantizer>> {
+    let AuxHeader {
+        schema: aux_schema,
+        buffers: aux_buffers,
+        file: aux_file,
+    } = aux;
     crate::index::vector::check_vector_identity_domain(aux_schema, index_meta)?;
 
     let _aux_distance_type = DistanceType::try_from(
@@ -461,21 +508,47 @@ fn parse_and_validate_aux_schema(
             let metadata: ScalarQuantizationMetadata = serde_json::from_str(&metadata_str)?;
             Ok(Some(CompactionQuantizer::Scalar(metadata)))
         }
+        ExpectedAuxQuantizer::Product => {
+            let mut metadata: ProductQuantizationMetadata = serde_json::from_str(&metadata_str)?;
+            let Some(codebook) = metadata
+                .buffer_index()
+                .and_then(|index| aux_buffers.get(index as usize))
+            else {
+                return Ok(None);
+            };
+            let codebook_end = codebook
+                .position
+                .checked_add(codebook.size)
+                .ok_or_else(|| Error::index("PQ codebook range overflow".to_owned()))?;
+            // Only the digest outlives this function, so no more codebooks are in
+            // memory than segments are inspected at once.
+            metadata.parse_buffer(
+                aux_file
+                    .submit_single(codebook.position..codebook_end, 0)
+                    .await?,
+            )?;
+            Ok(CompactionQuantizer::product(&metadata))
+        }
         ExpectedAuxQuantizer::Unmergeable => Ok(None),
     }
 }
 
-async fn read_aux_schema_and_buffers(
+async fn read_aux_header(
     storage: &Storage,
     scheduler: &Arc<ScanScheduler>,
     aux_file: &Path,
     aux_known_size: Option<u64>,
-) -> Result<(lance_core::datatypes::Schema, Vec<BufferDescriptor>)> {
+) -> Result<AuxHeader> {
     let reader = storage.open_range_reader(aux_file, aux_known_size).await?;
-    let aux_scheduler = scheduler
+    let file = scheduler
         .open_reader(reader.into())
         .with_metadata_read_size(COMPACTION_HEADER_READ_BYTES)?;
-    V2Reader::read_schema_and_global_buffers(&aux_scheduler).await
+    let (schema, buffers) = V2Reader::read_schema_and_global_buffers(&file).await?;
+    Ok(AuxHeader {
+        schema,
+        buffers,
+        file,
+    })
 }
 
 fn scheduler_for_index_store(
@@ -579,7 +652,7 @@ pub async fn inspect_compaction_vector_segment(
         let (index_res, aux_res) = if aux_known_size.is_some() {
             let (idx, aux) = tokio::join!(
                 open_index,
-                read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size)
+                read_aux_header(&storage, &scheduler, &aux_file, aux_known_size)
             );
             (idx, Some(aux))
         } else {
@@ -609,19 +682,14 @@ pub async fn inspect_compaction_vector_segment(
                     index_reader.schema(),
                     &index_reader.metadata().file_buffers,
                 )?;
-                let (aux_schema, aux_buffers) = match aux_res {
+                let aux = match aux_res {
                     Some(res) => res?,
                     None => {
-                        read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size)
-                            .await?
+                        read_aux_header(&storage, &scheduler, &aux_file, aux_known_size).await?
                     }
                 };
-                let Some(quantizer) = parse_and_validate_aux_schema(
-                    &aux_schema,
-                    &aux_buffers,
-                    index_meta,
-                    parsed.expected_quantizer,
-                )?
+                let Some(quantizer) =
+                    read_quantizer(&aux, index_meta, parsed.expected_quantizer).await?
                 else {
                     drop(index_reader);
                     drop(permit);
@@ -666,7 +734,7 @@ pub async fn inspect_compaction_vector_segment(
         if aux_known_size.is_some() && index_known_size.is_none_or(|s| s >= FOOTER_LEN as u64) {
             let (idx, aux) = tokio::join!(
                 V2Reader::read_schema_and_global_buffers(&index_scheduler),
-                read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size)
+                read_aux_header(&storage, &scheduler, &aux_file, aux_known_size)
             );
             (idx, Some(aux))
         } else {
@@ -690,19 +758,11 @@ pub async fn inspect_compaction_vector_segment(
     };
 
     let parsed = parse_index_header(dataset, column, index_meta, &index_schema, &index_buffers)?;
-    let (aux_schema, aux_buffers) = match aux_res {
+    let aux = match aux_res {
         Some(res) => res?,
-        None => {
-            read_aux_schema_and_buffers(&storage, &scheduler, &aux_file, aux_known_size).await?
-        }
+        None => read_aux_header(&storage, &scheduler, &aux_file, aux_known_size).await?,
     };
-    let Some(quantizer) = parse_and_validate_aux_schema(
-        &aux_schema,
-        &aux_buffers,
-        index_meta,
-        parsed.expected_quantizer,
-    )?
-    else {
+    let Some(quantizer) = read_quantizer(&aux, index_meta, parsed.expected_quantizer).await? else {
         return Ok(InspectedCompactionItem::unmergeable());
     };
 
@@ -883,7 +943,7 @@ impl<R: Clone> CompactionMergeGrouper<R> {
             Some(
                 *active
                     .precomputed_digest
-                    .get_or_insert_with(|| hash_centroids_fsl(centroids)),
+                    .get_or_insert_with(|| hash_fixed_size_list(centroids)),
             )
         } else {
             None
@@ -1303,6 +1363,9 @@ mod tests {
         let unsliced = FixedSizeListArray::new(field, 2, unsliced_values, None);
 
         assert_eq!(sliced.to_data(), unsliced.to_data());
-        assert_eq!(hash_centroids_fsl(&sliced), hash_centroids_fsl(&unsliced));
+        assert_eq!(
+            hash_fixed_size_list(&sliced),
+            hash_fixed_size_list(&unsliced)
+        );
     }
 }

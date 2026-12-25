@@ -143,6 +143,34 @@ def test_iterable_dataset_without_features(tmp_path: Path):
     assert ds.to_table()["double"].to_pylist() == [0, 2, 4]
 
 
+def test_iterable_dataset_repeated_local_hour(tmp_path: Path):
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("America/New_York")
+    times = [
+        datetime(2024, 11, 3, 0, 30, tzinfo=zone),
+        datetime(2024, 11, 3, 1, 30, tzinfo=zone),
+        datetime.fromisoformat("2024-11-03T01:30:00-05:00"),
+        datetime(2024, 11, 3, 2, 30, tzinfo=zone),
+    ]
+
+    def events():
+        for instant in times:
+            yield {"recorded_at": instant}
+
+    ds = lance.write_dataset(
+        datasets.IterableDataset.from_generator(events),
+        tmp_path,
+        max_rows_per_file=2,
+        max_rows_per_group=2,
+    )
+    result = ds.to_table()["recorded_at"]
+    assert result.type == pa.timestamp("us", tz="America/New_York")
+    assert result.cast(pa.int64()).to_pylist() == [
+        int(instant.timestamp()) * 1_000_000 for instant in times
+    ]
+
+
 def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
     def gen(prefix_rows):
         for i in range(prefix_rows):

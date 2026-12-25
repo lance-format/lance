@@ -3740,7 +3740,7 @@ mod tests {
         pub(super) async fn list_fri_map_dirs(dataset: &Dataset) -> Vec<String> {
             let prefix = dataset.table_state.base.clone().join("_fri");
             let mut ids = HashSet::new();
-            let mut stream = dataset.table_state.storage.read_dir_all(&prefix, None);
+            let mut stream = dataset.table_state.storage.list(Some(&prefix));
             loop {
                 match stream.try_next().await {
                     Ok(Some(meta)) => {
@@ -4291,7 +4291,7 @@ mod tests {
                 .clone()
                 .join(crate::dataset::INDICES_DIR);
             let mut ids = HashSet::new();
-            let mut stream = dataset.table_state.storage.read_dir_all(&prefix, None);
+            let mut stream = dataset.table_state.storage.list(Some(&prefix));
             loop {
                 match stream.try_next().await {
                     Ok(Some(meta)) => {
