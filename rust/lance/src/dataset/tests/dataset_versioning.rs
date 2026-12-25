@@ -1533,6 +1533,8 @@ async fn test_copy_of_detached_version_is_rejected(
 #[case::tag(true, false, "release".into())]
 #[case::added(false, true, 1.into())]
 #[case::held_without_uuid(false, false, 2.into())]
+#[case::earlier_without_uuid(false, false, 1.into())]
+#[case::tag_without_uuid(false, false, "release".into())]
 #[tokio::test]
 async fn clone_rejects_replaced_source(
     #[case] original: bool,
@@ -1557,13 +1559,15 @@ async fn clone_rejects_replaced_source(
         ds.tags().create("release", 1).await.unwrap();
         ds
     };
-    let mut stale = write(10, original).await;
+    let original_table = write(10, original).await;
     let target = dir.std_path().join("target");
     let uri = target.to_str().unwrap();
-    let preview = stale
+    let preview = original_table
         .explain_deep_clone(uri, reference.clone(), None)
         .await
         .unwrap();
+    // Keep the preview's version out of the stale handle's session cache.
+    let mut stale = Dataset::open(path.to_str().unwrap()).await.unwrap();
     std::fs::rename(&path, dir.std_path().join("old")).unwrap();
     let mut current = write(90, replacement).await;
 

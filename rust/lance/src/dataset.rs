@@ -3755,7 +3755,8 @@ impl Dataset {
         let source = self.checkout_version(version).await?;
         refs::ensure_clone_source_attached(source.manifest.version)?;
         self.table_view()
-            .validate_clone_source(source.table_view())?;
+            .validate_clone_source(source.table_view())
+            .await?;
         ensure_can_write_manifest(&source.manifest)?;
         Ok(source)
     }

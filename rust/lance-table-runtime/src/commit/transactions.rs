@@ -195,7 +195,7 @@ pub(super) fn validate_manifest_location(
 
 /// Read a historical parent from the active commit store, without using the
 /// ordinary manifest cache, which can alias across independent stores.
-pub(super) async fn read_rebase_parent_manifest(
+pub async fn read_rebase_parent_manifest(
     dataset: &Table,
     version: u64,
 ) -> Result<(Manifest, ManifestLocation)> {

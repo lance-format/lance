@@ -668,25 +668,40 @@ impl<'a> TableView<'a> {
 
     /// Check that a clone stays within the table opened by the caller.
     #[doc(hidden)]
-    pub fn validate_clone_source(&self, source: TableView<'_>) -> Result<()> {
+    pub async fn validate_clone_source(&self, source: TableView<'_>) -> Result<()> {
         let held = self.manifest;
         let selected = source.manifest;
-        // A different branch or version can legitimately have different contents.
-        // At the held version we can also detect a replacement without a table UUID.
-        let same_version = held.branch == selected.branch && held.version == selected.version;
+        let changed = || Error::RefConflict {
+            message: format!(
+                "Cannot clone version {} of {}: the source table or snapshot has changed",
+                selected.version, source.state.uri
+            ),
+        };
+        if held.table_uuid != selected.table_uuid {
+            return Err(changed());
+        }
+
         let identity = &self.state.manifest_location.identity;
-        if held.table_uuid != selected.table_uuid
-            || (same_version
-                && ((identity.is_some() && *identity != source.state.manifest_location.identity)
-                    || (!Arc::ptr_eq(held, selected)
-                        && !crate::commit::same_read_snapshot(held, selected))))
-        {
-            return Err(Error::RefConflict {
-                message: format!(
-                    "Cannot clone version {} of {}: the source table or snapshot has changed",
-                    selected.version, source.state.uri
-                ),
-            });
+        let matches = |manifest: &Manifest, location: &ManifestLocation| {
+            (identity.is_none() || *identity == location.identity)
+                && (std::ptr::eq(held.as_ref(), manifest)
+                    || crate::commit::same_read_snapshot(held, manifest))
+        };
+        if held.branch == selected.branch && held.version == selected.version {
+            if !matches(selected, source.manifest_location()) {
+                return Err(changed());
+            }
+        } else if held.table_uuid.is_none() {
+            // A different version cannot be compared directly. Re-read the
+            // opened version without trusting the session's cached manifest.
+            let (manifest, location) =
+                crate::commit::read_rebase_parent_manifest(&self.to_table(), held.version)
+                    .await
+                    .map_err(|err| if err.is_not_found() { changed() } else { err })?;
+            if !matches(&manifest, &location) {
+                return Err(changed());
+            }
+            self.ensure_branch_exists().await?;
         }
         Ok(())
     }
