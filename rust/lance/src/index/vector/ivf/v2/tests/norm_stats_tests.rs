@@ -1361,3 +1361,131 @@ async fn test_mixed_segment_selective_filter_exercises_late_search_shared_barrie
         probe_q.minimum_nprobes
     );
 }
+
+async fn replace_norm_stats_json_in_place(
+    dataset: &Dataset,
+    index_uuid: &Uuid,
+    file_name: &str,
+    new_json: &str,
+) {
+    let path = dataset
+        .indices_dir()
+        .join(index_uuid.to_string())
+        .join(file_name);
+    let store = dataset.table_state.storage.clone();
+    let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+    let fh = sched
+        .open_file(&path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let reader = FileReader::try_open(
+        fh,
+        None,
+        Arc::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let old_json = reader
+        .metadata()
+        .file_schema
+        .metadata
+        .get(IVF_VECTOR_NORM_STATS_KEY)
+        .expect("expected existing norm stats metadata")
+        .clone();
+    assert!(
+        new_json.len() <= old_json.len(),
+        "new_json ({}) must fit within old_json ({})",
+        new_json.len(),
+        old_json.len()
+    );
+    let padded = format!("{new_json}{}", " ".repeat(old_json.len() - new_json.len()));
+    let mut bytes = store
+        .open(&path)
+        .await
+        .unwrap()
+        .get_all()
+        .await
+        .unwrap()
+        .to_vec();
+    let needle = old_json.as_bytes();
+    let repl = padded.as_bytes();
+    let mut replaced = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            bytes[i..i + needle.len()].copy_from_slice(repl);
+            replaced += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert!(
+        replaced > 0,
+        "failed to locate old norm stats json in {path}"
+    );
+    store.put(&path, &bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_open_rejects_mismatched_physical_count_and_bounds_only_with_sim() {
+    let dir = tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let dim = 16;
+    let num_rows = 256;
+    let batch = make_f32_batch(num_rows, dim, 1.0, 1.0, 101, 0);
+    let mut ds = write_dataset(uri, vec![batch]).await;
+    let params = VectorIndexParams::ivf_flat(4, MetricType::Dot);
+    ds.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vector_idx".to_string()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+    let indices = ds.load_indices_by_name("vector_idx").await.unwrap();
+    let uuid = indices[0].uuid;
+
+    // Baseline: genuine segment opens certified with exact count == 256.
+    let vidx = ds
+        .open_vector_index("vector", &uuid.to_string(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(vidx.is_certified_unit_norm_dot());
+    assert_eq!(
+        vidx.vector_norm_stats().and_then(|s| s.count),
+        Some(num_rows as u64)
+    );
+
+    // 1. Mismatched physical row count (`count = 255` vs `ivf.num_rows() = 256`) must fail closed.
+    let bad_count = r#"{"version":1,"min_norm":1.0,"max_norm":1.0,"count":255,"mean_norm":1.0,"m2_norm":0.0,"cv_norm":0.0,"mean_centroid_sim":0.9}"#;
+    replace_norm_stats_json_in_place(&ds, &uuid, INDEX_FILE_NAME, bad_count).await;
+    let reopened = Dataset::open(uri).await.unwrap();
+    let vidx_bad_count = reopened
+        .open_vector_index("vector", &uuid.to_string(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        vidx_bad_count.vector_norm_stats().is_none(),
+        "exact metadata with mismatched count must be rejected on open"
+    );
+    assert!(!vidx_bad_count.is_certified_unit_norm_dot());
+
+    // 2. Bounds-only metadata carrying `mean_centroid_sim` must be rejected on open.
+    let bounds_with_sim = r#"{"version":1,"min_norm":1.0,"max_norm":1.0,"mean_centroid_sim":0.9}"#;
+    replace_norm_stats_json_in_place(&reopened, &uuid, INDEX_FILE_NAME, bounds_with_sim).await;
+    let reopened2 = Dataset::open(uri).await.unwrap();
+    let vidx_bounds_sim = reopened2
+        .open_vector_index("vector", &uuid.to_string(), &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        vidx_bounds_sim.vector_norm_stats().is_none(),
+        "bounds-only metadata carrying mean_centroid_sim must be rejected on open"
+    );
+    assert!(!vidx_bounds_sim.is_certified_unit_norm_dot());
+}

@@ -2571,3 +2571,171 @@ async fn test_merge_after_stale_overlay_is_rejected() {
         "unexpected error: {error}"
     );
 }
+
+#[tokio::test]
+async fn test_commit_index_merge_results_rejects_forged_unit_norm_stats() {
+    use lance_index::vector::ivf::IvfBuildParams;
+    use lance_index::vector::ivf::storage::IVF_VECTOR_NORM_STATS_KEY;
+    use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME};
+
+    let test_dir = tempfile::tempdir().unwrap();
+    let uri = test_dir.path().to_str().unwrap();
+    let dim = 8usize;
+    let rows_per_frag = 64usize;
+
+    let make_batch = |scale: f32, id_offset: i32| {
+        let mut vals = Vec::with_capacity(rows_per_frag * dim);
+        for r in 0..rows_per_frag {
+            let angle = (r as f32 + 1.0) * 0.05;
+            let mut v = vec![0.0f32; dim];
+            v[0] = angle.cos() * scale;
+            v[1] = angle.sin() * scale;
+            vals.extend_from_slice(&v);
+        }
+        let fsl =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32).unwrap();
+        let ids = Int32Array::from_iter_values(id_offset..(id_offset + rows_per_frag as i32));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                false,
+            ),
+        ]));
+        RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(fsl)]).unwrap()
+    };
+
+    // Fragment 0: unit-norm vectors (norm = 1.0); Fragment 1: non-unit vectors (norm = 3.0).
+    let b0 = make_batch(1.0, 0);
+    let b1 = make_batch(3.0, rows_per_frag as i32);
+    let schema = b0.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: rows_per_frag,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Shared unit-norm centroid.
+    let mut centroid_vals = vec![0.0f32; dim];
+    centroid_vals[0] = 1.0;
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroid_vals), dim as i32)
+            .unwrap(),
+    );
+    let ivf_params = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    let dot_params = VectorIndexParams::with_ivf_flat_params(
+        lance_linalg::distance::MetricType::Dot,
+        ivf_params,
+    );
+
+    let seg0 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &dot_params)
+        .name("vector_idx".to_string())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let seg1 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &dot_params)
+        .name("vector_idx".to_string())
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![seg0, seg1])
+        .await
+        .unwrap();
+
+    let plan = dataset
+        .plan_index_segment_merge("vector_idx", 2, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    let forged = dataset.execute_index_merge_task(&plan, 0).await.unwrap();
+
+    // Tamper ONLY the `lance:ivf:vector_norm_stats` JSON value in-place (equal length)
+    // on BOTH `index.idx` and `auxiliary.idx` to claim a false unit-norm Dot certificate
+    // while keeping every row, payload, centroid, quantizer, and file size identical.
+    let storage = dataset.storage(None).await.unwrap();
+    let sched = lance_io::scheduler::ScanScheduler::new(
+        storage.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(&storage),
+    );
+    let fake_cert = format!(
+        r#"{{"version":1,"min_norm":1.0,"max_norm":1.0,"count":{},"mean_norm":1.0,"m2_norm":0.0,"cv_norm":0.0,"mean_centroid_sim":0.95}}"#,
+        rows_per_frag * 2
+    );
+    for fname in [INDEX_FILE_NAME, INDEX_AUXILIARY_FILE_NAME] {
+        let path = dataset
+            .indices_dir()
+            .join(forged.output.uuid.to_string())
+            .join(fname);
+        let fh = sched
+            .open_file(&path, &lance_io::utils::CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let meta = lance_file::reader::FileReader::read_all_metadata(&fh)
+            .await
+            .unwrap();
+        let old_json = meta
+            .file_schema
+            .metadata
+            .get(IVF_VECTOR_NORM_STATS_KEY)
+            .expect("genuine Dot merge output must carry norm stats")
+            .clone();
+        assert!(fake_cert.len() <= old_json.len());
+        let padded = format!(
+            "{fake_cert}{}",
+            " ".repeat(old_json.len() - fake_cert.len())
+        );
+        let mut bytes = storage
+            .open(&path)
+            .await
+            .unwrap()
+            .get_all()
+            .await
+            .unwrap()
+            .to_vec();
+        let needle = old_json.as_bytes();
+        let repl = padded.as_bytes();
+        let mut replaced = 0usize;
+        let mut i = 0usize;
+        while i + needle.len() <= bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                bytes[i..i + needle.len()].copy_from_slice(repl);
+                replaced += 1;
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        assert!(replaced > 0);
+        storage.put(&path, &bytes).await.unwrap();
+    }
+
+    let err = dataset
+        .commit_index_merge_results(&plan, vec![forged])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }),
+        "forged norm stats certificate must be rejected as invalid input, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains(IVF_VECTOR_NORM_STATS_KEY),
+        "unexpected error: {err}"
+    );
+    let after = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(after.len(), 2, "rejected merge must preserve both sources");
+}

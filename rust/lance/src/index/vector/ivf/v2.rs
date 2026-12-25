@@ -3091,7 +3091,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         ivf: &IvfModel,
         metadata: &std::collections::HashMap<String, String>,
     ) -> (Option<VectorNormStats>, bool) {
-        let vector_norm_stats = VectorNormStats::try_parse_metadata(metadata);
+        let vector_norm_stats = VectorNormStats::try_parse_metadata(metadata)
+            .filter(|stats| stats.count.is_none_or(|c| c == ivf.num_rows()));
         let certified_unit_norm_dot =
             certify_unit_norm_dot(distance_type, ivf, vector_norm_stats.as_ref());
         (vector_norm_stats, certified_unit_norm_dot)

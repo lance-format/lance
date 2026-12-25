@@ -2271,7 +2271,9 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 });
                 idx_stats
                     .as_ref()
-                    .is_some_and(|s| s.approx_eq(&aux_stats))
+                    .is_some_and(|s| {
+                        s.approx_eq(&aux_stats) && s.count.is_none_or(|c| c == shard_rows)
+                    })
                     .then_some(aux_stats)
             } else {
                 None
@@ -2860,7 +2862,6 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         .await?;
     let mut merged_rows = 0u64;
     let mut merged_lengths = vec![0u32; nlist];
-    let has_any_row_filter = shard_infos.iter().any(|s| s.row_filter.is_some());
 
     match idx_type_final {
         SupportedIvfIndexType::IvfPq | SupportedIvfIndexType::IvfHnswPq => {
@@ -3180,12 +3181,13 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         }
         let dt2 = distance_type.ok_or_else(|| Error::index("Distance type missing".to_string()))?;
         write_unified_ivf_and_index_metadata(w, &ivf_model, dt2, idx_type_final).await?;
+        // `reconcile_vector_norm_stats` checks `sum(shard.count) == ivf_model.num_rows()`
+        // after verifying each shard's `count == shard_rows`; because row filters can only
+        // drop rows, exact count equality proves lossless preservation even under ownership
+        // filters, while any dropped row automatically strips exact moments to bounds-only.
         if dt2 == DistanceType::Dot
-            && let Some(merged_stats) = reconcile_vector_norm_stats(
-                &shard_norm_stats,
-                ivf_model.num_rows(),
-                !has_any_row_filter,
-            )
+            && let Some(merged_stats) =
+                reconcile_vector_norm_stats(&shard_norm_stats, ivf_model.num_rows(), true)
         {
             w.add_schema_metadata(IVF_VECTOR_NORM_STATS_KEY, merged_stats.to_metadata_json()?);
         }

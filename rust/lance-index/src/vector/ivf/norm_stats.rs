@@ -169,7 +169,7 @@ impl VectorNormStats {
             return false;
         }
         match (self.count, self.mean_norm, self.m2_norm, self.cv_norm) {
-            (None, None, None, None) => true,
+            (None, None, None, None) => self.mean_centroid_sim.is_none(),
             (Some(count), Some(mean), Some(m2), Some(cv)) => {
                 count > 0
                     && mean.is_finite()
@@ -421,7 +421,11 @@ pub fn certify_unit_norm_dot(
     stats: Option<&VectorNormStats>,
 ) -> bool {
     distance_type == DistanceType::Dot
-        && stats.is_some_and(|s| s.is_unit_norm() && s.has_valid_unit_norm_dot_centroid_sim())
+        && stats.is_some_and(|s| {
+            s.is_unit_norm()
+                && s.has_valid_unit_norm_dot_centroid_sim()
+                && s.count.is_some_and(|c| c == ivf.num_rows())
+        })
         && are_centroids_unit_norm(ivf.centroids.as_ref())
 }
 
@@ -1060,18 +1064,41 @@ mod tests {
         let wrong_bound = VectorNormStats::from_exact(0.9995, 1.01, 10, 1.0, 1e-6).unwrap();
         assert!(!s.approx_eq(&wrong_bound));
 
-        // Bad version, malformed JSON, inverted bounds, partial exact fields -> None
+        // Bad version, malformed JSON, inverted bounds, partial exact fields,
+        // and bounds-only metadata carrying mean_centroid_sim -> None
         for bad in [
             r#"{"version":2,"min_norm":1.0,"max_norm":1.0}"#,
             r#"{"version":1,"min_norm":1.1,"max_norm":0.9}"#,
             r#"{"version":1,"min_norm":-0.1,"max_norm":1.0}"#,
             r#"{"version":1,"min_norm":1.0,"max_norm":1.0,"count":5}"#,
+            r#"{"version":1,"min_norm":1.0,"max_norm":1.0,"mean_centroid_sim":0.85}"#,
             r#"not-json"#,
         ] {
             let mut m = HashMap::new();
             m.insert(IVF_VECTOR_NORM_STATS_KEY.to_string(), bad.to_string());
             assert!(VectorNormStats::try_parse_metadata(&m).is_none(), "{bad}");
         }
+
+        // Physical row count mismatch with IvfModel fails closed on certification
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0]),
+            2,
+        )
+        .unwrap();
+        let ivf = IvfModel {
+            centroids: Some(centroids),
+            offsets: vec![0, 2, 3],
+            lengths: vec![2, 1],
+            loss: None,
+        };
+        let mismatched =
+            VectorNormStats::from_exact_with_centroid_sim(1.0, 1.0, 4, 1.0, 0.0, Some(0.85))
+                .unwrap();
+        assert!(!certify_unit_norm_dot(
+            DistanceType::Dot,
+            &ivf,
+            Some(&mismatched)
+        ));
     }
 
     #[test]
