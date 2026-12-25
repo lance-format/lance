@@ -1111,17 +1111,27 @@ impl<'a> TableView<'a> {
         version: impl Into<refs::Ref>,
         metadata: HashMap<String, String>,
     ) -> Result<BranchReservation> {
+        self.reserve_branch_from_ref(branch, Some(version.into()), metadata)
+            .await
+    }
+
+    /// Pin the source through completion for an implicit reservation.
+    pub async fn reserve_branch_from_ref(
+        &self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<BranchReservation> {
         refs::check_new_branch(branch)?;
+        let source = refs::Selector::new(*self, version);
+        let implicit = matches!(source, refs::Selector::Checkout(_));
 
         let contents = self
             .branches()
-            .create_with_metadata(
-                branch,
-                version.into(),
-                refs::BranchCreation::Reserve(metadata),
-            )
+            .create_with_metadata(branch, source, refs::BranchCreation::Reserve(metadata))
             .await?;
         Ok(BranchReservation {
+            checkout: implicit.then(|| Box::new(self.to_table())),
             branch: branch.to_string(),
             source_branch: contents.parent_branch,
             source_version: contents.parent_version,
