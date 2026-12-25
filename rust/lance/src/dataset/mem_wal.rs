@@ -294,10 +294,10 @@ pub use api::{
     validate_maintained_indexes_with,
 };
 pub use compaction::{
-    ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceTaskResult,
-    ByReferenceTaskStats, CompactByReferenceOutcome, CompactByReferenceStats,
-    CompactByReferenceTimings, CompactSsTablesByReference, IndexAdoptionOutcomes, KeysSource,
-    commit_compaction_by_reference,
+    ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceJoinStrategy,
+    ByReferenceTaskResult, ByReferenceTaskStats, CompactByReferenceOutcome,
+    CompactByReferenceStats, CompactByReferenceTimings, CompactSsTablesByReference,
+    IndexAdoptionOutcomes, KeysSource, commit_compaction_by_reference,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use location::MemWalLocation;

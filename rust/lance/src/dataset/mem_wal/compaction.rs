@@ -43,6 +43,11 @@
 //! commit_compaction_by_reference ── Update (one commit) ── CreateIndex (adopted segments)
 //! ```
 //!
+//! A task finds the replaced rows of its split by looking the batch's keys up
+//! in the key column's scalar index, or by scanning the split's key column
+//! against the key set. [`CompactSsTablesByReference::join_strategy`] picks
+//! one by a cost model, or forces either.
+//!
 //! A pass commits up to three times: `UpdateBases` registers the batch's
 //! generation bases when it is planned, `Update` adopts the files and deletes
 //! replaced rows, and, best effort, `CreateIndex` adopts the SSTables'
@@ -236,6 +241,22 @@ pub enum KeysSource {
     Task,
 }
 
+/// How a join task finds the base rows that hold a key of the batch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByReferenceJoinStrategy {
+    /// Look the keys up in the key column's scalar index when the lookup
+    /// costs less than scanning the rows the index covers, and scan otherwise.
+    #[default]
+    Auto,
+    /// Look the keys up in the index wherever it can answer, whatever the
+    /// lookup costs. Fragments the index cannot answer are scanned.
+    Probe,
+    /// Scan the task's fragments and match their keys against the batch's key
+    /// set: a broadcast hash join whose work divides with the split.
+    Scan,
+}
+
 /// Measurements of one join task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -245,6 +266,7 @@ pub struct ByReferenceTaskStats {
     pub scanned_rows: u64,
     pub deleted_rows: u64,
     pub keys_source: KeysSource,
+    pub join_strategy: ByReferenceJoinStrategy,
     /// Reading the batch's keys for this task or call: waiting on the scans.
     pub keys_io_ms: u64,
     /// Building the key set from the rows read.
@@ -358,6 +380,7 @@ pub struct CompactSsTablesByReference {
     max_batch_key_bytes: u64,
     split_rows: u64,
     split_concurrency: usize,
+    join_strategy: ByReferenceJoinStrategy,
     retry_timeout: Duration,
 }
 
@@ -486,6 +509,8 @@ pub struct ByReferenceCompactionPlan {
     adopt_indexes: bool,
     split_rows: u64,
     split_concurrency: usize,
+    #[serde(default)]
+    join_strategy: ByReferenceJoinStrategy,
     retry_timeout_ms: u64,
     timings: CompactByReferenceTimings,
 }
@@ -581,6 +606,8 @@ pub struct ByReferenceCompactionTask {
     fragment_ids: Vec<u64>,
     key_field_ids: Vec<i32>,
     sstable_uris: Vec<String>,
+    #[serde(default)]
+    join_strategy: ByReferenceJoinStrategy,
 }
 
 /// The base rows one join task found holding a key of the batch.
@@ -680,6 +707,7 @@ impl ByReferenceCompactionTask {
         let mut stats = ByReferenceTaskStats {
             task_index: self.task_index,
             fragments: fragments.len(),
+            join_strategy: self.join_strategy,
             start_unix_us,
             ..Default::default()
         };
@@ -688,17 +716,30 @@ impl ByReferenceCompactionTask {
             .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
             .sum();
         // The index matches -0.0 and 0.0 as one key, the scan by their bytes.
-        // A split the index could not answer more cheaply even with one segment
-        // covering all of it skips loading the index.
-        let probe_index = self.key_field_ids.len() == 1
+        // Under `Auto`, a split the index could not answer more cheaply even
+        // with one segment covering all of it skips loading the index.
+        let index_answers = self.key_field_ids.len() == 1
             && !keys.keys.is_empty()
             && dataset
                 .schema()
                 .field_by_id(self.key_field_ids[0])
-                .is_some_and(|field| !field.data_type().is_floating())
-            && index_probe_pays(keys, 1, split_rows);
+                .is_some_and(|field| !field.data_type().is_floating());
+        let probe_index = match self.join_strategy {
+            ByReferenceJoinStrategy::Auto => index_answers && index_probe_pays(keys, 1, split_rows),
+            ByReferenceJoinStrategy::Probe => index_answers,
+            ByReferenceJoinStrategy::Scan => false,
+        };
         let (deleted_rows, scanned_rows) = if probe_index {
-            join_through_index(dataset, self.key_field_ids[0], fragments, keys, &mut stats).await?
+            let forced = self.join_strategy == ByReferenceJoinStrategy::Probe;
+            join_through_index(
+                dataset,
+                self.key_field_ids[0],
+                fragments,
+                keys,
+                forced,
+                &mut stats,
+            )
+            .await?
         } else {
             join_fragments(dataset, &self.key_field_ids, fragments, keys, &mut stats).await?
         };
@@ -747,6 +788,7 @@ impl CompactSsTablesByReference {
             max_batch_key_bytes: DEFAULT_MAX_BATCH_KEY_BYTES,
             split_rows: DEFAULT_SPLIT_ROWS,
             split_concurrency: get_num_compute_intensive_cpus(),
+            join_strategy: ByReferenceJoinStrategy::Auto,
             retry_timeout: Duration::from_secs(300),
         }
     }
@@ -791,6 +833,14 @@ impl CompactSsTablesByReference {
     /// compute-intensive CPUs.
     pub fn split_concurrency(mut self, split_concurrency: usize) -> Self {
         self.split_concurrency = split_concurrency.max(1);
+        self
+    }
+
+    /// How the join tasks find the base rows holding a batch key. Carried by
+    /// each task, so workers join as the plan says. Default
+    /// [`ByReferenceJoinStrategy::Auto`].
+    pub fn join_strategy(mut self, join_strategy: ByReferenceJoinStrategy) -> Self {
+        self.join_strategy = join_strategy;
         self
     }
 
@@ -961,6 +1011,7 @@ impl CompactSsTablesByReference {
                     fragment_ids,
                     key_field_ids: pk_ids.clone(),
                     sstable_uris: sstable_uris.clone(),
+                    join_strategy: self.join_strategy,
                 })
                 .collect(),
             None => Vec::new(),
@@ -998,6 +1049,7 @@ impl CompactSsTablesByReference {
             adopt_indexes: self.adopt_indexes,
             split_rows: self.split_rows,
             split_concurrency: self.split_concurrency,
+            join_strategy: self.join_strategy,
             retry_timeout_ms: self
                 .retry_timeout
                 .saturating_sub(started.elapsed())
@@ -1626,6 +1678,7 @@ async fn commit_plan(
                     fragment_ids,
                     key_field_ids: plan.key_field_ids.clone(),
                     sstable_uris: Vec::new(),
+                    join_strategy: plan.join_strategy,
                 })
                 .collect();
             let joined = join_in_process(
@@ -1720,13 +1773,15 @@ fn index_probe_pays(keys: &BatchKeys, segments: u64, covered_rows: u64) -> bool 
 /// [`join_fragments`], answered by the scalar index on the key column for the
 /// fragments its segments cover, and by a scan for the rest: fragments no
 /// segment covers, fragments with an overlay that makes the index stale, and
-/// every fragment when the column has no index that can look keys up or the
-/// lookup would cost more than scanning the rows it covers.
+/// every fragment when the column has no index that can look keys up or,
+/// unless `forced`, the lookup would cost more than scanning the rows it
+/// covers.
 async fn join_through_index(
     dataset: &Arc<Dataset>,
     key_field_id: i32,
     fragments: Vec<Fragment>,
     keys: &BatchKeys,
+    forced: bool,
     stats: &mut ByReferenceTaskStats,
 ) -> Result<(RoaringTreemap, u64)> {
     let pk_ids = [key_field_id];
@@ -1792,7 +1847,7 @@ async fn join_through_index(
                 .is_some_and(|coverage| coverage.intersection_len(&covered) > 0)
         })
         .count();
-    if !index_probe_pays(keys, searched as u64, stats.index_covered_rows) {
+    if !forced && !index_probe_pays(keys, searched as u64, stats.index_covered_rows) {
         let all = indexed.into_iter().chain(scanned).collect();
         return join_fragments(dataset, &pk_ids, all, keys, stats).await;
     }

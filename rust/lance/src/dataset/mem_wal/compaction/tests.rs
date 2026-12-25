@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, UInt8Type, UInt32Type, UInt64Type};
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{
+    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array,
+};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use chrono::Utc;
 use futures::TryStreamExt;
@@ -29,7 +31,7 @@ use crate::dataset::mem_wal::{
 };
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
-use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
+use crate::dataset::{NewColumnTransform, WriteDestination, WriteMode, WriteParams};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt};
 
 fn base_schema() -> Arc<ArrowSchema> {
@@ -2627,4 +2629,201 @@ async fn test_takeover_replays_the_wal_from_the_storage_base() {
         fixture.lsm_rows(None).await,
         named(&[(1, "base_1"), (4, "first_4"), (5, "second_5")])
     );
+}
+
+/// A base of four 50-row fragments with an indexed key column, row 5 deleted,
+/// an overlay on fragment 1 that rewrites the names of keys 60 and 71, and an
+/// appended fragment (201-250) that no index segment covers. Generation 1 puts
+/// keys in indexed fragments, the overlaid key 60, a key of the unindexed
+/// fragment and a new key, and tombstones a live and a deleted key.
+async fn overlaid_fixture() -> (Fixture, SsTable) {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+    let params = WriteParams {
+        max_rows_per_file: 50,
+        ..Default::default()
+    };
+    let ids: Vec<i32> = (1..=200).collect();
+    let mut base = write(&base_uri, base_batch(&ids, "base"), Some(params)).await;
+    base.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    base.delete("id = 5").await.unwrap();
+    let base = Arc::new(base);
+    let fragment = base.get_fragment(1).unwrap();
+    let mut writer = fragment
+        .write_overlay(&base.schema().project(&["name"]).unwrap())
+        .await
+        .unwrap();
+    let overlay = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+            Field::new("name", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from(vec![
+                u64::from(RowAddress::new_from_parts(1, 9)),
+                u64::from(RowAddress::new_from_parts(1, 20)),
+            ])),
+            Arc::new(StringArray::from(vec!["overlay_60", "overlay_71"])),
+        ],
+    )
+    .unwrap();
+    writer.write_batch(&overlay).await.unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    let mut base = Dataset::commit(
+        WriteDestination::Dataset(base.clone()),
+        Operation::DataOverlay {
+            groups: vec![group],
+        },
+        Some(base.version().version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap();
+    base.initialize_mem_wal().execute().await.unwrap();
+    let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    let fixture = Fixture {
+        _dir: dir,
+        base_uri,
+        dir_id,
+        shard_id: Uuid::new_v4(),
+    };
+    fixture
+        .append_unindexed(&(201..=250).collect::<Vec<_>>())
+        .await;
+    let gen1 = fixture
+        .sstable(
+            1,
+            &[
+                (3, Some("gen1_3")),
+                (5, None),
+                (60, Some("gen1_60")),
+                (120, Some("gen1_120")),
+                (150, None),
+                (230, Some("gen1_230")),
+                (999, Some("gen1_999")),
+            ],
+        )
+        .await;
+    (fixture, gen1)
+}
+
+/// Join and commit the overlaid fixture's batch with `strategy`, returning the
+/// task's result and the rows after the commit.
+async fn overlaid_batch(
+    strategy: ByReferenceJoinStrategy,
+) -> (ByReferenceTaskResult, Vec<(i32, Option<String>)>) {
+    let (fixture, gen1) = overlaid_fixture().await;
+    let plan = plan_for(&fixture, fixture.base().await, vec![gen1])
+        .split_rows(1 << 20)
+        .join_strategy(strategy)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.tasks().len(), 1);
+    // The strategy crosses processes with the task.
+    let task: ByReferenceCompactionTask =
+        serde_json::from_str(&serde_json::to_string(&plan.tasks()[0]).unwrap()).unwrap();
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    let result = task.execute(&worker).await.unwrap();
+    assert_eq!(result.stats().join_strategy, strategy);
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, vec![result.clone()])
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
+    (result, fixture.rows().await)
+}
+
+#[tokio::test]
+async fn test_probe_and_scan_strategies_replace_the_same_rows() {
+    let (probed, probed_rows) = overlaid_batch(ByReferenceJoinStrategy::Probe).await;
+    let (scanned, scanned_rows) = overlaid_batch(ByReferenceJoinStrategy::Scan).await;
+    // The probe answers the four indexed fragments, the overlaid one included,
+    // and scans the appended one.
+    assert_eq!(probed.stats().index_fragments, 4);
+    assert_eq!(probed.stats().scanned_rows, 50);
+    assert_eq!(scanned.stats().index_fragments, 0);
+    assert_eq!(scanned.stats().scanned_rows, 249);
+    let expected: RoaringTreemap = [(0, 2), (1, 9), (2, 19), (2, 49), (4, 29)]
+        .into_iter()
+        .map(|(fragment, offset)| u64::from(RowAddress::new_from_parts(fragment, offset)))
+        .collect();
+    assert_eq!(probed.deleted_rows, expected);
+    assert_eq!(scanned.deleted_rows, expected);
+    assert_eq!(probed_rows, scanned_rows);
+    let expected_rows: Vec<(i32, Option<String>)> = (1..=250)
+        .filter(|id| ![3, 5, 60, 120, 150, 230].contains(id))
+        .map(|id| {
+            let name = match id {
+                71 => "overlay_71".to_string(),
+                201..=250 => format!("late_{id}"),
+                _ => format!("base_{id}"),
+            };
+            (id, Some(name))
+        })
+        .chain(
+            [3, 60, 120, 230, 999]
+                .into_iter()
+                .map(|id| (id, Some(format!("gen1_{id}")))),
+        )
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(probed_rows, expected_rows);
+}
+
+#[tokio::test]
+async fn test_join_strategy_overrides_the_cost_model() {
+    let fixture = Fixture::new(&(1..=20).collect::<Vec<_>>()).await;
+    index_ids(&fixture).await;
+    fixture
+        .append_unindexed(&(21..=40).collect::<Vec<_>>())
+        .await;
+    // 14 keys: the cost model scans the 20 indexed rows rather than look the
+    // keys up.
+    let rows: Vec<(i32, Option<String>)> = (2..=14)
+        .chain([50])
+        .map(|id| (id, Some(format!("gen1_{id}"))))
+        .collect();
+    let rows: Vec<(i32, Option<&str>)> = rows
+        .iter()
+        .map(|(id, value)| (*id, value.as_deref()))
+        .collect();
+    let gen1 = fixture.sstable(1, &rows).await;
+    let mut deleted = Vec::new();
+    for (strategy, index_fragments, scanned_rows) in [
+        (ByReferenceJoinStrategy::Auto, 0, 40),
+        (ByReferenceJoinStrategy::Probe, 1, 20),
+        (ByReferenceJoinStrategy::Scan, 0, 40),
+    ] {
+        let plan = plan_for(&fixture, fixture.base().await, vec![gen1.clone()])
+            .split_rows(1 << 20)
+            .join_strategy(strategy)
+            .plan()
+            .await
+            .unwrap()
+            .unwrap();
+        let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+        let result = plan.tasks()[0].execute(&worker).await.unwrap();
+        assert_eq!(
+            result.stats().index_fragments,
+            index_fragments,
+            "{strategy:?}"
+        );
+        assert_eq!(result.stats().scanned_rows, scanned_rows, "{strategy:?}");
+        deleted.push(result.deleted_rows);
+    }
+    assert_eq!(deleted[0].len(), 13);
+    assert!(deleted.iter().all(|rows| *rows == deleted[0]));
 }
