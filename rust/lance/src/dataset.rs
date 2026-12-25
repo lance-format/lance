@@ -263,6 +263,12 @@ pub const DEFAULT_INDEX_CACHE_SIZE: usize = 6 * 1024 * 1024 * 1024;
 // smaller.
 pub use lance_table_runtime::session::DEFAULT_METADATA_CACHE_SIZE;
 
+struct DeepClonePlan {
+    /// Destination-relative key, source key and source base ID.
+    paths: Vec<(Path, Path, Option<u32>)>,
+    indices: Vec<IndexMetadata>,
+}
+
 /// Lance Dataset
 ///
 /// The manifest and refs are available directly on a checked-out handle.
@@ -3745,13 +3751,23 @@ impl Dataset {
         }
     }
 
+    async fn checkout_clone_source(&self, version: impl Into<refs::Ref>) -> Result<Self> {
+        let source = self.checkout_version(version).await?;
+        refs::ensure_clone_source_attached(source.manifest.version)?;
+        self.table_view()
+            .validate_clone_source(source.table_view())?;
+        ensure_can_write_manifest(&source.manifest)?;
+        Ok(source)
+    }
+
     /// Shallow clone the target version into a new dataset at target_path.
     /// 'target_path': the uri string to clone the dataset into.
     /// 'version': the version cloned from, could be a version number or tag.
     /// 'store_params': the object store params to use for the new dataset.
     /// The source cannot be a detached version: it is not part of the dataset's history.
     /// Restore it first to clone or branch from it.
-    /// A stale handle cannot clone a replacement of its own branch.
+    /// A stale handle cannot clone a replacement of its own branch. A change in
+    /// table UUID or in the held snapshot returns [`Error::RefConflict`].
     ///
     /// The returned handle retains the source's store parameters for shared files.
     /// When reopening a clone across stores, supply the source parameters with
@@ -3762,9 +3778,8 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<StorageParams>,
     ) -> Result<Self> {
-        let source = self.checkout_version(version).await?;
+        let source = self.checkout_clone_source(version).await?;
         let version_number = source.manifest.version;
-        refs::ensure_clone_source_attached(version_number)?;
 
         let store_params = match store_params {
             Some(params) => params,
@@ -3837,6 +3852,7 @@ impl Dataset {
     }
 
     /// Deep clone the target version into a new dataset at target_path.
+    /// The source must pass the same identity checks as [`Self::shallow_clone`].
     /// This copies all relevant dataset files (data files, deletion files, and
     /// index files) into the target dataset with bounded memory use.
     ///
@@ -3888,11 +3904,7 @@ impl Dataset {
     ) -> Result<Self> {
         use futures::StreamExt;
 
-        // Resolve source dataset and its manifest using checkout_version
-        let src_ds = self.checkout_version(version).await?;
-        // Before any file is copied into the target.
-        refs::ensure_clone_source_attached(src_ds.manifest.version)?;
-        ensure_can_write_manifest(&src_ds.manifest)?;
+        let src_ds = self.checkout_clone_source(version).await?;
         let store_params = store_params.unwrap_or_default();
         let (target_store, target_base) =
             Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
@@ -3917,7 +3929,7 @@ impl Dataset {
         };
         // Resolve file keys for both backends and validate the tagged FRI
         // history before copying anything into the target.
-        let src_paths = src_ds.collect_paths(&target_store).await?;
+        let plan = src_ds.plan_deep_clone(&target_store).await?;
 
         // Prevent cloning into an existing target dataset. Only a definitive
         // "no dataset here" permits the clone; see
@@ -3958,7 +3970,8 @@ impl Dataset {
         } else {
             io_parallelism
         };
-        let copy_futures = src_paths
+        let copy_futures = plan
+            .paths
             .iter()
             .map(|(relative_path, source_path, base_id)| {
                 let source = &src_ds;
@@ -4007,26 +4020,18 @@ impl Dataset {
         let builder = CommitBuilder::new(WriteDestination::Uri(target_path))
             .with_store_params(store_params)
             .with_storage(target_store)
-            .with_source_store(src_ds.table_state.storage.clone())
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .with_deep_clone_files_copied();
-        let managed_blob_source = src_ds
-            .manifest
-            .has_managed_blobs()
-            .then(|| src_ds.table_view().to_table());
+            .with_deep_clone_indices(&plan.indices);
+        let source_table = src_ds.table_view().to_table();
         let resume_guard = if resume {
             initial_history_lock.clone()
         } else {
             None
         };
         let mut new_ds = builder
-            .execute_with_initial_history_lock(
-                txn,
-                initial_history_lock,
-                managed_blob_source.as_ref(),
-            )
+            .execute_with_initial_history_lock(txn, initial_history_lock, Some(&source_table))
             .await?;
         if let Some(guard) = resume_guard
             && let Err(error) = guard.finish_clone_resume().await
@@ -4048,11 +4053,7 @@ impl Dataset {
         Ok(new_ds)
     }
 
-    /// Collect the destination-relative key, source key and source base ID.
-    async fn collect_paths(
-        &self,
-        target_store: &Storage,
-    ) -> Result<Vec<(Path, Path, Option<u32>)>> {
+    async fn plan_deep_clone(&self, target_store: &Storage) -> Result<DeepClonePlan> {
         let view = self.table_view();
         let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
@@ -4161,7 +4162,10 @@ impl Dataset {
                 )));
             }
         }
-        Ok(file_paths)
+        Ok(DeepClonePlan {
+            paths: file_paths,
+            indices,
+        })
     }
 
     /// Run a SQL query against the dataset.

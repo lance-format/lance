@@ -364,61 +364,73 @@ pub(super) async fn restore_manifest(
     let location = handler
         .resolve_version_location(base, version, storage)
         .await?;
-    if location.version != version {
-        return Err(Error::corrupt_file(
-            location.path,
-            format!(
-                "expected restore version {version}, found {}",
-                location.version
-            ),
-        ));
-    }
     // Use the publication store even when a writer overrides the read store.
-    // A cache hit by version could return the very snapshot we are checking.
     let mut source = held.clone();
     source.state.storage = Arc::new(storage.clone());
-    let input =
-        load_transaction_input(&source, &location, TransactionReadSource::Storage, true).await?;
-    let (location, mut sections, reader) = match input {
-        TransactionInput::Verified { sections, reader } => (location, *sections, reader),
-        TransactionInput::GenerationFallback => {
-            let (location, reader) =
-                Table::open_catch_up_snapshot(storage, &location, &source.state.session).await?;
-            let sections =
-                read_catch_up_manifest(&source, &location, reader.as_ref(), true).await?;
-            (location, sections, reader)
-        }
-        TransactionInput::Cached { .. } => unreachable!("restore reads directly from storage"),
-    };
-
-    // A supplied manifest can retain the transaction filename and timestamp
-    // while describing different fragments.
-    let original = held.manifest_location();
-    if (original.identity.is_some() && original.identity != location.identity)
-        || !same_read_snapshot(held.manifest(), &sections.manifest)
-    {
-        return Err(Error::RefConflict {
-            message: format!(
-                "Cannot restore version {version} of {}: the checked-out snapshot has changed",
-                held.uri()
-            ),
-        });
-    }
-    held.view().ensure_branch_exists().await?;
-    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
-        .await?
-        .map(Arc::unwrap_or_clone)
-        .unwrap_or_default();
+    let snapshot = load_checked_snapshot(&source, location).await?;
     Transaction::restore_loaded_manifest(
         storage,
         handler,
         base,
-        (sections.manifest, indices),
+        snapshot,
         config,
         tx_path,
         &current.manifest,
     )
     .await
+}
+
+// A cache hit by version could return the very snapshot we are checking.
+// Read the manifest and index section from one generation before publishing.
+pub(super) async fn load_checked_snapshot(
+    source: &Table,
+    location: ManifestLocation,
+) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    let version = source.version_id();
+    if location.version != version {
+        return Err(Error::corrupt_file(
+            location.path,
+            format!("expected version {version}, found {}", location.version),
+        ));
+    }
+    let input =
+        load_transaction_input(source, &location, TransactionReadSource::Storage, true).await?;
+    let (location, mut sections, reader) = match input {
+        TransactionInput::Verified { sections, reader } => (location, *sections, reader),
+        TransactionInput::GenerationFallback => {
+            let (location, reader) = Table::open_catch_up_snapshot(
+                &source.state.storage,
+                &location,
+                &source.state.session,
+            )
+            .await?;
+            let sections = read_catch_up_manifest(source, &location, reader.as_ref(), true).await?;
+            (location, sections, reader)
+        }
+        TransactionInput::Cached { .. } => {
+            unreachable!("snapshot validation reads directly from storage")
+        }
+    };
+
+    // A supplied manifest can retain the transaction filename and timestamp
+    // while describing different fragments.
+    let original = source.manifest_location();
+    if (original.identity.is_some() && original.identity != location.identity)
+        || !same_read_snapshot(source.manifest(), &sections.manifest)
+    {
+        return Err(Error::RefConflict {
+            message: format!(
+                "The checked-out snapshot of {} at version {version} has changed",
+                source.uri()
+            ),
+        });
+    }
+    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
+        .await?
+        .map(Arc::unwrap_or_clone)
+        .unwrap_or_default();
+    source.view().ensure_branch_exists().await?;
+    Ok((sections.manifest, indices))
 }
 
 async fn finish_transaction(

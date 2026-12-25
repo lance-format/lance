@@ -666,6 +666,31 @@ impl<'a> TableView<'a> {
             .unwrap_or_else(|| self.to_table()))
     }
 
+    /// Check that a clone stays within the table opened by the caller.
+    #[doc(hidden)]
+    pub fn validate_clone_source(&self, source: TableView<'_>) -> Result<()> {
+        let held = self.manifest;
+        let selected = source.manifest;
+        // A different branch or version can legitimately have different contents.
+        // At the held version we can also detect a replacement without a table UUID.
+        let same_version = held.branch == selected.branch && held.version == selected.version;
+        let identity = &self.state.manifest_location.identity;
+        if held.table_uuid != selected.table_uuid
+            || (same_version
+                && ((identity.is_some() && *identity != source.state.manifest_location.identity)
+                    || (!Arc::ptr_eq(held, selected)
+                        && !crate::commit::same_read_snapshot(held, selected))))
+        {
+            return Err(Error::RefConflict {
+                message: format!(
+                    "Cannot clone version {} of {}: the source table or snapshot has changed",
+                    selected.version, source.state.uri
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
     pub async fn checkout_version(&self, version: impl Into<refs::Ref>) -> Result<Option<Table>> {
         let reference: refs::Ref = version.into();

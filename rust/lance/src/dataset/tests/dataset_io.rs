@@ -3231,9 +3231,10 @@ async fn test_deep_clone_allows_repeated_source_paths() {
     fragments.push(repeated);
 
     let paths = source
-        .collect_paths(&source.table_state.storage)
+        .plan_deep_clone(&source.table_state.storage)
         .await
-        .unwrap();
+        .unwrap()
+        .paths;
     assert_eq!(paths.len(), 2);
     assert_eq!(paths[0], paths[1]);
 }
