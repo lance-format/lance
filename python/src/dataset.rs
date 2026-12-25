@@ -3086,14 +3086,12 @@ impl Dataset {
         reference: Option<Bound<PyAny>>,
         metadata: Option<HashMap<String, String>>,
     ) -> PyResult<()> {
-        let reference = self.transform_ref(reference)?;
+        let reference = reference.map(parse_explicit_ref).transpose()?;
         rt().block_on(
             None,
-            self.ds.as_ref().tags().create_with_metadata(
-                tag.as_str(),
-                reference,
-                metadata.unwrap_or_default(),
-            ),
+            self.ds
+                .table_view()
+                .create_tag(tag.as_str(), reference, metadata.unwrap_or_default()),
         )?
         .map_err(|err| match err {
             Error::NotFound { .. } => PyValueError::new_err(err.to_string()),
@@ -3117,10 +3115,10 @@ impl Dataset {
     }
 
     fn update_tag(&self, tag: String, reference: Option<Bound<PyAny>>) -> PyResult<()> {
-        let reference = self.transform_ref(reference)?;
+        let reference = reference.map(parse_explicit_ref).transpose()?;
         tag_update_result(rt().block_on(
             None,
-            self.ds.as_ref().tags().update(tag.as_str(), reference),
+            self.ds.table_view().update_tag(tag.as_str(), reference),
         )?)
     }
 
@@ -3161,7 +3159,7 @@ impl Dataset {
         metadata: Option<HashMap<String, String>>,
     ) -> PyResult<Self> {
         let mut new_self = self.ds.as_ref().clone();
-        let reference = self.transform_ref(reference)?;
+        let reference = reference.map(parse_explicit_ref).transpose()?;
         let store_params = storage_options.map(|opts| StorageParams {
             storage_options_accessor: Some(Arc::new(
                 lance::io::StorageOptionsAccessor::with_static_options(opts),
@@ -3171,7 +3169,7 @@ impl Dataset {
         let created = rt()
             .block_on(
                 None,
-                new_self.create_branch_with_metadata(
+                new_self.create_branch_from_ref(
                     branch.as_str(),
                     reference,
                     store_params,
