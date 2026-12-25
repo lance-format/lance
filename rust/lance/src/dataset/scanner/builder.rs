@@ -81,6 +81,7 @@ impl Scanner {
             full_text_query: None,
             minimum_should_match: None,
             fts_index_selection: None,
+            flat_fts_params: None,
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
