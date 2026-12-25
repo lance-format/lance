@@ -1217,6 +1217,41 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
     assert_eq!(people.count_rows(None).await.unwrap(), 3);
 }
 
+// The working directory is process-wide. Even a lock shared by the tests that
+// change it would leave other tests free to resolve paths against the wrong root.
+#[must_use]
+fn rerun_in_child_process() -> bool {
+    const CHILD: &str = "LANCE_NAMESPACE_CHDIR_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names test threads");
+    if std::env::var_os(CHILD).is_some_and(|value| value == name) {
+        return false;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest also exits successfully when the filter matches no tests.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "child run of {name} exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+struct RestoreDir(std::path::PathBuf);
+
+impl Drop for RestoreDir {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.0).unwrap();
+    }
+}
+
 /// With a relative root, a change of directory before the first write must not
 /// make the drop check a catalog under the new directory: the directory it
 /// deletes stays under the build-time root, where a table registered under
@@ -1225,11 +1260,8 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
 async fn test_drop_table_missing_from_manifest_checks_build_time_catalog() {
     use lance_namespace::models::RegisterTableRequest;
 
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let temp_dir = TempStdDir::default();
@@ -1484,11 +1516,8 @@ impl StorageProvider for ChdirOnFirstExtractProvider {
 /// would still match the root prefix and drop `a/db/nested/db/t.lance`.
 #[tokio::test]
 async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let temp_dir = TempStdDir::default();
@@ -1532,11 +1561,8 @@ async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
 /// holds a table of the same name.
 #[tokio::test]
 async fn test_relative_root_stays_put_after_chdir_before_first_write() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let id = Some(vec!["t".to_string()]);
