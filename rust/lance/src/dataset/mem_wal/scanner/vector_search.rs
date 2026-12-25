@@ -40,6 +40,7 @@ use super::projection::{
     null_columns, project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use super::unload_blob_v2_schema;
 use crate::session::Session;
 use lance_io::storage::StorageParams;
 
@@ -295,6 +296,7 @@ impl LsmVectorSearchPlanner {
         vector_column: String,
         distance_type: lance_linalg::distance::DistanceType,
     ) -> Self {
+        let base_schema = Arc::new(unload_blob_v2_schema(&base_schema));
         Self {
             collector: Arc::new(collector),
             pk_columns,
@@ -389,7 +391,7 @@ impl LsmVectorSearchPlanner {
     /// Defaults to the base schema, so a caller that has no ids to give is
     /// matched by name as it was.
     pub fn with_identity_schema(mut self, schema: SchemaRef) -> Self {
-        self.identity_schema = schema;
+        self.identity_schema = Arc::new(unload_blob_v2_schema(&schema));
         self
     }
 

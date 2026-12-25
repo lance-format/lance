@@ -46,6 +46,7 @@ use super::projection::{
     project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use super::unload_blob_v2_schema;
 use crate::dataset::mem_wal::reconcile::relabel_to;
 use crate::session::Session;
 use lance_io::storage::StorageParams;
@@ -162,6 +163,7 @@ impl LsmPointLookupPlanner {
         pk_columns: Vec<String>,
         base_schema: SchemaRef,
     ) -> Result<Self> {
+        let base_schema = Arc::new(unload_blob_v2_schema(&base_schema));
         let none_target = canonical_output_schema(None, &base_schema, &pk_columns, false)?;
         let in_memory_matches_table = in_memory_matches_table(&collector, &base_schema);
         Ok(Self {
@@ -185,6 +187,7 @@ impl LsmPointLookupPlanner {
 
     /// Supply the table's field ids, when `base_schema` was built without them.
     pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
+        let identity_schema = Arc::new(unload_blob_v2_schema(&identity_schema));
         self.in_memory_matches_table = in_memory_matches_table(&self.collector, &identity_schema);
         self.identity_schema = identity_schema;
         self
@@ -395,6 +398,7 @@ impl LsmPointLookupPlanner {
         keys: &[Vec<ScalarValue>],
         projection: Option<&[String]>,
     ) -> Result<RecordBatch> {
+        validate_projection_names(projection, &self.base_schema, &[])?;
         let canonical =
             canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?;
         let target = carry_schema(&canonical, &self.pk_columns);
@@ -489,6 +493,7 @@ impl LsmPointLookupPlanner {
             let target: &SchemaRef = match projection {
                 None => &self.none_target,
                 Some(_) => {
+                    validate_projection_names(projection, &self.base_schema, &[])?;
                     projected = canonical_output_schema(
                         projection,
                         &self.base_schema,
@@ -572,6 +577,7 @@ impl LsmPointLookupPlanner {
         let target = match projection {
             None => self.none_target.clone(),
             Some(_) => {
+                validate_projection_names(projection, &self.base_schema, &[])?;
                 canonical_output_schema(projection, &self.base_schema, &self.pk_columns, false)?
             }
         };
