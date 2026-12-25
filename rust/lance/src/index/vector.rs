@@ -1163,6 +1163,7 @@ fn validate_vector_index_build_params<'a>(
     column: &str,
     params: &'a VectorIndexParams,
     mode: &str,
+    untrained: bool,
 ) -> Result<(DataType, IndexType, &'a IvfBuildParams)> {
     let stages = &params.stages;
 
@@ -1186,6 +1187,10 @@ fn validate_vector_index_build_params<'a>(
     }
 
     ivf_params0.validate()?;
+    if untrained {
+        // Untrained definitions drop supplied centroids and reconstruct IVF from stored hints.
+        ivf_params0.validate_training_params()?;
+    }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
     utils::validate_vector_index(index_type, params.metric_type, &vector_type)?;
@@ -1204,8 +1209,17 @@ fn validate_vector_index_build_params<'a>(
                     .validate_metric(params.metric_type, "PQ")?;
                 let dim = utils::get_vector_dim(dataset.schema(), column)?;
                 pq.validate_for_index(dim)?;
+                if untrained {
+                    pq.validate_kmeans_params()?;
+                }
             }
-            StageParams::SQ(sq) => sq.validate()?,
+            StageParams::SQ(sq) => {
+                if untrained {
+                    sq.validate_for_untrained()?;
+                } else {
+                    sq.validate()?;
+                }
+            }
             StageParams::RQ(_) => {}
         }
     }
@@ -1234,7 +1248,7 @@ async fn prepare_vector_segment_build(
     fragment_ids: Option<&[u32]>,
 ) -> Result<(DataType, IndexType, IvfBuildParams, Box<dyn Shuffler>)> {
     let (element_type, index_type, ivf_params0) =
-        validate_vector_index_build_params(dataset, column, params, mode)?;
+        validate_vector_index_build_params(dataset, column, params, mode, false)?;
     let stages = &params.stages;
 
     if require_precomputed_ivf && ivf_params0.centroids.is_none() {
@@ -2782,7 +2796,7 @@ pub(crate) async fn build_empty_vector_index(
     _uuid: Uuid,
     params: &VectorIndexParams,
 ) -> Result<Vec<IndexFile>> {
-    validate_vector_index_build_params(dataset, column, params, "Build Empty Vector Index")?;
+    validate_vector_index_build_params(dataset, column, params, "Build Empty Vector Index", true)?;
     if matches!(params.stages.first(), Some(StageParams::Ivf(ivf)) if ivf.precomputed_partition_artifact_uri.is_some())
     {
         return Err(Error::invalid_input(
@@ -6188,6 +6202,61 @@ mod tests {
     #[case::pq_unsupported_num_bits(
         VectorIndexParams::ivf_pq(1, 6, 4, MetricType::L2, 10),
         "ProductQuantization: num_bits 6 not supported"
+    )]
+    #[case::pq_zero_max_iters(
+        VectorIndexParams::ivf_pq(1, 4, 4, MetricType::L2, 0),
+        "PQ max_iters must be in"
+    )]
+    #[case::pq_zero_kmeans_redos(
+        VectorIndexParams::with_ivf_pq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            lance_index::vector::pq::PQBuildParams {
+                kmeans_redos: 0,
+                ..lance_index::vector::pq::PQBuildParams::new(4, 4)
+            },
+        ),
+        "PQ kmeans_redos must be greater than 0"
+    )]
+    #[case::ivf_supplied_centroids_zero_sample_rate(
+        VectorIndexParams::with_ivf_flat_params(
+            MetricType::L2,
+            IvfBuildParams {
+                sample_rate: 0,
+                ..IvfBuildParams::try_with_centroids(
+                    1,
+                    Arc::new(
+                        FixedSizeListArray::try_new_from_values(
+                            Float32Array::from(vec![0.0; 12]),
+                            12,
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap()
+            },
+        ),
+        "sample_rate must be positive"
+    )]
+    #[case::ivf_supplied_centroids_zero_max_iters(
+        VectorIndexParams::with_ivf_flat_params(
+            MetricType::L2,
+            IvfBuildParams {
+                max_iters: 0,
+                ..IvfBuildParams::try_with_centroids(
+                    1,
+                    Arc::new(
+                        FixedSizeListArray::try_new_from_values(
+                            Float32Array::from(vec![0.0; 12]),
+                            12,
+                        )
+                        .unwrap(),
+                    ),
+                )
+                .unwrap()
+            },
+        ),
+        "sample_rate must be positive and max_iters must be in"
     )]
     #[case::sq_unsupported_num_bits(
         VectorIndexParams::with_ivf_sq_params(

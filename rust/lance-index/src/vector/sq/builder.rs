@@ -166,6 +166,12 @@ impl SQBuildParams {
     /// Validate scalar quantization build parameters.
     pub fn validate(&self) -> Result<()> {
         self.try_sample_size()?;
+        Ok(())
+    }
+
+    /// Validate scalar quantization parameters for an untrained index definition.
+    pub fn validate_for_untrained(&self) -> Result<()> {
+        self.validate()?;
         if self.num_bits != 8 {
             return Err(Error::invalid_input(format!(
                 "SQ num_bits must be 8, got {}",

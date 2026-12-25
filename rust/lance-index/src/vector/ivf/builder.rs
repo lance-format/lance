@@ -200,6 +200,19 @@ impl IvfBuildParams {
         })
     }
 
+    /// Validate IVF k-means training parameters.
+    pub fn validate_training_params(&self) -> Result<()> {
+        if self.sample_rate == 0 || self.max_iters == 0 || self.max_iters > u32::MAX as usize {
+            return Err(Error::invalid_input(format!(
+                "sample_rate must be positive and max_iters must be in 1..={}, got sample_rate={} and max_iters={}",
+                u32::MAX,
+                self.sample_rate,
+                self.max_iters
+            )));
+        }
+        Ok(())
+    }
+
     /// Validate IVF build parameters and precomputed partition inputs.
     pub fn validate(&self) -> Result<()> {
         if self.num_partitions == Some(0) {
@@ -212,15 +225,8 @@ impl IvfBuildParams {
                 "target_partition_size must be greater than zero",
             ));
         }
-        if self.centroids.is_none()
-            && (self.sample_rate == 0 || self.max_iters == 0 || self.max_iters > u32::MAX as usize)
-        {
-            return Err(Error::invalid_input(format!(
-                "sample_rate must be positive and max_iters must be in 1..={}, got sample_rate={} and max_iters={}",
-                u32::MAX,
-                self.sample_rate,
-                self.max_iters
-            )));
+        if self.centroids.is_none() {
+            self.validate_training_params()?;
         }
         let mut precomputed_inputs = [
             (

@@ -147,9 +147,29 @@ impl PQBuildParams {
         }
     }
 
+    /// Validate PQ k-means training parameters used by the default Lloyd trainer.
+    pub fn validate_kmeans_params(&self) -> Result<()> {
+        if self.max_iters == 0 || self.max_iters > u32::MAX as usize {
+            return Err(Error::invalid_input(format!(
+                "PQ max_iters must be in 1..={}, got {}",
+                u32::MAX,
+                self.max_iters
+            )));
+        }
+        if self.kmeans_redos == 0 {
+            return Err(Error::invalid_input(
+                "PQ kmeans_redos must be greater than 0, got 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate PQ build parameters against the target vector column dimension.
     pub fn validate_for_index(&self, dimension: usize) -> Result<()> {
         self.try_sample_size()?;
+        if matches!(self.kmeans_algorithm, KMeansAlgorithm::Lloyd) {
+            self.validate_kmeans_params()?;
+        }
         if !matches!(self.num_bits, 4 | 8) {
             return Err(Error::invalid_input(format!(
                 "ProductQuantization: num_bits {} not supported, expected 4 or 8",
