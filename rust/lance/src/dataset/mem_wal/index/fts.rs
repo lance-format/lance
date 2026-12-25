@@ -60,6 +60,7 @@ use fst::{IntoStreamer, Map, Streamer};
 use lance_bitpacking::{BitPacker, BitPacker4x};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
@@ -730,6 +731,19 @@ thread_local! {
 #[cfg(test)]
 fn count_fuzzy_distance_computed() {
     FUZZY_DISTANCES_COMPUTED.with(|count| count.set(count.get() + 1));
+}
+
+// Counts posting merges for a flush run on this thread, so tests can tell
+// that a flush leaves the merge to the CPU pool.
+#[cfg(test)]
+thread_local! {
+    static POSTING_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Posting merges for a flush that have run on the calling thread.
+#[cfg(test)]
+pub fn posting_merges_on_this_thread() -> usize {
+    POSTING_MERGES.with(|count| count.get())
 }
 
 fn query_tokens_to_vec(tokens: &Tokens) -> Vec<String> {
@@ -3259,13 +3273,30 @@ impl FtsMemIndex {
         partition_id: u64,
         total_rows: usize,
     ) -> Result<lance_index::scalar::inverted::builder::InnerBuilder> {
+        Self::build_index(
+            &self.state.load_full(),
+            &self.params,
+            partition_id,
+            total_rows,
+        )
+    }
+
+    /// [`Self::to_index_builder`] over one published state, so a flush can run
+    /// it on the CPU pool without borrowing the index.
+    fn build_index(
+        st: &IndexState,
+        params: &InvertedIndexParams,
+        partition_id: u64,
+        total_rows: usize,
+    ) -> Result<lance_index::scalar::inverted::builder::InnerBuilder> {
         use lance_index::scalar::inverted::PostingListBuilder;
         use lance_index::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
 
-        let st = self.state.load_full();
-        let with_position = self.params.has_positions();
-        let block_size = self.params.posting_block_size();
-        let format_version = self.params.resolved_format_version();
+        #[cfg(test)]
+        POSTING_MERGES.with(|count| count.set(count.get() + 1));
+        let with_position = params.has_positions();
+        let block_size = params.posting_block_size();
+        let format_version = params.resolved_format_version();
         let posting_tail_codec = format_version.posting_tail_codec();
         let total_rows_u64 = total_rows as u64;
         // The column follows the version this segment will be committed at, so
@@ -3273,7 +3304,7 @@ impl FtsMemIndex {
         // where they do.
         let identity_column =
             lance_index::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
-                self.flushed_index_version(),
+                lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(params),
             );
 
         // Step 1: collect (document key, num_tokens) for every doc across all
@@ -5745,7 +5776,13 @@ impl MemIndex for FtsMemIndex {
         }
 
         let partition_id = uuid::Uuid::new_v4().as_u64_pair().0;
-        let mut builder = self.to_index_builder(partition_id, generation.total_rows)?;
+        // The merge takes seconds for a full memtable. Inline, it would hold a
+        // worker of the caller's runtime, stalling its timers and I/O.
+        let state = self.state.load_full();
+        let params = self.params.clone();
+        let total_rows = generation.total_rows;
+        let mut builder =
+            spawn_cpu(move || Self::build_index(&state, &params, partition_id, total_rows)).await?;
         let (uuid, dir) = generation.new_index_dir();
         let store = LanceIndexStore::new(
             generation.object_store.clone(),
@@ -8397,9 +8434,12 @@ mod tests {
         let batch = create_test_batch(&schema);
         index.insert(&batch, 0).unwrap();
 
+        let merges = posting_merges_on_this_thread();
         let builder = index.to_index_builder(42, 3).unwrap();
         // The builder can be consumed by callers; we just check it built.
         assert!(builder.id() > 0 || builder.id() == 42);
+        // A direct call merges on the caller's thread; a flush must not.
+        assert_eq!(posting_merges_on_this_thread(), merges + 1);
     }
 
     #[test]

@@ -5,6 +5,8 @@
 
 use super::super::*;
 use super::support::*;
+use crate::dataset::mem_wal::index::posting_merges_on_this_thread;
+use crate::dataset::mem_wal::index::test_plugin::wrapped_with_drop_log;
 use crate::dataset::mem_wal::memtable::CacheConfig;
 use crate::dataset::mem_wal::write::backpressure::Drain;
 use crate::dataset::mem_wal::write::test_support::*;
@@ -84,6 +86,100 @@ async fn reader_bytes_remain_accounted_after_retirement(#[case] grace: Duration)
     assert_eq!(memory.retained_bytes(), unflushed + index_bytes);
     drop(index_store);
     assert_eq!(memory.retained_bytes(), unflushed);
+    writer.close().await.unwrap();
+}
+
+/// A retired memtable's indexes are freed only once no reader holds them, and
+/// the writer frees them on the CPU pool, after releasing its lock, instead of
+/// on a worker of the caller's runtime.
+#[rstest]
+#[case::flush_commit(Duration::ZERO)]
+#[case::grace_sweep(Duration::from_secs(600))]
+#[tokio::test]
+async fn retired_indexes_are_freed_on_the_cpu_pool(#[case] grace: Duration) {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let schema = create_test_schema();
+    let drops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spec = wrapped_with_drop_log(MemIndexSpec::fts("name_fts", 1, "name"), drops.clone());
+    let config = freeze_fence_test_config(Uuid::new_v4()).with_frozen_memtable_grace(grace);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        config,
+        schema.clone(),
+        vec![spec],
+    )
+    .await
+    .unwrap();
+    let WriterMode::MemTable {
+        state,
+        writer_state,
+        ..
+    } = &writer.mode
+    else {
+        unreachable!();
+    };
+
+    // Round 0 pins the generation's indexes through retirement; round 1 does
+    // not. Opening the writer already freed a probe store, so count from a
+    // baseline.
+    let mut freed_by = Vec::new();
+    for (round, pin) in [(0, true), (1, false)] {
+        let baseline = drops.lock().unwrap().len();
+        writer
+            .put(vec![create_test_batch(&schema, round * 10, 10)])
+            .await
+            .unwrap();
+        let index_store = writer.active_memtable_ref().await.unwrap().index_store;
+        let resident = index_store.resident_bytes();
+        let pinned = pin.then_some(index_store);
+
+        writer
+            .force_freeze_active()
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        writer.wait_for_flush_drain().await.unwrap();
+        if !grace.is_zero() {
+            sweep_expired_frozen(state, &writer_state.memory, Duration::ZERO).await;
+        }
+        assert!(
+            writer
+                .in_memory_memtable_refs()
+                .await
+                .unwrap()
+                .frozen
+                .is_empty()
+        );
+
+        if let Some(pinned) = pinned {
+            assert_eq!(
+                drops.lock().unwrap().len(),
+                baseline,
+                "indexes freed while a reader held them"
+            );
+            assert_eq!(pinned.resident_bytes(), resident);
+            drop(pinned);
+        }
+        // The flush handler frees its reference after signalling the drain.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let freed = drops.lock().unwrap()[baseline..].to_vec();
+            if !freed.is_empty() {
+                assert_eq!(freed.len(), 1, "{freed:?}");
+                freed_by.extend(freed);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "indexes never freed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(freed_by[1], "lance-cpu");
+    // This runtime ran every writer task, so the flushes merged postings elsewhere.
+    assert_eq!(posting_merges_on_this_thread(), 0);
     writer.close().await.unwrap();
 }
 

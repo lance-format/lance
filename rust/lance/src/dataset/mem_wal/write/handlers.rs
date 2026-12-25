@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use lance_core::utils::tokio::{JoinHandle, spawn};
+use lance_core::utils::tokio::{JoinHandle, spawn, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use log::{error, info, warn};
@@ -463,14 +463,33 @@ pub(super) async fn sweep_expired_frozen(
 ) {
     let now = now_millis();
     let grace_ms = grace.as_millis() as u64;
-    let mut state = state.write().await;
-    if state.retire_frozen(|frozen| {
-        frozen
-            .flushed_at_ms
-            .is_some_and(|flushed_at| now.saturating_sub(flushed_at) >= grace_ms)
-    }) {
-        publish_memory(memory, &state);
+    let retired = {
+        let mut state = state.write().await;
+        let retired = state.retire_frozen(|frozen| {
+            frozen
+                .flushed_at_ms
+                .is_some_and(|flushed_at| now.saturating_sub(flushed_at) >= grace_ms)
+        });
+        if !retired.is_empty() {
+            publish_memory(memory, &state);
+        }
+        retired
+    };
+    if !retired.is_empty() {
+        drop_on_cpu_pool(retired).await;
     }
+}
+
+/// Free `value` on the CPU pool. A full memtable's indexes hold millions of
+/// small allocations; freeing them inline holds a worker of the caller's
+/// runtime for seconds, stalling its timers and I/O.
+async fn drop_on_cpu_pool<T: Send + 'static>(value: T) {
+    let freed = spawn_cpu(move || {
+        drop(value);
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .await;
+    let Ok(()) = freed;
 }
 
 #[async_trait]
@@ -696,7 +715,7 @@ impl MemTableFlushWorker {
 
         // Step 3: Always signal completion (with the outcome) and drain
         // backpressure state for this memtable, even on failure.
-        let flush_result = {
+        let (flush_result, retired) = {
             let mut state = self.state.write().await;
             // Serialize poison with write admission, and publish it before
             // waking any fence or removing the failed generation's watcher.
@@ -728,10 +747,11 @@ impl MemTableFlushWorker {
             // stamp the grace clock so it lingers for multi-part as-of reads
             // until the grace sweep. On failure leave it un-stamped: its rows
             // stay in the read union until a reopen replays them.
+            let mut retired = Vec::new();
             if flush_result.is_ok() {
                 let sstable = memtable.generation();
                 if self.grace.is_zero() {
-                    state.retire_frozen(|frozen| frozen.memtable.generation() == sstable);
+                    retired = state.retire_frozen(|frozen| frozen.memtable.generation() == sstable);
                 } else {
                     let now = now_millis();
                     for frozen in state.frozen_memtables.iter_mut() {
@@ -745,7 +765,7 @@ impl MemTableFlushWorker {
             // memtable un-stamped and so still counted, which is the point: its
             // bytes are resident and only another flush can reclaim them.
             publish_memory(&self.memory, &state);
-            flush_result
+            (flush_result, retired)
         };
 
         let result = flush_result?;
@@ -764,6 +784,8 @@ impl MemTableFlushWorker {
             start.elapsed()
         );
 
+        // With zero grace this is the generation's last reference.
+        drop_on_cpu_pool((memtable, retired)).await;
         Ok(result)
     }
 }

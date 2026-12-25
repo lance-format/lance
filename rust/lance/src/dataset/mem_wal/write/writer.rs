@@ -351,23 +351,26 @@ pub(super) struct WriterState {
 
 impl WriterState {
     /// Move read allocations into weak accounting with the next memory publish.
+    ///
+    /// Returns the retired memtables rather than dropping them: freeing a
+    /// full memtable's indexes takes seconds, so the caller drops them after
+    /// releasing the writer lock.
     pub(super) fn retire_frozen(
         &mut self,
         should_retire: impl Fn(&FrozenMemTable) -> bool,
-    ) -> bool {
-        let before = self.frozen_memtables.len();
+    ) -> Vec<FrozenMemTable> {
         self.retired_memtables
             .retain(RetiredMemTable::has_live_store);
-        let retired = &mut self.retired_memtables;
-        self.frozen_memtables.retain(|frozen| {
-            if should_retire(frozen) {
-                retired.push(RetiredMemTable::of(&frozen.memtable));
-                false
-            } else {
-                true
-            }
-        });
-        self.frozen_memtables.len() != before
+        let (retired, kept) = std::mem::take(&mut self.frozen_memtables)
+            .into_iter()
+            .partition::<Vec<_>, _>(|frozen| should_retire(frozen));
+        self.frozen_memtables = kept.into();
+        self.retired_memtables.extend(
+            retired
+                .iter()
+                .map(|frozen| RetiredMemTable::of(&frozen.memtable)),
+        );
+        retired
     }
 }
 

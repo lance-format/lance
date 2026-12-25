@@ -4,8 +4,8 @@
 //! A built-in memtable index plugin under another type with the same name, for
 //! testing what the memtable assumes about plugins it does not know.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use datafusion::common::ScalarValue;
@@ -76,6 +76,7 @@ pub fn wrapped_with_flush_params(
             deviation,
             flush_params,
             key_probes: None,
+            drops: None,
         }),
         ..spec
     }
@@ -88,6 +89,21 @@ pub fn wrapped_with_key_probes(spec: MemIndexSpec, key_probes: Arc<AtomicUsize>)
             deviation: Deviation::None,
             flush_params: None,
             key_probes: Some(key_probes),
+            drops: None,
+        }),
+        ..spec
+    }
+}
+
+/// `spec`, logging the name of the thread that frees each index it creates.
+pub fn wrapped_with_drop_log(spec: MemIndexSpec, drops: Arc<Mutex<Vec<String>>>) -> MemIndexSpec {
+    MemIndexSpec {
+        plugin: Arc::new(Wrapped {
+            inner: spec.plugin.clone(),
+            deviation: Deviation::None,
+            flush_params: None,
+            key_probes: None,
+            drops: Some(drops),
         }),
         ..spec
     }
@@ -99,6 +115,7 @@ struct Wrapped {
     deviation: Deviation,
     flush_params: Option<ScalarIndexParams>,
     key_probes: Option<Arc<AtomicUsize>>,
+    drops: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 #[lance_derive::async_trait]
@@ -142,6 +159,7 @@ impl MemIndexPlugin for Wrapped {
             inner: self.inner.create(ctx)?,
             deviation: self.deviation,
             key_probes: self.key_probes.clone(),
+            drops: self.drops.clone(),
         }))
     }
 }
@@ -151,6 +169,19 @@ struct WrappedIndex {
     inner: Arc<dyn MemIndex>,
     deviation: Deviation,
     key_probes: Option<Arc<AtomicUsize>>,
+    drops: Option<Arc<Mutex<Vec<String>>>>,
+}
+
+impl Drop for WrappedIndex {
+    fn drop(&mut self) {
+        if let Some(drops) = &self.drops {
+            let thread = std::thread::current();
+            drops
+                .lock()
+                .unwrap()
+                .push(thread.name().unwrap_or("<unnamed>").to_string());
+        }
+    }
 }
 
 /// A probe rather than a real search: a vector search for no neighbours, or a

@@ -3005,6 +3005,12 @@ mod tests {
 
         assert_eq!(result.sstable.generation, 1);
         assert_eq!(result.rows_flushed, 3);
+        // The posting merge runs on the CPU pool, never on this runtime's thread,
+        // so it cannot stall the runtime's timers and I/O.
+        assert_eq!(
+            super::super::super::index::posting_merges_on_this_thread(),
+            0
+        );
 
         // Verify the SSTable dataset is a single-version dataset with the FTS index
         let gen_uri = format!("{}/_mem_wal/{}/{}", base_uri, shard_id, result.sstable.path);

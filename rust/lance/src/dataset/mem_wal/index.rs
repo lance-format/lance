@@ -40,6 +40,8 @@ pub(crate) use filter::{
     IndexedFilter, MemIndexCatalog, evaluate as evaluate_index_filter, plan_filter,
     plan_scoped_filter,
 };
+#[cfg(test)]
+pub(crate) use fts::posting_merges_on_this_thread;
 pub use fts::{FtsEntry, FtsMemIndex, FtsMemIndexPlugin, FtsParams, FtsQueryExpr, SearchOptions};
 pub(crate) use fts::{QueryLocalFtsIndex, QueryLocalFtsStats, search_cross_column};
 pub(crate) use hnsw::DEFAULT_SEARCH_EF as HNSW_DEFAULT_SEARCH_EF;
