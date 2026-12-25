@@ -207,9 +207,9 @@ pub fn is_f32_slice_eligible(slice: &[f32], distance_type: DistanceType) -> bool
 /// - Outer list slot must be valid.
 /// - For non-`Cosine` metrics, all child value slots in `row * dim .. (row + 1) * dim`
 ///   must also be non-null (`lance_index::vector::utils::is_finite`).
-/// - For `Cosine`, `normalize_fsl` drops component nulls and normalizes raw
-///   slots, so child nulls do not disqualify a row whose backing values normalize
-///   to finite numbers (`coverage_gaps.rs`).
+/// - For `Cosine`, `normalize_fsl` drops component nulls and treats null elements
+///   as zero, so child nulls do not disqualify a row whose zero-filled values
+///   normalize to finite numbers (`coverage_gaps.rs`).
 #[inline]
 pub fn is_fsl_row_eligible<T: HnswElement>(
     vectors: &FixedSizeListArray,
@@ -223,11 +223,22 @@ pub fn is_fsl_row_eligible<T: HnswElement>(
     }
     let start = row * dim;
     let end = start + dim;
-    if distance_type != DistanceType::Cosine
-        && let Some(child_nulls) = values.nulls()
+    if let Some(child_nulls) = values.nulls()
         && !(start..end).all(|i| child_nulls.is_valid(i))
     {
-        return false;
+        if distance_type != DistanceType::Cosine {
+            return false;
+        }
+        let zeroed: Vec<T::Native> = (start..end)
+            .map(|i| {
+                if child_nulls.is_valid(i) {
+                    values.value(i)
+                } else {
+                    T::Native::default()
+                }
+            })
+            .collect();
+        return T::row_eligible(&zeroed, distance_type);
     }
     T::row_eligible(&values.values()[start..end], distance_type)
 }
@@ -303,9 +314,12 @@ pub fn all_fsl_rows_eligible<T: HnswElement>(
     }
     let values_slice = &values.values()[..vectors.len() * dim];
     match distance_type {
-        DistanceType::Cosine => values_slice
-            .chunks_exact(dim)
-            .all(T::cosine_row_fast_eligible),
+        DistanceType::Cosine => {
+            values.null_count() == 0
+                && values_slice
+                    .chunks_exact(dim)
+                    .all(T::cosine_row_fast_eligible)
+        }
         _ => values.null_count() == 0 && T::all_finite(values_slice),
     }
 }
@@ -339,18 +353,35 @@ pub fn compute_f32_distance(query: &[f32], vector: &[f32], distance_type: Distan
     }
 }
 
+fn has_outer_valid_child_null(vectors: &FixedSizeListArray, dim: usize) -> bool {
+    let Some(child_nulls) = vectors.values().nulls() else {
+        return false;
+    };
+    if child_nulls.null_count() == 0 {
+        return false;
+    }
+    match vectors.nulls() {
+        None => true,
+        Some(outer_nulls) => outer_nulls
+            .valid_indices()
+            .any(|row| child_nulls.slice(row * dim, dim).null_count() > 0),
+    }
+}
+
 /// Zero-copy Arrow-backed vector store for active MemTables.
 ///
 /// The store is append-only and follows a single-writer / multi-reader model;
 /// an internal lock serializes accidental concurrent appends, and readers never
 /// take it. Appended vector batches are retained by `Arc`, while id-to-batch
-/// lookup tables make `vector(id)` O(1).
+/// lookup tables make `vector(id)` O(1). Cosine batches with null components in
+/// outer-valid rows allocate a zero-filled copy charged to `resident_bytes`.
 pub struct ArrowFixedSizeListVectorStore<T: HnswElement = Float32Type> {
     batches: *mut MaybeUninit<StoredArrowBatch<T>>,
     row_to_batch: *mut MaybeUninit<RowLookup>,
     row_ids: *mut MaybeUninit<u64>,
     committed_batches: AtomicUsize,
     committed_len: AtomicUsize,
+    copied_bytes: AtomicUsize,
     /// Held by `append_batch` while it claims, fills and publishes slots, so
     /// two callers sharing the store cannot write the same slots.
     append_lock: Mutex<()>,
@@ -460,6 +491,7 @@ impl<T: HnswElement> ArrowFixedSizeListVectorStore<T> {
             row_ids: Box::into_raw(row_ids) as *mut MaybeUninit<u64>,
             committed_batches: AtomicUsize::new(0),
             committed_len: AtomicUsize::new(0),
+            copied_bytes: AtomicUsize::new(0),
             append_lock: Mutex::new(()),
             capacity,
             max_batches,
@@ -469,14 +501,15 @@ impl<T: HnswElement> ArrowFixedSizeListVectorStore<T> {
         })
     }
 
-    /// Heap bytes of the store's own slabs, all sized from `capacity` and
-    /// `max_batches` at construction.
+    /// Heap bytes of the store's own slabs plus any zero-filled vector copies
+    /// materialized for Cosine batches with null components in outer-valid rows.
     ///
-    /// Excludes the vectors themselves: batches are held by reference, so their
+    /// Null-free and outer-null-only batches are held by reference, so their
     /// bytes belong to the MemTable's batch store and counting them here would
-    /// double-count. That also makes this independent of `dim`.
+    /// double-count.
     pub(crate) fn resident_bytes(&self) -> usize {
         Self::reserved_bytes(self.capacity, self.max_batches)
+            + self.copied_bytes.load(Ordering::Acquire)
     }
 
     /// What [`Self::resident_bytes`] will report for a store of this shape,
@@ -571,8 +604,10 @@ impl<T: HnswElement> ArrowFixedSizeListVectorStore<T> {
     /// backing Arrow buffer) until the store is dropped; inside a MemTable
     /// those buffers are already owned and charged by the `BatchStore`, while a
     /// standalone caller without a `BatchStore` keeps that backing buffer
-    /// pinned after dropping its own handle. All-null batches publish nothing
-    /// and retain no reference.
+    /// pinned after dropping its own handle. Cosine batches with null components
+    /// inside outer-valid rows materialize a zero-filled copy whose bytes are
+    /// added to [`Self::resident_bytes`]; outer-null-only child nulls stay
+    /// zero-copy. All-null batches publish nothing and retain no reference.
     pub fn append_batch(
         &self,
         vectors: Arc<FixedSizeListArray>,
@@ -583,6 +618,34 @@ impl<T: HnswElement> ArrowFixedSizeListVectorStore<T> {
             let start = self.committed_len.load(Ordering::Relaxed) as u32;
             return Ok(start..start);
         }
+        let (vectors, copied_values_bytes) = if self.distance_type == DistanceType::Cosine
+            && has_outer_valid_child_null(&vectors, self.dim)
+        {
+            let raw = vectors.values().as_primitive::<T>();
+            let zeroed: Vec<T::Native> = raw.iter().map(Option::unwrap_or_default).collect();
+            let bytes = zeroed.len() * std::mem::size_of::<T::Native>();
+            let dense_values = PrimitiveArray::<T>::new(zeroed.into(), None);
+            let field = match vectors.data_type() {
+                DataType::FixedSizeList(field, _) => field.clone(),
+                _ => unreachable!("FixedSizeListArray must have FixedSizeList data type"),
+            };
+            (
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        field,
+                        vectors.value_length(),
+                        Arc::new(dense_values),
+                        vectors.nulls().cloned(),
+                    )
+                    .map_err(|e| {
+                        Error::internal(format!("failed to zero-fill cosine vectors: {e}"))
+                    })?,
+                ),
+                bytes,
+            )
+        } else {
+            (vectors, 0)
+        };
         let values = vectors.values().as_primitive::<T>();
         let values_ptr = values.values().as_ptr();
         let all_eligible =
@@ -694,6 +757,10 @@ impl<T: HnswElement> ArrowFixedSizeListVectorStore<T> {
                 }));
         }
 
+        if copied_values_bytes > 0 {
+            self.copied_bytes
+                .fetch_add(copied_values_bytes, Ordering::Release);
+        }
         self.committed_batches
             .store(batch_idx + 1, Ordering::Release);
         self.committed_len.store(end, Ordering::Release);
@@ -1718,6 +1785,188 @@ mod tests {
         assert_eq!(snapshot.vector(0), &[3.0, 0.0]);
         assert_eq!(snapshot.row_id(1), 57);
         assert_eq!(snapshot.vector(1), &[1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_cosine_child_null_garbage_zero_filled_and_filtered() {
+        let nulls = arrow_buffer::NullBuffer::from(vec![true, false, true, false, true, false]);
+        let item_f32 = Arc::new(Field::new("item", DataType::Float32, true));
+        let values_f32 = PrimitiveArray::<Float32Type>::new(
+            arrow_buffer::ScalarBuffer::from(vec![0.0f32, 100.0, 3.0, 100.0, 1.0, f32::NAN]),
+            Some(nulls.clone()),
+        );
+        let batch_f32 = Arc::new(
+            FixedSizeListArray::try_new(item_f32, 2, Arc::new(values_f32.clone()), None).unwrap(),
+        );
+        assert!(!is_fsl_row_eligible::<Float32Type>(
+            &batch_f32,
+            &values_f32,
+            2,
+            0,
+            DistanceType::Cosine
+        ));
+        assert!(is_fsl_row_eligible::<Float32Type>(
+            &batch_f32,
+            &values_f32,
+            2,
+            1,
+            DistanceType::Cosine
+        ));
+        assert!(is_fsl_row_eligible::<Float32Type>(
+            &batch_f32,
+            &values_f32,
+            2,
+            2,
+            DistanceType::Cosine
+        ));
+        assert!(!all_fsl_rows_eligible::<Float32Type>(
+            &batch_f32,
+            &values_f32,
+            2,
+            DistanceType::Cosine
+        ));
+        assert_eq!(
+            count_fsl_eligible_rows::<Float32Type>(&batch_f32, 2, DistanceType::Cosine).unwrap(),
+            2
+        );
+        let store_f32 = Arc::new(
+            ArrowFixedSizeListVectorStore::<Float32Type>::try_new(8, 2, 2, DistanceType::Cosine)
+                .unwrap(),
+        );
+        let range = store_f32.append_batch(batch_f32, 10).unwrap();
+        assert_eq!(range, 0..2);
+        let snap = store_f32.snapshot();
+        assert_eq!(snap.row_id(0), 11);
+        assert_eq!(snap.vector(0), &[3.0, 0.0]);
+        assert_eq!(snap.row_id(1), 12);
+        assert_eq!(snap.vector(1), &[1.0, 0.0]);
+
+        let item_f16 = Arc::new(Field::new("item", DataType::Float16, true));
+        let values_f16 = PrimitiveArray::<Float16Type>::new(
+            arrow_buffer::ScalarBuffer::from(vec![
+                f16::from_f32(0.0),
+                f16::from_f32(100.0),
+                f16::from_f32(3.0),
+                f16::from_f32(100.0),
+                f16::from_f32(1.0),
+                f16::NAN,
+            ]),
+            Some(nulls),
+        );
+        let batch_f16 = Arc::new(
+            FixedSizeListArray::try_new(item_f16, 2, Arc::new(values_f16.clone()), None).unwrap(),
+        );
+        assert!(!is_fsl_row_eligible::<Float16Type>(
+            &batch_f16,
+            &values_f16,
+            2,
+            0,
+            DistanceType::Cosine
+        ));
+        assert!(!all_fsl_rows_eligible::<Float16Type>(
+            &batch_f16,
+            &values_f16,
+            2,
+            DistanceType::Cosine
+        ));
+        assert_eq!(
+            count_fsl_eligible_rows::<Float16Type>(&batch_f16, 2, DistanceType::Cosine).unwrap(),
+            2
+        );
+        let store_f16 = Arc::new(
+            ArrowFixedSizeListVectorStore::<Float16Type>::try_new_typed(
+                8,
+                2,
+                2,
+                DistanceType::Cosine,
+            )
+            .unwrap(),
+        );
+        let range = store_f16.append_batch(batch_f16, 20).unwrap();
+        assert_eq!(range, 0..2);
+        let snap = store_f16.snapshot();
+        assert_eq!(snap.row_id(0), 21);
+        assert_eq!(snap.vector(0), &[f16::from_f32(3.0), f16::from_f32(0.0)]);
+        assert_eq!(snap.row_id(1), 22);
+        assert_eq!(snap.vector(1), &[f16::from_f32(1.0), f16::from_f32(0.0)]);
+
+        // S1: no raw NaN anywhere; all_fsl_rows_eligible must still return false
+        // when child nulls exist in Cosine mode.
+        let no_nan_nulls = arrow_buffer::NullBuffer::from(vec![true, false, true, false]);
+        let no_nan_values = PrimitiveArray::<Float32Type>::new(
+            arrow_buffer::ScalarBuffer::from(vec![0.0f32, 100.0, 3.0, 100.0]),
+            Some(no_nan_nulls),
+        );
+        let no_nan_batch = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(no_nan_values.clone()),
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(!all_fsl_rows_eligible::<Float32Type>(
+            &no_nan_batch,
+            &no_nan_values,
+            2,
+            DistanceType::Cosine
+        ));
+        assert_eq!(
+            count_fsl_eligible_rows::<Float32Type>(&no_nan_batch, 2, DistanceType::Cosine).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_cosine_outer_null_only_stays_zero_copy_and_child_null_copy_charged() {
+        let store = Arc::new(
+            ArrowFixedSizeListVectorStore::try_new(8, 4, 2, DistanceType::Cosine).unwrap(),
+        );
+        let reserved = ArrowFixedSizeListVectorStore::<Float32Type>::reserved_bytes(8, 4);
+        assert_eq!(store.resident_bytes(), reserved);
+
+        let outer_null_only = Arc::new(
+            FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                [
+                    Some([Some(1.0), Some(2.0)]),
+                    None,
+                    Some([Some(3.0), Some(4.0)]),
+                ],
+                2,
+            ),
+        );
+        assert_eq!(outer_null_only.values().null_count(), 2);
+        let input_ptr = outer_null_only
+            .values()
+            .as_primitive::<Float32Type>()
+            .values()
+            .as_ptr();
+        assert_eq!(store.append_batch(outer_null_only, 10).unwrap(), 0..2);
+        let snap = store.snapshot();
+        assert_eq!(snap.vector(0).as_ptr(), input_ptr);
+        assert_eq!(store.resident_bytes(), reserved);
+
+        let child_null_values = PrimitiveArray::<Float32Type>::new(
+            arrow_buffer::ScalarBuffer::from(vec![3.0f32, 100.0]),
+            Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+        );
+        let child_null_batch = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(child_null_values),
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(store.append_batch(child_null_batch, 20).unwrap(), 2..3);
+        let snap2 = store.snapshot();
+        assert_eq!(snap2.vector(2), &[3.0, 0.0]);
+        assert_eq!(
+            store.resident_bytes(),
+            reserved + 2 * std::mem::size_of::<f32>()
+        );
     }
 
     #[test]

@@ -245,6 +245,7 @@ pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
 pub fn rebuild_segment<'a>(
     dataset: &'a Dataset,
     reference: &'a IndexMetadata,
+    sources: &'a [&'a IndexMetadata],
     fragments: RoaringBitmap,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> futures::future::BoxFuture<'a, Result<IndexMetadata>> {
@@ -252,7 +253,9 @@ pub fn rebuild_segment<'a>(
     // shares the same async callers and can run on a JVM thread.
     Box::pin(async move {
         let (path, _) = super::append::index_field_path(dataset, reference).await?;
-        let params = super::scalar::load_scalar_segment_params(dataset, reference).await?;
+        let params =
+            super::scalar::inverted::covering_rebuild_params(dataset, &path, reference, sources)
+                .await?;
         let uuid = Uuid::new_v4();
         let ids = fragments.iter().collect::<Vec<_>>();
         let built = super::scalar::build_scalar_index(
@@ -563,7 +566,7 @@ impl Payload {
         batch: &RecordBatch,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<bool> {
-        use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
+        use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
         if batch.num_rows() < DEFAULT_CLOUD_IO_PARALLELISM {
             return Ok(false);
         }
@@ -580,7 +583,7 @@ impl Payload {
             let Some((segment, file)) = self.files.get(uuid, part) else {
                 continue;
             };
-            let store = self.dataset.object_store_for_index(segment).await?;
+            let store = self.dataset.storage_for_index(segment).await?;
             if !store.is_cloud() || batch.num_rows() < store.io_parallelism() {
                 return Ok(false);
             }
@@ -642,11 +645,7 @@ impl Payload {
             let Some(physical) = self.physical_name(docs.schema(), segment, pool).await else {
                 return Ok(None);
             };
-            let remote = self
-                .dataset
-                .object_store_for_index(segment)
-                .await?
-                .is_cloud();
+            let remote = self.dataset.storage_for_index(segment).await?.is_cloud();
             let mut resident = None;
             if cache.max_entry_bytes().is_some_and(|n| n > 0)
                 && let Some(buffers) = docs.column_buffers(physical)?
@@ -764,7 +763,7 @@ impl Payload {
         // A bounded query uses only an already-proven binding. Walking manifests
         // can load a whole transaction outside the query pool.
         let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
-        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only)
+        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only, None)
             .await
             .map(|binding| binding.covers(segment))
             .unwrap_or_else(|error| {

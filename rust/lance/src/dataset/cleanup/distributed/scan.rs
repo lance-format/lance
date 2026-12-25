@@ -8,6 +8,7 @@ use super::super::{
     locations::relative_local_data_path,
 };
 use super::*;
+
 use std::sync::Mutex;
 
 /// Inspect one work item on a handle opened at the planned root version. Drain
@@ -90,7 +91,7 @@ impl Output<'_> {
                 "Expected one inventory stream per inventory task only",
             ));
         }
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let mut state = CleanupInspection {
             inspected_mem_wal_dir_id: owner.mem_wal_dir_id.clone(),
             mem_wal_blobs_watermark: owner.mem_wal_blobs_watermark,
@@ -107,7 +108,8 @@ impl Output<'_> {
             } => {
                 let _phase = telemetry::PhaseTimer::start("manifest_sweep");
                 let inspection = Mutex::new(state);
-                task.process_manifest_file(location.clone(), &inspection, &expiry, survivor)
+                // `DistributedScan` always reads every expired manifest.
+                task.process_manifest_file(location.clone(), &inspection, &expiry, None, survivor)
                     .await?;
                 if task.fast_path {
                     task.scan_partition_columns(&inspection).await?;
@@ -155,14 +157,15 @@ impl Output<'_> {
                 inspect,
             } => {
                 let inspection = Mutex::new(state);
-                task.process_branch_referenced_manifests(
-                    &root,
-                    location,
-                    version,
-                    inspect,
-                    &inspection,
-                )
-                .await?;
+                let _ = task
+                    .process_branch_referenced_manifests(
+                        &root,
+                        location,
+                        version,
+                        inspect,
+                        &inspection,
+                    )
+                    .await?;
                 if task.fast_path {
                     task.scan_branch_lineage(&inspection).await?;
                     task.scan_partition_columns(&inspection).await?;
@@ -186,7 +189,8 @@ impl Output<'_> {
                     .entries(task.unverified_min_age, task.discovery_start, &mut payloads)
                     .await?;
                 while let Some((file, last_modified)) = stream.try_next().await? {
-                    let young = file.path.prefix_matches(&blobs_dir)
+                    let is_blob = file.path.prefix_matches(&blobs_dir);
+                    let young = is_blob
                         && last_modified.is_none_or(|ts| {
                             mem_wal::MemWalBlobsGuard::protects_blob(
                                 owner.mem_wal_blobs_watermark,
@@ -194,12 +198,19 @@ impl Output<'_> {
                                 ts,
                             )
                         });
+                    let guarded = is_blob
+                        && match last_modified {
+                            Some(ts) => owner.vetoes_verified(ts),
+                            None => {
+                                owner.mem_wal_dir_id.is_some() || owner.mem_wal_skip_blobs_orphan_gc
+                            }
+                        };
                     if let Some(fact) = admission
                         .admit(
                             &task,
                             file.path,
                             file.size_bytes,
-                            Source::Snapshot { young },
+                            Source::Snapshot { young, guarded },
                         )
                         .await?
                     {
@@ -210,7 +221,7 @@ impl Output<'_> {
                 return Ok(());
             }
             Scan::List(dir) => {
-                let mut listing = store.read_dir_all(&dir, None);
+                let mut listing = store.list(Some(&dir));
                 let blobs_dir = dataset.table_state.base.clone().join("_blobs");
                 let is_blobs = dir == blobs_dir;
                 let limited = dir == dataset.transactions_dir()
@@ -219,7 +230,7 @@ impl Output<'_> {
                     || is_blobs;
                 while let Some(item) = listing.next().await {
                     let meta = match item {
-                        Err(e) if e.is_not_found() => continue,
+                        Err(lance_io::storage::Error::NotFound { .. }) => continue,
                         other => other?,
                     };
                     telemetry::record_listed_object();
@@ -233,6 +244,7 @@ impl Output<'_> {
                     } else {
                         task.maybe_in_progress(meta.last_modified, owner.verification_threshold)
                     };
+                    let guarded = is_blobs && owner.vetoes_verified(meta.last_modified);
                     if let Some(fact) = admission
                         .admit(
                             &task,
@@ -241,6 +253,7 @@ impl Output<'_> {
                             Source::Listing {
                                 modified: limited.then_some(meta.last_modified),
                                 young,
+                                guarded,
                             },
                         )
                         .await?
@@ -324,7 +337,7 @@ impl Output<'_> {
                     let mut full = dataset.table_state.base.clone();
                     full.extend(path.parts());
                     if let Some(fact) = admission
-                        .admit(&task, full, size, Source::Snapshot { young: false })
+                        .admit(&task, full, size, Source::snapshot())
                         .await?
                     {
                         self.emit(fact).await?;
@@ -353,13 +366,25 @@ impl Output<'_> {
             }
         }
         let mut expired = std::mem::take(&mut payloads.expired).stream();
+        let blobs_dir = dataset.table_state.base.clone().join("_blobs");
         while let Some(file) = expired.try_next().await? {
+            let guarded = if file.path.prefix_matches(&blobs_dir) {
+                let Some(guarded) = owner.vetoes_verified_stored(store, &file.path).await? else {
+                    continue;
+                };
+                guarded
+            } else {
+                false
+            };
             if let Some(fact) = admission
                 .admit(
                     &task,
                     file.path,
                     file.size_bytes,
-                    Source::Snapshot { young: false },
+                    Source::Snapshot {
+                        young: false,
+                        guarded,
+                    },
                 )
                 .await?
             {
@@ -392,7 +417,7 @@ impl Fact {
     }
 }
 
-fn data_group(store: &ObjectStore, path: &Path) -> String {
+fn data_group(store: &Storage, path: &Path) -> String {
     format!("d{}", store.object_key(path))
 }
 
@@ -402,16 +427,55 @@ fn producer_group(relative: &str, separator: char) -> Option<String> {
     Some(format!("ddata/{producer}.lance"))
 }
 
+// `guarded`: MemWAL protection keeps the object even if an expired manifest
+// verifies it.
 enum Source {
     Listing {
         modified: Option<DateTime<Utc>>,
         young: bool,
+        guarded: bool,
     },
     // Inventory entries have passed the watermark check (except MemWAL `_blobs/`
     // protection carried in `young`). Fast-path objects come from expired manifests.
     Snapshot {
         young: bool,
+        guarded: bool,
     },
+}
+
+impl Owner {
+    fn vetoes_verified(&self, last_modified: DateTime<Utc>) -> bool {
+        mem_wal::MemWalBlobsGuard::vetoes_verified(
+            self.mem_wal_dir_id.as_deref(),
+            self.mem_wal_blobs_watermark,
+            self.mem_wal_skip_blobs_orphan_gc,
+            last_modified,
+        )
+    }
+
+    /// [`Self::vetoes_verified`] for a fast-path `_blobs/` object, reading its
+    /// `last_modified` only when the guard needs it. `None` if it is gone.
+    async fn vetoes_verified_stored(&self, store: &Storage, path: &Path) -> Result<Option<bool>> {
+        if self.mem_wal_dir_id.is_none() || self.mem_wal_skip_blobs_orphan_gc {
+            return Ok(Some(self.mem_wal_skip_blobs_orphan_gc));
+        }
+        match store.stat(path).await {
+            Ok(meta) => Ok(Some(self.vetoes_verified(meta.last_modified))),
+            Err(lance_io::storage::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(Error::io(format!(
+                "failed to read last_modified of {path} for MemWAL blob protection: {error}"
+            ))),
+        }
+    }
+}
+
+impl Source {
+    fn snapshot() -> Self {
+        Self::Snapshot {
+            young: false,
+            guarded: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -423,7 +487,7 @@ struct Admission {
 }
 impl Admission {
     async fn payload_group(&self, task: &CleanupTask<'_>, key: &str) -> Result<String> {
-        let store = &task.dataset.table_state.object_store;
+        let store = &task.dataset.table_state.storage;
         let data = task.dataset.data_dir();
         if is_local_scheme(store.scheme()) {
             if let Some(root) = self
@@ -454,10 +518,14 @@ impl Admission {
         source: Source,
     ) -> Result<Option<Fact>> {
         let dataset = task.dataset;
-        let store = &dataset.table_state.object_store;
-        let (modified, young, verified) = match source {
-            Source::Listing { modified, young } => (modified, young, false),
-            Source::Snapshot { young } => {
+        let store = &dataset.table_state.storage;
+        let (modified, young, guarded, verified) = match source {
+            Source::Listing {
+                modified,
+                young,
+                guarded,
+            } => (modified, young, guarded, false),
+            Source::Snapshot { young, guarded } => {
                 if !task
                     .in_data_scope(
                         &path,
@@ -468,7 +536,7 @@ impl Admission {
                 {
                     return Ok(None);
                 }
-                (None, young, task.fast_path)
+                (None, young, guarded, task.fast_path)
             }
         };
         // Apply authority, path-encoding and local alias checks here. References
@@ -510,7 +578,7 @@ impl Admission {
             }
             _ => format!("t{}", file.path),
         };
-        let flags = Entry::listed_flags(!verified, young);
+        let flags = Entry::listed_flags(!verified, young, guarded);
         Ok(Some(Fact {
             group,
             member,
@@ -527,7 +595,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_sidecars_join_the_object_store_producer() {
+    fn native_sidecars_join_the_storage_producer() {
         for (relative, separator) in [(r"abc\0001.blob", '\\'), ("abc/0001.blob", '/')] {
             assert_eq!(
                 producer_group(relative, separator).as_deref(),

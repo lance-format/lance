@@ -18,7 +18,7 @@ use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     execution::{
         SendableRecordBatchStream, SpillFile, TaskContext, disk_manager::DiskManager,
-        runtime_env::RuntimeEnv,
+        memory_pool::MemoryReservation, runtime_env::RuntimeEnv,
     },
     physical_plan::{
         SpillManager,
@@ -29,7 +29,7 @@ use datafusion::{
 };
 use datafusion_common::DataFusionError;
 use futures::StreamExt;
-use lance_arrow::memory::MemoryAccumulator;
+use lance_arrow::memory::{MemoryAccumulator, RetainedBatchMemory};
 use lance_core::error::LanceOptionExt;
 use tracing::Instrument;
 
@@ -215,9 +215,9 @@ impl MaterializedStream {
 
 /// Fully materializes a stream into replayable memory or managed spill storage.
 ///
-/// Up to `memory_limit` bytes are retained in memory. Larger inputs are written once to a
-/// DataFusion-managed spill file and can subsequently be replayed without evaluating the source
-/// again. The returned metrics describe the materialization write, not later reads.
+/// When the distinct buffer bytes reported by [`MemoryAccumulator`] exceed `memory_limit`,
+/// the entire input goes to a DataFusion-managed spill file. The returned metrics cover
+/// the materialization write and exclude subsequent reads.
 ///
 /// # Examples
 ///
@@ -247,10 +247,21 @@ impl MaterializedStream {
 /// # }
 /// ```
 pub async fn materialize_replayable_stream(
+    source: SendableRecordBatchStream,
+    runtime: Arc<RuntimeEnv>,
+    memory_limit: usize,
+    request_description: &str,
+) -> Result<(MaterializedStream, ExecutionPlanMetricsSet), DataFusionError> {
+    materialize_batches(source, runtime, memory_limit, request_description, None).await
+}
+
+/// Spills when the buffered data exceeds the stage limit or the pool declines a reservation.
+async fn materialize_batches(
     mut source: SendableRecordBatchStream,
     runtime: Arc<RuntimeEnv>,
     memory_limit: usize,
     request_description: &str,
+    reservation: Option<&MemoryReservation>,
 ) -> Result<(MaterializedStream, ExecutionPlanMetricsSet), DataFusionError> {
     let schema = source.schema();
     let metrics = ExecutionPlanMetricsSet::new();
@@ -258,7 +269,7 @@ pub async fn materialize_replayable_stream(
     let spill_manager = SpillManager::new(runtime, spill_metrics, schema.clone())
         .with_batch_read_buffer_capacity(1);
     let mut buffered_batches = Vec::new();
-    let mut buffered_memory = MemoryAccumulator::default();
+    let mut buffered_memory = RetainedBatchMemory::default();
     let mut spill_file = spill_manager.create_in_progress_file(request_description)?;
     let mut is_spilled = false;
 
@@ -271,9 +282,19 @@ pub async fn materialize_replayable_stream(
 
         buffered_memory.record_batch(&batch);
         buffered_batches.push(batch);
-        if buffered_memory.total() > memory_limit {
+        // Preserve the buffer-only limit for callers without a reservation.
+        let buffered_bytes = match reservation {
+            Some(_) => buffered_memory.total(),
+            None => buffered_memory.buffer_bytes(),
+        };
+        if buffered_bytes > memory_limit
+            || reservation.is_some_and(|r| r.try_resize(buffered_bytes).is_err())
+        {
             for buffered_batch in buffered_batches.drain(..) {
                 spill_file.append_batch(&buffered_batch)?;
+            }
+            if let Some(reservation) = reservation {
+                reservation.free();
             }
             is_spilled = true;
         }
@@ -297,8 +318,8 @@ pub async fn materialize_replayable_stream(
 ///
 /// Unlike [`spilling_table_provider_with_job_disk_manager`], this function does not allow replay
 /// to begin while the source is still running. It is intended as a pipeline barrier between
-/// operators whose non-spillable reservations cannot safely coexist in one memory pool. Up to
-/// `memory_limit` bytes are retained in memory; larger inputs use a DataFusion-managed spill file.
+/// operators whose non-spillable reservations cannot safely coexist in one memory pool.
+/// Inputs exceeding `memory_limit` bytes of distinct Arrow buffers use a managed spill file.
 pub async fn materialize_stream(
     source: SendableRecordBatchStream,
     runtime: Arc<RuntimeEnv>,
@@ -309,6 +330,95 @@ pub async fn materialize_stream(
         materialize_replayable_stream(source, runtime, memory_limit, request_description).await?;
     let stream = materialized.read()?;
     Ok((stream, metrics))
+}
+
+/// Fully materializes a stream like [`materialize_stream`], reserving the batches kept in memory.
+///
+/// Use a dedicated reservation. Lance resizes it to include distinct buffers and estimated
+/// batch and array overhead, then spills the whole stream if the estimate exceeds
+/// `memory_limit` or the pool refuses. In-memory replay releases charges as described
+/// in [`reserved_batch_stream`].
+///
+/// # Examples
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion::execution::{SendableRecordBatchStream, runtime_env::RuntimeEnv};
+/// # use datafusion::execution::memory_pool::MemoryConsumer;
+/// # use datafusion_common::DataFusionError;
+/// # use lance_datafusion::spill::materialize_stream_with_reservation;
+/// # async fn example(
+/// #     source: SendableRecordBatchStream,
+/// #     runtime: Arc<RuntimeEnv>,
+/// # ) -> Result<(), DataFusionError> {
+/// let reservation = MemoryConsumer::new("example").register(&runtime.memory_pool);
+/// let (stream, _metrics) =
+///     materialize_stream_with_reservation(source, runtime, 1024, "example", reservation).await?;
+/// # drop(stream);
+/// # Ok(())
+/// # }
+/// ```
+pub async fn materialize_stream_with_reservation(
+    source: SendableRecordBatchStream,
+    runtime: Arc<RuntimeEnv>,
+    memory_limit: usize,
+    request_description: &str,
+    reservation: MemoryReservation,
+) -> Result<(SendableRecordBatchStream, ExecutionPlanMetricsSet), DataFusionError> {
+    let (materialized, metrics) = materialize_batches(
+        source,
+        runtime,
+        memory_limit,
+        request_description,
+        Some(&reservation),
+    )
+    .await?;
+    let stream = match &materialized.storage {
+        MaterializedStreamStorage::Memory(batches) => {
+            reserved_batch_stream(materialized.schema.clone(), batches.to_vec(), reservation)
+        }
+        MaterializedStreamStorage::Spill { .. } => materialized.read()?,
+    };
+    Ok((stream, metrics))
+}
+
+/// Streams in-memory `batches`, reducing `reservation` as the consumer finishes with them.
+///
+/// After yielding a batch, the next poll reduces the reservation to at most the estimated
+/// size of the remaining batches, including shared buffers. A partial reservation never
+/// grows. Dropping the stream releases the rest. A consumer that keeps a batch across polls
+/// must reserve it separately.
+///
+/// # Examples
+///
+/// ```
+/// # use arrow_array::RecordBatch;
+/// # use datafusion::execution::memory_pool::MemoryReservation;
+/// # use lance_datafusion::spill::reserved_batch_stream;
+/// # fn example(batch: RecordBatch, reservation: MemoryReservation) {
+/// let stream = reserved_batch_stream(batch.schema(), vec![batch], reservation);
+/// # drop(stream);
+/// # }
+/// ```
+pub fn reserved_batch_stream(
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+    reservation: MemoryReservation,
+) -> SendableRecordBatchStream {
+    let mut bytes_after = RetainedBatchMemory::after_each_drop(&batches).into_iter();
+    let mut batches = batches.into_iter();
+    let mut bytes_after_yielded = None;
+    let batches = std::iter::from_fn(move || {
+        if let Some(bytes) = bytes_after_yielded.take() {
+            reservation.resize(reservation.size().min(bytes));
+        }
+        bytes_after_yielded = bytes_after.next();
+        batches.next().map(Ok)
+    });
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::iter(batches),
+    ))
 }
 
 /// Wrap a one-shot stream in a replayable provider using a job-local disk manager.
@@ -568,7 +678,11 @@ impl SpillReader {
         }
     }
 
-    async fn wait_for_more_data(&mut self) -> Result<Option<Arc<[RecordBatch]>>, DataFusionError> {
+    /// Waits for the next batch, or for the end of the data.
+    ///
+    /// Returns the next item of the stream while the data is in memory, and `None`
+    /// once it has to be read from the spill file.
+    async fn next_buffered(&mut self) -> Result<Option<Option<RecordBatch>>, DataFusionError> {
         let status = self
             .receiver
             .wait_for(|status| {
@@ -589,7 +703,7 @@ impl SpillReader {
         }
 
         if let DataLocation::Buffered { batches } = &status.data_location {
-            Ok(Some(batches.clone()))
+            Ok(Some(batches.get(self.batches_read).cloned()))
         } else {
             Ok(None)
         }
@@ -620,24 +734,14 @@ impl SpillReader {
     }
 
     async fn read(&mut self) -> Result<Option<RecordBatch>, DataFusionError> {
-        let maybe_data = self.wait_for_more_data().await?;
-
-        if let Some(batches) = maybe_data {
-            if self.batches_read < batches.len() {
-                let batch = batches[self.batches_read].clone();
-                self.batches_read += 1;
-                Ok(Some(batch))
-            } else {
-                Ok(None)
-            }
-        } else {
-            let reader = self.get_reader().await?;
-            let batch = reader.read().await?;
-            if batch.is_some() {
-                self.batches_read += 1;
-            }
-            Ok(batch)
+        let batch = match self.next_buffered().await? {
+            Some(batch) => batch,
+            None => self.get_reader().await?.read().await?,
+        };
+        if batch.is_some() {
+            self.batches_read += 1;
         }
+        Ok(batch)
     }
 }
 
@@ -657,32 +761,28 @@ pub struct SpillSender {
 
 enum SpillState {
     Buffering {
-        batches: Vec<RecordBatch>,
         memory_accumulator: MemoryAccumulator,
     },
     Spilling {
         writer: AsyncStreamWriter,
         batches_written: usize,
     },
-    Finished {
-        batches: Option<Arc<[RecordBatch]>>,
-        batches_written: usize,
-    },
-    Errored {
-        error: Arc<Mutex<SpillError>>,
-    },
+    Finished,
+    Errored,
 }
 
 impl Default for SpillState {
     fn default() -> Self {
         Self::Buffering {
-            batches: Vec::new(),
             memory_accumulator: MemoryAccumulator::default(),
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// What readers know about the spill. It holds the only list of the buffered
+/// batches, which the sender extends in place: publishing a copy of the list for
+/// every batch would take time quadratic in the number of batches.
+#[derive(Debug, Default)]
 struct WriteStatus {
     error: Option<Arc<Mutex<SpillError>>>,
     finished: bool,
@@ -700,16 +800,16 @@ impl WriteStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum DataLocation {
-    Buffered { batches: Arc<[RecordBatch]> },
+    Buffered { batches: Vec<RecordBatch> },
     Spilled { batches_written: usize },
 }
 
 impl Default for DataLocation {
     fn default() -> Self {
         Self::Buffered {
-            batches: Arc::new([]),
+            batches: Vec::new(),
         }
     }
 }
@@ -747,53 +847,6 @@ impl From<&mut SpillError> for DataFusionError {
     }
 }
 
-impl From<&SpillState> for WriteStatus {
-    fn from(state: &SpillState) -> Self {
-        match state {
-            SpillState::Buffering { batches, .. } => Self {
-                finished: false,
-                data_location: DataLocation::Buffered {
-                    batches: batches.clone().into(),
-                },
-                error: None,
-            },
-            SpillState::Spilling {
-                batches_written, ..
-            } => Self {
-                finished: false,
-                data_location: DataLocation::Spilled {
-                    batches_written: *batches_written,
-                },
-                error: None,
-            },
-            SpillState::Finished {
-                batches_written,
-                batches,
-            } => {
-                let data_location = if let Some(batches) = batches {
-                    DataLocation::Buffered {
-                        batches: batches.clone(),
-                    }
-                } else {
-                    DataLocation::Spilled {
-                        batches_written: *batches_written,
-                    }
-                };
-                Self {
-                    finished: true,
-                    data_location,
-                    error: None,
-                }
-            }
-            SpillState::Errored { error } => Self {
-                finished: true,
-                data_location: DataLocation::default(), // Doesn't matter.
-                error: Some(error.clone()),
-            },
-        }
-    }
-}
-
 impl SpillSender {
     /// Write a batch to the spill.  
     ///  
@@ -803,23 +856,20 @@ impl SpillSender {
     /// If we are already spilling then the batch will be written to disk as part of this  
     /// call.
     pub async fn write(&mut self, batch: RecordBatch) -> Result<(), DataFusionError> {
-        if let SpillState::Finished { .. } = self.state {
+        if let SpillState::Finished = self.state {
             return Err(DataFusionError::Execution(
                 "Spill has already been finished".to_string(),
             ));
         }
 
-        if let SpillState::Errored { .. } = &self.state {
+        if let SpillState::Errored = &self.state {
             return Err(DataFusionError::Execution(
                 "Spill has sent an error".to_string(),
             ));
         }
 
         let (writer, batches_written) = match &mut self.state {
-            SpillState::Buffering {
-                batches,
-                memory_accumulator,
-            } => {
+            SpillState::Buffering { memory_accumulator } => {
                 memory_accumulator.record_batch(&batch);
 
                 if memory_accumulator.total() > self.memory_limit {
@@ -830,8 +880,14 @@ impl SpillSender {
                         self.metrics.clone(),
                     )
                     .await?;
-                    let batches_written = batches.len();
-                    for batch in batches.drain(..) {
+                    // Readers use the buffered batches until the status says that
+                    // the file has them.
+                    let buffered = match &self.status_sender.borrow().data_location {
+                        DataLocation::Buffered { batches } => batches.clone(),
+                        DataLocation::Spilled { .. } => unreachable!(),
+                    };
+                    let batches_written = buffered.len();
+                    for batch in buffered {
                         writer.write(batch).await?;
                     }
                     self.state = SpillState::Spilling {
@@ -848,9 +904,11 @@ impl SpillSender {
                         unreachable!()
                     }
                 } else {
-                    batches.push(batch);
                     self.status_sender
-                        .send_replace(WriteStatus::from(&self.state));
+                        .send_modify(|status| match &mut status.data_location {
+                            DataLocation::Buffered { batches } => batches.push(batch),
+                            DataLocation::Spilled { .. } => unreachable!(),
+                        });
                     return Ok(());
                 }
             }
@@ -863,8 +921,11 @@ impl SpillSender {
 
         writer.write(batch).await?;
         *batches_written += 1;
+        let data_location = DataLocation::Spilled {
+            batches_written: *batches_written,
+        };
         self.status_sender
-            .send_replace(WriteStatus::from(&self.state));
+            .send_modify(|status| status.data_location = data_location);
 
         Ok(())
     }
@@ -872,55 +933,33 @@ impl SpillSender {
     /// Send an error to the spill. This will be sent to all readers of the
     /// spill.
     pub fn send_error(&mut self, err: DataFusionError) {
-        let error = Arc::new(Mutex::new(err.into()));
-        self.state = SpillState::Errored { error };
-        self.status_sender
-            .send_replace(WriteStatus::from(&self.state));
+        self.state = SpillState::Errored;
+        self.status_sender.send_replace(WriteStatus {
+            error: Some(Arc::new(Mutex::new(err.into()))),
+            finished: true,
+            data_location: DataLocation::default(), // Doesn't matter.
+        });
     }
 
     /// Complete the spill write. This will finalize the Arrow IPC stream file.
     /// The file will remain available for reading until the spill is dropped.
     pub async fn finish(&mut self) -> Result<(), DataFusionError> {
-        // We create a temporary state to get an owned copy of current state.
-        // Since we hold an exclusive reference to `self`, no one should be
-        // able to see this temporary state.
-        let tmp_state = SpillState::Finished {
-            batches_written: 0,
-            batches: None,
-        };
-        match std::mem::replace(&mut self.state, tmp_state) {
-            SpillState::Buffering { batches, .. } => {
-                let batches_written = batches.len();
-                self.state = SpillState::Finished {
-                    batches_written,
-                    batches: Some(batches.into()),
-                };
-                self.status_sender
-                    .send_replace(WriteStatus::from(&self.state));
-            }
-            SpillState::Spilling {
-                writer,
-                batches_written,
-            } => {
-                writer.finish().await?;
-                self.state = SpillState::Finished {
-                    batches_written,
-                    batches: None,
-                };
-                self.status_sender
-                    .send_replace(WriteStatus::from(&self.state));
-            }
-            SpillState::Finished { .. } => {
+        match std::mem::replace(&mut self.state, SpillState::Finished) {
+            SpillState::Buffering { .. } => {}
+            SpillState::Spilling { writer, .. } => writer.finish().await?,
+            SpillState::Finished => {
                 return Err(DataFusionError::Execution(
                     "Spill has already been finished".to_string(),
                 ));
             }
-            SpillState::Errored { .. } => {
+            SpillState::Errored => {
                 return Err(DataFusionError::Execution(
                     "Spill has sent an error".to_string(),
                 ));
             }
         };
+        self.status_sender
+            .send_modify(|status| status.finished = true);
 
         Ok(())
     }
@@ -1053,9 +1092,14 @@ impl AsyncStreamReader {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int32Array, record_batch};
+    use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+    use arrow_array::{ArrayRef, Int32Array, RecordBatchIterator, record_batch};
     use arrow_schema::{DataType, Field};
-    use datafusion::execution::{disk_manager::DiskManagerBuilder, runtime_env::RuntimeEnvBuilder};
+    use datafusion::execution::{
+        disk_manager::DiskManagerBuilder,
+        memory_pool::{GreedyMemoryPool, MemoryConsumer},
+        runtime_env::RuntimeEnvBuilder,
+    };
     use futures::{StreamExt, TryStreamExt, poll};
     use lance_core::utils::tempfile::{TempStdFile, TempStdPath};
     use rstest::rstest;
@@ -1063,6 +1107,7 @@ mod tests {
 
     use super::*;
     use crate::exec::provider_to_stream;
+    use crate::utils::reader_to_stream;
 
     struct DropSignal(Option<oneshot::Sender<()>>);
 
@@ -1165,6 +1210,100 @@ mod tests {
             0
         );
         assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap(), vec![batch]);
+    }
+
+    #[rstest]
+    #[case::whole_last(&[(0, 1), (1, 1), (0, 2)], 2, false)]
+    #[case::whole_first(&[(0, 2), (1, 1), (0, 1)], 2, false)]
+    #[case::growing_prefix(&[(0, 1), (0, 2)], 1, true)]
+    #[tokio::test]
+    async fn test_materialize_stream_overlapping_imports(
+        #[case] slices: &[(usize, usize)],
+        #[case] memory_limit: usize,
+        #[case] should_spill: bool,
+    ) {
+        let batch = record_batch!(("a", UInt8, vec![1, 2])).unwrap();
+        let batches = slices
+            .iter()
+            .map(|&(offset, len)| batch.slice(offset, len))
+            .collect::<Vec<_>>();
+        let reader = RecordBatchIterator::new(batches.clone().into_iter().map(Ok), batch.schema());
+        let imported =
+            ArrowArrayStreamReader::try_new(FFI_ArrowArrayStream::new(Box::new(reader))).unwrap();
+        let source = reader_to_stream(Box::new(imported));
+        let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+
+        let (materialized, _) = materialize_replayable_stream(
+            source,
+            runtime.clone(),
+            memory_limit,
+            "overlapping imports",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime.disk_manager.spilling_progress().active_files_count,
+            usize::from(should_spill)
+        );
+        let replayed = materialized.read().unwrap();
+        assert_eq!(replayed.try_collect::<Vec<_>>().await.unwrap(), batches);
+    }
+
+    #[rstest]
+    #[case::in_memory(4096, 4096, false)]
+    #[case::pool_refuses(1024, 4096, true)]
+    #[case::stage_limit_includes_structures(4096, 1024, true)]
+    #[tokio::test]
+    async fn test_materialize_stream_with_reservation(
+        #[case] pool_size: usize,
+        #[case] stage_limit: usize,
+        #[case] is_spilled: bool,
+    ) {
+        // Two 512-byte buffers fit in 1 KiB until the three batches' overhead is included.
+        let shared = record_batch!(("a", Int32, (0..128).collect::<Vec<_>>())).unwrap();
+        let own = record_batch!(("a", Int32, (128..256).collect::<Vec<_>>())).unwrap();
+        let batches = vec![shared.slice(0, 64), shared.slice(64, 64), own];
+        let replay_bytes = |batches: &[RecordBatch]| {
+            if is_spilled {
+                return 0;
+            }
+            let mut memory = RetainedBatchMemory::default();
+            batches.iter().for_each(|batch| memory.record_batch(batch));
+            memory.total()
+        };
+        let source = Box::pin(RecordBatchStreamAdapter::new(
+            shared.schema(),
+            futures::stream::iter(batches.clone().into_iter().map(Ok)),
+        ));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_size)))
+            .build_arc()
+            .unwrap();
+        let pool = runtime.memory_pool.clone();
+        let reservation = MemoryConsumer::new("test").register(&pool);
+
+        let (mut stream, _) = materialize_stream_with_reservation(
+            source,
+            runtime.clone(),
+            stage_limit,
+            "reserved",
+            reservation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime.disk_manager.spilling_progress().active_files_count,
+            usize::from(is_spilled)
+        );
+
+        assert_eq!(pool.reserved(), replay_bytes(&batches));
+        for (index, batch) in batches.iter().enumerate() {
+            assert_eq!(&stream.try_next().await.unwrap().unwrap(), batch);
+            // The in-memory reservation still includes the batch just yielded.
+            assert_eq!(pool.reserved(), replay_bytes(&batches[index..]));
+        }
+        assert!(stream.try_next().await.unwrap().is_none());
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[rstest]
@@ -1402,6 +1541,57 @@ mod tests {
         assert_eq!(metrics.snapshot(), ReplaySpillUsage::default());
 
         assert!(!std::fs::exists(&path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_buffered_batches_are_listed_once() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let path = TempStdPath::default();
+        let (mut spill, receiver) = create_replay_spill(path.clone(), schema.clone(), 1024 * 1024);
+        let column: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let num_batches = 100;
+        for _ in 0..num_batches {
+            let batch = RecordBatch::try_new(schema.clone(), vec![column.clone()]).unwrap();
+            spill.write(batch).await.unwrap();
+        }
+        // A copy of the list for the readers would make writing n batches take n^2 time.
+        assert_eq!(Arc::strong_count(&column), 1 + num_batches);
+
+        spill.finish().await.unwrap();
+        for _ in 0..2 {
+            let batches: Vec<_> = receiver.read().try_collect().await.unwrap();
+            assert_eq!(batches.len(), num_batches);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spill_while_a_reader_is_behind() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let path = TempStdPath::default();
+        let batches: Vec<_> = (0..5)
+            .map(|value| {
+                let column = Arc::new(Int32Array::from(vec![value; 100]));
+                RecordBatch::try_new(schema.clone(), vec![column]).unwrap()
+            })
+            .collect();
+        // Three batches of 400 bytes stay in memory, the fourth moves them to the file.
+        let (mut spill, receiver) = create_replay_spill(path.clone(), schema.clone(), 1200);
+        let mut behind = receiver.read();
+        for batch in &batches[..3] {
+            spill.write(batch.clone()).await.unwrap();
+        }
+        assert!(!std::fs::exists(&path).unwrap());
+        assert_eq!(behind.try_next().await.unwrap().as_ref(), batches.first());
+        for batch in &batches[3..] {
+            spill.write(batch.clone()).await.unwrap();
+        }
+        assert!(std::fs::exists(&path).unwrap());
+        spill.finish().await.unwrap();
+
+        let rest: Vec<_> = behind.try_collect().await.unwrap();
+        assert_eq!(rest, batches[1..]);
+        let from_start: Vec<_> = receiver.read().try_collect().await.unwrap();
+        assert_eq!(from_start, batches);
     }
 
     #[tokio::test]

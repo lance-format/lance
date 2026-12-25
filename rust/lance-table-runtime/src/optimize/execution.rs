@@ -11,7 +11,10 @@ use std::borrow::Cow;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
-use super::binary_copy::{self, BinaryCopyInput, BinaryCopyInputs};
+use super::binary_copy;
+use super::binary_copy::preflight::{
+    first_binary_copy_version_mismatch, prepare_binary_copy_with_policy,
+};
 use super::budget::{
     ActiveBatchReservation, ConstrainedCompactionPolicy, acquire_compaction_permit,
     estimate_metadata_batch_size,
@@ -21,17 +24,16 @@ use super::planning::{
     CompactionTaskKind, TaskData, needs_row_addrs, validate_rewrite_output_base,
 };
 use super::reader::{RewriteReader, prepare_reader};
+use super::row_lineage::{compute_row_lineage_with_policy, place_row_lineages_with_policy};
 use super::{CompactionHooks, repack};
 use crate::Table;
 use crate::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan, SidecarRewrite};
 use crate::commit::migrate_fragments;
 use crate::frag_reuse::live_source_row_addrs;
 use crate::fragment::validate_write_version;
-use crate::io::deletion::read_table_deletion_file;
 use crate::rowids::{
-    CapturedRowIds, RowLineage, RowLineagePlan, RowLineageSpill, RowVersionKind,
-    inline_row_lineage_max_bytes, load_row_id_sequence, load_row_version_sequence,
-    place_row_lineage, plan_row_lineage_spill,
+    CapturedRowIds, RowLineage, RowLineagePlan, RowLineageSpill, inline_row_lineage_max_bytes,
+    plan_row_lineage_spill,
 };
 use crate::write::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, cleanup_data_fragments,
@@ -46,7 +48,6 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::feature_flags::managed_blobs_enabled;
-use lance_table::format::index_seed::SEED_META_KEY_PREFIX;
 use lance_table::format::{Fragment, RowDatasetVersionSequence};
 use lance_table::rowids::RowIdSequence;
 use roaring::RoaringTreemap;
@@ -94,169 +95,9 @@ pub async fn can_use_binary_copy(
     options: &CompactionOptions,
     fragments: &[Fragment],
 ) -> bool {
-    prepare_binary_copy(dataset, options, fragments, 0)
+    prepare_binary_copy_with_policy(dataset, options, fragments, 0, None)
         .await
         .is_some()
-}
-
-async fn prepare_binary_copy<'a>(
-    dataset: &Table,
-    options: &CompactionOptions,
-    fragments: &'a [Fragment],
-    budget: usize,
-) -> Option<BinaryCopyInputs<'a>> {
-    let mut inputs = BinaryCopyInputs::new(fragments, budget);
-    let version = options.write_version(dataset);
-    let check = async {
-        if version == ConcreteFileVersion::V1
-            || first_binary_copy_version_mismatch(fragments, version)?.is_some()
-        {
-            return Ok(false);
-        }
-        can_use_binary_copy_current(dataset, options, version, &mut inputs).await
-    };
-    check
-        .await
-        .unwrap_or_else(|err| {
-            log::warn!("Binary copy disabled due to error: {}", err);
-            false
-        })
-        .then_some(inputs)
-}
-
-fn first_binary_copy_version_mismatch(
-    fragments: &[Fragment],
-    target: ConcreteFileVersion,
-) -> Result<Option<(String, ConcreteFileVersion)>> {
-    for fragment in fragments {
-        for data_file in fragment.referenced_lance_files() {
-            let actual = data_file.file_version()?;
-            if actual != target {
-                return Ok(Some((data_file.path.clone(), actual)));
-            }
-        }
-    }
-    Ok(None)
-}
-
-async fn can_use_binary_copy_current(
-    dataset: &Table,
-    options: &CompactionOptions,
-    version: ConcreteFileVersion,
-    inputs: &mut BinaryCopyInputs<'_>,
-) -> Result<bool> {
-    let fragments = inputs.fragments;
-    if matches!(options.compaction_mode(), CompactionMode::Reencode) {
-        log::debug!("Binary copy disabled: compaction mode is Reencode");
-        return Ok(false);
-    }
-
-    let has_blob_columns = dataset
-        .schema()
-        .fields_pre_order()
-        .any(|field| field.is_blob());
-    if has_blob_columns {
-        log::debug!("Binary copy disabled: dataset contains blob columns");
-        return Ok(false);
-    }
-
-    if fragments.is_empty() {
-        log::debug!("Binary copy disabled: no fragments to compact");
-        return Ok(false);
-    }
-
-    if let Some(fragment) = fragments.iter().find(|fragment| fragment.files.is_empty()) {
-        log::debug!(
-            "Binary copy disabled: fragment {} has no data files",
-            fragment.id
-        );
-        return Ok(false);
-    }
-    let ref_fields = &fragments[0].files[0].fields;
-    let ref_cols = &fragments[0].files[0].column_indices;
-    // Nested column layouts differ by file version. This is the write version
-    // chosen for the compaction.
-    let (schema_fields, schema_column_indices) =
-        lance_file::versions::data_file_columns(version, dataset.schema());
-    if ref_fields.as_ref() != schema_fields.as_slice()
-        || ref_cols.as_ref() != schema_column_indices.as_slice()
-    {
-        log::debug!(
-            "Binary copy disabled: data files do not use the dataset schema's physical column order"
-        );
-        return Ok(false);
-    }
-    let expected_column_count: usize = dataset
-        .schema()
-        .fields
-        .iter()
-        .map(|field| lance_file::versions::physical_column_count(version, field))
-        .sum();
-    for fragment in fragments {
-        // Binary copy only reads base files; overlays must be materialized by the fragment reader.
-        if !fragment.overlays.is_empty() {
-            log::debug!(
-                "Binary copy disabled: fragment {} has data overlays",
-                fragment.id
-            );
-            return Ok(false);
-        }
-        if fragment.deletion_file.is_some() {
-            log::debug!(
-                "Binary copy disabled: fragment {} has a deletion file",
-                fragment.id
-            );
-            return Ok(false);
-        }
-
-        for data_file in &fragment.files {
-            if data_file.fields != *ref_fields || data_file.column_indices != *ref_cols {
-                return Ok(false);
-            }
-
-            let input = BinaryCopyInput::open(dataset, data_file).await?;
-            let file_meta = &input.metadata;
-            if file_meta.column_infos.len() != expected_column_count {
-                log::debug!(
-                    "Binary copy disabled: data file '{}' in fragment {} has {} physical columns, expected {} for the current schema",
-                    data_file.path,
-                    fragment.id,
-                    file_meta.column_infos.len(),
-                    expected_column_count
-                );
-                return Ok(false);
-            }
-            // Binary copy only preserves page and column-buffer bytes; the
-            // output footer (including global buffers) is re-generated. Extra
-            // global buffers are allowed only when every one of them is a
-            // recognized zone write seed, which the copy then carries or
-            // drops by explicit per-column rules. Anything unrecognized keeps
-            // disqualifying the file, so no unknown buffer is ever silently
-            // dropped.
-            if (file_meta.file_buffers.len() > 1
-                || file_meta
-                    .file_schema
-                    .metadata
-                    .keys()
-                    .any(|key| key.starts_with(SEED_META_KEY_PREFIX)))
-                && let Err(e) = binary_copy::seed_carry::extract_source_seeds(
-                    file_meta,
-                    &input.scheduler,
-                    data_file,
-                )
-                .await
-            {
-                log::debug!(
-                    "Binary copy disabled: extra global buffers cannot be handled safely: {}",
-                    e
-                );
-                return Ok(false);
-            }
-            inputs.retain(data_file, input);
-        }
-    }
-
-    Ok(true)
 }
 
 /// A standalone task that can be serialized and sent to another machine for
@@ -414,7 +255,7 @@ pub(super) async fn resolve_rewrite_output_base(
     let base = validate_rewrite_output_base(dataset, options, base_id)?;
     Ok(TargetBaseInfo {
         base_id,
-        object_store: dataset.object_store(Some(base_id)).await?,
+        storage: dataset.storage(Some(base_id)).await?,
         base_dir: base.extract_path(dataset.state.session.store_registry())?,
         is_dataset_root: base.is_dataset_root,
     })
@@ -711,7 +552,8 @@ pub(crate) async fn rewrite_files_with_policy(
         } else {
             options.binary_copy_read_batch_bytes.unwrap_or(usize::MAX)
         };
-        prepare_binary_copy(dataset, options, &fragments, budget).await
+        prepare_binary_copy_with_policy(dataset, options, &fragments, budget, constrained_policy)
+            .await
     } else {
         None
     };
@@ -914,6 +756,7 @@ pub(crate) async fn rewrite_files_with_policy(
             binary_copy_read_batch_bytes,
             constrained_binary_copy_cap,
             hooks.write_seeds.as_deref(),
+            constrained_policy,
         )
         .await?;
 
@@ -964,7 +807,13 @@ pub(crate) async fn rewrite_files_with_policy(
                     .iter()
                     .map(|rows| *rows as u64)
                     .collect::<Vec<_>>();
-                let mut lineages = compute_row_lineage(dataset, &fragments, &planned_rows).await?;
+                let mut lineages = compute_row_lineage_with_policy(
+                    dataset,
+                    &fragments,
+                    &planned_rows,
+                    constrained_policy,
+                )
+                .await?;
                 let plan = plan_row_lineage_spill(limit, &lineages);
                 if let RowLineagePlan::InFile(spill) = plan
                     && spill.any()
@@ -991,7 +840,7 @@ pub(crate) async fn rewrite_files_with_policy(
         let (frags, _) = write_fragments_with_v1_buffer_accounting(
             write_version,
             Some(dataset),
-            dataset.state.object_store.clone(),
+            dataset.state.storage.clone(),
             &dataset.state.base,
             write_schema,
             stream,
@@ -1020,9 +869,23 @@ pub(crate) async fn rewrite_files_with_policy(
             log::info!("Compaction task {}: rechunking stable row ids", task_id);
             match lineage_plan {
                 Some(planned) => {
-                    place_planned_row_lineage(dataset, &mut new_fragments, planned).await?
+                    place_planned_row_lineage_with_policy(
+                        dataset,
+                        &mut new_fragments,
+                        planned,
+                        constrained_policy,
+                    )
+                    .await?
                 }
-                None => rechunk_row_lineage(dataset, &mut new_fragments, &fragments).await?,
+                None => {
+                    rechunk_row_lineage_with_policy(
+                        dataset,
+                        &mut new_fragments,
+                        &fragments,
+                        constrained_policy,
+                    )
+                    .await?
+                }
             }
         }
         let mut row_addrs = if let Some(row_ids_rx) = row_ids_rx {
@@ -1049,7 +912,7 @@ pub(crate) async fn rewrite_files_with_policy(
         Ok(v) => v,
         Err(e) => {
             cleanup_data_fragments(
-                &dataset.state.object_store,
+                &dataset.state.storage,
                 &dataset.state.base,
                 target_base.map(std::slice::from_ref),
                 &new_fragments,
@@ -1088,99 +951,6 @@ pub(crate) async fn rewrite_files_with_policy(
     })
 }
 
-/// Carry the stable row ids and per-row versions of `old_fragments` over to
-/// output fragments of `chunk_sizes` rows each, in order, which hold the same
-/// live rows in the same order.
-async fn compute_row_lineage(
-    dataset: &Table,
-    old_fragments: &[Fragment],
-    chunk_sizes: &[u64],
-) -> Result<Vec<RowLineage>> {
-    let mut old_sequences = futures::stream::iter(0..old_fragments.len())
-        .map(|index| async move { load_row_id_sequence(dataset, &old_fragments[index]).await })
-        .buffered(dataset.state.object_store.io_parallelism())
-        .try_collect::<Vec<_>>()
-        .await?;
-
-    // Load old per-row version sequences, defaulting the way readers do:
-    // created-at to version 1, last-updated-at to created-at.
-    let mut old_created_at_sequences = Vec::with_capacity(old_fragments.len());
-    let mut old_last_updated_sequences = Vec::with_capacity(old_fragments.len());
-    for (frag, row_ids) in old_fragments.iter().zip(old_sequences.iter()) {
-        let created_at =
-            match load_row_version_sequence(dataset, frag, RowVersionKind::CreatedAt).await? {
-                Some(sequence) => sequence.as_ref().clone(),
-                None => RowDatasetVersionSequence::from_uniform_row_count(row_ids.len(), 1),
-            };
-        let last_updated_at =
-            match load_row_version_sequence(dataset, frag, RowVersionKind::LastUpdatedAt).await? {
-                Some(sequence) => sequence.as_ref().clone(),
-                None => created_at.clone(),
-            };
-        old_created_at_sequences.push(created_at);
-        old_last_updated_sequences.push(last_updated_at);
-    }
-
-    // Need to remove deleted rows
-    for (index, frag) in old_fragments.iter().enumerate() {
-        if let Some(deletion_file) = &frag.deletion_file {
-            let deletions = read_table_deletion_file(dataset, frag.id, deletion_file).await?;
-            match deletions.as_ref() {
-                lance_core::utils::deletion::DeletionVector::NoDeletions => {}
-                lance_core::utils::deletion::DeletionVector::Bitmap(bitmap) => {
-                    let mut new_seq = old_sequences[index].as_ref().clone();
-                    new_seq.mask(bitmap.iter())?;
-                    old_sequences[index] = Arc::new(new_seq);
-                    old_created_at_sequences[index].mask(bitmap.iter())?;
-                    old_last_updated_sequences[index].mask(bitmap.iter())?;
-                }
-                lance_core::utils::deletion::DeletionVector::Set(_) => {
-                    let sorted: Vec<u32> = deletions.to_sorted_iter().collect();
-                    let mut new_seq = old_sequences[index].as_ref().clone();
-                    new_seq.mask(sorted.iter().copied())?;
-                    old_sequences[index] = Arc::new(new_seq);
-                    old_created_at_sequences[index].mask(sorted.iter().copied())?;
-                    old_last_updated_sequences[index].mask(sorted.iter().copied())?;
-                }
-            }
-        }
-    }
-
-    debug_assert_eq!(
-        { old_sequences.iter().map(|seq| seq.len()).sum::<u64>() },
-        { chunk_sizes.iter().sum::<u64>() },
-        "{:?}",
-        old_sequences
-    );
-
-    let new_row_ids = lance_table::rowids::rechunk_sequences(
-        old_sequences.into_iter().map(Arc::unwrap_or_clone),
-        chunk_sizes.iter().copied(),
-        false,
-    )?;
-    let new_created_at = lance_table::rowids::version::rechunk_version_sequences(
-        old_created_at_sequences,
-        chunk_sizes.iter().copied(),
-        false,
-    )?;
-    let new_last_updated_at = lance_table::rowids::version::rechunk_version_sequences(
-        old_last_updated_sequences,
-        chunk_sizes.iter().copied(),
-        false,
-    )?;
-
-    Ok(new_row_ids
-        .into_iter()
-        .zip(new_created_at)
-        .zip(new_last_updated_at)
-        .map(|((row_ids, created_at), last_updated_at)| RowLineage {
-            row_ids,
-            created_at,
-            last_updated_at,
-        })
-        .collect())
-}
-
 /// Carry the lineage of `old_fragments` over to the already written
 /// `new_fragments` and place each one's sequences inline or in a separate
 /// lineage file, as the table's spill policy and their size call for. This is
@@ -1196,15 +966,29 @@ pub async fn rechunk_row_lineage(
     new_fragments: &mut [Fragment],
     old_fragments: &[Fragment],
 ) -> Result<()> {
+    rechunk_row_lineage_with_policy(
+        dataset,
+        new_fragments,
+        old_fragments,
+        ConstrainedCompactionPolicy::current(),
+    )
+    .await
+}
+
+pub(crate) async fn rechunk_row_lineage_with_policy(
+    dataset: &Table,
+    new_fragments: &mut [Fragment],
+    old_fragments: &[Fragment],
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
+) -> Result<()> {
     let chunk_sizes: Vec<u64> = new_fragments
         .iter()
         .map(|frag| frag.physical_rows.unwrap() as u64)
         .collect();
-    let lineages = compute_row_lineage(dataset, old_fragments, &chunk_sizes).await?;
-    for (fragment, lineage) in new_fragments.iter_mut().zip(lineages) {
-        place_row_lineage(dataset, &lineage).await?.apply(fragment);
-    }
-    Ok(())
+    let lineages =
+        compute_row_lineage_with_policy(dataset, old_fragments, &chunk_sizes, constrained_policy)
+            .await?;
+    place_row_lineages_with_policy(dataset, new_fragments, lineages, constrained_policy).await
 }
 
 /// The row lineage a compaction task computed for its planned output
@@ -1229,6 +1013,21 @@ pub async fn place_planned_row_lineage(
     new_fragments: &mut [Fragment],
     planned: PlannedRowLineage,
 ) -> Result<()> {
+    place_planned_row_lineage_with_policy(
+        dataset,
+        new_fragments,
+        planned,
+        ConstrainedCompactionPolicy::current(),
+    )
+    .await
+}
+
+pub(crate) async fn place_planned_row_lineage_with_policy(
+    dataset: &Table,
+    new_fragments: &mut [Fragment],
+    planned: PlannedRowLineage,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
+) -> Result<()> {
     let PlannedRowLineage {
         lineages,
         planned_rows,
@@ -1245,10 +1044,8 @@ pub async fn place_planned_row_lineage(
                 &planned_rows,
                 RowLineageSpill::default(),
             )?;
-            for (fragment, lineage) in new_fragments.iter_mut().zip(lineages) {
-                place_row_lineage(dataset, &lineage).await?.apply(fragment);
-            }
-            Ok(())
+            place_row_lineages_with_policy(dataset, new_fragments, lineages, constrained_policy)
+                .await
         }
     }
 }

@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 pub mod aggregate;
+#[doc(hidden)]
+pub mod cast_preservation;
 pub use lance_datafusion_exec::chunker;
 pub mod dataframe;
 #[cfg(feature = "datagen")]
@@ -9,7 +11,8 @@ pub use lance_datafusion_exec::datagen;
 pub mod exec;
 pub use lance_datafusion_exec::expr;
 pub mod logical_expr;
-mod membership;
+#[doc(hidden)]
+pub mod membership;
 pub mod planner;
 pub mod projection;
 pub mod pb {

@@ -17,7 +17,8 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
     utils::deletion::DeletionVector,
 };
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_select::RowAddrMask;
 use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
@@ -29,7 +30,6 @@ use lance_table::{
     io::deletion::relative_deletion_file_path,
     rowids::{RowIdIndex, RowIdSequence},
 };
-use object_store::path::Path;
 use uuid::Uuid;
 
 use lance_table::transaction::Transaction;
@@ -151,7 +151,7 @@ pub struct ManifestTransactionKey<'a> {
 }
 
 impl<'a> ManifestTransactionKey<'a> {
-    pub fn new(store: &'a ObjectStore, location: &'a ManifestLocation) -> Option<Self> {
+    pub fn new(store: &'a Storage, location: &'a ManifestLocation) -> Option<Self> {
         // A version number can be reused at the same path. Without an ETag,
         // there is no evidence that two callers observed the same publication.
         Some(Self {
@@ -494,6 +494,14 @@ impl DSMetadataCache {
     pub fn file_metadata_cache(&self, prefix: &Path) -> LanceCache {
         self.0.with_key_prefix(prefix.as_ref())
     }
+
+    /// Scope data-file metadata to the physical object store and its relative
+    /// object path. Different stores in one dataset can use the same path.
+    pub fn data_file_metadata_cache(&self, store_prefix: &str, path: &Path) -> LanceCache {
+        self.0
+            .with_key_prefix(store_prefix)
+            .with_key_prefix(path.as_ref())
+    }
 }
 
 /// Whole-dataset row-id lookup for one manifest and deletion mode.
@@ -632,7 +640,7 @@ impl CacheKey for FragReuseIndexKey<'_> {
 #[derive(Debug)]
 pub struct FragReuseDetailsKey<'a> {
     pub store_identity: &'a str,
-    pub path: &'a object_store::path::Path,
+    pub path: &'a lance_io::storage::Path,
     pub offset: u64,
     pub size: u64,
 }

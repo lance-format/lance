@@ -31,8 +31,8 @@ use lance_encoding::{
     },
     encoder::EncodedBatch,
 };
+use lance_io::storage::Path;
 use log::debug;
-use object_store::path::Path;
 use prost::Message;
 
 use lance_core::{
@@ -60,6 +60,7 @@ use crate::{
 
 mod binary_slices;
 pub(crate) mod chunked_read;
+mod cursor_text;
 mod decode_dispatch;
 mod error_context;
 mod index_decode_budget;
@@ -533,6 +534,12 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         None
     }
 
+    /// How this version maps a field to physical columns: whether the field has
+    /// its own column, and whether its children have columns.
+    fn field_column_shape(&self) -> fn(&Field) -> (bool, bool) {
+        structural::field_column_shape
+    }
+
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64>;
 
     async fn prepare(
@@ -868,6 +875,20 @@ impl FileReader {
             Some(scheduler) => self.with_scheduler(scheduler),
             None => self.clone(),
         }
+    }
+
+    /// Returns a clone of this reader with another
+    /// [`FileReaderOptions::batch_size_bytes`]. All cached metadata is shared
+    /// with `self`.
+    pub fn with_batch_size_bytes(&self, bytes: u64) -> Self {
+        let mut reader = self.clone();
+        reader.core.options.batch_size_bytes = Some(bytes);
+        reader
+    }
+
+    /// The decoded byte target of a batch, see [`FileReaderOptions::batch_size_bytes`].
+    pub fn batch_size_bytes(&self) -> Option<u64> {
+        self.core.options.batch_size_bytes
     }
 
     /// Returns a clone of this reader whose I/O merges requested byte ranges
@@ -1394,11 +1415,44 @@ impl FileReader {
             )
             .await?
         } else {
-            Self::optimistic_tail_read(
+            let footer_start = file_len - FOOTER_LEN as u64;
+            let expected_bytes = u64::from(footer.num_global_buffers)
+                .checked_mul(16)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Global buffer count {} overflows the table size",
+                            footer.num_global_buffers
+                        ),
+                    )
+                })?;
+            let gbo_end = footer
+                .global_buff_offsets_start
+                .checked_add(expected_bytes)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Global buffer offset table end overflows: {} + {}",
+                            footer.global_buff_offsets_start, expected_bytes
+                        ),
+                    )
+                })?;
+            if gbo_end > footer_start {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    format!(
+                        "Global buffer offset table {}..{} extends beyond footer start {}",
+                        footer.global_buff_offsets_start, gbo_end, footer_start
+                    ),
+                ));
+            }
+            Self::read_range_from_tail_or_scheduler(
                 tail_bytes,
-                footer.global_buff_offsets_start,
+                file_len - tail_bytes.len() as u64,
                 scheduler,
-                file_len,
+                footer.global_buff_offsets_start..gbo_end,
             )
             .await?
         };
@@ -1526,26 +1580,8 @@ impl FileReader {
             .await?;
             (num_rows, schema, columns, schema_reservation)
         } else {
-            let all_metadata_bytes =
-                Self::optimistic_tail_read(&tail_bytes, schema_start, scheduler, file_len).await?;
-            let schema_size = gbo_table[0].size;
-            let schema_size = usize::try_from(schema_size).map_err(|_| {
-                Error::corrupt_file_named(
-                    "footer",
-                    format!("Schema buffer size {schema_size} is too large"),
-                )
-            })?;
-            if schema_size > all_metadata_bytes.len() {
-                return Err(Error::corrupt_file_named(
-                    "footer",
-                    format!(
-                        "Schema buffer of {schema_size} bytes at {schema_start} extends beyond the file"
-                    ),
-                ));
-            }
-            let schema_bytes = all_metadata_bytes.slice(0..schema_size);
-            let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
-
+            const MAX_OPTIMISTIC_METADATA_TAIL_BYTES: u64 = 1024 * 1024;
+            let schema_range = gbo_table[0].checked_range(0, file_len)?;
             if footer.column_meta_start < schema_start {
                 return Err(Error::corrupt_file_named(
                     "footer",
@@ -1555,31 +1591,82 @@ impl FileReader {
                     ),
                 ));
             }
-            let column_metadata_start = usize::try_from(footer.column_meta_start - schema_start)
-                .map_err(|_| {
-                    Error::corrupt_file_named("footer", "Column metadata start is too large")
-                })?;
-            let column_metadata_end =
-                usize::try_from(footer.global_buff_offsets_start - schema_start).map_err(|_| {
-                    Error::corrupt_file_named("footer", "Column metadata end is too large")
-                })?;
-            if column_metadata_start > column_metadata_end
-                || column_metadata_end > all_metadata_bytes.len()
-            {
+            if footer.column_meta_start > footer.global_buff_offsets_start {
                 return Err(Error::corrupt_file_named(
                     "footer",
                     format!(
-                        "Column metadata region {column_metadata_start}..{column_metadata_end} is outside the {} bytes after the schema",
-                        all_metadata_bytes.len()
+                        "Column metadata start {} exceeds global buffer offset table start {}",
+                        footer.column_meta_start, footer.global_buff_offsets_start
                     ),
                 ));
             }
-            (
-                num_rows,
-                schema,
-                all_metadata_bytes.slice(column_metadata_start..column_metadata_end),
-                None,
-            )
+            let can_optimistically_read_tail = schema_range.end == footer.column_meta_start
+                && (num_footer_bytes <= tail_bytes.len() as u64
+                    || num_footer_bytes <= MAX_OPTIMISTIC_METADATA_TAIL_BYTES);
+            if can_optimistically_read_tail {
+                let all_metadata_bytes =
+                    Self::optimistic_tail_read(&tail_bytes, schema_start, scheduler, file_len)
+                        .await?;
+                let schema_size = usize::try_from(gbo_table[0].size).map_err(|_| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!("Schema buffer size {} is too large", gbo_table[0].size),
+                    )
+                })?;
+                if schema_size > all_metadata_bytes.len() {
+                    return Err(Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Schema buffer of {schema_size} bytes at {schema_start} extends beyond the file"
+                        ),
+                    ));
+                }
+                let schema_bytes = all_metadata_bytes.slice(0..schema_size);
+                let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+
+                let column_metadata_start =
+                    usize::try_from(footer.column_meta_start - schema_start).map_err(|_| {
+                        Error::corrupt_file_named("footer", "Column metadata start is too large")
+                    })?;
+                let column_metadata_end =
+                    usize::try_from(footer.global_buff_offsets_start - schema_start).map_err(
+                        |_| Error::corrupt_file_named("footer", "Column metadata end is too large"),
+                    )?;
+                if column_metadata_start > column_metadata_end
+                    || column_metadata_end > all_metadata_bytes.len()
+                {
+                    return Err(Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Column metadata region {column_metadata_start}..{column_metadata_end} is outside the {} bytes after the schema",
+                            all_metadata_bytes.len()
+                        ),
+                    ));
+                }
+                (
+                    num_rows,
+                    schema,
+                    all_metadata_bytes.slice(column_metadata_start..column_metadata_end),
+                    None,
+                )
+            } else {
+                let schema_bytes = Self::read_range_from_tail_or_scheduler(
+                    &tail_bytes,
+                    tail_offset,
+                    scheduler,
+                    schema_range,
+                )
+                .await?;
+                let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+                let columns = Self::read_range_from_tail_or_scheduler(
+                    &tail_bytes,
+                    tail_offset,
+                    scheduler,
+                    footer.column_meta_start..footer.global_buff_offsets_start,
+                )
+                .await?;
+                (num_rows, schema, columns, None)
+            }
         };
         let column_reservation = if scheduler.has_payload_read_budget() {
             let bytes = Self::index_metadata_workspace(&column_metadata_bytes, &footer)?;
@@ -2075,6 +2162,13 @@ impl FileMetadataProvider {
         match self {
             Self::Full(metadata) => &metadata.file_schema,
             Self::Indexed(metadata_index) => &metadata_index.file_schema,
+        }
+    }
+
+    pub(crate) fn num_columns(&self) -> usize {
+        match self {
+            Self::Full(metadata) => metadata.column_infos.len(),
+            Self::Indexed(metadata_index) => metadata_index.num_columns as usize,
         }
     }
 
@@ -2651,10 +2745,18 @@ impl DecodeEngine {
         }
         let original = projection.unwrap_or_else(|| self.base_projection.clone());
         let mut expanded = original.clone();
-        let output_schema = if expand_blobs {
-            expanded.expand_blob_descriptors(self.schema())?
-        } else {
-            None
+        // Without the stored file schema the reader cannot tell which children a
+        // packed column holds. Preparing such a projection reports that error.
+        let output_schema = match &self.metadata_provider {
+            FileMetadataProvider::Indexed(index) if !index.has_stored_schema && !expand_blobs => {
+                None
+            }
+            _ => expanded.expand_packed_fields(
+                self.schema(),
+                self.metadata_provider.num_columns(),
+                self.read_projection.field_column_shape(),
+                expand_blobs,
+            )?,
         };
         let (prepared, read_len) = self
             .read_projection
@@ -2684,7 +2786,12 @@ impl DecodeEngine {
         }
         let original = projection.unwrap_or_else(|| self.base_projection.clone());
         let mut expanded = original.clone();
-        let output_schema = expanded.expand_blob_descriptors(self.schema())?;
+        let output_schema = expanded.expand_packed_fields(
+            self.schema(),
+            metadata.column_infos.len(),
+            self.read_projection.field_column_shape(),
+            true,
+        )?;
         FileReader::validate_projection(&expanded, metadata)?;
         let prepared = PreparedProjection {
             column_infos: metadata.column_infos.clone(),
@@ -2783,7 +2890,7 @@ impl DecodeEngine {
                 && ranges.len() == 1
                 && let Some(single_get_index) = plan.single_get_index()
             {
-                let max_span = (*lance_io::object_store::DEFAULT_MAX_IOP_SIZE)
+                let max_span = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE)
                     .min(self.options.read_chunk_size)
                     .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
                 if let Some(span) = single_get_index.plan_span(

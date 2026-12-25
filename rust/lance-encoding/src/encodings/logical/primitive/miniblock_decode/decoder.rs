@@ -532,7 +532,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 state.rep.as_deref(),
                 state.def.as_deref(),
                 drain_inst.preamble_action,
-            );
+            )?;
             if item_range.end > chunk.items_in_chunk {
                 return Err(Error::corrupt_file_named(
                     "miniblock",

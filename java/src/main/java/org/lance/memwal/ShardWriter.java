@@ -105,6 +105,10 @@ public class ShardWriter implements Closeable {
   /**
    * Write data to the MemWAL in one call without splitting batches.
    *
+   * <p>Send Decimal128 values for a Decimal32 or Decimal64 column of the same scale; they are
+   * narrowed to the column type. A value outside the column precision throws {@link
+   * IllegalArgumentException} before anything is written.
+   *
    * @param reader the source data, closed after reading
    * @param maxBytes positive input buffer budget in bytes for this call
    */

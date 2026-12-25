@@ -294,6 +294,19 @@ impl InvertedIndex {
         text: &str,
         memory: &FtsSearchMemory,
     ) -> Result<(Tokens, datafusion_execution::memory_pool::MemoryReservation)> {
+        let (mut tokenizer, lease) = self.admitted_tokenizer(text, memory)?;
+        let tokens = try_collect_query_tokens(text, &mut tokenizer)?;
+        Ok((tokens, lease))
+    }
+
+    pub(super) fn admitted_tokenizer(
+        &self,
+        text: &str,
+        memory: &FtsSearchMemory,
+    ) -> Result<(
+        Box<dyn LanceTokenizer>,
+        datafusion_execution::memory_pool::MemoryReservation,
+    )> {
         self.validate_admitted_row_documents(memory)?;
         if self._admitted_settings.is_none() {
             return Err(Error::backpressure(
@@ -310,8 +323,7 @@ impl InvertedIndex {
             .ok_or_else(|| Error::backpressure("FTS tokenizer workspace exceeds its size bound"))?;
         let lease = memory.reservation();
         reserve_bytes(Some(&lease), bytes)?;
-        let tokens = try_collect_query_tokens(text, &mut self.tokenizer())?;
-        Ok((tokens, lease))
+        Ok((self.tokenizer(), lease))
     }
 
     /// Get the configured tokenizer with the query syntax for the requested fuzziness.
@@ -386,6 +398,7 @@ impl InvertedIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         if segments.len() != old_data_filters.len() {
             return Err(Error::invalid_input(
                 "expected one old-data filter per inverted segment",
@@ -429,6 +442,7 @@ impl InvertedIndex {
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
             Error::invalid_input("cannot merge inverted index without at least one source segment")
         })?;
@@ -506,6 +520,11 @@ impl MergeCompatibility {
 
     fn check(&self, segment: &InvertedIndex) -> Result<()> {
         if segment.params != self.params {
+            if !segment.params.same_tokenization(&self.params) {
+                return Err(Error::invalid_input(
+                    "FTS index has inconsistent tokenization across segments",
+                ));
+            }
             return Err(Error::index(
                 "cannot merge inverted index segments with different parameters".to_string(),
             ));
@@ -937,26 +956,50 @@ impl InvertedIndex {
         store: &dyn IndexStore,
         document_granularity: DocumentGranularity,
     ) -> Result<ScalarIndexParams> {
+        Self::to_scalar_params(
+            Self::load_inverted_training_params(store, document_granularity).await?,
+        )
+    }
+
+    /// Read the typed configuration needed to rebuild a segment.
+    /// The manifest supplies the document boundary. The physical metadata supplies the
+    /// tokenizer and posting format, even when the merge retains no postings.
+    ///
+    /// ```
+    /// use lance_index::scalar::{IndexStore, inverted::{DocumentGranularity, InvertedIndex}};
+    /// # async fn example(store: &dyn IndexStore) -> lance_core::Result<()> {
+    /// let params = InvertedIndex::load_inverted_training_params(store, DocumentGranularity::Row).await?;
+    /// assert_eq!(params.get_document_granularity(), DocumentGranularity::Row);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn load_inverted_training_params(
+        store: &dyn IndexStore,
+        document_granularity: DocumentGranularity,
+    ) -> Result<InvertedIndexParams> {
         let (params, metadata_reader) = Self::load_params_with_metadata(store).await?;
         let format_version = match metadata_reader {
             Some(reader) => parse_format_version_from_metadata(&reader.schema().metadata)?,
             None => InvertedListFormatVersion::V1,
         };
-        Self::params_for_training(
+        Ok(Self::params_for_training(
             params.document_granularity(document_granularity),
             format_version,
-        )
+        ))
     }
 
     fn params_for_training(
         mut params: InvertedIndexParams,
         format_version: InvertedListFormatVersion,
-    ) -> Result<ScalarIndexParams> {
+    ) -> InvertedIndexParams {
         if params.base_tokenizer.is_empty() {
             // Empty tokenizer metadata only appears in legacy simple-tokenizer indices.
             params.base_tokenizer = "simple".to_string();
         }
-        params = params.format_version(format_version);
+        params.format_version(format_version)
+    }
+
+    fn to_scalar_params(params: InvertedIndexParams) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams {
             index_type: BuiltinIndexType::Inverted.as_str().to_string(),
             params: Some(params.to_training_json()?.to_string()),
@@ -1730,6 +1773,7 @@ impl InvertedIndex {
         dest_store: &dyn IndexStore,
         fields: &[i32],
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         let mut builder = self.to_builder();
         let files = builder
             .remap_with(mapping, self.store.clone(), dest_store, fields)
@@ -1797,6 +1841,7 @@ impl ScalarIndex for InvertedIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted update")?;
         let mut builder = self.to_builder();
         let files = builder
             .update(new_data, dest_store, old_data_filter)
@@ -1815,7 +1860,10 @@ impl ScalarIndex for InvertedIndex {
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
-        Self::params_for_training(self.params.clone(), self.format_version())
+        Self::to_scalar_params(Self::params_for_training(
+            self.params.clone(),
+            self.format_version(),
+        ))
     }
 
     fn results_are_row_addresses(&self) -> bool {

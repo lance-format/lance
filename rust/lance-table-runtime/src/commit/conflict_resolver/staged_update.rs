@@ -214,7 +214,7 @@ impl TransactionRebase<'_> {
         if let Some(error) = history.key_error.take() {
             return Err(error);
         }
-        let parallelism = dataset.state.object_store.io_parallelism();
+        let parallelism = dataset.state.storage.io_parallelism();
         let conflict = |id, version| {
             Error::retryable_commit_conflict_source(
                 version,

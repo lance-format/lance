@@ -13,7 +13,7 @@ use futures::{FutureExt, TryStreamExt};
 use lance::dataset::WriteParams;
 use lance::dataset::scanner::{ColumnOrdering, OrderedIndexMode, Scanner};
 use lance::index::DatasetIndexExt;
-use lance::{Dataset, io::ObjectStore};
+use lance::{Dataset, io::Storage};
 use lance_core::ROW_ADDR;
 use lance_core::cache::LanceCache;
 use lance_core::utils::tempfile::TempStrDir;
@@ -52,12 +52,12 @@ fn test_data_stream() -> SendableRecordBatchStream {
 impl BenchmarkFixture {
     fn test_store(tempdir: &TempStrDir) -> Arc<dyn IndexStore> {
         let test_path = tempdir.as_str();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path)
+        let (storage, test_path) = Storage::from_uri(test_path)
             .now_or_never()
             .unwrap()
             .unwrap();
         Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             test_path,
             Arc::new(LanceCache::no_cache()),
         ))

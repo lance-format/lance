@@ -545,7 +545,7 @@ mod test {
     use lance_core::utils::address::RowAddress;
     use lance_core::{ROW_ADDR, ROW_ID_FIELD};
     use lance_datafusion::exec::OneShotExec;
-    use lance_io::object_store::WrappingObjectStore;
+    use lance_io::storage::BackendWrapper;
     use lance_table::io::deletion::DELETIONS_DIR;
     use rstest::rstest;
 
@@ -758,13 +758,13 @@ mod test {
     /// delay on just those reads is what makes concurrency observable.
     #[derive(Debug)]
     struct DeletionReadCounter {
-        target: Arc<dyn object_store::ObjectStore>,
+        target: Arc<dyn lance_io::storage::StorageBackend>,
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
     }
 
     impl DeletionReadCounter {
-        fn is_deletion_path(location: &object_store::path::Path) -> bool {
+        fn is_deletion_path(location: &lance_io::storage::Path) -> bool {
             location.as_ref().contains(DELETIONS_DIR)
         }
 
@@ -783,29 +783,29 @@ mod test {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for DeletionReadCounter {
+    impl lance_io::storage::StorageBackend for DeletionReadCounter {
         async fn put_opts(
             &self,
-            location: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            location: &lance_io::storage::Path,
+            payload: lance_io::storage::PutPayload,
+            opts: lance_io::storage::PutOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
             self.target.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
-            location: &object_store::path::Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            location: &lance_io::storage::Path,
+            opts: lance_io::storage::PutMultipartOptions,
+        ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
             self.target.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
             &self,
-            location: &object_store::path::Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+            location: &lance_io::storage::Path,
+            options: lance_io::storage::GetOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
             if Self::is_deletion_path(location) {
                 self.enter().await;
             }
@@ -814,9 +814,9 @@ mod test {
 
         async fn get_ranges(
             &self,
-            location: &object_store::path::Path,
+            location: &lance_io::storage::Path,
             ranges: &[std::ops::Range<u64>],
-        ) -> object_store::Result<Vec<bytes::Bytes>> {
+        ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
             if Self::is_deletion_path(location) {
                 self.enter().await;
             }
@@ -827,35 +827,65 @@ mod test {
             &self,
             locations: futures::stream::BoxStream<
                 'static,
-                object_store::Result<object_store::path::Path>,
+                lance_io::storage::Result<lance_io::storage::Path>,
             >,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
         {
             self.target.delete_stream(locations)
         }
 
         fn list(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+        > {
             self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&lance_io::storage::Path>,
+            offset: &lance_io::storage::Path,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+        > {
+            self.target.list_with_offset(prefix, offset)
         }
 
         async fn list_with_delimiter(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
             self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: lance_io::storage::PaginatedListOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
         }
 
         async fn copy_opts(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: lance_io::storage::CopyOptions,
+        ) -> lance_io::storage::Result<()> {
             self.target.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: lance_io::storage::RenameOptions,
+        ) -> lance_io::storage::Result<()> {
+            self.target.rename_opts(from, to, opts).await
         }
     }
 
@@ -865,26 +895,17 @@ mod test {
         max_in_flight: Arc<AtomicUsize>,
     }
 
-    impl WrappingObjectStore for DeletionReadCounterWrapper {
+    impl BackendWrapper for DeletionReadCounterWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn lance_io::storage::StorageBackend>,
+        ) -> Arc<dyn lance_io::storage::StorageBackend> {
             Arc::new(DeletionReadCounter {
                 target: original,
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 max_in_flight: self.max_in_flight.clone(),
             })
-        }
-
-        // The counter only observes reads, so listings keep their pushdown.
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(original)
         }
     }
 
@@ -916,12 +937,11 @@ mod test {
         dataset.delete("i % 2 = 0").await.unwrap();
 
         let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let dataset = dataset
-            .with_object_store_wrappers([Arc::new(DeletionReadCounterWrapper {
-                max_in_flight: max_in_flight.clone(),
-            }) as Arc<dyn WrappingObjectStore>]);
+        let dataset = dataset.with_backend_wrappers([Arc::new(DeletionReadCounterWrapper {
+            max_in_flight: max_in_flight.clone(),
+        }) as Arc<dyn BackendWrapper>]);
 
-        let parallelism = dataset.object_store(None).await.unwrap().io_parallelism();
+        let parallelism = dataset.storage(None).await.unwrap().io_parallelism();
         let mut lookup = dataset.table_view().row_offset_lookup();
         let half = NUM_FRAGMENTS as u32 / 2;
         for ids in [0..half, half..NUM_FRAGMENTS as u32] {

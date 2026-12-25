@@ -14,8 +14,8 @@ use lance_core::cache::{
     build_from_uri,
 };
 
-use crate::object_store::PyObjectStoreRegistry;
 use crate::rt;
+use crate::storage::PyStorageRegistry;
 
 /// The Session holds stateful information for a dataset.
 ///
@@ -35,7 +35,7 @@ use crate::rt;
 /// metadata_cache_backend : str or dict, optional
 ///     Custom metadata cache backend with the same format as
 ///     ``index_cache_backend``.
-/// store_registry : lance.ObjectStoreRegistry, optional
+/// store_registry : lance.StorageRegistry, optional
 ///     Registry that resolves the URIs of datasets opened with this session.
 ///     Defaults to a registry with only the built-in schemes. Register a
 ///     provider on it to open URIs under a scheme Lance does not ship.
@@ -333,7 +333,7 @@ impl Session {
         metadata_cache_size_bytes: Option<usize>,
         index_cache_backend: Option<Bound<'_, PyAny>>,
         metadata_cache_backend: Option<Bound<'_, PyAny>>,
-        store_registry: Option<PyObjectStoreRegistry>,
+        store_registry: Option<PyStorageRegistry>,
         read_memory_limit: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let read_memory_limit = resolve_read_memory_limit(read_memory_limit.as_ref())?;

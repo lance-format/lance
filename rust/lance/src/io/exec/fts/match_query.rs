@@ -22,6 +22,7 @@ use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
+use crate::dataset::rowids::DomainMask;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
@@ -120,13 +121,9 @@ pub struct MatchQueryExec {
     /// Corpus-wide scorer published by the flat branch of a mixed search.
     shared_scorer: Option<Arc<SharedFtsScorer>>,
     segment_selection: FtsSegmentSelection,
-    /// Rows whose indexed values were superseded by newer data overlays.
-    overlay_block: Option<RowAddrMask>,
+    masks: PreFilterMasks,
     document_granularity: DocumentGranularity,
     schema: SchemaRef,
-    /// Optional external row-address mask combined (logical AND) with the BM25
-    /// prefilter so only masked rows are scored (see [`Self::with_external_mask`]).
-    external_mask: Option<Arc<RowAddrMask>>,
 
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -274,10 +271,9 @@ impl MatchQueryExec {
             stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::all_committed(),
-            overlay_block: None,
+            masks: PreFilterMasks::default(),
             document_granularity,
             schema,
-            external_mask: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -341,10 +337,9 @@ impl MatchQueryExec {
             stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
-            overlay_block: None,
+            masks: PreFilterMasks::default(),
             document_granularity,
             schema,
-            external_mask: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -413,8 +408,7 @@ impl MatchQueryExec {
             stable_row_id_tiebreak: false,
             shared_scorer: None,
             segment_selection: FtsSegmentSelection::exact_uuids(segment_uuids),
-            overlay_block: None,
-            external_mask: None,
+            masks: PreFilterMasks::default(),
             document_granularity,
             schema,
             properties,
@@ -494,29 +488,33 @@ impl MatchQueryExec {
             prepared_query: self.prepared_query.clone(),
             shared_scorer: Some(scorer),
             segment_selection: self.segment_selection.clone(),
-            overlay_block: self.overlay_block.clone(),
+            masks: self.masks.clone(),
             document_granularity: self.document_granularity,
             schema: self.schema.clone(),
-            external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
         })
     }
 
     /// Exclude rows whose indexed text was superseded by a newer data overlay.
-    /// The mask uses the index's row-id domain, including stable row IDs when
-    /// enabled. Preserve it separately from the candidate prefilter.
+    /// Supply dataset row IDs, including stable IDs when enabled.
+    /// Preserve it separately from the candidate prefilter.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
-        self.overlay_block = Some(overlay_block);
+        self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
         self
     }
 
-    /// Restrict BM25 scoring to rows selected by an external row-address mask.
+    pub(crate) fn with_masks(mut self, masks: PreFilterMasks) -> Self {
+        self.masks = masks;
+        self
+    }
+
+    /// Restrict BM25 scoring to rows selected by an external row-ID mask.
     /// The mask is combined (logical AND) with the prefilter built by
     /// `build_prefilter`, so top-k is computed over masked rows only. No-op when
     /// `mask` is `None`.
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
-        self.external_mask = mask;
+        self.masks.external_mask = mask.map(DomainMask::row_ids);
         self
     }
 
@@ -540,15 +538,15 @@ impl MatchQueryExec {
         self.base_scorer.as_ref()
     }
 
-    /// Overlay exclusion in the index's row-id domain; `None` adds no exclusion.
+    /// Overlay exclusion by dataset row ID in an exported plan, if present.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
-        self.overlay_block.as_ref()
+        self.masks.row_id_overlay_block()
     }
 
-    /// Additional candidate restriction in the index's row-id domain, or `None`.
+    /// Additional candidate restriction by dataset row ID, or `None`.
     /// This mask does not narrow the statistics corpus.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
-        self.external_mask.as_ref()
+        self.masks.external_mask.as_ref().map(|mask| &mask.mask)
     }
 
     /// Canonical vocabulary/scorer override, or `None` for native preparation.
@@ -618,10 +616,9 @@ impl MatchQueryExec {
             prepared_query: self.prepared_query.clone(),
             shared_scorer: self.shared_scorer.clone(),
             segment_selection: self.segment_selection.clone(),
-            overlay_block: self.overlay_block.clone(),
+            masks: self.masks.clone(),
             document_granularity: self.document_granularity,
             schema: self.schema.clone(),
-            external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -676,10 +673,9 @@ impl ExecutionPlan for MatchQueryExec {
                     prepared_query: self.prepared_query.clone(),
                     shared_scorer: self.shared_scorer.clone(),
                     segment_selection: self.segment_selection.clone(),
-                    overlay_block: self.overlay_block.clone(),
+                    masks: self.masks.clone(),
                     document_granularity: self.document_granularity,
                     schema: self.schema.clone(),
-                    external_mask: self.external_mask.clone(),
                     properties: self.properties.clone(),
                     metrics: ExecutionPlanMetricsSet::new(),
                 }
@@ -700,10 +696,9 @@ impl ExecutionPlan for MatchQueryExec {
                     prepared_query: self.prepared_query.clone(),
                     shared_scorer: self.shared_scorer.clone(),
                     segment_selection: self.segment_selection.clone(),
-                    overlay_block: self.overlay_block.clone(),
+                    masks: self.masks.clone(),
                     document_granularity: self.document_granularity,
                     schema: self.schema.clone(),
-                    external_mask: self.external_mask.clone(),
                     properties: self.properties.clone(),
                     metrics: ExecutionPlanMetricsSet::new(),
                 }
@@ -730,12 +725,11 @@ impl ExecutionPlan for MatchQueryExec {
         let params = self.params.clone();
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
-        let external_mask = self.external_mask.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let preset_prepared_query = self.prepared_query.clone();
         let shared_scorer = self.shared_scorer.clone();
         let segment_selection = self.segment_selection.clone();
-        let overlay_block = self.overlay_block.clone();
+        let masks = self.masks.clone();
         let document_granularity = self.document_granularity;
         let schema = self.schema.clone();
         let metrics_set = self.metrics.clone();
@@ -784,7 +778,7 @@ impl ExecutionPlan for MatchQueryExec {
                 &prefilter_source,
                 ds,
                 &segments,
-                PreFilterMasks::row_ids(overlay_block, external_mask),
+                masks,
                 &metrics_set,
                 // The whole FTS path is address domain
                 // (`fts_segments_are_address_domain`), so the masks pushed into the

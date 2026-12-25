@@ -20,14 +20,14 @@ use lance::{
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, Result as OSResult, StorageBackend,
+};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
-};
 use rstest::rstest;
 use uuid::Uuid;
 
@@ -50,8 +50,12 @@ impl BlobReadProbe {
     }
 }
 
-impl WrappingObjectStore for BlobReadProbe {
-    fn wrap(&self, _store_prefix: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for BlobReadProbe {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(BlobReadProbeStore {
             inner: original,
             in_flight: self.in_flight.clone(),
@@ -59,19 +63,11 @@ impl WrappingObjectStore for BlobReadProbe {
             hold_until: self.hold_until,
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct BlobReadProbeStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     in_flight: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     hold_until: usize,
@@ -84,7 +80,7 @@ impl fmt::Display for BlobReadProbeStore {
 }
 
 #[async_trait]
-impl ObjectStore for BlobReadProbeStore {
+impl StorageBackend for BlobReadProbeStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -120,6 +116,14 @@ impl ObjectStore for BlobReadProbeStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, OSResult<Path>>,
@@ -131,12 +135,32 @@ impl ObjectStore for BlobReadProbeStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -252,8 +276,10 @@ async fn deep_clone_empty_managed_ranges(
         .any(|(id, size)| id != present && size > 0)
     {
         let error = result.unwrap_err();
-        assert!(matches!(error, Error::IO { .. }), "{error}");
-        assert!(error.to_string().contains(uri), "{error}");
+        assert!(
+            matches!(&error, Error::NotFound { uri: path, .. } if path.ends_with(uri)),
+            "{error}"
+        );
         assert!(matches!(
             Dataset::open(&target).await,
             Err(Error::DatasetNotFound { .. })
@@ -291,8 +317,8 @@ async fn deep_clone_copies_managed_blobs_concurrently() {
 
     let probe = Arc::new(BlobReadProbe::new(2));
     let mut source = DatasetBuilder::from_uri(source_uri)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![probe.clone()],
             ..Default::default()
         })
         .load()
@@ -331,8 +357,8 @@ async fn deep_clone_bounds_managed_blobs_on_remote_base() {
     let mut source = DatasetBuilder::from_uri(source_uri)
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
-                object_store_wrapper: Some(probe.clone()),
+            StorageParams {
+                backend_wrappers: vec![probe.clone()],
                 ..Default::default()
             },
         )

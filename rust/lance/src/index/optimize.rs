@@ -156,13 +156,17 @@ use super::segment::{
     unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
-use super::vector::ivf::{
-    IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
-    optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
+use super::vector::ivf::descriptor::{
+    PhysicalVectorSegmentDescriptor, check_vector_descriptors_compatibility,
+    fresh_vector_segment_params_from_descriptor, probe_vector_segment_descriptor,
+    select_steady_state_rebalance_from_descriptors, selection_params_from_descriptor,
 };
-use super::vector::vector_index_version_for;
+#[cfg(test)]
+use super::vector::ivf::vector_segment_compatibility;
+use super::vector::ivf::{VectorSegmentCompatibility, optimize_vector_indices};
 use super::vector::{
-    LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, fresh_vector_segment_params,
+    LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, vector_index_version_for,
+    vector_segments_are_address_domain,
 };
 use crate::dataset::Dataset;
 use crate::dataset::transaction::{Operation, TransactionBuilder};
@@ -620,6 +624,16 @@ fn validate_partition_rebalancing_options(options: &OptimizeOptions) -> Result<(
     Ok(())
 }
 
+pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
+    options.index_build_options.validate()?;
+    let coordinator = lance_index::resources::admission::process_index_build_coordinator();
+    lance_index::resources::admission::resolve_index_build_options(
+        options.index_build_options.clone(),
+        coordinator.as_deref(),
+    )?
+    .require_unbounded("optimize indices")
+}
+
 /// Plan the optimization of the dataset's indices.
 ///
 /// See the module documentation for what the plan contains and which indices
@@ -630,6 +644,7 @@ pub async fn plan_optimize_indices(
     dataset: &Dataset,
     options: &OptimizeOptions,
 ) -> Result<OptimizeIndicesPlan> {
+    check_build_resources(options)?;
     let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
     let stages = scope.stages();
     // A split rebuild, and a `consolidate_selected` over segments with
@@ -872,7 +887,12 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 .any(|fragment| !fragment.overlays.is_empty())
             && let Some(coverage) = plain_fts_merge_source_coverage(dataset, &segments).await?
         {
-            coverage.missing_fragments(dataset)
+            super::scalar::merge::refresh_fragments(
+                dataset,
+                &segments,
+                &coverage.copyable,
+                coverage.missing,
+            )?
         } else {
             dataset.unindexed_fragments(&name).await?
         };
@@ -1025,21 +1045,27 @@ async fn unsplit_index_needs_rewrite(
     }
     // Steady state: only a partition rebalance is worth a rewrite.
     let (field_path, _) = index_field_path(dataset, last).await?;
-    let logical_index = dataset
-        .open_logical_vector_index_for_maintenance(&field_path, name)
+    let descriptors = dataset
+        .probe_logical_vector_descriptors_for_maintenance(&field_path, name)
         .await?;
-    let live_index = LogicalVectorIndex::try_new(
-        name.to_string(),
-        field_path,
-        logical_index
-            .iter()
-            .filter(|(metadata, _)| live.iter().any(|segment| segment.uuid == metadata.uuid))
-            .map(|(metadata, index)| (metadata.clone(), index.clone()))
-            .collect(),
-    )?;
-    let view = live_index.as_ivf()?;
-    let compatibility = vector_segment_compatibility(&view, "optimizing logical vector index")?;
-    Ok(select_steady_state_rebalance(&view, compatibility)?.is_some())
+    let live_pairs: Vec<(&IndexMetadata, &PhysicalVectorSegmentDescriptor)> = descriptors
+        .iter()
+        .filter(|(metadata, _)| live.iter().any(|segment| segment.uuid == metadata.uuid))
+        .map(|(metadata, desc)| (metadata, desc))
+        .collect();
+    if live_pairs.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "Logical vector index '{}' must contain at least one segment",
+            name
+        )));
+    }
+    Ok(select_steady_state_rebalance_from_descriptors(
+        dataset,
+        &live_pairs,
+        "optimizing logical vector index",
+    )
+    .await?
+    .is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1072,8 +1098,8 @@ async fn plan_split_vector_index(
             .await;
     }
 
-    let logical_index = dataset
-        .open_logical_vector_index_for_maintenance(field_path, name)
+    let descriptors = dataset
+        .probe_logical_vector_descriptors_for_maintenance(field_path, name)
         .await?;
     // A dormant segment (its fragments all gone) holds nothing to append to,
     // and the single-process optimize drops it along the way. The newest live
@@ -1083,19 +1109,23 @@ async fn plan_split_vector_index(
     let reference = match live.last() {
         Some(reference) if !options.retrain => *reference,
         _ => {
-            let (metadata, index) = logical_index.iter().last().ok_or_else(|| {
-                Error::index(format!(
-                    "logical vector index '{name}' has no physical segments"
-                ))
-            })?;
-            let params = fresh_vector_segment_params(metadata, index.as_ref())?;
+            let params = {
+                let (metadata, desc) = descriptors.last().ok_or_else(|| {
+                    Error::index(format!(
+                        "logical vector index '{name}' has no physical segments"
+                    ))
+                })?;
+                fresh_vector_segment_params_from_descriptor(metadata, desc)?
+            };
+            drop(descriptors);
             return plan_split_rebuild(dataset, name, field_path, segments, params, options, named)
                 .await;
         }
     };
-    if logical_index.iter().any(|(metadata, index)| {
-        metadata.uuid == reference.uuid && index.as_any().is::<LegacyIvfIndex>()
-    }) {
+    if descriptors
+        .iter()
+        .any(|(metadata, desc)| metadata.uuid == reference.uuid && desc.is_legacy())
+    {
         return skip_unless_named(
             name,
             named,
@@ -1106,11 +1136,11 @@ async fn plan_split_vector_index(
     // New rows would be indexed next to every live segment, and the index
     // cannot be searched while one of them is unreadable.
     if !fragments.is_empty() {
-        for (metadata, index) in logical_index.iter() {
+        for (metadata, desc) in &descriptors {
             if !live.iter().any(|segment| segment.uuid == metadata.uuid) {
                 continue;
             }
-            match check_legacy_segment_readable(index.as_ref()) {
+            match desc.check_legacy_readable() {
                 Err(Error::NotSupported { source, .. }) => {
                     return skip_unless_named(name, named, &source.to_string());
                 }
@@ -1132,18 +1162,20 @@ async fn plan_split_vector_index(
     let absorbed = absorbable(dataset, name, reference, absorbed).await?;
     if !absorbed.is_empty() {
         // Segments merge physically only when they share one model.
-        let pairs = logical_index
+        let candidate_descs: Vec<&PhysicalVectorSegmentDescriptor> = descriptors
             .iter()
             .filter(|(metadata, _)| {
                 metadata.uuid == reference.uuid
                     || absorbed.iter().any(|segment| segment.uuid == metadata.uuid)
             })
-            .map(|(metadata, index)| (metadata.clone(), index.clone()))
+            .map(|(_, desc)| desc)
             .collect();
-        let candidates =
-            LogicalVectorIndex::try_new(name.to_string(), field_path.to_string(), pairs)?;
-        let compatibility =
-            vector_segment_compatibility(&candidates.as_ivf()?, "planning distributed optimize")?;
+        let compatibility = check_vector_descriptors_compatibility(
+            dataset,
+            &candidate_descs,
+            "planning distributed optimize",
+        )
+        .await?;
         if compatibility != VectorSegmentCompatibility::SharedModel {
             return Err(Error::index(format!(
                 "Optimize index '{name}': the segments absorbed by num_indices_to_merge do \
@@ -1152,6 +1184,7 @@ async fn plan_split_vector_index(
             )));
         }
     }
+    drop(descriptors);
     Ok(Some(SplitInputs {
         reference: reference.clone(),
         fragments,
@@ -1171,10 +1204,20 @@ async fn plan_split_scalar_index(
     named: bool,
 ) -> Result<Option<SplitInputs>> {
     let last = *segments.last().expect("an index has at least one segment");
+    let last =
+        scalar::json::reference_with_learned_type(dataset, field_path, last, segments).await?;
     let reference_index = dataset
         .open_scalar_index_for_maintenance(field_path, &last.uuid, &NoOpMetricsCollector)
         .await?;
-    if reference_index.update_criteria().requires_old_data {
+    if reference_index.update_criteria().requires_old_data
+        || scalar::json::needs_type_rebuild(
+            dataset,
+            field_path,
+            reference_index.as_ref(),
+            scalar::TrainingRows::Fragments(fragments.clone()),
+        )
+        .await?
+    {
         return skip_unless_named(
             name,
             named,
@@ -1554,6 +1597,7 @@ impl OptimizeIndexTask {
         dataset: &Dataset,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Option<IndexSegmentResult>> {
+        lance_index::resources::admission::check_unscoped_index_build("optimize build task")?;
         let mut options = OptimizeOptions::default().progress(progress);
         options.num_indices_to_merge = self.num_indices_to_merge;
         options.enable_partition_rebalancing = self.enable_partition_rebalancing;
@@ -1660,6 +1704,7 @@ impl OptimizeIndexTask {
                 let segment = super::fts_covering::rebuild_segment(
                     &dataset,
                     &self.reference,
+                    &selected,
                     bitmap,
                     options.progress.clone(),
                 )
@@ -1729,6 +1774,7 @@ impl OptimizeIndexMerge {
         task_results: &[IndexSegmentResult],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<Option<IndexSegmentResult>> {
+        lance_index::resources::admission::check_unscoped_index_build("optimize merge task")?;
         let mut inputs = self.old_segments.clone();
         let mut from_tasks = 0;
         let mut replaces: Vec<Uuid> = self
@@ -1813,6 +1859,17 @@ async fn merge_vector_segments(
     // A task result passed twice (a retried task, say) would index its rows
     // twice; the scalar merge refuses overlapping inputs the same way.
     let covered_fragments = validate_segment_metadata(&last.name, &inputs)?;
+    let live_coverage = &covered_fragments & dataset.table_state.fragment_bitmap.as_ref();
+    if let Some(merged) = super::vector::merge::refresh_merge(
+        dataset,
+        &inputs,
+        &live_coverage,
+        &OptimizeOptions::merge(inputs.len()).progress(progress.clone()),
+    )
+    .await?
+    {
+        return Ok(merged);
+    }
     let field_path = dataset.schema().field_path(field_id)?;
     let mut pairs = Vec::with_capacity(inputs.len());
     for metadata in &inputs {
@@ -1828,11 +1885,18 @@ async fn merge_vector_segments(
         pairs.push((metadata.clone(), index));
     }
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
-    let (uuid, merged_count, files) = optimize_vector_indices(
+    let super::vector::ivf::VectorIndexOptimizeResult {
+        uuid,
+        indices_merged: merged_count,
+        files,
+        refreshed_at,
+    } = optimize_vector_indices(
         dataset.clone(),
         Option::<
-            lance_io::stream::RecordBatchStreamAdapter<
-                futures::stream::Empty<Result<arrow_array::RecordBatch>>,
+            super::vector::ivf::VectorIndexInput<
+                lance_io::stream::RecordBatchStreamAdapter<
+                    futures::stream::Empty<Result<arrow_array::RecordBatch>>,
+                >,
             >,
         >::None,
         &field_path,
@@ -1852,11 +1916,13 @@ async fn merge_vector_segments(
         name: last.name.clone(),
         fields: last.fields.clone(),
         covering_fields: last.covering_fields.clone(),
-        dataset_version: inputs
-            .iter()
-            .map(|metadata| metadata.dataset_version)
-            .min()
-            .unwrap_or(dataset.manifest.version),
+        dataset_version: refreshed_at.unwrap_or_else(|| {
+            inputs
+                .iter()
+                .map(|metadata| metadata.dataset_version)
+                .min()
+                .unwrap_or(dataset.manifest.version)
+        }),
         // Split plans exclude legacy writers and tagged histories. The writer
         // drops postings from fragments retired at the plan's read version.
         fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
@@ -1908,6 +1974,10 @@ async fn commit_optimize_indices_with_config(
     options: &OptimizeOptions,
     commit_config: &CommitConfig,
 ) -> Result<()> {
+    options.index_build_options.validate()?;
+    options
+        .index_build_options
+        .require_unbounded("commit optimize indices")?;
     if results.is_empty() {
         let indices = load_all_indices(dataset).await?;
         if !dataset.mem_wal_catch_up_would_advance(&indices)?
@@ -2124,7 +2194,7 @@ mod tests {
     use lance_linalg::distance::MetricType;
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_testing::datagen::generate_random_array;
-    use object_store::ObjectStoreExt;
+
     use prost::Message;
 
     use crate::dataset::builder::DatasetBuilder;
@@ -2253,9 +2323,9 @@ mod tests {
                     .map(move |file| (was_indexed, file.path.clone()))
             })
             .collect::<Vec<_>>();
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let results = execute_plan(&dataset, &plan).await;
-        let io = dataset.table_state.object_store.io_stats_incremental();
+        let io = dataset.table_state.storage.io_stats_incremental();
         let was_read = |file: &str| {
             io.requests
                 .iter()
@@ -2459,7 +2529,7 @@ mod tests {
     fn read_paths(dataset: &Dataset) -> Vec<String> {
         dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .iter()
@@ -2709,7 +2779,13 @@ mod tests {
         let test_dir = TempStrDir::default();
         let mut dataset = write_dataset(&test_dir, 1000, 500).await;
         if hnsw_rq {
-            let (ivf, hnsw) = (IvfBuildParams::new(2), HnswBuildParams::default());
+            // The test checks which segments the plan builds, not search
+            // quality, so a sparse graph is enough.
+            let hnsw = HnswBuildParams::default()
+                .max_level(2)
+                .num_edges(8)
+                .ef_construction(16);
+            let ivf = IvfBuildParams::new(2);
             let rq = RQBuildParams::default();
             let params = VectorIndexParams::with_ivf_hnsw_rq_params(MetricType::L2, ivf, hnsw, rq);
             let name = Some(VECTOR_INDEX.to_string());
@@ -3076,7 +3152,7 @@ mod tests {
             .await
             .unwrap();
         if restore_after_merge {
-            assert_eq!(merged.dataset_version, build_version);
+            assert_eq!(merged.dataset_version, dataset.version_id());
             dataset
                 .checkout_version(build_version)
                 .await
@@ -3178,11 +3254,13 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let merged = later
+        let mut merged = later
             .merge_existing_index_segments(vec![first.clone(), second])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
+        // Reproduce a historical writer that stamped the oldest source version.
+        merged.dataset_version = base.version_id();
         assert_eq!(
             merged.fragment_bitmap,
             Some(RoaringBitmap::from_iter([0, 1]))
@@ -3290,11 +3368,14 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let stale = other
+        let mut stale = other
             .merge_existing_index_segments(vec![first.clone(), second.clone()])
             .await
             .unwrap();
-        assert_eq!(stale.dataset_version, base.version_id());
+        assert_eq!(stale.dataset_version, other.version_id());
+        // Reproduce a historical writer that hid the detached build behind
+        // its oldest input. The version guard alone cannot reject this file.
+        stale.dataset_version = base.version_id();
         let sources = RoaringBitmap::from_iter([0, 1]);
         assert_eq!(stale.fragment_bitmap.as_ref(), Some(&sources));
         if !with_receipt {
@@ -3302,12 +3383,7 @@ mod tests {
                 .indices_dir()
                 .join(stale.uuid.to_string())
                 .join(STAGED_COVERAGE_FILE);
-            base.table_state
-                .object_store
-                .inner
-                .delete(&receipt)
-                .await
-                .unwrap();
+            base.table_state.storage.delete(&receipt).await.unwrap();
         }
 
         let publish = |index, detached| {
@@ -3405,11 +3481,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::attached(false)]
-    #[case::detached(true)]
+    #[case::attached(false, false)]
+    #[case::rebased(false, true)]
+    #[case::detached(true, false)]
     #[tokio::test]
     async fn test_srid_fri_raw_publication_checks_rewritten_sources(
         #[case] detached: bool,
+        #[case] is_rebased: bool,
         #[values(IndexType::ZoneMap, IndexType::BTree)] index_type: IndexType,
     ) {
         let dir = TempStrDir::default();
@@ -3463,6 +3541,13 @@ mod tests {
         reuse.remap_fragment_bitmap(&mut projected).unwrap();
         assert_eq!(&projected, base.fragment_bitmap().as_ref());
 
+        if is_rebased {
+            let mut concurrent = base.clone();
+            concurrent
+                .update_config([("concurrent", "true")])
+                .await
+                .unwrap();
+        }
         let publish = |index| {
             CommitBuilder::new(Arc::new(base.clone()))
                 .with_detached(detached)
@@ -3490,7 +3575,10 @@ mod tests {
             "{error}"
         );
         let latest = Dataset::open(uri).await.unwrap();
-        assert_eq!(latest.version_id(), base.version_id());
+        assert_eq!(
+            latest.version_id(),
+            base.version_id() + u64::from(is_rebased)
+        );
         assert!(
             latest
                 .load_indices_by_name(SCALAR_INDEX)
@@ -3767,12 +3855,19 @@ mod tests {
     #[tokio::test]
     async fn test_srid_fri_merge_after_local_zonemap_optimize(#[case] index_type: IndexType) {
         let dir = TempStrDir::default();
-        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let mut dataset = write_srid_dataset(dir.as_str(), 2).await;
+        // A zone is larger than a written fragment but smaller than the
+        // compacted pair.
+        let zone_rows = SRID_FRAGMENT_ROWS + 3;
         let params = match index_type {
             IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
-                .with_params(&serde_json::json!({"rows_per_zone": 80, "store_null_bitmap": true})),
+                .with_params(
+                    &serde_json::json!({"rows_per_zone": zone_rows, "store_null_bitmap": true}),
+                ),
             IndexType::BloomFilter => ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter)
-                .with_params(&serde_json::json!({"number_of_items": 80, "probability": 0.01})),
+                .with_params(
+                    &serde_json::json!({"number_of_items": zone_rows, "probability": 0.01}),
+                ),
             other => unreachable!("unexpected index type {other:?}"),
         };
         dataset
@@ -3800,7 +3895,7 @@ mod tests {
         let compacted = dataset.fragment_bitmap().as_ref().clone();
         assert_eq!(compacted.len(), 1);
         assert!(compacted.is_disjoint(original.fragment_bitmap.as_ref().unwrap()));
-        append(&mut dataset, 50, 50).await;
+        append(&mut dataset, SRID_FRAGMENT_ROWS, SRID_FRAGMENT_ROWS).await;
         dataset
             .optimize_indices(&OptimizeOptions::merge(1))
             .await
@@ -3840,7 +3935,7 @@ mod tests {
             merged.fragment_bitmap.as_ref(),
             Some(dataset.fragment_bitmap().as_ref())
         );
-        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+        let mut published = CommitBuilder::new(Arc::new(dataset.clone()))
             .execute(Transaction::new(
                 dataset.version_id(),
                 Operation::CreateIndex {
@@ -3851,23 +3946,51 @@ mod tests {
             ))
             .await
             .unwrap();
-        let nulls: Vec<_> = (0..150).filter(|&id| value_is_null(id)).collect();
+        let num_rows = 3 * SRID_FRAGMENT_ROWS as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
-        for v in 0..150 {
+        for v in 0..num_rows {
             let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
             assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
         }
+
+        // The merge materialized the new addresses but kept the old zone boundaries.
+        // A subsequent worker must be able to carry them into a current-version output.
+        let appended_rows = 8;
+        append(&mut published, appended_rows, appended_rows).await;
+        let options = OptimizeOptions::merge(1);
+        let plan = plan_optimize_indices(&published, &options).await.unwrap();
+        let results = execute_plan(&published, &plan).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].segment.dataset_version, published.version_id());
+        let mut driver = Dataset::open(dir.as_str()).await.unwrap();
+        commit_optimize_indices(&mut driver, results, &options)
+            .await
+            .unwrap();
+        let num_rows = num_rows + appended_rows as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
+        assert_srid_index_ids(&driver, index_type, "value IS NULL", &nulls).await;
     }
 
-    async fn write_srid_dataset(uri: &str, num_rows: usize) -> Dataset {
-        let rows = batch(0, num_rows);
+    /// Rows in each fragment [`write_srid_dataset`] writes: enough for a
+    /// fragment to have rows between its first and last.
+    const SRID_FRAGMENT_ROWS: usize = 5;
+
+    /// The id, and original value, of the row at `offset` in `fragment` of a
+    /// [`write_srid_dataset`] table.
+    fn srid_id(fragment: u64, offset: u64) -> i32 {
+        (fragment as usize * SRID_FRAGMENT_ROWS) as i32 + offset as i32
+    }
+
+    async fn write_srid_dataset(uri: &str, num_fragments: usize) -> Dataset {
+        let rows = batch(0, num_fragments * SRID_FRAGMENT_ROWS);
         let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
         Dataset::write(
             reader,
             uri,
             Some(WriteParams {
                 enable_stable_row_ids: true,
-                ..params(50)
+                ..params(SRID_FRAGMENT_ROWS)
             }),
         )
         .await
@@ -3899,7 +4022,7 @@ mod tests {
             .join(segment.uuid.to_string())
             .join(super::super::provenance::STAGED_COVERAGE_FILE);
         dataset
-            .object_store_for_index(segment)
+            .storage_for_index(segment)
             .await
             .unwrap()
             .delete(&proof)
@@ -3921,7 +4044,9 @@ mod tests {
         #[case] with_receipt: bool,
     ) {
         let dir = TempStrDir::default();
-        let mut base = write_srid_dataset(dir.as_str(), 100).await;
+        let mut base = write_srid_dataset(dir.as_str(), 2).await;
+        let rewritten_id = srid_id(1, 3);
+        let original = format!("value = {rewritten_id}");
         base.create_index(
             &["id"],
             IndexType::BTree,
@@ -3938,11 +4063,13 @@ mod tests {
             base.clone()
         };
         let second = staged_value_index(&mut current, index_type, vec![1]).await;
-        let merged = current
+        let mut merged = current
             .merge_existing_index_segments(vec![first, second])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, current.version_id());
+        // Exercise publication of older merges stamped with their earliest input.
+        merged.dataset_version = base.version_id();
         let physical = RoaringBitmap::from_iter([0, 1]);
         assert_eq!(merged.fragment_bitmap.as_ref(), Some(&physical));
         if !with_receipt {
@@ -3987,7 +4114,7 @@ mod tests {
             .await;
         if restore {
             if let Ok(published) = &result {
-                assert_srid_index_ids(published, index_type, "value = 53", &[53]).await;
+                assert_srid_index_ids(published, index_type, &original, &[rewritten_id]).await;
                 assert_srid_index_ids(published, index_type, "value = 555", &[]).await;
             }
             let error = result.unwrap_err();
@@ -4001,7 +4128,7 @@ mod tests {
             let latest = Dataset::open(dir.as_str()).await.unwrap();
             assert_eq!(latest.version_id(), current.version_id());
             assert!(segments(&latest, SCALAR_INDEX).await.is_empty());
-            assert_eq!(ids_where(&current, "value = 53").await, vec![53]);
+            assert_eq!(ids_where(&current, &original).await, vec![rewritten_id]);
             assert!(ids_where(&current, "value = 555").await.is_empty());
             return;
         }
@@ -4023,20 +4150,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remerged.fragment_bitmap.as_ref(), Some(live));
-        let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
+        let num_rows = 2 * SRID_FRAGMENT_ROWS as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
         if index_type == IndexType::BTree {
-            let (original, updated): (&[i32], &[i32]) =
-                if rewrite { (&[], &[53]) } else { (&[53], &[]) };
-            assert_srid_index_ids(&published, index_type, "value = 53", original).await;
-            assert_srid_index_ids(&published, index_type, "value = 555", updated).await;
+            let ids = [rewritten_id];
+            let (original_ids, updated_ids): (&[i32], &[i32]) =
+                if rewrite { (&[], &ids) } else { (&ids, &[]) };
+            assert_srid_index_ids(&published, index_type, &original, original_ids).await;
+            assert_srid_index_ids(&published, index_type, "value = 555", updated_ids).await;
         }
     }
 
     #[tokio::test]
     async fn test_srid_btree_merge_keeps_coverage_for_caller_uuid_without_fri() {
         let dir = TempStrDir::default();
-        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let mut dataset = write_srid_dataset(dir.as_str(), 2).await;
         let index_type = IndexType::BTree;
         let uuid = Uuid::new_v4();
         let source = CreateIndexBuilder::new(
@@ -4065,7 +4194,7 @@ mod tests {
             .join(STAGED_COVERAGE_FILE);
         assert!(
             !dataset
-                .object_store_for_index(&merged)
+                .storage_for_index(&merged)
                 .await
                 .unwrap()
                 .exists(&receipt)
@@ -4084,11 +4213,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(coverage(&segments(&published, SCALAR_INDEX).await), *live);
-        let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
-        let non_nulls: Vec<_> = (0..100).filter(|&id| !value_is_null(id)).collect();
+        let num_rows = 2 * SRID_FRAGMENT_ROWS as i32;
+        let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
+        let non_nulls: Vec<_> = (0..num_rows).filter(|&id| !value_is_null(id)).collect();
         assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
         assert_srid_index_ids(&published, index_type, "value IS NOT NULL", &non_nulls).await;
-        for v in 0..100 {
+        for v in 0..num_rows {
             let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
             assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
         }
@@ -4159,26 +4289,28 @@ mod tests {
             ids
         }
 
+        /// Indexed and unindexed scans agree with the values written. Equality
+        /// filters cover only rows whose answer depends on which fragment, and
+        /// so which index segment, holds them: each fragment's first and last
+        /// row, the rewritten row, and a null row.
         async fn assert_full_scan_parity(dataset: &Dataset) {
-            let nulls: Vec<_> = (0..200).filter(|&id| value_is_null(id)).collect();
-            let non_nulls: Vec<_> = (0..200).filter(|&id| !value_is_null(id)).collect();
-            for (filter, expected) in [
-                ("value IS NULL", nulls.as_slice()),
-                ("value IS NOT NULL", non_nulls.as_slice()),
-                ("value = 53", &[53][..]),
-                ("value = 555", &[][..]),
-            ] {
-                let flat = scan_ids(dataset, filter, false).await;
-                let indexed = scan_ids(dataset, filter, true).await;
-                assert_eq!(flat, expected, "flat scan mismatch for {filter}");
-                assert_eq!(
-                    indexed, flat,
-                    "indexed vs flat scan mismatch for {filter}: indexed={indexed:?}, flat={flat:?}"
-                );
-            }
-            for v in 0..200 {
-                let filter = format!("value = {v}");
-                let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
+            let num_rows = 4 * SRID_FRAGMENT_ROWS as i32;
+            let nulls: Vec<_> = (0..num_rows).filter(|&id| value_is_null(id)).collect();
+            let non_nulls: Vec<_> = (0..num_rows).filter(|&id| !value_is_null(id)).collect();
+            let last = SRID_FRAGMENT_ROWS as u64 - 1;
+            let rows = (0..4)
+                .flat_map(|fragment| [srid_id(fragment, 0), srid_id(fragment, last)])
+                .chain([srid_id(1, 3), nulls[0]]);
+            let mut filters = vec![
+                ("value IS NULL".to_string(), nulls.clone()),
+                ("value IS NOT NULL".to_string(), non_nulls),
+                ("value = 555".to_string(), vec![]),
+            ];
+            filters.extend(rows.map(|id| {
+                let expected = if value_is_null(id) { vec![] } else { vec![id] };
+                (format!("value = {id}"), expected)
+            }));
+            for (filter, expected) in filters {
                 let flat = scan_ids(dataset, &filter, false).await;
                 let indexed = scan_ids(dataset, &filter, true).await;
                 assert_eq!(flat, expected, "flat scan mismatch for {filter}");
@@ -4190,7 +4322,7 @@ mod tests {
         }
 
         let dir = TempStrDir::default();
-        let mut attached = write_srid_dataset(dir.as_str(), 200).await;
+        let mut attached = write_srid_dataset(dir.as_str(), 4).await;
         let btree_params = srid_test_index_params(IndexType::BTree);
         attached
             .create_index(
@@ -4215,7 +4347,7 @@ mod tests {
                     Operation::Delete {
                         updated_fragments: vec![],
                         deleted_fragment_ids: vec![0],
-                        predicate: "id < 50".to_string(),
+                        predicate: format!("id < {SRID_FRAGMENT_ROWS}"),
                     },
                     None,
                 ))
@@ -4409,7 +4541,9 @@ mod tests {
             coverage(&segments(&v0_published, SCALAR_INDEX).await),
             compacted
         );
-        assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 53", &[53]).await;
+        let rewritten_id = srid_id(1, 3);
+        let original = format!("value = {rewritten_id}");
+        assert_srid_index_ids(&v0_published, IndexType::BTree, &original, &[rewritten_id]).await;
         assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 555", &[]).await;
         assert_full_scan_parity(&v0_published).await;
     }
@@ -4430,7 +4564,7 @@ mod tests {
         use lance_index::scalar::{SargableQuery, SearchResult};
 
         let dir = TempStrDir::default();
-        let mut restored = write_srid_dataset(dir.as_str(), 200).await;
+        let mut restored = write_srid_dataset(dir.as_str(), 4).await;
         let index_type = IndexType::BTree;
         restored
             .create_index(
@@ -4454,11 +4588,13 @@ mod tests {
             rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
         };
         let second = staged_value_index(&mut updated, index_type, vec![1]).await;
-        let stale = updated
+        let mut stale = updated
             .merge_existing_index_segments(vec![first, second])
             .await
             .unwrap();
-        assert_eq!(stale.dataset_version, restored.version_id());
+        assert_eq!(stale.dataset_version, updated.version_id());
+        // Keep exercising source validation for merges from older writers.
+        stale.dataset_version = restored.version_id();
         let kept_live = RoaringBitmap::from_iter([0, 1]);
         let actual_coverage = if detached {
             // The attached history cannot prove fragment 0 on the detached
@@ -4551,9 +4687,15 @@ mod tests {
             coverage(&segments(&published, SCALAR_INDEX).await),
             expected
         );
-        assert_srid_index_ids(&published, index_type, "value = 53", &[53]).await;
-        assert_srid_index_ids(&published, index_type, "value = 555", &[]).await;
-        assert_srid_index_ids(&published, index_type, "value = 103", &[103]).await;
+        let rewritten_id = srid_id(1, 3);
+        let moved_id = srid_id(2, 3);
+        for (filter, expected) in [
+            (format!("value = {rewritten_id}"), vec![rewritten_id]),
+            ("value = 555".to_string(), vec![]),
+            (format!("value = {moved_id}"), vec![moved_id]),
+        ] {
+            assert_srid_index_ids(&published, index_type, &filter, &expected).await;
+        }
     }
 
     async fn assert_srid_index_ids(
@@ -4581,7 +4723,7 @@ mod tests {
         }
     }
 
-    /// A merge stamps its oldest input's version but can hold values written
+    /// A historical merge can carry its oldest input's version with values written
     /// after it. Merged again on that version, it must not be certified as
     /// built there: a restore to that version would then serve the newer values.
     #[rstest::rstest]
@@ -4604,25 +4746,15 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let merged = later
+        let mut merged = later
             .merge_existing_index_segments(vec![first, new])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
+        // Simulate a historical merge with or without a record of its actual build.
+        merged.dataset_version = base.version_id();
         if delete_record {
-            // Older writers did not record the merge's build snapshot.
-            let proof = later
-                .indice_files_dir(&merged)
-                .unwrap()
-                .join(merged.uuid.to_string())
-                .join(super::super::provenance::STAGED_COVERAGE_FILE);
-            later
-                .object_store_for_index(&merged)
-                .await
-                .unwrap()
-                .delete(&proof)
-                .await
-                .unwrap();
+            remove_staged_coverage_receipt(&later, &merged).await;
         }
 
         let remerged = base
@@ -4691,11 +4823,13 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        let merged = later
+        let mut merged = later
             .merge_existing_index_segments(vec![first, new])
             .await
             .unwrap();
-        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
+        // Reproduce a historical writer that stamped the oldest source version.
+        merged.dataset_version = base.version_id();
         assert_eq!(
             merged.fragment_bitmap,
             Some(RoaringBitmap::from_iter([0, 1]))
@@ -4707,7 +4841,7 @@ mod tests {
             .join(merged.uuid.to_string())
             .join(super::super::provenance::STAGED_COVERAGE_FILE);
         later
-            .object_store_for_index(&merged)
+            .storage_for_index(&merged)
             .await
             .unwrap()
             .delete(&proof)
@@ -4822,7 +4956,7 @@ mod tests {
             .await
             .unwrap();
         let uuid = merged.uuid;
-        assert_eq!(merged.dataset_version, restored.version_id());
+        assert_eq!(merged.dataset_version, later.version_id());
         if remove_receipt {
             let receipt = later
                 .indice_files_dir(&merged)
@@ -4830,7 +4964,7 @@ mod tests {
                 .join(uuid.to_string())
                 .join(super::super::provenance::STAGED_COVERAGE_FILE);
             later
-                .object_store_for_index(&merged)
+                .storage_for_index(&merged)
                 .await
                 .unwrap()
                 .delete(&receipt)
@@ -4992,13 +5126,18 @@ mod tests {
             .unwrap()
     }
 
+    enum StagedBuild {
+        BeforeOverlay,
+        AfterOverlay,
+        Merge,
+    }
+
     #[rstest::rstest]
-    #[case::merge_keeps_pre_overlay_entries(false)]
-    #[case::build_indexes_overlay_values(true)]
+    #[case::pre_overlay_entries(StagedBuild::BeforeOverlay)]
+    #[case::build_indexes_overlay_values(StagedBuild::AfterOverlay)]
+    #[case::merge_refreshes_overlay_values(StagedBuild::Merge)]
     #[tokio::test]
-    async fn test_v0_staged_btree_coverage_after_overlay_is_folded(
-        #[case] build_after_overlay: bool,
-    ) {
+    async fn test_v0_staged_btree_coverage_after_overlay_is_folded(#[case] build: StagedBuild) {
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -5015,23 +5154,37 @@ mod tests {
                 .unwrap();
         }
         let mut current = overlay_value(&dataset).await;
-        let staged = if build_after_overlay {
-            CreateIndexBuilder::new(&mut current, &["value"], IndexType::BTree, &params)
-                .execute_uncommitted()
-                .await
-                .unwrap()
-        } else {
-            let registered = segments(&current, SCALAR_INDEX).await;
-            assert_eq!(coverage(&registered), RoaringBitmap::from_iter([0, 1]));
-            current
-                .merge_existing_index_segments(registered)
-                .await
-                .unwrap()
+        let staged = match build {
+            StagedBuild::BeforeOverlay => {
+                // Historical merges could copy old entries while recording a
+                // receipt for the newer snapshot on which they ran.
+                let staged =
+                    CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+                        .execute_uncommitted()
+                        .await
+                        .unwrap();
+                super::super::provenance::record_written_coverage(&current, &staged)
+                    .await
+                    .unwrap();
+                staged
+            }
+            StagedBuild::AfterOverlay => {
+                CreateIndexBuilder::new(&mut current, &["value"], IndexType::BTree, &params)
+                    .execute_uncommitted()
+                    .await
+                    .unwrap()
+            }
+            StagedBuild::Merge => {
+                let registered = segments(&current, SCALAR_INDEX).await;
+                assert_eq!(coverage(&registered), RoaringBitmap::from_iter([0, 1]));
+                current
+                    .merge_existing_index_segments(registered)
+                    .await
+                    .unwrap()
+            }
         };
-        assert_eq!(
-            staged.dataset_version == current.version_id(),
-            build_after_overlay
-        );
+        let refreshed = !matches!(build, StagedBuild::BeforeOverlay);
+        assert_eq!(staged.dataset_version == current.version_id(), refreshed);
         assert_eq!(
             staged.fragment_bitmap,
             Some(RoaringBitmap::from_iter([0, 1]))
@@ -5084,7 +5237,7 @@ mod tests {
             );
             assert_eq!(ids_where(&current, filter).await, expected, "{filter}");
         }
-        let expected = if build_after_overlay {
+        let expected = if refreshed {
             destination
         } else {
             RoaringBitmap::new()
@@ -7229,9 +7382,9 @@ mod tests {
             .iter()
             .flat_map(|fragment| fragment.files.iter().map(|file| &file.path))
             .collect::<Vec<_>>();
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let results = execute_plan(&dataset, &plan).await;
-        let reads = dataset.table_state.object_store.io_stats_incremental();
+        let reads = dataset.table_state.storage.io_stats_incremental();
         assert!(
             reads.requests.iter().all(|request| {
                 !indexed_files

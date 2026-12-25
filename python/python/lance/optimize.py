@@ -184,6 +184,14 @@ class CompactionOptions(TypedDict, total=False):
     defer_index_remap: Optional[bool]
     """
     Whether to defer index remapping during compaction (default: False).
+
+    On a dataset with stable row IDs, every index must store row addresses
+    and apply the fragment reuse index. JSON, FM and MinHash LSH indices
+    block deferred remapping even when they store row addresses. Vector
+    indices store stable row IDs by default. The first deferred compaction makes
+    the dataset unreadable by Lance releases older than 17. See the
+    ``defer_index_remap`` argument of ``DatasetOptimizer.compact_files`` for
+    the details.
     """
     max_source_fragments: Optional[int]
     """

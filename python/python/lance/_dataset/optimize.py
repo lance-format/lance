@@ -140,6 +140,24 @@ class DatasetOptimizer:
         defer_index_remap: bool, optional
             Whether to defer index remapping during compaction. If not specified,
             uses the manifest config value, or False.
+
+            A dataset with stable row IDs can defer remapping only if every index
+            stores row addresses and applies the fragment reuse index. The
+            ``results_are_row_addrs`` flag in the ``segment_formats`` of
+            ``dataset.stats.index_stats(name)`` checks only the first requirement.
+            JSON (even over BTree), FM and MinHash LSH indices block deferred
+            remapping even when this flag is True. Rebuilding the same index
+            type does not help. Vector indices store stable row IDs by default
+            on these datasets.
+
+            If either requirement fails, the error lists the blocking indices.
+            Set ``defer_index_remap=False`` for eager compaction only if there
+            are no pending remaps from an earlier compaction.
+
+            The first deferred compaction on a dataset with stable row IDs also
+            sets a feature flag. Lance releases older than 17 cannot open that
+            version or any later one, even after the fragment reuse index is
+            cleaned up.
         num_threads: int, optional
             The number of threads to use when performing compaction. If not
             specified, defaults to the number of cores on the machine.
@@ -408,6 +426,13 @@ class DatasetOptimizer:
             The number of fragments whose deletion vector moved into the
             manifest. Nothing is committed when it is zero.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+
         Examples
         --------
         >>> import lance
@@ -614,6 +639,13 @@ class DatasetOptimizer:
             Config options for automatic cleanup of the dataset.
             If set, dataset's old versions will be automatically
             cleaned up according to this parameter.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._dataset._ds.update_config(
             {
@@ -623,7 +655,15 @@ class DatasetOptimizer:
         )
 
     def disable_auto_cleanup(self, **kwargs):
-        """Disable every automatic cleanup activation form."""
+        """Disable every automatic cleanup activation form.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+        """
         config = self._dataset.config()
         keys = [
             "lance.auto_cleanup.interval",

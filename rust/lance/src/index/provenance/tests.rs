@@ -70,7 +70,6 @@ async fn test_a_compaction_is_dated_by_its_own_commit_record() {
         )
         .await
         .unwrap();
-    let sources = all_fragment_ids(&dataset);
     compact_files(
         &mut dataset,
         CompactionOptions {
@@ -83,39 +82,34 @@ async fn test_a_compaction_is_dated_by_its_own_commit_record() {
     .await
     .unwrap();
     let committed = dataset.manifest.version;
-    let recorded = dataset
+    let reuse = dataset
         .open_frag_reuse_index(&NoOpMetricsCollector)
         .await
         .unwrap()
-        .expect("a deferred compaction records itself")
-        .details
-        .versions[0]
-        .dataset_version;
-    let produced = all_fragment_ids(&dataset);
+        .expect("a deferred compaction records itself");
+    let version = &reuse.details.versions[0];
+    let recorded = version.dataset_version;
+    let produced = version.groups.iter().collect::<Vec<_>>();
+    let mut reversed = version.groups[0].clone();
+    std::mem::swap(&mut reversed.old_frags, &mut reversed.new_frags);
     let reader = RecordBatchIterator::new(vec![Ok(batch(4..6))], schema);
     dataset.append(reader, None).await.unwrap();
 
-    let history = History::new(&dataset).await.unwrap();
+    let mut history = History::new(&dataset).await.unwrap();
     assert_eq!(
-        history
-            .rewrite_commit(recorded, produced.iter().copied())
-            .await
-            .unwrap(),
+        history.rewrite_commit(recorded, &produced).await.unwrap(),
         Some(committed)
     );
     assert_eq!(
         history
-            .rewrite_commit(recorded, sources.iter().copied())
+            .rewrite_commit(recorded, &[&reversed])
             .await
             .unwrap(),
         None,
         "the commit is a rewrite, but not the one that produced these fragments"
     );
     assert_eq!(
-        history
-            .rewrite_commit(committed, produced.iter().copied())
-            .await
-            .unwrap(),
+        history.rewrite_commit(committed, &produced).await.unwrap(),
         None,
         "the commit after this version is an append, not a rewrite"
     );
@@ -986,15 +980,15 @@ impl ModelTable {
     }
 
     /// A `val` segment over `fragments` built at the current version, and the
-    /// values it indexed for each row.
-    fn stage(&self, fragments: &RoaringBitmap) -> (IndexMetadata, HashMap<u32, u32>) {
+    /// build version and value it indexed for each row.
+    fn stage(&self, fragments: &RoaringBitmap) -> (IndexMetadata, HashMap<u32, (u64, u32)>) {
         let indexed = self
             .current()
             .fragments
             .iter()
             .filter(|fragment| fragments.contains(fragment.id as u32))
             .flat_map(ModelFragment::live_rows)
-            .map(|row| (row.token, row.val))
+            .map(|row| (row.token, (self.version, row.val)))
             .collect();
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
@@ -1056,7 +1050,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
     let len = table.next(6);
     table.run(len);
 
-    let segments = [first, second];
+    let mut segments = [first, second];
     let staged_coverage = segments
         .iter()
         .filter_map(|segment| segment.fragment_bitmap.clone())
@@ -1075,25 +1069,39 @@ async fn carry_under_workload(seed: u64) -> u64 {
         history: Arc::new(table.history),
         version,
     };
-    let fresh = fresh_fragments(&latest, &frag_reuse_index, &segments)
-        .await
-        .unwrap();
-    let carried = carry_coverage(
+    let sources = segments.clone();
+    let remap = remap_and_verify_coverage(
         &latest,
         "val_idx",
         &frag_reuse_index,
+        &mut segments,
+        &sources,
         &staged_coverage,
-        &fresh,
     )
+    .await
     .unwrap();
 
+    let carried = segments
+        .iter()
+        .filter_map(|s| s.fragment_bitmap.as_ref())
+        .fold(remap.rescan_fragments, |acc, coverage| acc | coverage);
     for fragment in fragments
         .iter()
         .filter(|fragment| carried.contains(fragment.id as u32))
     {
+        // Model the replacements from this fragment's surviving overlays. Each
+        // row may only be refreshed from an overlay newer than its own source.
+        for overlay in &fragment.overlays {
+            let token = fragment.rows[overlay.offset as usize].token;
+            if let Some((built_at, indexed_value)) = indexed.get_mut(&token)
+                && overlay.committed_version > *built_at
+            {
+                *indexed_value = overlay.val;
+            }
+        }
         for row in fragment.live_rows() {
             assert_eq!(
-                indexed.get(&row.token),
+                indexed.get(&row.token).map(|(_, val)| val),
                 Some(&row.val),
                 "seed {seed} {ops:?}: fragment {} stayed covered, but its row {} changed",
                 fragment.id,
@@ -1105,10 +1113,9 @@ async fn carry_under_workload(seed: u64) -> u64 {
 }
 
 /// Many short workloads of writes, overlays, restores, cleanups and recorded
-/// compactions: coverage carried to the latest version only stays on
-/// fragments whose rows the segments indexed with the values they hold now.
+/// compactions: after applying live overlays, every covered row must match the snapshot.
 #[tokio::test]
-async fn test_carried_coverage_holds_only_unchanged_rows() {
+async fn test_carried_coverage_matches_the_snapshot_after_overlay_refresh() {
     let mut covered = 0;
     for seed in 0..1000 {
         covered += carry_under_workload(seed).await;
@@ -1192,9 +1199,14 @@ async fn test_row_id_index_fresh_after_non_deferred_compaction() {
     assert_eq!(fresh, compacted_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &compacted_fragments);
 }
 
@@ -1235,9 +1247,14 @@ async fn test_row_id_index_fresh_after_pure_rewrite_rows_update() {
     assert_eq!(fresh, live_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &live_fragments);
 }
 
@@ -1286,9 +1303,14 @@ async fn test_row_id_index_fresh_after_whole_fragment_rewrite_rows_update() {
     assert_eq!(fresh, live_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &live_fragments);
 }
 
@@ -1343,9 +1365,14 @@ async fn test_row_id_index_fresh_after_chained_update_and_compaction() {
     assert_eq!(fresh, compacted_fragments);
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(segments[0].fragment_bitmap(), &compacted_fragments);
 }
 
@@ -1392,9 +1419,14 @@ async fn test_row_id_index_rejects_update_modifying_indexed_column() {
     assert_eq!(fresh, RoaringBitmap::from_iter([0, 1]));
 
     let mut segments = [claimed.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         segments[0].fragment_bitmap(),
         &RoaringBitmap::from_iter([0, 1])
@@ -1492,9 +1524,14 @@ async fn test_row_id_index_rejects_in_place_rewrite_before_or_after_compaction()
         );
 
         let mut segments = [claimed.into_index_segment().unwrap()];
-        prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-            .await
-            .unwrap();
+        prune_stale_segment_coverage(
+            &dataset,
+            &mut segments,
+            &RoaringBitmap::new(),
+            StagedCoverageMode::Merge,
+        )
+        .await
+        .unwrap();
         assert!(
             segments[0].fragment_bitmap().is_empty(),
             "rewrite_before={rewrite_before}: {:?}",
@@ -1547,9 +1584,14 @@ async fn test_row_id_index_rejects_inserted_rows_fragment_from_merge_insert() {
     assert_eq!(fresh, RoaringBitmap::from_iter([0, 1]));
 
     let mut segments = [claimed.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         segments[0].fragment_bitmap(),
         &RoaringBitmap::from_iter([0, 1])
@@ -1607,9 +1649,14 @@ async fn test_address_domain_index_does_not_follow_row_id_compaction_moves() {
     assert!(fresh.is_empty());
 
     let mut segments = [claimed.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert!(segments[0].fragment_bitmap().is_empty());
 }
 
@@ -1710,9 +1757,14 @@ async fn test_row_id_index_cleaned_up_intermediate_version_breaks_chain() {
     assert!(fresh.is_empty(), "expected empty fresh set, got {fresh:?}");
 
     let mut segments = [idx.into_index_segment().unwrap()];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
     assert!(
         segments[0].fragment_bitmap().is_empty(),
         "expected unverified compacted fragment to be pruned, got {:?}",
@@ -1964,9 +2016,14 @@ async fn test_prune_stale_segment_coverage_shared_history_isolates_multiple_segm
         vec_a_idx.into_index_segment().unwrap(),
         vec_b_idx.into_index_segment().unwrap(),
     ];
-    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
-        .await
-        .unwrap();
+    prune_stale_segment_coverage(
+        &dataset,
+        &mut segments,
+        &RoaringBitmap::new(),
+        StagedCoverageMode::Merge,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         segments[0].fragment_bitmap(),
@@ -2083,6 +2140,11 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
     let table = MemoryTable {
         history: Arc::new(MemoryHistory {
             manifests,
+            rewrites: rewritten_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (2 * i as u64 + 2, HashSet::from([id])))
+                .collect(),
             operations,
             ..Default::default()
         }),
@@ -2116,7 +2178,7 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
     .await
     .unwrap();
 
-    let mut expected = RoaringBitmap::from_iter(rewritten_ids);
+    let mut expected = RoaringBitmap::from_iter(rewritten_ids.iter().copied());
     expected.remove(mutated_id as u32);
     assert_eq!(fresh, expected);
     assert_eq!(history.snapshots.len(), 1);
@@ -2128,6 +2190,59 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
         "expected bounded peak snapshots during replay and final validation, got {}",
         history.peak_snapshots
     );
+
+    // Replay the same moves through deferred compaction, both with the
+    // physical input IDs and with an already projected manifest bitmap.
+    let digest = |id| FragDigest {
+        id,
+        physical_rows: 1,
+        num_deleted_rows: 0,
+    };
+    let versions = rewritten_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| FragReuseVersion {
+            dataset_version: 2 * i as u64 + 1,
+            groups: vec![FragReuseGroup {
+                changed_row_addrs: Vec::new(),
+                old_frags: vec![digest(i as u64)],
+                new_frags: vec![digest(u64::from(id))],
+            }],
+        })
+        .collect();
+    let reuse = CompactFragReuseIndex::from_row_id_maps(
+        Uuid::nil(),
+        vec![],
+        FragReuseIndexDetails { versions },
+    );
+    let outputs = RoaringBitmap::from_iter(rewritten_ids);
+    for bitmap in [(0..initial_count as u32).collect(), outputs.clone()] {
+        let mut history = History::new(&table).await.unwrap();
+        let sources = [IndexMetadata {
+            fragment_bitmap: Some(bitmap),
+            ..segment.clone()
+        }];
+        let before = table.history.checkout_calls.load(Ordering::Relaxed);
+        let (retained, rescan) =
+            merge_fragment_claims(&mut history, &reuse, &sources, &sources, &outputs)
+                .await
+                .unwrap();
+        // Each rewrite needs its input and output snapshot. The common
+        // build must not be reloaded for each independent rewrite.
+        let reads = table.history.checkout_calls.load(Ordering::Relaxed) - before;
+        assert!(
+            reads <= 2 * initial_count as usize + 2,
+            "{reads} snapshot reads"
+        );
+        assert_eq!(retained, [expected.clone()]);
+        assert!(rescan.is_empty());
+        assert!(
+            history.peak_snapshots <= 3,
+            "merge retained {} snapshots",
+            history.peak_snapshots
+        );
+        assert_eq!(history.snapshots.len(), 1);
+    }
 }
 
 #[rstest::rstest]
@@ -2197,12 +2312,7 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
             .clone()
             .join("data")
             .join(filename.as_str());
-        let obj_writer = dataset
-            .table_state
-            .object_store
-            .create(&path)
-            .await
-            .unwrap();
+        let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
         let file_version = dataset.manifest.data_storage_format.lance_file_format();
         let mut writer = lance_file::versions::create_writer(
             file_version,
@@ -2338,6 +2448,38 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
         assert_eq!(indexed, expected, "unexpected rows for {age}");
     }
 
+    // A second source at its true version must not let a restamped file
+    // carry stale entries into a new merge-snapshot receipt.
+    let (mut mixed, mut first) = build_fixture().await;
+    first.fragment_bitmap = Some(RoaringBitmap::from([0]));
+    let mut original = mixed.checkout_version(1).await.unwrap();
+    let second = CreateIndexBuilder::new(
+        &mut original,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".into())
+    .fragments(vec![1])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let merged = mixed
+        .merge_existing_index_segments(vec![first, second])
+        .await
+        .unwrap();
+    assert_eq!(merged.fragment_bitmap, Some(RoaringBitmap::from([1])));
+    mixed
+        .commit_existing_index_segments("age_idx", "age", vec![merged])
+        .await
+        .unwrap();
+    for age in [10, 999, 60] {
+        assert_eq!(
+            scan_ids(&mixed, age, true).await,
+            scan_ids(&mixed, age, false).await
+        );
+    }
+
     // Merging the restamped BTree on a fresh V+1 snapshot must also withdraw fragment 0.
     let (mut merged_ds, restamped) = build_fixture().await;
     let merged = merged_ds
@@ -2378,12 +2520,7 @@ async fn commit_single_int32_overlay(
     let read_version = dataset.version().version;
     let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
     let path = dataset.table_state.base.clone().join("data").join(filename);
-    let obj_writer = dataset
-        .table_state
-        .object_store
-        .create(&path)
-        .await
-        .unwrap();
+    let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
     let file_version = dataset.manifest.data_storage_format.lance_file_format();
     let mut writer = lance_file::versions::create_writer(
         file_version,
@@ -2938,7 +3075,7 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         .merge_existing_index_segments(vec![seg_0, seg_1])
         .await
         .unwrap();
-    assert_eq!(merged_01.dataset_version, v_before_update);
+    assert_eq!(merged_01.dataset_version, updated.version_id());
     let mut expected_merged_01 = RoaringBitmap::from_iter(seg_0_frags);
     expected_merged_01.insert(1);
     assert_eq!(merged_01.fragment_bitmap, Some(expected_merged_01));
@@ -3092,11 +3229,14 @@ async fn test_a_merge_inside_optimize_writes_no_coverage_record() {
     assert!(!recorded);
 }
 
-/// An input built on an earlier snapshot is not proven built on this one,
-/// even when the merge is stamped with this snapshot's version.
+/// A scalar merge can refresh a proven older input, but the version stamp
+/// alone cannot establish where its copied rows came from.
 #[cfg(feature = "geo")]
+#[rstest::rstest]
+#[case::proven(true)]
+#[case::missing_older_proof(false)]
 #[tokio::test]
-async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_record() {
+async fn test_mixed_snapshot_merge_requires_build_proof(#[case] proven: bool) {
     use crate::utils::test::geo;
 
     let test_dir = TempStrDir::default();
@@ -3118,14 +3258,23 @@ async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_reco
         .unwrap();
     staged.extend(geo::stage_rtree_segments(&mut dataset, &index_params, vec![1]).await);
     assert_eq!(staged[0].dataset_version + 1, staged[1].dataset_version);
+    if !proven {
+        let path = dataset
+            .indice_files_dir(&staged[0])
+            .unwrap()
+            .join(staged[0].uuid.to_string())
+            .join(STAGED_COVERAGE_FILE);
+        dataset.table_state.storage.delete(&path).await.unwrap();
+    }
 
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
     assert_eq!(merged.dataset_version, dataset.manifest.version);
-    assert!(
+    assert_eq!(
         read_staged_coverage_record(&dataset, &merged)
             .await
             .unwrap()
-            .is_none()
+            .is_some(),
+        proven
     );
 }
 
@@ -3135,31 +3284,59 @@ async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_reco
 async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
     let test_dir = TempStrDir::default();
     let (read, merged) = merged_at_build(&test_dir, append_rows).await;
-    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_rebased_merge_skips_history(&read, &merged).await;
+}
+
+#[tokio::test]
+async fn test_fts_merge_after_append_commits_without_reading_history() {
+    let dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(("text", Utf8, ["apple", "pear"])).unwrap();
+    let rows = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let mut read = Dataset::write(rows(), &dir, Some(params)).await.unwrap();
+    let staged = crate::utils::test::stage_index_segments(
+        &mut read,
+        "text",
+        IndexType::Inverted,
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
+        "text_idx",
+        vec![0, 1],
+    )
+    .await;
+    read.append(rows(), None).await.unwrap();
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, read.version_id());
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 1]))
+    );
+
+    let mut writer = Dataset::open(&dir).await.unwrap();
+    for _ in 0..3 {
+        writer.append(rows(), None).await.unwrap();
+    }
+    assert_rebased_merge_skips_history(&read, &merged).await;
+}
+
+async fn assert_rebased_merge_skips_history(read: &Dataset, merged: &IndexMetadata) {
+    let latest = Dataset::open(read.uri()).await.unwrap();
     assert_eq!(latest.manifest.version, read.manifest.version + 3);
 
-    latest.table_state.object_store.io_stats_incremental();
+    latest.table_state.storage.io_stats_incremental();
     let unverified = unverified_coverage_at_commit(
         &latest,
-        &merged,
-        Some(&read),
+        merged,
+        Some(read),
         Some(read.manifest.version),
         &[],
     )
     .await
     .unwrap();
     assert!(unverified.is_empty(), "{unverified:?}");
-    let history_reads = latest
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests
-        .into_iter()
-        .filter(|request| {
-            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
-        })
-        .count();
-    assert_eq!(history_reads, 0);
+    assert_eq!(history_reads(&latest), 0);
 }
 
 /// Committing the merge keeps the coverage decisions: appended fragments
@@ -3234,29 +3411,22 @@ impl IndexHeadProbe {
 #[derive(Debug)]
 struct IndexHeadProbeWrapper(Arc<IndexHeadProbe>);
 
-impl lance_io::object_store::WrappingObjectStore for IndexHeadProbeWrapper {
+impl lance_io::storage::BackendWrapper for IndexHeadProbeWrapper {
     fn wrap(
         &self,
         _prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        inner: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(IndexHeadProbeStore {
             inner,
             probe: self.0.clone(),
         })
     }
-    fn wrap_paginated(
-        &self,
-        _prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
 #[derive(Debug)]
 struct IndexHeadProbeStore {
-    inner: Arc<dyn object_store::ObjectStore>,
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
     probe: Arc<IndexHeadProbe>,
 }
 
@@ -3267,29 +3437,29 @@ impl std::fmt::Display for IndexHeadProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for IndexHeadProbeStore {
+impl lance_io::storage::StorageBackend for IndexHeadProbeStore {
     async fn put_opts(
         &self,
-        path: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        path: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        options: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.inner.put_opts(path, payload, options).await
     }
 
     async fn put_multipart_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        path: &lance_io::storage::Path,
+        options: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.inner.put_multipart_opts(path, options).await
     }
 
     async fn get_opts(
         &self,
-        path: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        path: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         if !options.head || !path.as_ref().contains("_indices/") {
             return self.inner.get_opts(path, options).await;
         }
@@ -3304,34 +3474,73 @@ impl object_store::ObjectStore for IndexHeadProbeStore {
         result
     }
 
+    async fn get_ranges(
+        &self,
+        path: &lance_io::storage::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(path, ranges).await
+    }
+
     fn delete_stream(
         &self,
-        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        paths: futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.inner.delete_stream(paths)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        options: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        options: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -3368,8 +3577,8 @@ async fn test_coverage_record_file_checks_are_bounded() {
     let mut dataset = Dataset::write(reader, &test_dir, None)
         .await
         .unwrap()
-        .with_object_store_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
-            as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+        .with_backend_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
     let params = InvertedIndexParams::default()
         .num_workers(1)
         .memory_limit_mb(1);
@@ -3418,11 +3627,444 @@ async fn test_coverage_record_file_checks_are_bounded() {
         .join(files[0].path.as_str());
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&changed, b"changed".as_slice())
         .await
         .unwrap();
     let after_change =
         receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None).await;
     assert!(!matches!(after_change, Ok(Some(_))));
+}
+
+const RQ_TEST_DIM: i32 = 16;
+
+/// The tables a distributed IVF_RQ build is merged on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RqTable {
+    Plain,
+    StableRowIds,
+    /// A deferred compaction rewrote every fragment into fragment 5, leaving a
+    /// reuse index behind, and an append then added fragment 6.
+    LegacyFragmentReuse,
+    /// A tagged reuse index records fragments 3 and 4 rewritten into 10 and 11.
+    TaggedFragmentReuse,
+}
+
+impl RqTable {
+    fn shard_fragments(self) -> Vec<u32> {
+        match self {
+            Self::LegacyFragmentReuse => vec![5],
+            _ => vec![0, 1, 2],
+        }
+    }
+}
+
+/// Distributed IVF_RQ shards over `groups`, staged on one snapshot of a
+/// table of five 80-row fragments.
+async fn staged_rq_shards(
+    uri: &str,
+    table: RqTable,
+    groups: &[Vec<u32>],
+    num_bits: u8,
+) -> (Dataset, Vec<IndexMetadata>) {
+    use lance_arrow::FixedSizeListArrayExt;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+    use lance_index::vector::ivf::IvfBuildParams;
+    use lance_linalg::distance::MetricType;
+    use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use prost::Message;
+
+    use crate::index::frag_reuse_reader::tests::{install, persist_fixture, prepare_partition};
+    use crate::index::vector::VectorIndexParams;
+
+    let mut dataset =
+        write_fragmented_vector_dataset_with(uri, RQ_TEST_DIM, table == RqTable::StableRowIds)
+            .await;
+    if table == RqTable::LegacyFragmentReuse {
+        // An index, so the deferred compaction writes a reuse record.
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let options = CompactionOptions {
+            target_rows_per_fragment: 1_000,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+        compact_files(&mut dataset, options, None).await.unwrap();
+        append_vector_rows(dataset, 1).await;
+        dataset = Dataset::open(uri).await.unwrap();
+    } else if table == RqTable::TaggedFragmentReuse {
+        let (transition, rewritten) = prepare_partition(&dataset, &[3, 4], 10).await;
+        let live = dataset
+            .fragments()
+            .iter()
+            .take(3)
+            .cloned()
+            .chain(rewritten)
+            .collect();
+        let content = InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        };
+        install(&mut dataset, content.encode_to_vec(), live, false).await;
+        let stored = load_all_indices(&dataset).await.unwrap();
+        persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+    }
+    let centroids = (0..RQ_TEST_DIM)
+        .map(|value| value as f32)
+        .chain((0..RQ_TEST_DIM).map(|value| value as f32 + 3000.0))
+        .collect::<arrow_array::Float32Array>();
+    let centroids = Arc::new(
+        arrow_array::FixedSizeListArray::try_new_from_values(centroids, RQ_TEST_DIM).unwrap(),
+    );
+    let mut rq = RQBuildParams::with_rotation_type(num_bits, RQRotationType::Fast);
+    rq.rotation = Some(
+        RabitQuantizer::new::<Float32Type>(num_bits, RQ_TEST_DIM)
+            .metadata_ref()
+            .clone(),
+    );
+    let params = VectorIndexParams::with_ivf_rq_params(
+        MetricType::L2,
+        IvfBuildParams::try_with_centroids(2, centroids).unwrap(),
+        rq,
+    );
+    let mut staged = Vec::with_capacity(groups.len());
+    for group in groups {
+        let shard = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .fragments(group.clone())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        assert!(stores_row_major_rq_codes(&dataset, &shard).await);
+        staged.push(shard);
+    }
+    (dataset, staged)
+}
+
+async fn stores_row_major_rq_codes(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+    let aux_path = dataset
+        .indices_dir()
+        .join(segment.uuid.to_string())
+        .join(lance_index::INDEX_AUXILIARY_FILE_NAME);
+    lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
+        &dataset.table_state.storage,
+        &aux_path,
+        0,
+    )
+    .await
+    .unwrap()
+}
+
+async fn append_vector_rows(mut dataset: Dataset, appends: i32) {
+    use lance_arrow::FixedSizeListArrayExt;
+
+    for append in 0..appends {
+        let values = (0..RQ_TEST_DIM).map(|value| (value + append) as f32);
+        let vectors = arrow_array::FixedSizeListArray::try_new_from_values(
+            values.collect::<arrow_array::Float32Array>(),
+            RQ_TEST_DIM,
+        )
+        .unwrap();
+        let schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![10_000 + append])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+}
+
+fn history_reads(dataset: &Dataset) -> usize {
+    dataset
+        .table_state
+        .storage
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| {
+            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
+        })
+        .count()
+}
+
+/// Packs a merged segment that still holds row-major codes into a new
+/// segment, as a caller must before serving it.
+async fn pack_if_row_major(dataset: &Dataset, mut segment: IndexMetadata) -> IndexMetadata {
+    use crate::index::DatasetIndexInternalExt;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::RowAddrTranslator;
+
+    if !stores_row_major_rq_codes(dataset, &segment).await {
+        return segment;
+    }
+    let index = dataset
+        .open_vector_index_from_metadata("vector", &segment, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    segment.uuid = Uuid::new_v4();
+    let identity = RowAddrTranslator::sync(RowAddrRemap::empty());
+    let files = crate::index::vector::ivf::remap_index_file_v3_with_budget(
+        dataset,
+        &segment.uuid,
+        index,
+        &identity,
+        "vector".to_string(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    segment.files = Some(files);
+    segment
+}
+
+/// The live fragments the committed `vector_idx` covers.
+async fn live_coverage(dataset: &Dataset) -> RoaringBitmap {
+    let index = &dataset.load_indices_by_name("vector_idx").await.unwrap()[0];
+    index.fragment_bitmap.as_ref().unwrap() & dataset.fragment_bitmap().as_ref()
+}
+
+async fn vector_of(dataset: &Dataset, id: i32) -> arrow_array::ArrayRef {
+    use arrow_array::cast::AsArray;
+
+    let batch = dataset
+        .scan()
+        .filter(&format!("id = {id}"))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    batch["vector"].as_fixed_size_list().value(0)
+}
+
+/// The ids nearest to `query`, found by the index alone if `indexed_only`.
+async fn nearest_ids(
+    dataset: &Dataset,
+    query: &dyn arrow_array::Array,
+    indexed_only: bool,
+) -> Vec<i32> {
+    let mut scan = dataset.scan();
+    scan.nearest("vector", query, 3).unwrap().nprobes(2);
+    if indexed_only {
+        scan.fast_search();
+    }
+    let batch = scan.try_into_batch().await.unwrap();
+    arrow_array::cast::AsArray::as_primitive::<Int32Type>(&batch["id"])
+        .values()
+        .to_vec()
+}
+
+/// A distributed IVF_RQ build, from one shard or several and merged on its
+/// build snapshot or a later one, is recorded against the merge snapshot.
+/// After many appends its commit check reads no table history, and it
+/// commits while another writer keeps appending.
+#[rstest::rstest]
+#[case::one_shard(vec![vec![0, 1, 2]], 1, 0)]
+#[case::one_shard_5_bits(vec![vec![0, 1, 2]], 5, 0)]
+#[case::two_shards(vec![vec![0, 1], vec![2]], 1, 0)]
+#[case::one_shard_merged_later(vec![vec![0, 1, 2]], 1, 3)]
+#[tokio::test]
+async fn test_a_merged_rq_build_commits_without_reading_history(
+    #[case] groups: Vec<Vec<u32>>,
+    #[case] num_bits: u8,
+    #[case] appends_before_merge: i32,
+) {
+    let test_dir = TempStrDir::default();
+    let (built, staged) = staged_rq_shards(&test_dir, RqTable::Plain, &groups, num_bits).await;
+    append_vector_rows(built, appends_before_merge).await;
+    let mut read = Dataset::open(&test_dir).await.unwrap();
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    let (record, _) = read_staged_coverage_record(&read, &merged)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.snapshot_version, read.manifest.version);
+    let segment = pack_if_row_major(&read, merged).await;
+
+    append_vector_rows(Dataset::open(&test_dir).await.unwrap(), 20).await;
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    latest.table_state.storage.io_stats_incremental();
+    let unverified = unverified_coverage_at_commit(
+        &latest,
+        &segment,
+        Some(&read),
+        Some(read.manifest.version),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(unverified.is_empty(), "{unverified:?}");
+    assert_eq!(history_reads(&latest), 0);
+
+    let writer = tokio::spawn(append_vector_rows(
+        Dataset::open(&test_dir).await.unwrap(),
+        10,
+    ));
+    read.commit_existing_index_segments("vector_idx", "vector", vec![segment])
+        .await
+        .unwrap();
+    writer.await.unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        live_coverage(&latest).await,
+        RoaringBitmap::from_iter([0, 1, 2])
+    );
+}
+
+/// A row moved by an update and a deleted fragment, between the build and a
+/// later merge or between the merge and the commit, are neither claimed nor
+/// served stale, while the index still finds a retained row.
+#[rstest::rstest]
+#[case::before_merge(RqTable::Plain, true)]
+#[case::before_merge_stable_row_ids(RqTable::StableRowIds, true)]
+#[case::before_commit(RqTable::Plain, false)]
+#[tokio::test]
+async fn test_a_merged_rq_build_commits_the_same_coverage(
+    #[case] table: RqTable,
+    #[case] changes_before_merge: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let (built, staged) = staged_rq_shards(&test_dir, table, &[vec![0, 1, 2]], 1).await;
+    let moved = vector_of(&built, 0).await;
+    let change = || async {
+        let dataset = Arc::new(Dataset::open(&test_dir).await.unwrap());
+        let mut updated = UpdateBuilder::new(dataset)
+            .update_where("id = 0")
+            .unwrap()
+            .set("id", "100000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        // Fragment 2 holds ids 160..240.
+        Arc::make_mut(&mut updated)
+            .delete("id >= 160 AND id < 240")
+            .await
+            .unwrap();
+    };
+    if changes_before_merge {
+        change().await;
+    }
+    let mut read = Dataset::open(&test_dir).await.unwrap();
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    if !changes_before_merge {
+        change().await;
+    }
+    read.commit_existing_index_segments("vector_idx", "vector", vec![merged])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        live_coverage(&latest).await,
+        RoaringBitmap::from_iter([0, 1])
+    );
+    let ids = nearest_ids(&latest, moved.as_ref(), false).await;
+    assert_eq!(ids[0], 100000, "{ids:?}");
+    assert!(!ids.contains(&0), "{ids:?}");
+    let retained = vector_of(&latest, 5).await;
+    assert_eq!(nearest_ids(&latest, retained.as_ref(), true).await[0], 5);
+}
+
+/// A lone shard merges into a new packed segment that commits with a record
+/// and that the index alone searches, whether the remapper packs it (a
+/// plain table) or the merger does (stable row ids or fragment reuse). The
+/// remapper's output has the layout it writes for committed segments:
+/// centroids and empty partitions in the root, codes in the auxiliary file
+/// with their own pages per partition, and partition byte statistics.
+#[rstest::rstest]
+#[case::plain(RqTable::Plain)]
+#[case::stable_row_ids(RqTable::StableRowIds)]
+#[case::legacy_fragment_reuse(RqTable::LegacyFragmentReuse)]
+#[case::tagged_fragment_reuse(RqTable::TaggedFragmentReuse)]
+#[tokio::test]
+async fn test_a_lone_rq_shard_merges_into_a_packed_segment(#[case] table: RqTable) {
+    use crate::index::IndexScanStatisticsOptions;
+    use crate::index::loading::DatasetIndexInternalExt;
+    use crate::index::vector::ivf::v2::IVFIndex;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::VectorIndex;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+
+    let test_dir = TempStrDir::default();
+    let fragments = table.shard_fragments();
+    let (mut dataset, staged) =
+        staged_rq_shards(&test_dir, table, std::slice::from_ref(&fragments), 1).await;
+    let shard = staged[0].uuid;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_ne!(merged.uuid, shard);
+    assert!(!stores_row_major_rq_codes(&dataset, &merged).await);
+    let record = read_staged_coverage_record(&dataset, &merged)
+        .await
+        .unwrap();
+    assert!(record.is_some());
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![merged.clone()])
+        .await
+        .unwrap();
+
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        live_coverage(&latest).await,
+        RoaringBitmap::from_iter(fragments)
+    );
+    let retained = vector_of(&latest, 5).await;
+    assert_eq!(nearest_ids(&latest, retained.as_ref(), true).await[0], 5);
+    if table != RqTable::Plain {
+        return;
+    }
+
+    let index = latest
+        .open_vector_index_from_metadata("vector", &merged, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let index = index
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .unwrap();
+    assert!(index.ivf_model().centroids.is_some());
+    assert!(index.ivf_model().lengths.iter().all(|length| *length == 0));
+    let storage = index.storage();
+    assert!(storage.ivf().centroids.is_none());
+    let filled_partitions = storage.ivf().lengths.iter().filter(|l| **l > 0).count();
+    assert!(filled_partitions > 1);
+    let code_pages = storage.reader().metadata().column_infos[0].page_infos.len();
+    assert!(code_pages >= filled_partitions);
+    let options = IndexScanStatisticsOptions::default()
+        .with_segment_stats(true)
+        .with_partition_bytes(true);
+    let stats = latest
+        .index_scan_statistics("vector_idx", options)
+        .await
+        .unwrap();
+    assert!(
+        stats.segments[0]
+            .ivf
+            .as_ref()
+            .unwrap()
+            .partition_bytes
+            .is_some()
+    );
 }

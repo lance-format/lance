@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod checked;
+pub(crate) use checked::PyCheckedIndexedBm25;
+
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::query::collect_query_tokens;
 use pyo3::exceptions::PyValueError;

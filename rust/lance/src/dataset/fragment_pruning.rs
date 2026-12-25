@@ -25,17 +25,26 @@ use tokio::sync::OnceCell;
 use super::Dataset;
 use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
-use crate::index::DatasetIndexExt;
-use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata;
+use crate::index::frag_reuse::{
+    ScopedPruningIndices, resolve_query_segment_coverages_from_metadata, tagged_segment_coverages,
+};
 use crate::index::loading::{ScalarIndexInfo, load_all_indices};
 use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
 };
+use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 struct PruningIndices {
     listing: Arc<Vec<IndexMetadata>>,
     pruning: Vec<IndexMetadata>,
     info: ScalarIndexInfo,
+    scoped: Option<ScopedPruningIndices>,
+}
+
+struct LazyPruningIndices<'a> {
+    filter: &'a Expr,
+    ignored_names: &'a HashSet<String>,
+    loaded: OnceCell<PruningIndices>,
 }
 
 impl Dataset {
@@ -66,7 +75,10 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
-        Ok(self.candidates_and_indices(filter).await?.0)
+        Ok(self
+            .candidates_and_indices(filter, true, &HashSet::new())
+            .await?
+            .0)
     }
 
     // Split sizing can reuse the snapshot listing if pruning needed it.
@@ -74,6 +86,8 @@ impl Dataset {
     pub(super) async fn candidates_and_indices(
         &self,
         filter: ExprFilter,
+        use_scalar_index: bool,
+        ignored_names: &HashSet<String>,
     ) -> Result<(RoaringBitmap, Option<Arc<Vec<IndexMetadata>>>)> {
         let schema = self.scan().filterable_schema()?;
         let expr = filter.to_datafusion_with_arrow(
@@ -95,13 +109,27 @@ impl Dataset {
         }
 
         let expr = Planner::new(schema).optimize_expr(expr)?;
-        let indices = OnceCell::new();
-        let candidates = self.evaluate_fragment_filter(&expr, &indices).await?;
-        Ok((candidates, indices.into_inner().map(|i| i.listing)))
+        let indices = LazyPruningIndices {
+            filter: &expr,
+            ignored_names,
+            loaded: OnceCell::new(),
+        };
+        let candidates = self
+            .evaluate_fragment_filter(&expr, use_scalar_index.then_some(&indices))
+            .await?;
+        Ok((candidates, indices.loaded.into_inner().map(|i| i.listing)))
     }
 
-    async fn fragment_pruning_index_info(&self) -> Result<PruningIndices> {
-        let indices = self.load_indices().await?;
+    async fn fragment_pruning_index_info(
+        &self,
+        filter: &Expr,
+        ignored_names: &HashSet<String>,
+    ) -> Result<PruningIndices> {
+        let scoped = ScopedPruningIndices::load(self, filter, ignored_names).await?;
+        let indices = match &scoped {
+            Some(scoped) => scoped.indices.clone(),
+            None => self.load_indices().await?,
+        };
         let pruning_indices: Vec<_> = indices
             .iter()
             .filter(|index| {
@@ -115,12 +143,13 @@ impl Dataset {
             .cloned()
             .collect();
         let index_info = self
-            .scalar_index_info_for_segments_ignoring(&pruning_indices, &HashSet::new())
+            .scalar_index_info_for_segments(&pruning_indices)
             .await?;
         Ok(PruningIndices {
             listing: indices,
             pruning: pruning_indices,
             info: index_info,
+            scoped,
         })
     }
 
@@ -128,7 +157,7 @@ impl Dataset {
     async fn evaluate_fragment_filter(
         &self,
         expr: &Expr,
-        indices: &OnceCell<PruningIndices>,
+        indices: Option<&LazyPruningIndices<'_>>,
     ) -> Result<RoaringBitmap> {
         let all_fragments = self.fragment_bitmap().as_ref();
         let columns = expr.column_refs();
@@ -172,20 +201,26 @@ impl Dataset {
             return Ok(all_fragments.clone());
         }
 
+        let Some(indices) = indices else {
+            return Ok(all_fragments.clone());
+        };
         let indices = indices
-            .get_or_try_init(|| self.fragment_pruning_index_info())
+            .loaded
+            .get_or_try_init(|| {
+                self.fragment_pruning_index_info(indices.filter, indices.ignored_names)
+            })
             .await?;
         let Some(query) = create_filter_plan(expr.clone(), &indices.info, true)?.index_query else {
             return Ok(all_fragments.clone());
         };
-        self.evaluate_fragment_query(&query, &indices.pruning).await
+        self.evaluate_fragment_query(&query, indices).await
     }
 
     #[async_recursion]
     async fn evaluate_fragment_query(
         &self,
         query: &ScalarIndexExpr,
-        indices: &[IndexMetadata],
+        indices: &PruningIndices,
     ) -> Result<RoaringBitmap> {
         Ok(match query {
             ScalarIndexExpr::Query(search) => {
@@ -213,12 +248,13 @@ impl Dataset {
     async fn fragment_candidates_for_search(
         &self,
         search: &ScalarIndexSearch,
-        indices: &[IndexMetadata],
+        indices: &PruningIndices,
     ) -> Result<RoaringBitmap> {
         // Four in-flight segments overlap index I/O while bounding per-predicate work.
         const MAX_CONCURRENT_SEGMENT_READS: usize = 4;
 
         let segments: Vec<_> = indices
+            .pruning
             .iter()
             .filter(|index| index.name == search.index_name)
             .collect();
@@ -227,10 +263,21 @@ impl Dataset {
         let mut unknown = RoaringBitmap::new();
         // Segment remapping must reuse this listing because a manifest without
         // an ETag can require a storage read on every metadata lookup.
-        let stored = load_all_indices(self).await?;
-        let stored = stored.as_slice();
-        let coverages =
-            resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?;
+        let full;
+        let (stored, plan) = match &indices.scoped {
+            Some(scoped) => (
+                scoped.stored.as_slice(),
+                scoped.tagged_plan(self, &segments).await?,
+            ),
+            None => {
+                full = load_all_indices(self).await?;
+                (full.as_slice(), None)
+            }
+        };
+        let coverages = match plan {
+            Some(plan) => tagged_segment_coverages(self, &segments, stored, plan)?,
+            None => resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?,
+        };
         let mut fresh_segments = Vec::with_capacity(segments.len());
         for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
             let mut fresh_coverage = coverage & all_fragments;
@@ -268,18 +315,29 @@ impl Dataset {
                 let segment = segments[*segment_idx];
                 fragment_pruning_has_file_size(segment)
                     // An unresolved base must be opened in traversal order.
-                    && table.resolved_object_store(segment.base_id).is_some_and(|store| {
+                    && table.resolved_storage(segment.base_id).is_some_and(|store| {
                         !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
                     })
             }))
         .then_some(&schedulers);
         let segments = segments.as_slice();
         let probe = |(segment_idx, coverage)| async move {
+            let segment: &IndexMetadata = segments[segment_idx];
+            let segment_plan = match plan {
+                Some(plan) => Some(plan.segments.get(&segment.uuid).ok_or_else(|| {
+                    Error::internal(format!(
+                        "No tagged pruning plan for selected segment {}",
+                        segment.uuid
+                    ))
+                })?),
+                None => None,
+            };
             let index = open_scalar_index_for_pruning(
                 self,
                 &search.column,
-                segments[segment_idx],
+                segment,
                 stored,
+                segment_plan,
                 shared,
             )
             .await?;
@@ -317,8 +375,8 @@ impl Dataset {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use arrow_array::{
@@ -329,17 +387,21 @@ mod tests {
     use lance_core::utils::tempfile::TempStrDir;
     use lance_index::IndexType;
     use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
+    use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_io::storage::StorageParams;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+        MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+        Result as StoreResult, StorageBackend,
+    };
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
+
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_table::io::commit::ManifestNamingScheme;
     use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
-    use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
-    };
     use prost::Message;
     use rstest::rstest;
     use tokio::sync::watch;
@@ -348,8 +410,88 @@ mod tests {
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::scanner::{AggregateExpr, IndexSplitPolicy, Scanner, SplitOptions};
     use crate::index::frag_reuse_reader::tests::{install, persist_fixture, prepare_partition};
+    use crate::index::vector::details::derive_vector_index_type;
     use crate::session::Session;
+    use crate::utils::test::copy_test_data_to_tmp;
+
+    #[derive(Default)]
+    struct IndexReads {
+        paths: Vec<Path>,
+        fail_dir: Option<Path>,
+    }
+
+    impl IndexReads {
+        fn attempted(&self, dir: &Path) -> bool {
+            self.paths.iter().any(|path| path.prefix_matches(dir))
+        }
+    }
+
+    // Record before forwarding, including failed GETs, HEADs and multi-range reads.
+    async fn cold_index_reads(
+        uri: &str,
+        version: u64,
+        index_dirs: &[Path],
+    ) -> (Dataset, Arc<Mutex<IndexReads>>) {
+        let attempts = Arc::new(Mutex::new(IndexReads::default()));
+        let mut policy = ProxyBackendPolicy::new();
+        let observed = attempts.clone();
+        let dirs = index_dirs.to_vec();
+        policy.set_before_policy(
+            "index reads",
+            Arc::new(move |method, path| {
+                if matches!(method, "get_opts" | "get_ranges")
+                    && dirs.iter().any(|dir| path.prefix_matches(dir))
+                {
+                    let mut reads = observed.lock().unwrap();
+                    reads.paths.push(path.clone());
+                    if reads
+                        .fail_dir
+                        .as_ref()
+                        .is_some_and(|dir| path.prefix_matches(dir))
+                    {
+                        return Err(Error::io(format!("injected {method} failure for {path}")));
+                    }
+                }
+                Ok(())
+            }),
+        );
+        let policy = Arc::new(Mutex::new(policy));
+        let dataset = DatasetBuilder::from_uri(uri)
+            .with_version(version)
+            .with_session(Arc::new(Session::default()))
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |store| {
+                    Arc::new(ProxyBackend::new(store, policy.clone()))
+                }))],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        assert!(attempts.lock().unwrap().paths.is_empty());
+        (dataset, attempts)
+    }
+
+    async fn split_fragment_ids(mut scan: Scanner, aggregate: bool) -> Result<Vec<u32>> {
+        let options = SplitOptions::default();
+        let policy = IndexSplitPolicy::default().with_indexed_max_fragments(2);
+        let splits = if aggregate {
+            scan.aggregate(AggregateExpr::builder().count_star().build())?;
+            scan.plan_aggregate_splits_by_index(&options, &policy)
+                .await?
+                .splits()
+                .to_vec()
+        } else {
+            scan.plan_splits_by_index(&options, &policy).await?
+        };
+        Ok(splits
+            .into_iter()
+            .flatten()
+            .map(|s| s.fragment_id)
+            .collect())
+    }
 
     #[derive(Debug, Default)]
     struct IndexReadProbe {
@@ -371,26 +513,18 @@ mod tests {
     #[derive(Debug)]
     struct IndexReadStoreWrapper(Arc<IndexReadProbe>);
 
-    impl WrappingObjectStore for IndexReadStoreWrapper {
-        fn wrap(&self, _: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    impl BackendWrapper for IndexReadStoreWrapper {
+        fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
             Arc::new(ObservedIndexStore {
                 store,
                 probe: self.0.clone(),
             })
         }
-
-        fn wrap_paginated(
-            &self,
-            _: &str,
-            store: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(store)
-        }
     }
 
     #[derive(Debug)]
     struct ObservedIndexStore {
-        store: Arc<dyn ObjectStore>,
+        store: Arc<dyn StorageBackend>,
         probe: Arc<IndexReadProbe>,
     }
 
@@ -401,7 +535,7 @@ mod tests {
     }
 
     #[lance_derive::async_trait]
-    impl ObjectStore for ObservedIndexStore {
+    impl StorageBackend for ObservedIndexStore {
         async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
             let reads = match path.filename() {
                 Some(FRAG_REUSE_DETAILS_FILE_NAME) => &self.probe.ledger_reads,
@@ -414,7 +548,7 @@ mod tests {
                     // Complete the later read and its retries without yielding to
                     // the first reader, which is waiting for this signal.
                     reads.second_failed.send_replace(true);
-                    return Err(object_store::Error::NotFound {
+                    return Err(StorageError::NotFound {
                         path: path.to_string(),
                         source: "injected missing index file".into(),
                     });
@@ -440,6 +574,14 @@ mod tests {
             let result = self.store.get_opts(path, options).await;
             self.probe.in_flight.fetch_sub(1, Ordering::Relaxed);
             result
+        }
+
+        async fn get_ranges(
+            &self,
+            path: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> StoreResult<Vec<bytes::Bytes>> {
+            self.store.get_ranges(path, ranges).await
         }
 
         async fn put_opts(
@@ -473,12 +615,37 @@ mod tests {
             self.store.list(prefix)
         }
 
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> stream::BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.store.list_with_offset(prefix, offset)
+        }
+
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
             self.store.list_with_delimiter(prefix).await
         }
 
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> StoreResult<PaginatedListResult> {
+            self.store.list_paginated(prefix, options).await
+        }
+
         async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
             self.store.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: RenameOptions,
+        ) -> StoreResult<()> {
+            self.store.rename_opts(from, to, options).await
         }
     }
 
@@ -626,14 +793,14 @@ mod tests {
             .await
             .unwrap();
 
-        let object_store = dataset.object_store(None).await.unwrap();
-        object_store.io_stats_incremental();
+        let storage = dataset.storage(None).await.unwrap();
+        storage.io_stats_incremental();
         let candidates = dataset
             .candidate_fragment_ids(ExprFilter::Sql("price > 90".into()))
             .await
             .unwrap();
         assert_eq!(candidates, RoaringBitmap::from_iter([3]));
-        let stats = object_store.io_stats_incremental();
+        let stats = storage.io_stats_incremental();
         assert!(
             stats.requests.iter().any(|request| {
                 request.range.is_some() && request.path.filename() == Some(ZONEMAP_INDEX_FILENAME)
@@ -700,46 +867,43 @@ mod tests {
     #[rstest]
     #[case::limited(1, 1, false)]
     #[case::overlapping(8, 4, false)]
-    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
+    #[case::lite(1, 1, true)]
     #[tokio::test]
     async fn test_fragment_pruning_shares_index_io_budget(
         #[case] io_parallelism: usize,
         #[case] expected_peak: usize,
-        #[case] use_uring: bool,
+        #[case] use_lite: bool,
         #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
     ) {
         let uri = TempStrDir::default();
-        let dataset = write_budget_fixture(uri.as_str(), kind, WriteParams::default()).await;
-        let probe = Arc::new(IndexReadProbe::default());
-        let read_uri = if use_uring {
-            format!("file+uring://{}", uri.as_str())
+        // Shared memory keeps the lite scheduler when wrapped. A wrapped file+uring
+        // store must use the standard scheduler to avoid bypassing the probe.
+        let read_uri = if use_lite {
+            format!(
+                "shared-memory://pruning-budget/{}",
+                uri.as_str().trim_start_matches('/')
+            )
         } else {
             uri.as_str().to_owned()
         };
-        let mut reopened = DatasetBuilder::from_uri(&read_uri)
+        let dataset = write_budget_fixture(&read_uri, kind, WriteParams::default()).await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(&read_uri)
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(io_parallelism),
-                object_store_wrapper: (!use_uring).then(|| {
-                    Arc::new(IndexReadStoreWrapper(probe.clone())) as Arc<dyn WrappingObjectStore>
-                }),
-                block_size: use_uring.then_some(1024 * 1024),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
+                block_size: use_lite.then_some(1024 * 1024),
                 ..Default::default()
             })
             .load()
             .await
             .unwrap();
-        if use_uring {
-            // Small index files go through `inner`. Replacing it directly
-            // observes those reads while retaining the native scheduler preference.
-            let store = Arc::make_mut(&mut reopened.table_state.object_store);
-            assert!(store.prefers_lite_scheduler());
-            store.inner = Arc::new(ObservedIndexStore {
-                store: store.inner.clone(),
-                probe: probe.clone(),
-            });
-        }
+        assert_eq!(
+            reopened.table_state.storage.prefers_lite_scheduler(),
+            use_lite
+        );
         probe.peak.store(0, Ordering::Relaxed);
         let candidates = reopened
             .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
@@ -762,9 +926,9 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
             })
             .load()
@@ -812,10 +976,10 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 block_size: Some(BLOCK_SIZE),
                 io_parallelism: Some(io_parallelism),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
             })
             .load()
@@ -826,7 +990,7 @@ mod tests {
         assert!(location.e_tag.is_none());
         let manifest_size = dataset
             .table_state
-            .object_store
+            .storage
             .size(&location.path)
             .await
             .unwrap();
@@ -850,73 +1014,49 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Debug)]
-    struct PruningAliasProvider(lance_io::object_store::ObjectStore);
-
-    #[cfg(target_os = "linux")]
-    #[lance_derive::async_trait]
-    impl lance_io::object_store::ObjectStoreProvider for PruningAliasProvider {
-        async fn new_store(
-            &self,
-            _: url::Url,
-            _: &ObjectStoreParams,
-        ) -> Result<lance_io::object_store::ObjectStore> {
-            Ok(self.0.clone())
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     #[rstest]
     #[case::unresolved_lite(true, false, 1)]
     #[case::resolved_lite(true, true, 1)]
     #[case::resolved_standard(false, true, 4)]
     #[tokio::test]
     async fn test_fragment_pruning_shallow_clone_resolves_scheduler(
-        #[case] use_uring: bool,
+        #[case] use_lite: bool,
         #[case] resolve_base: bool,
         #[case] expected_peak: usize,
     ) {
         let source_dir = TempStrDir::default();
         let clone_dir = TempStrDir::default();
+        let scheme = if use_lite { "shared-memory" } else { "file" };
+        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
         let dataset = write_budget_fixture(
-            source_dir.as_str(),
+            &physical_uri,
             BuiltinIndexType::ZoneMap,
             WriteParams::default(),
         )
         .await;
         let probe = Arc::new(IndexReadProbe::default());
         let session = Arc::new(Session::default());
-        let scheme = if use_uring { "file+uring" } else { "file" };
-        let io_parallelism = if use_uring { 1 } else { 8 };
-        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
-        let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
-            session.store_registry(),
-            &physical_uri,
-            &ObjectStoreParams {
-                io_parallelism: Some(io_parallelism),
-                block_size: Some(1024 * 1024),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let mut store = store.as_ref().clone();
-        store.inner = Arc::new(ObservedIndexStore {
-            store: store.inner.clone(),
-            probe: probe.clone(),
-        });
-        assert_eq!(store.prefers_lite_scheduler(), use_uring);
-        session
-            .store_registry()
-            .insert("pruning-alias", Arc::new(PruningAliasProvider(store)));
-
+        let registry = session.store_registry();
+        registry.insert("pruning-alias", registry.get_provider(scheme).unwrap());
+        let io_parallelism = if use_lite { 1 } else { 8 };
+        let params = StorageParams {
+            io_parallelism: Some(io_parallelism),
+            block_size: Some(1024 * 1024),
+            backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
+            ..Default::default()
+        };
         let source_uri = format!("pruning-alias://{}", source_dir.as_str());
         let mut source = DatasetBuilder::from_uri(&source_uri)
             .with_session(session.clone())
             .with_version(dataset.version_id())
+            .with_store_params(params.clone())
             .load()
             .await
             .unwrap();
+        assert_eq!(
+            source.table_state.storage.prefers_lite_scheduler(),
+            use_lite
+        );
         let source_version = source.version_id();
         source
             .shallow_clone(clone_dir.as_str(), source_version, None)
@@ -924,7 +1064,7 @@ mod tests {
             .unwrap();
         let clone = DatasetBuilder::from_uri(clone_dir.as_str())
             .with_session(session)
-            .with_base_store_params(&source_uri, ObjectStoreParams::default())
+            .with_base_store_params(&source_uri, params)
             .load()
             .await
             .unwrap();
@@ -933,15 +1073,10 @@ mod tests {
         let base_id = segments[0].base_id.unwrap();
         assert!(segments.iter().all(|index| index.base_id == Some(base_id)));
         assert_eq!(clone.manifest.base_paths[&base_id].path, source_uri);
-        assert!(
-            clone
-                .table_view()
-                .resolved_object_store(Some(base_id))
-                .is_none()
-        );
+        assert!(clone.table_view().resolved_storage(Some(base_id)).is_none());
         if resolve_base {
-            let base_store = clone.object_store(Some(base_id)).await.unwrap();
-            assert_eq!(base_store.prefers_lite_scheduler(), use_uring);
+            let base_store = clone.storage(Some(base_id)).await.unwrap();
+            assert_eq!(base_store.prefers_lite_scheduler(), use_lite);
             assert_eq!(base_store.io_parallelism(), io_parallelism);
         }
 
@@ -997,9 +1132,9 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_version(dataset.version_id())
             .with_index_cache_size_bytes(0)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
             })
             .load()
@@ -1049,7 +1184,7 @@ mod tests {
                 .join(ZONEMAP_INDEX_FILENAME)
         };
         let [first, second] = [path(&segments[0]), path(&segments[1])];
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&second).await.unwrap();
         if both_missing {
             store.delete(&first).await.unwrap();
@@ -1066,9 +1201,9 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe))),
+                backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe))],
                 ..Default::default()
             })
             .load()
@@ -1081,9 +1216,293 @@ mod tests {
         .await
         .expect("segment reads did not finish")
         .unwrap_err();
+        let expected = if both_missing { &first } else { &second };
         assert!(error.is_not_found(), "{error}");
-        let expected = if both_missing { first } else { second };
         assert!(error.to_string().contains(expected.as_ref()), "{error}");
+
+        // The error ordering above needs both cases; the bypass only needs two missing segments.
+        if !both_missing {
+            return;
+        }
+        let address = u64::from(RowAddress::first_row(1));
+        let dirs = [first.parent().unwrap(), second.parent().unwrap()];
+        for use_index in [false, true] {
+            let (snapshot, attempts) =
+                cold_index_reads(uri.as_str(), dataset.version_id(), &dirs).await;
+            let mut scan = snapshot.scan();
+            if use_index {
+                scan.with_ignored_scalar_indices(["price_index"]);
+            } else {
+                scan.use_scalar_index(false);
+            }
+            let store = snapshot.storage(None).await.unwrap();
+            store.io_stats_incremental();
+            for (op, expected) in [("AND", vec![1]), ("OR", vec![0, 1])] {
+                scan.filter(&format!("_rowaddr = {address} {op} price = 10"))
+                    .unwrap();
+                assert_eq!(
+                    split_fragment_ids(scan.clone(), false).await.unwrap(),
+                    expected
+                );
+            }
+            assert!(attempts.lock().unwrap().paths.is_empty());
+            if !use_index {
+                assert_eq!(store.io_stats_incremental().read_iops, 0);
+            }
+        }
+        let (snapshot, attempts) =
+            cold_index_reads(uri.as_str(), dataset.version_id(), &dirs).await;
+        let mut scan = snapshot.scan();
+        scan.filter("price = 10").unwrap();
+        let error = split_fragment_ids(scan, false).await.unwrap_err();
+        assert!(
+            error.is_not_found() && error.to_string().contains(first.as_ref()),
+            "{error}"
+        );
+        assert!(attempts.lock().unwrap().paths.contains(&first));
+    }
+
+    #[derive(PartialEq)]
+    enum LegacyVector {
+        Marker,
+        WithoutEtag,
+        Omitted,
+        WithoutDetailsOrFiles,
+    }
+
+    #[rstest]
+    #[case::legacy_marker(LegacyVector::Marker)]
+    #[case::without_etag(LegacyVector::WithoutEtag)]
+    #[case::omitted_segment(LegacyVector::Omitted)]
+    #[case::without_details_or_file_list(LegacyVector::WithoutDetailsOrFiles)]
+    #[tokio::test]
+    async fn split_pruning_skips_unrelated_vector_discovery(
+        #[case] fixture: LegacyVector,
+    ) -> Result<()> {
+        let dir = copy_test_data_to_tmp("v0.24.1/ivf_hnsw_pq")?;
+        let uri = dir.path_str();
+        let mut dataset = Dataset::open(&uri).await?;
+        let raw = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await?;
+        let mut legacy = raw[0].clone();
+        assert!(legacy.index_details.as_ref().unwrap().value.is_empty());
+        let vector_dir = dataset
+            .indice_files_dir(&legacy)?
+            .join(legacy.uuid.to_string());
+
+        build_segments(&mut dataset, "i", BuiltinIndexType::ZoneMap, &[&[0, 1]]).await;
+        // Publishing the ZoneMap also migrates old vector details. Keep the released marker.
+        let mut indices = dataset.load_indices_by_name("i_index").await?;
+        let mut dirs = vec![vector_dir.clone()];
+        match fixture {
+            LegacyVector::Marker => {
+                build_segments(
+                    &mut dataset,
+                    "vector",
+                    BuiltinIndexType::ZoneMap,
+                    &[&[0], &[1]],
+                )
+                .await;
+                let zones = dataset.load_indices_by_name("vector_index").await?;
+                for zone in &zones {
+                    dirs.push(dataset.indice_files_dir(zone)?.join(zone.uuid.to_string()));
+                }
+                indices.extend(zones);
+            }
+            LegacyVector::WithoutDetailsOrFiles => {
+                legacy.index_details = None;
+                legacy.files = None;
+            }
+            LegacyVector::Omitted => legacy.index_version = i32::MAX,
+            LegacyVector::WithoutEtag => {}
+        }
+        let uuid = legacy.uuid;
+        indices.push(legacy);
+        persist_fixture(&mut dataset, indices).await;
+        if fixture != LegacyVector::WithoutEtag {
+            dataset.migrate_manifest_paths_v2().await?;
+        }
+
+        let (snapshot, attempts) = cold_index_reads(&uri, dataset.version_id(), &dirs).await;
+        assert_eq!(
+            snapshot.manifest_location().e_tag.is_some(),
+            fixture != LegacyVector::WithoutEtag
+        );
+        let ignored = |mut scan: Scanner, sql: &str| -> Result<Scanner> {
+            scan.filter(sql)?.with_ignored_scalar_indices(["i_index"]);
+            Ok(scan)
+        };
+        let ids = |scan| split_fragment_ids(scan, false);
+        if fixture != LegacyVector::Omitted {
+            assert_eq!(ids(ignored(snapshot.scan(), "i = 4")?).await?, [0, 1]);
+            assert!(!attempts.lock().unwrap().attempted(&vector_dir));
+        }
+        if fixture == LegacyVector::WithoutDetailsOrFiles {
+            return Ok(());
+        }
+        if fixture == LegacyVector::Marker {
+            // A scalar plugin on the same FixedSizeList column must still prune.
+            let addr = u64::from(RowAddress::first_row(1));
+            let sql = format!("(_rowaddr = {addr} AND i >= 0) OR vector IS NULL");
+            assert_eq!(ids(ignored(snapshot.scan(), &sql)?).await?, [1]);
+            {
+                let reads = attempts.lock().unwrap();
+                assert!(!reads.attempted(&vector_dir));
+                assert!(dirs[1..].iter().all(|d| reads.attempted(d)));
+            }
+            // Only the commit listing is warm, not the complete query listing.
+            let mut tx = snapshot.begin_experimental_transaction().await?;
+            attempts.lock().unwrap().paths.clear();
+            assert_eq!(ids(ignored(tx.scan()?, "i = 4")?).await?, [0, 1]);
+            assert_eq!(ids(ignored(snapshot.scan(), "i = 4")?).await?, [0, 1]);
+            assert!(!attempts.lock().unwrap().attempted(&vector_dir));
+        }
+        let full = snapshot.load_indices().await?;
+        let vector = full.iter().find(|idx| idx.uuid == uuid);
+        assert_eq!(
+            vector.map(|v| derive_vector_index_type(v.index_details.as_ref().unwrap())),
+            (fixture != LegacyVector::Omitted).then(|| "IVF_HNSW_PQ".to_string())
+        );
+        attempts.lock().unwrap().paths.clear();
+        assert_eq!(ids(ignored(snapshot.scan(), "i = 4")?).await?, [0, 1]);
+        assert!(!attempts.lock().unwrap().attempted(&vector_dir));
+        let mut default = snapshot.scan();
+        default.filter("i = 4")?;
+        assert_eq!(ids(default).await?, [0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_pruning_ignores_tagged_format_probes() -> Result<()> {
+        let uri = TempStrDir::default();
+        let batch = record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("doc", Utf8, ["red", "red", "blue", "blue"])
+        )?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset
+            .create_index(
+                &["doc"],
+                IndexType::Inverted,
+                Some("words".into()),
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await?;
+        build_segments(
+            &mut dataset,
+            "id",
+            BuiltinIndexType::ZoneMap,
+            &[&[0, 1], &[2, 3]],
+        )
+        .await;
+        let (transition, destinations) = prepare_partition(&dataset, &[0, 1], 10).await;
+        let live = dataset.fragments()[2..]
+            .iter()
+            .cloned()
+            .chain(destinations)
+            .collect();
+        let content = InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec();
+        install(&mut dataset, content, live, true).await;
+        let stored = load_all_indices(&dataset).await?;
+        persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+        let dir = |index: &IndexMetadata| {
+            dataset
+                .indice_files_dir(index)
+                .unwrap()
+                .join(index.uuid.to_string())
+        };
+        let ft = stored.iter().find(|i| i.name == "words").unwrap();
+        let zones: Vec<_> = stored.iter().filter(|i| i.name == "id_index").collect();
+        let dirs: Vec<_> = std::iter::once(ft)
+            .chain(zones.iter().copied())
+            .map(dir)
+            .collect();
+        let cold = || cold_index_reads(uri.as_str(), dataset.version_id(), &dirs);
+        let scan = |dataset: &Dataset, ignored| -> Result<Scanner> {
+            let mut scan = dataset.scan();
+            scan.filter("id >= 3")?
+                .with_ignored_scalar_indices([ignored]);
+            Ok(scan)
+        };
+        let pruned = [3, 10, 11];
+        // The untouched zone prunes 2; the translated zone conservatively keeps 10 and 11.
+        for (aggregate, fail_words) in [(false, false), (true, true)] {
+            let (snapshot, attempts) = cold().await;
+            attempts.lock().unwrap().fail_dir = fail_words.then(|| dir(ft));
+            assert_eq!(
+                split_fragment_ids(scan(&snapshot, "words")?, aggregate).await?,
+                pruned
+            );
+            {
+                let reads = attempts.lock().unwrap();
+                assert!(!reads.attempted(&dir(ft)));
+                assert!(zones.iter().all(|z| reads.attempted(&dir(z))));
+            }
+            if !fail_words {
+                continue;
+            }
+            // Changing the ignored name changes the candidates, not the public snapshot listing.
+            assert_eq!(
+                split_fragment_ids(scan(&snapshot, "id_index")?, aggregate).await?,
+                [2, 3, 10, 11]
+            );
+            attempts.lock().unwrap().paths.clear();
+            assert!(
+                snapshot
+                    .load_indices()
+                    .await?
+                    .iter()
+                    .all(|i| i.uuid != ft.uuid)
+            );
+            assert!(attempts.lock().unwrap().attempted(&dir(ft)));
+            attempts.lock().unwrap().fail_dir = None;
+            assert!(
+                snapshot
+                    .load_indices()
+                    .await?
+                    .iter()
+                    .any(|i| i.uuid == ft.uuid)
+            );
+            assert_eq!(
+                snapshot
+                    .candidate_fragment_ids(ExprFilter::Sql("id >= 3".into()))
+                    .await?,
+                RoaringBitmap::from_iter(pruned)
+            );
+        }
+        let (broken, attempts) = cold().await;
+        let kept = zones
+            .iter()
+            .find(|i| i.fragment_bitmap.as_ref().unwrap().contains(3))
+            .unwrap();
+        attempts.lock().unwrap().fail_dir = Some(dir(kept));
+        let error = split_fragment_ids(scan(&broken, "words")?, false)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&kept.uuid.to_string()),
+            "{error}"
+        );
+        assert!(error.to_string().contains("injected"), "{error}");
+        let reads = attempts.lock().unwrap();
+        assert!(reads.attempted(&dir(kept)) && !reads.attempted(&dir(ft)));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1099,15 +1518,15 @@ mod tests {
         )
         .await;
 
-        let object_store = dataset.object_store(None).await.unwrap();
-        object_store.io_stats_incremental();
+        let storage = dataset.storage(None).await.unwrap();
+        storage.io_stats_incremental();
         let absent = u64::from(RowAddress::first_row(99));
         let candidates = dataset
             .candidate_fragment_ids(ExprFilter::Sql(format!("_rowaddr = {absent}")))
             .await
             .unwrap();
         assert!(candidates.is_empty());
-        assert!(object_store.io_stats_incremental().requests.is_empty());
+        assert!(storage.io_stats_incremental().requests.is_empty());
     }
 
     #[rstest]

@@ -322,6 +322,14 @@ fn null_bytes_scalar(data_type: &DataType) -> ScalarValue {
     }
 }
 
+/// Side list of null row positions plus the highest null position seen so far,
+/// allowing O(1) duplicate/superseding checks on every insert batch.
+#[derive(Default)]
+struct NullPositions {
+    positions: Vec<RowPosition>,
+    max_position: Option<RowPosition>,
+}
+
 /// Compact backend for fixed-width integers / dates. The skiplist holds only
 /// non-null entries as [`FixedKey`]; nulls are tracked separately (they never
 /// appear in concrete point lookups and sort first at flush).
@@ -329,7 +337,7 @@ struct FixedIntBackend {
     reader: SkipListReader<FixedKey>,
     writer: Mutex<SkipListWriter<FixedKey>>,
     /// Row positions whose value is null (rare; not on the hot path).
-    null_positions: Mutex<Vec<RowPosition>>,
+    null_positions: Mutex<NullPositions>,
     /// `null_positions`' heap, kept alongside it so a memory poll never has to
     /// take that lock. See [`Backend::resident_bytes`].
     null_bytes: AtomicUsize,
@@ -342,13 +350,18 @@ impl FixedIntBackend {
         Self {
             reader,
             writer: Mutex::new(writer),
-            null_positions: Mutex::new(Vec::new()),
+            null_positions: Mutex::new(NullPositions::default()),
             null_bytes: AtomicUsize::new(0),
             data_type,
         }
     }
 
-    fn insert_array_and_report_existing(&self, array: &dyn Array, row_offset: u64) -> Result<bool> {
+    fn insert_array_and_report_existing(
+        &self,
+        array: &dyn Array,
+        row_offset: u64,
+        superseded: Option<&super::SupersededLog>,
+    ) -> Result<bool> {
         let mut had_existing = false;
         macro_rules! insert_int {
             ($array_type:ty, $to_i64:expr) => {{
@@ -358,8 +371,8 @@ impl FixedIntBackend {
                     .unwrap();
                 let mut writer = self.writer.lock().unwrap();
                 let mut nulls: Vec<RowPosition> = Vec::new();
-                let had_existing_nulls = !self.null_positions.lock().unwrap().is_empty();
-                let mut saw_null = false;
+                let mut last_null: Option<RowPosition> =
+                    self.null_positions.lock().unwrap().max_position;
                 for (row_idx, value) in typed.iter().enumerate() {
                     let position = row_offset + row_idx as u64;
                     match value {
@@ -367,30 +380,49 @@ impl FixedIntBackend {
                             let enc = $to_i64(v);
                             let key = FixedKey { enc, position };
                             had_existing |= writer.insert_and_check_neighbors(key, |prev, next| {
-                                prev.is_some_and(|key| key.enc == enc)
-                                    || next.is_some_and(|key| key.enc == enc)
+                                let prev_match = prev.filter(|k| k.enc == enc);
+                                let next_match = next.filter(|k| k.enc == enc);
+                                if let Some(log) = superseded {
+                                    if let Some(p) = prev_match {
+                                        log.record(p.position, position);
+                                    }
+                                    if let Some(n) = next_match {
+                                        log.record(position, n.position);
+                                    }
+                                }
+                                prev_match.is_some() || next_match.is_some()
                             });
                         }
                         None => {
-                            if had_existing_nulls || saw_null {
+                            if let Some(prev_null) = last_null {
                                 had_existing = true;
+                                if let Some(log) = superseded {
+                                    if prev_null < position {
+                                        log.record(prev_null, position);
+                                    } else {
+                                        log.record(position, prev_null);
+                                    }
+                                }
                             }
-                            saw_null = true;
+                            last_null = Some(last_null.map_or(position, |p| p.max(position)));
                             nulls.push(position);
                         }
                     }
                 }
                 drop(writer);
                 if !nulls.is_empty() {
-                    let mut positions = self.null_positions.lock().unwrap();
+                    let mut state = self.null_positions.lock().unwrap();
                     // Reserve and charge before the extend, so the counter is
                     // never behind the positions a concurrent poll can reach.
-                    positions.reserve(nulls.len());
+                    state.positions.reserve(nulls.len());
                     self.null_bytes.store(
-                        positions.capacity() * std::mem::size_of::<RowPosition>(),
+                        state.positions.capacity() * std::mem::size_of::<RowPosition>(),
                         Ordering::Relaxed,
                     );
-                    positions.extend(nulls);
+                    if let Some(pos) = last_null {
+                        state.max_position = Some(state.max_position.map_or(pos, |p| p.max(pos)));
+                    }
+                    state.positions.extend(nulls);
                 }
             }};
         }
@@ -428,6 +460,7 @@ impl FixedIntBackend {
                     .null_positions
                     .lock()
                     .unwrap()
+                    .positions
                     .iter()
                     .copied()
                     .filter(|p| *p <= max_visible_row)
@@ -484,7 +517,7 @@ impl FixedIntBackend {
     }
 
     fn len(&self) -> usize {
-        self.reader.len() + self.null_positions.lock().unwrap().len()
+        self.reader.len() + self.null_positions.lock().unwrap().positions.len()
     }
 
     fn data_type(&self) -> DataType {
@@ -496,8 +529,8 @@ impl FixedIntBackend {
 
         // Nulls sort first (None < Some), matching OrderableScalarValue order.
         let nulls = self.null_positions.lock().unwrap();
-        if !nulls.is_empty() {
-            let mut positions = nulls.clone();
+        if !nulls.positions.is_empty() {
+            let mut positions = nulls.positions.clone();
             positions.sort_unstable();
             result.push((
                 OrderableScalarValue(null_scalar(&self.data_type)),
@@ -528,7 +561,7 @@ impl FixedIntBackend {
 struct BytesBackend {
     reader: SkipListReader<BytesKey>,
     writer: Mutex<SkipListWriter<BytesKey>>,
-    null_positions: Mutex<Vec<RowPosition>>,
+    null_positions: Mutex<NullPositions>,
     /// `null_positions`' heap, kept alongside it so a memory poll never has to
     /// take that lock. See [`Backend::resident_bytes`].
     null_bytes: AtomicUsize,
@@ -545,14 +578,19 @@ impl BytesBackend {
         Self {
             reader,
             writer: Mutex::new(writer),
-            null_positions: Mutex::new(Vec::new()),
+            null_positions: Mutex::new(NullPositions::default()),
             null_bytes: AtomicUsize::new(0),
             data_type,
             key_heap_bytes: AtomicUsize::new(0),
         }
     }
 
-    fn insert_array_and_report_existing(&self, array: &dyn Array, row_offset: u64) -> Result<bool> {
+    fn insert_array_and_report_existing(
+        &self,
+        array: &dyn Array,
+        row_offset: u64,
+        superseded: Option<&super::SupersededLog>,
+    ) -> Result<bool> {
         let mut had_existing = false;
         // Append (position, key bytes) for each row; nulls go to the side list.
         // `$v => $to_bytes` extracts the key bytes from each non-null value
@@ -562,15 +600,22 @@ impl BytesBackend {
                 let typed = array.as_any().downcast_ref::<$array_type>().unwrap();
                 let mut writer = self.writer.lock().unwrap();
                 let mut nulls: Vec<RowPosition> = Vec::new();
-                let had_existing_nulls = !self.null_positions.lock().unwrap().is_empty();
-                let mut saw_null = false;
+                let mut last_null: Option<RowPosition> =
+                    self.null_positions.lock().unwrap().max_position;
                 for row_idx in 0..typed.len() {
                     let position = row_offset + row_idx as u64;
                     if typed.is_null(row_idx) {
-                        if had_existing_nulls || saw_null {
+                        if let Some(prev_null) = last_null {
                             had_existing = true;
+                            if let Some(log) = superseded {
+                                if prev_null < position {
+                                    log.record(prev_null, position);
+                                } else {
+                                    log.record(position, prev_null);
+                                }
+                            }
                         }
-                        saw_null = true;
+                        last_null = Some(last_null.map_or(position, |p| p.max(position)));
                         nulls.push(position);
                     } else {
                         let $v = typed.value(row_idx);
@@ -592,22 +637,34 @@ impl BytesBackend {
                             self.key_heap_bytes.fetch_add(spilled, Ordering::Relaxed);
                         }
                         had_existing |= writer.insert_and_check_neighbors(key, |prev, next| {
-                            prev.is_some_and(|key| key.bytes.as_slice() == bytes)
-                                || next.is_some_and(|key| key.bytes.as_slice() == bytes)
+                            let prev_match = prev.filter(|k| k.bytes.as_slice() == bytes);
+                            let next_match = next.filter(|k| k.bytes.as_slice() == bytes);
+                            if let Some(log) = superseded {
+                                if let Some(p) = prev_match {
+                                    log.record(p.position, position);
+                                }
+                                if let Some(n) = next_match {
+                                    log.record(position, n.position);
+                                }
+                            }
+                            prev_match.is_some() || next_match.is_some()
                         });
                     }
                 }
                 drop(writer);
                 if !nulls.is_empty() {
-                    let mut positions = self.null_positions.lock().unwrap();
+                    let mut state = self.null_positions.lock().unwrap();
                     // Reserve and charge before the extend, so the counter is
                     // never behind the positions a concurrent poll can reach.
-                    positions.reserve(nulls.len());
+                    state.positions.reserve(nulls.len());
                     self.null_bytes.store(
-                        positions.capacity() * std::mem::size_of::<RowPosition>(),
+                        state.positions.capacity() * std::mem::size_of::<RowPosition>(),
                         Ordering::Relaxed,
                     );
-                    positions.extend(nulls);
+                    if let Some(pos) = last_null {
+                        state.max_position = Some(state.max_position.map_or(pos, |p| p.max(pos)));
+                    }
+                    state.positions.extend(nulls);
                 }
             }};
         }
@@ -640,6 +697,7 @@ impl BytesBackend {
                     .null_positions
                     .lock()
                     .unwrap()
+                    .positions
                     .iter()
                     .copied()
                     .filter(|p| *p <= max_visible_row)
@@ -705,7 +763,7 @@ impl BytesBackend {
     }
 
     fn len(&self) -> usize {
-        self.reader.len() + self.null_positions.lock().unwrap().len()
+        self.reader.len() + self.null_positions.lock().unwrap().positions.len()
     }
 
     fn data_type(&self) -> DataType {
@@ -717,8 +775,8 @@ impl BytesBackend {
 
         // Nulls sort first (None < Some).
         let nulls = self.null_positions.lock().unwrap();
-        if !nulls.is_empty() {
-            let mut positions = nulls.clone();
+        if !nulls.positions.is_empty() {
+            let mut positions = nulls.positions.clone();
             positions.sort_unstable();
             result.push((
                 OrderableScalarValue(null_bytes_scalar(&self.data_type)),
@@ -790,7 +848,12 @@ impl ScalarBackend {
         }
     }
 
-    fn add(&self, value: OrderableScalarValue, row_position: RowPosition) -> bool {
+    fn add(
+        &self,
+        value: OrderableScalarValue,
+        row_position: RowPosition,
+        superseded: Option<&super::SupersededLog>,
+    ) -> bool {
         // Charged before the key is published, so a concurrent memory read
         // never sees a key without its heap.
         let heap = owned_heap_bytes(&value.0);
@@ -804,13 +867,27 @@ impl ScalarBackend {
                 row_position,
             },
             |prev, next| {
-                prev.is_some_and(|key| key.value == probe)
-                    || next.is_some_and(|key| key.value == probe)
+                let prev_match = prev.filter(|k| k.value == probe);
+                let next_match = next.filter(|k| k.value == probe);
+                if let Some(log) = superseded {
+                    if let Some(p) = prev_match {
+                        log.record(p.row_position, row_position);
+                    }
+                    if let Some(n) = next_match {
+                        log.record(row_position, n.row_position);
+                    }
+                }
+                prev_match.is_some() || next_match.is_some()
             },
         )
     }
 
-    fn insert_array_and_report_existing(&self, array: &dyn Array, row_offset: u64) -> Result<bool> {
+    fn insert_array_and_report_existing(
+        &self,
+        array: &dyn Array,
+        row_offset: u64,
+        superseded: Option<&super::SupersededLog>,
+    ) -> Result<bool> {
         let mut had_existing = false;
         macro_rules! insert_primitive {
             ($array_type:ty, $scalar_variant:ident) => {{
@@ -823,6 +900,7 @@ impl ScalarBackend {
                     had_existing |= self.add(
                         OrderableScalarValue(ScalarValue::$scalar_variant(value)),
                         row_position,
+                        superseded,
                     );
                 }
             }};
@@ -851,6 +929,7 @@ impl ScalarBackend {
                     had_existing |= self.add(
                         OrderableScalarValue(ScalarValue::Utf8(value.map(|s| s.to_string()))),
                         row_position,
+                        superseded,
                     );
                 }
             }
@@ -864,6 +943,7 @@ impl ScalarBackend {
                     had_existing |= self.add(
                         OrderableScalarValue(ScalarValue::LargeUtf8(value.map(|s| s.to_string()))),
                         row_position,
+                        superseded,
                     );
                 }
             }
@@ -877,6 +957,7 @@ impl ScalarBackend {
                     had_existing |= self.add(
                         OrderableScalarValue(ScalarValue::Boolean(value)),
                         row_position,
+                        superseded,
                     );
                 }
             }
@@ -885,7 +966,7 @@ impl ScalarBackend {
                 for row_idx in 0..array.len() {
                     let value = ScalarValue::try_from_array(array, row_idx)?;
                     let row_position = row_offset + row_idx as u64;
-                    had_existing |= self.add(OrderableScalarValue(value), row_position);
+                    had_existing |= self.add(OrderableScalarValue(value), row_position, superseded);
                 }
             }
         }
@@ -988,11 +1069,16 @@ impl Backend {
         }
     }
 
-    fn insert_array_and_report_existing(&self, array: &dyn Array, row_offset: u64) -> Result<bool> {
+    fn insert_array_and_report_existing(
+        &self,
+        array: &dyn Array,
+        row_offset: u64,
+        superseded: Option<&super::SupersededLog>,
+    ) -> Result<bool> {
         match self {
-            Self::FixedInt(b) => b.insert_array_and_report_existing(array, row_offset),
-            Self::Bytes(b) => b.insert_array_and_report_existing(array, row_offset),
-            Self::Scalar(b) => b.insert_array_and_report_existing(array, row_offset),
+            Self::FixedInt(b) => b.insert_array_and_report_existing(array, row_offset, superseded),
+            Self::Bytes(b) => b.insert_array_and_report_existing(array, row_offset, superseded),
+            Self::Scalar(b) => b.insert_array_and_report_existing(array, row_offset, superseded),
         }
     }
 
@@ -1089,9 +1175,9 @@ impl Backend {
 
 /// The null positions, or `None` when more than `limit`. Checked first: the
 /// copy holds the insert lock.
-fn nulls_within(nulls: &Mutex<Vec<RowPosition>>, limit: usize) -> Option<Vec<RowPosition>> {
+fn nulls_within(nulls: &Mutex<NullPositions>, limit: usize) -> Option<Vec<RowPosition>> {
     let nulls = nulls.lock().unwrap();
-    (nulls.len() <= limit).then(|| nulls.clone())
+    (nulls.positions.len() <= limit).then(|| nulls.positions.clone())
 }
 
 /// `positions` collected, or `None` once there are more than `limit`.
@@ -1175,6 +1261,26 @@ impl BTreeMemIndex {
         batch: &RecordBatch,
         row_offset: RowPosition,
     ) -> Result<bool> {
+        self.insert_with_superseded(batch, row_offset, None)
+    }
+
+    /// Insert rows, reporting whether any key was rewritten and recording every
+    /// `(old_pos, new_pos)` superseded pair into `superseded`.
+    pub(crate) fn insert_and_record_superseded(
+        &self,
+        batch: &RecordBatch,
+        row_offset: RowPosition,
+        superseded: &super::SupersededLog,
+    ) -> Result<bool> {
+        self.insert_with_superseded(batch, row_offset, Some(superseded))
+    }
+
+    fn insert_with_superseded(
+        &self,
+        batch: &RecordBatch,
+        row_offset: RowPosition,
+        superseded: Option<&super::SupersededLog>,
+    ) -> Result<bool> {
         let nested = self
             .nested
             .as_ref()
@@ -1192,7 +1298,7 @@ impl BTreeMemIndex {
         let backend = self
             .backend
             .get_or_init(|| Backend::for_type(column.data_type()));
-        backend.insert_array_and_report_existing(column.as_ref(), row_offset)
+        backend.insert_array_and_report_existing(column.as_ref(), row_offset, superseded)
     }
 
     /// Look up row positions for an exact value.
@@ -1596,7 +1702,9 @@ mod tests {
             let Backend::Scalar(scalar) = &backend else {
                 panic!("{} should use the fallback backend", array.data_type());
             };
-            backend.insert_array_and_report_existing(&array, 0).unwrap();
+            backend
+                .insert_array_and_report_existing(&array, 0, None)
+                .unwrap();
             assert_eq!(
                 backend.resident_bytes(),
                 scalar.reader.resident_bytes() + scalar.key_heap_bytes.load(Ordering::Relaxed)
@@ -2348,5 +2456,67 @@ mod tests {
             })
             .collect();
         assert_eq!(order, vec![a.to_vec(), b.to_vec(), c.to_vec()]);
+    }
+
+    #[test]
+    fn test_null_positions_incremental_max_and_superseded() {
+        use crate::dataset::mem_wal::index::SupersededLog;
+
+        // Int32 (FixedIntBackend)
+        let int_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "k",
+            DataType::Int32,
+            true,
+        )]));
+        let int_idx = BTreeMemIndex::new(0, "k".to_string());
+        let log = SupersededLog::new();
+        let b1 = RecordBatch::try_new(
+            int_schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![Some(1), None]))],
+        )
+        .unwrap();
+        assert!(!int_idx.insert_and_record_superseded(&b1, 0, &log).unwrap());
+        let b2 = RecordBatch::try_new(
+            int_schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![None, Some(2), None]))],
+        )
+        .unwrap();
+        assert!(int_idx.insert_and_record_superseded(&b2, 2, &log).unwrap());
+        assert!(log.is_superseded(1, 2));
+        assert!(!log.is_superseded(1, 1));
+        assert!(log.is_superseded(2, 4));
+        assert!(!log.is_superseded(2, 3));
+        assert!(!log.is_superseded(4, 4));
+
+        // Utf8 (BytesBackend) — including prior insert_and_report_existing (superseded=None)
+        let str_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "k",
+            DataType::Utf8,
+            true,
+        )]));
+        let str_idx = BTreeMemIndex::new(0, "k".to_string());
+        let str_log = SupersededLog::new();
+        let sb1 = RecordBatch::try_new(
+            str_schema.clone(),
+            vec![Arc::new(StringArray::from(vec![Some("a"), None]))],
+        )
+        .unwrap();
+        assert!(!str_idx.insert_and_report_existing(&sb1, 0).unwrap());
+        let sb2 = RecordBatch::try_new(
+            str_schema,
+            vec![Arc::new(StringArray::from(vec![
+                None::<&str>,
+                None::<&str>,
+            ]))],
+        )
+        .unwrap();
+        assert!(
+            str_idx
+                .insert_and_record_superseded(&sb2, 2, &str_log)
+                .unwrap()
+        );
+        assert!(str_log.is_superseded(1, 2));
+        assert!(str_log.is_superseded(2, 3));
+        assert!(!str_log.is_superseded(3, 3));
     }
 }

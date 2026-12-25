@@ -841,7 +841,8 @@ class DirectoryNamespace(LanceNamespace):
         AlterTransactionResponse
             Response confirming the action
         """
-        response_dict = self._inner.alter_transaction(request.model_dump())
+        # The native request reads each action by its wire name (setStatusAction).
+        response_dict = self._inner.alter_transaction(request.model_dump(by_alias=True))
         return AlterTransactionResponse.from_dict(response_dict)
 
     # Additional index operations
@@ -1491,7 +1492,8 @@ class RestNamespace(LanceNamespace):
         AlterTransactionResponse
             Response confirming the action
         """
-        response_dict = self._inner.alter_transaction(request.model_dump())
+        # The native request reads each action by its wire name (setStatusAction).
+        response_dict = self._inner.alter_transaction(request.model_dump(by_alias=True))
         return AlterTransactionResponse.from_dict(response_dict)
 
     # Additional index operations

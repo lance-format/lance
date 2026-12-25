@@ -41,6 +41,7 @@ use crate::{metrics::MetricsCollector, prefilter::PreFilter};
 #[cfg(test)]
 tokio::task_local! {
     static FOLDED_WAND_DISPATCHED: Cell<bool>;
+    static FOLDED_AFTER_SEARCH_EXECUTED: Cell<bool>;
 }
 
 #[cfg(test)]
@@ -60,6 +61,25 @@ where
             (output, dispatched)
         })
         .await
+}
+
+#[cfg(test)]
+fn track_folded_after_search<F, T>(future: F) -> impl std::future::Future<Output = (T, bool)>
+where
+    F: std::future::Future<Output = T>,
+{
+    let future = Box::pin(future);
+    async move {
+        FOLDED_AFTER_SEARCH_EXECUTED
+            .scope(Cell::new(false), async move {
+                let output = future.await;
+                let rerun = FOLDED_AFTER_SEARCH_EXECUTED
+                    .try_with(Cell::get)
+                    .unwrap_or(false);
+                (output, rerun)
+            })
+            .await
+    }
 }
 
 pub(super) struct FoldableMatchGroup<'a> {
@@ -639,10 +659,18 @@ pub(super) async fn execute_folded_match_search(
     //   the bounded top-`probe_limit` merge, no segment's exclusive threshold
     //   could have reached the `limit`-th score without emitting at least
     //   `limit + 1` rows >= that score.
+    // - For an exact unit-boost folded AND without an external floor over a
+    //   single modern unremapped row partition whose resident address
+    //   projection is already certified strictly ascending by local DocId, the
+    //   first pass's ascending DocId traversal and exclusive `(score DESC,
+    //   doc_id ASC)` collector retain the exact smallest `row_id`s at the
+    //   cutoff score, so truncating `rows` to `limit` is already exact.
     let is_certified_exact = all_segments_exhaustive
         || rows.len() < probe_limit
         || rows[limit - 1].score().total_cmp(&rows[limit].score()) == Ordering::Greater;
-    if is_certified_exact {
+    if is_certified_exact
+        || can_reuse_ordered_single_partition_and_tie(indices, &folded, score_floor)
+    {
         rows.truncate(limit);
         return Ok(unzip_ranked_rows(rows));
     }
@@ -652,6 +680,29 @@ pub(super) async fn execute_folded_match_search(
     // the exact global top-`limit` by `score >= floor` preserves the exact prefix
     // of candidates above `floor`.
     search_folded_segments_after(indices, folded, prefilter, metrics, limit, score_floor).await
+}
+
+fn can_reuse_ordered_single_partition_and_tie(
+    indices: &[Arc<InvertedIndex>],
+    folded: &FoldedMatch,
+    score_floor: Option<f32>,
+) -> bool {
+    if folded.operator != Operator::And
+        || folded.boost.to_bits() != 1.0_f32.to_bits()
+        || score_floor.is_some()
+        || !can_dispatch_to_wand(indices, folded.params.as_ref())
+    {
+        return false;
+    }
+    let [index] = indices else {
+        return false;
+    };
+    let [partition] = index.partitions.as_slice() else {
+        return false;
+    };
+    partition.docs.modern().is_some_and(|docs| {
+        docs.coordinate_rank() == 0 && docs.has_resident_ordered_unremapped_addresses()
+    })
 }
 
 fn finalize_boosted_score(raw_score: f32, boost: f32) -> Result<f32> {
@@ -769,6 +820,9 @@ async fn search_folded_segments_after(
     limit: usize,
     score_floor: Option<f32>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    #[cfg(test)]
+    let _ = FOLDED_AFTER_SEARCH_EXECUTED.try_with(|flag| flag.set(true));
+
     let params = Arc::new(folded.params.as_ref().clone().with_limit(Some(limit)));
     if let [index] = indices {
         let mut rows = index
@@ -925,7 +979,10 @@ fn unzip_ranked_rows(rows: Vec<RankedRow>) -> (Vec<u64>, Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use arrow_array::{RecordBatch, StringArray, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
@@ -934,9 +991,9 @@ mod tests {
     use futures::stream;
     use lance_core::ROW_ADDR;
     use lance_core::cache::LanceCache;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_select::{RowAddrMask, RowAddrTreeMap};
-    use object_store::path::Path;
     use rstest::rstest;
     use tempfile::TempDir;
 
@@ -946,16 +1003,21 @@ mod tests {
     use crate::prefilter::{NoFilter, PreFilter};
     use crate::scalar::inverted::builder::InvertedIndexBuilder;
     use crate::scalar::inverted::compound::{
-        StableCompoundSearch, compound_search, compound_search_prepared_leaves,
-        compound_search_with_base_scorer, compound_search_with_base_scorer_and_score_floor,
-        compound_search_with_scorer_plan, compound_search_with_stable_row_ids,
-        prepare_fts_global_statistics,
+        CompetitiveScore, SCORE_FLOOR_RESOLUTION_BATCH_SIZE, SinglePartitionOutcome,
+        StableCompoundSearch, collect_single_partition, compound_search,
+        compound_search_prepared_leaves, compound_search_with_base_scorer,
+        compound_search_with_base_scorer_and_score_floor, compound_search_with_scorer_plan,
+        compound_search_with_stable_row_ids, load_compound_partition, prepare_compound_query,
+        prepare_fts_global_statistics, reqopt_bulk,
     };
+    use crate::scalar::inverted::index::InvertedListFormatVersion;
     use crate::scalar::inverted::query::{
         BooleanQuery, BoostQuery, FtsQuery, FtsSearchParams, FtsStableRowIdResolver, MatchQuery,
         Occur, Operator, PhraseQuery, collect_query_tokens,
     };
+    use crate::scalar::inverted::scorer::{Scorer, idf};
     use crate::scalar::inverted::tokenizer::InvertedIndexParams;
+    use crate::scalar::inverted::wand::reqopt::{MULTI_REVERSED_BATCH, REVERSED_BATCH};
     use crate::scalar::lance_format::LanceIndexStore;
 
     struct MaskPreFilter(Arc<RowAddrMask>);
@@ -984,7 +1046,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             cache.clone(),
         ));
@@ -1012,6 +1074,772 @@ mod tests {
         (tempdir, index)
     }
 
+    #[tokio::test]
+    async fn reqopt_bulk_rejects_unsupported_queries_and_prepared_leaves() {
+        let (_dir, index) = build_segment(
+            &["required alpha beta gamma", "alpha gamma"],
+            &[0, 1],
+            InvertedIndexParams::default(),
+        )
+        .await;
+        let params = FtsSearchParams::new().with_limit(Some(10));
+        let metrics = NoOpMetricsCollector;
+        let make_query = |required, should: [FtsQuery; 2]| {
+            FtsQuery::Boolean(BooleanQuery::new(
+                [(Occur::Must, required)]
+                    .into_iter()
+                    .chain(should.map(|query| (Occur::Should, query))),
+            ))
+        };
+        let required = || match_leaf("required", Operator::Or, 1.0);
+        let alpha = || match_leaf("alpha", Operator::Or, 1.0);
+        let beta = || match_leaf("beta", Operator::Or, 1.0);
+        let repeated = make_query(required(), [alpha(), alpha()]);
+        let (_, mut leaves) = prepare_compound_query(
+            std::slice::from_ref(&index),
+            &repeated,
+            &params,
+            &metrics,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(reqopt_bulk::query_eligibility(&repeated, &leaves).is_some());
+        let query = Arc::make_mut(&mut leaves[0].query);
+        Arc::make_mut(&mut query.scorer)
+            .token_docs
+            .insert("alpha".into(), 1);
+        assert!(reqopt_bulk::query_eligibility(&repeated, &leaves).is_none());
+
+        let cases = [
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, required()),
+                (Occur::Must, beta()),
+                (Occur::Should, alpha()),
+            ])),
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, required()),
+                (Occur::Should, match_leaf("alpha beta", Operator::And, 1.0)),
+            ])),
+            make_query(required(), [alpha(), match_leaf("beta", Operator::Or, 2.0)]),
+            make_query(
+                required(),
+                [alpha(), match_leaf("beta gamma", Operator::Or, 1.0)],
+            ),
+            make_query(
+                required(),
+                [
+                    alpha(),
+                    FtsQuery::Match(
+                        MatchQuery::new("bet".into())
+                            .with_column(Some("text".into()))
+                            .with_last_as_prefix(true),
+                    ),
+                ],
+            ),
+            make_query(
+                required(),
+                [
+                    alpha(),
+                    FtsQuery::Match(
+                        MatchQuery::new("beta".into()).with_column(Some("other".into())),
+                    ),
+                ],
+            ),
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, required()),
+                (Occur::Should, alpha()),
+                (Occur::Should, beta()),
+                (Occur::MustNot, match_leaf("excluded", Operator::Or, 1.0)),
+            ])),
+        ];
+        for query in cases {
+            let (_, leaves) = prepare_compound_query(
+                std::slice::from_ref(&index),
+                &query,
+                &params,
+                &metrics,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(!leaves.is_empty());
+            assert!(
+                reqopt_bulk::query_eligibility(&query, &leaves).is_none(),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::below_guard(15, 4, 4, false, true)]
+    #[case::at_guard(16, 4, 4, false, true)]
+    #[case::above_guard(17, 4, 4, false, false)]
+    #[case::filtered_at_guard(16, 4, 4, true, false)]
+    #[case::below_per_term_guard(257, 2, 200, false, false)]
+    #[case::at_per_term_guard(257, 3, 200, false, true)]
+    #[tokio::test]
+    async fn reqopt_bulk_partition_guard(
+        #[case] required_count: u64,
+        #[case] alpha_count: usize,
+        #[case] beta_count: usize,
+        #[case] filtered: bool,
+        #[case] expected_bulk: bool,
+    ) {
+        let mut docs = vec!["required"; required_count as usize];
+        docs[..alpha_count].fill("required alpha");
+        docs[alpha_count..alpha_count + beta_count].fill("required beta");
+        let row_ids = (0..required_count).collect::<Vec<_>>();
+        let (_dir, index) = build_segment(&docs, &row_ids, InvertedIndexParams::default()).await;
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
+        ]));
+        let mask = if filtered {
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(1..required_count))
+        } else {
+            RowAddrMask::all_rows()
+        };
+        assert_reqopt_bulk_partition_parity(&index, &query, mask.clone(), expected_bulk, None, 10)
+            .await;
+        let grouped = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+        ]));
+        assert_reqopt_bulk_partition_parity(&index, &grouped, mask, expected_bulk, None, 10).await;
+    }
+
+    #[rstest]
+    #[case::block128(128)]
+    #[case::block256(256)]
+    #[tokio::test]
+    async fn reqopt_bulk_matches_scalar_with_writer_impacts(#[case] block_size: usize) {
+        // Optional lists overlap only locally and start in different blocks.
+        // Alternate short and long rows to vary BM25 impact norms.
+        let total = 7 * block_size + 35;
+        let docs = (0..total)
+            .map(|doc| {
+                let mut text = if doc % 5 == 3 { "other" } else { "required" }.to_owned();
+                if (doc < 2 * block_size || doc >= 5 * block_size + 19) && doc % 7 != 0 {
+                    text.push_str(" alpha");
+                    if doc % 17 == 0 {
+                        text.push_str(" alpha alpha");
+                    }
+                }
+                if (block_size + 13..6 * block_size - 7).contains(&doc) && doc % 4 != 1 {
+                    text.push_str(" beta");
+                    if doc % 11 == 0 {
+                        text.push_str(" beta beta");
+                    }
+                }
+                if doc % 3 == 0 {
+                    text.push_str(" gamma");
+                }
+                text.push_str(&" padding".repeat(doc % 7));
+                text
+            })
+            .collect::<Vec<_>>();
+        let docs = docs.iter().map(String::as_str).collect::<Vec<_>>();
+        let addresses = (0..total as u64).rev().map(|id| id * 2).collect::<Vec<_>>();
+        let (_dir, index) = build_segment(
+            &docs,
+            &addresses,
+            InvertedIndexParams::default()
+                .block_size(block_size)
+                .unwrap()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        for (terms, expected) in [
+            ("alpha beta", true),
+            ("gamma alpha beta", true),
+            // A removed stop word leaves a gap in the analyzed positions.
+            ("alpha the beta", true),
+            ("gamma the alpha the beta", true),
+            ("alpha missingterm beta", false),
+            ("alpha missingterm", false),
+            ("alpha beta missingterm", false),
+            ("alpha ALPHA", false),
+            ("alpha required", false),
+            ("alpha beta gamma padding", false),
+        ] {
+            let query = FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+                (Occur::Should, match_leaf(terms, Operator::Or, 1.0)),
+            ]));
+            for limit in [1, 10, 100] {
+                assert_reqopt_bulk_partition_parity(
+                    &index,
+                    &query,
+                    RowAddrMask::all_rows(),
+                    expected,
+                    expected.then_some(block_size),
+                    limit,
+                )
+                .await;
+            }
+        }
+        // The driver is shared even when it occurs in both subtotals.
+        // Put repeats at different positions to catch reordered additions.
+        for (must, terms) in [
+            (1, &["alpha", "beta"][..]),
+            (1, &["alpha", "beta", "gamma"]),
+            (1, &["alpha", "beta", "alpha"]),
+            (1, &["alpha", "alpha", "beta"]),
+            (1, &["alpha", "REQUIRED"]),
+            (1, &["required", "beta", "gamma"]),
+            (1, &["alpha", "alpha"]),
+            (1, &["alpha", "ALPHA", "alpha"]),
+            (1, &["required"]),
+            (1, &["required", "required"]),
+            (2, &["alpha"]),
+            (2, &["alpha", "required", "alpha"]),
+            (3, &["required", "beta"]),
+        ] {
+            let query = FtsQuery::Boolean(BooleanQuery::new(
+                (0..must)
+                    .map(|_| (Occur::Must, match_leaf("required", Operator::Or, 1.0)))
+                    .chain(
+                        terms
+                            .iter()
+                            .map(|term| (Occur::Should, match_leaf(term, Operator::Or, 1.0))),
+                    ),
+            ));
+            for limit in [10, 100] {
+                assert_reqopt_bulk_partition_parity(
+                    &index,
+                    &query,
+                    RowAddrMask::all_rows(),
+                    true,
+                    Some(block_size),
+                    limit,
+                )
+                .await;
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::distinct("alpha")]
+    #[case::shared("beta")]
+    #[case::driver_alias("required")]
+    #[tokio::test]
+    async fn reqopt_bulk_reverses_batch_for_one_locally_active_optional(#[case] first: &str) {
+        let block_size = 128;
+        let total = 8 * block_size;
+        let docs = (0..total)
+            .map(|doc| {
+                if doc < block_size {
+                    "required alpha beta padding padding padding padding padding"
+                } else if doc >= 5 * block_size {
+                    "alpha"
+                } else if doc >= 4 * block_size {
+                    "alpha beta"
+                } else if doc == 2 * block_size {
+                    // A high-scoring beta hit in the gap before the next
+                    // required block. Probing it must cross to that block
+                    // without collecting this row or skipping the next one.
+                    "beta beta beta beta beta beta beta beta"
+                } else if doc == 2 * block_size + 1 {
+                    "required required required required beta beta beta beta beta beta beta beta"
+                } else if doc % 32 == 0 {
+                    "required beta beta beta beta beta beta beta beta"
+                } else {
+                    "required padding padding padding padding padding"
+                }
+            })
+            .collect::<Vec<_>>();
+        let addresses = (0..total as u64).collect::<Vec<_>>();
+        let (_dir, index) = build_segment(
+            &docs,
+            &addresses,
+            InvertedIndexParams::default()
+                .block_size(block_size)
+                .unwrap()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf(first, Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
+        ]));
+        REVERSED_BATCH.set(false);
+        let rows = assert_reqopt_bulk_partition_parity(
+            &index,
+            &query,
+            RowAddrMask::all_rows(),
+            true,
+            Some(block_size),
+            16,
+        )
+        .await;
+        assert!(REVERSED_BATCH.get());
+        assert_eq!(rows.first(), Some(&257));
+        assert!(!rows.contains(&256));
+    }
+
+    #[rstest]
+    #[case::block128(128, false)]
+    #[case::block256(256, false)]
+    #[case::shared128(128, true)]
+    #[case::shared256(256, true)]
+    #[tokio::test]
+    async fn reqopt_bulk_reverses_batch_for_one_necessary_optional(
+        #[case] block_size: usize,
+        #[case] repeat_beta: bool,
+    ) {
+        let limit = 8;
+        let total = 8 * block_size;
+        let late_tie = block_size + 1;
+        let must_miss = 2 * block_size;
+        let next_block_winner = must_miss + 1;
+        let tied = format!(
+            "required alpha{}{}",
+            " beta".repeat(8),
+            " padding".repeat(16)
+        );
+        let optional_only = format!("alpha{}", " beta".repeat(16));
+        let winner = format!(
+            "required required required required alpha{}",
+            " beta".repeat(12)
+        );
+        let docs = (0..total)
+            .map(|doc| {
+                if doc < limit || doc == late_tie {
+                    // The first batch establishes a floor that needs beta.
+                    tied.as_str()
+                } else if doc == must_miss {
+                    // Both optional terms match in the gap before the next MUST block.
+                    optional_only.as_str()
+                } else if doc == next_block_winner {
+                    winner.as_str()
+                } else if doc >= 5 * block_size {
+                    "alpha"
+                } else if doc >= 4 * block_size {
+                    // Keep both SHOULD posting counts above the bulk guard
+                    // without adding probes to the current MUST window.
+                    "alpha beta"
+                } else if doc % 8 == 0 {
+                    "required alpha padding padding padding padding padding padding"
+                } else {
+                    "required padding padding padding padding padding padding padding"
+                }
+            })
+            .collect::<Vec<_>>();
+        // The later tie must replace an earlier hit with a larger row address.
+        let addresses = (0..total as u64).rev().collect::<Vec<_>>();
+        let (_dir, index) = build_segment(
+            &docs,
+            &addresses,
+            InvertedIndexParams::default()
+                .block_size(block_size)
+                .unwrap()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        let mut clauses = vec![
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
+        ];
+        if repeat_beta {
+            clauses.push((Occur::Should, match_leaf("beta", Operator::Or, 1.0)));
+        }
+        let query = FtsQuery::Boolean(BooleanQuery::new(clauses));
+        MULTI_REVERSED_BATCH.set(false);
+        let rows = assert_reqopt_bulk_partition_parity(
+            &index,
+            &query,
+            RowAddrMask::all_rows(),
+            true,
+            Some(block_size),
+            limit,
+        )
+        .await;
+        assert!(MULTI_REVERSED_BATCH.get());
+        assert!(!rows.contains(&addresses[must_miss]));
+        let mut expected = vec![addresses[next_block_winner], addresses[late_tie]];
+        expected.extend(addresses[2..limit].iter().rev().copied());
+        assert_eq!(rows, expected);
+    }
+
+    #[tokio::test]
+    async fn reqopt_grouped_should_rounds_the_optional_subtotal_first() {
+        // All documents have the average length and each matched term occurs
+        // once, so every contribution is exactly its IDF.
+        let mut docs = ["padding alpha beta"; 5];
+        docs[0] = "required alpha beta";
+        let (_dir, index) = build_segment(
+            &docs,
+            &[0, 1, 2, 3, 4],
+            InvertedIndexParams::default()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+        ]));
+        let required = idf(1, 5);
+        let optional = idf(5, 5);
+        let expected = required + (optional + optional);
+        assert_ne!(
+            expected.to_bits(),
+            ((required + optional) + optional).to_bits()
+        );
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let (rows, scores) = reqopt_bulk::DISPATCH_OBSERVER
+            .scope(
+                dispatched.clone(),
+                compound_search(
+                    &[index],
+                    &query,
+                    &FtsSearchParams::new().with_limit(Some(1)),
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(dispatched.load(Ordering::Relaxed));
+        assert_eq!(rows, [0]);
+        assert_eq!(scores[0].to_bits(), expected.to_bits());
+    }
+
+    #[tokio::test]
+    async fn reqopt_grouped_should_preserves_ties_across_mixed_partitions() {
+        let n = 384;
+        let docs = vec!["required alpha beta"; n];
+        let missing = vec!["required alpha padding"; n];
+        let ids = (0..3 * n as u64).rev().collect::<Vec<_>>();
+        let config = InvertedIndexParams::default()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_a, a) = build_multi_partition_segment(
+            &[(&docs, &ids[..n]), (&missing, &ids[n..2 * n])],
+            config.clone(),
+        )
+        .await;
+        let (_b, b) = build_segment(&docs, &ids[2 * n..], config).await;
+        let indices = [a, b];
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(7));
+        let metrics = Arc::new(NoOpMetricsCollector);
+        let (_, leaves) =
+            prepare_compound_query(&indices, &query, &params, metrics.as_ref(), None, None)
+                .await
+                .unwrap();
+        let eligible = reqopt_bulk::query_eligibility(&query, &leaves).unwrap();
+        let mut accepted = 0;
+        for (s, index) in indices.iter().enumerate() {
+            for (p, part) in index.partitions.iter().enumerate() {
+                let loaded = load_compound_partition(
+                    s,
+                    p,
+                    part.clone(),
+                    &leaves,
+                    Arc::new(RowAddrMask::all_rows()),
+                    metrics.clone(),
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                accepted += usize::from(eligible.partition(&loaded.leaves).is_some());
+            }
+        }
+        assert_eq!(accepted, 2);
+        for limit in [Some(7), Some(800), None] {
+            let params = FtsSearchParams::new().with_limit(limit);
+            let actual = compound_search(
+                &indices,
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                metrics.clone(),
+            )
+            .await
+            .unwrap();
+            let reference = compound_search_with_scorer_plan(
+                &indices,
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                metrics.clone(),
+                None,
+                Some(0.0),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual.0.len(), limit.unwrap_or(3 * n));
+            assert_eq!(to_bit_pairs(actual), to_bit_pairs(reference));
+        }
+    }
+
+    #[tokio::test]
+    async fn reqopt_bulk_preserves_floor_ties_and_reloads_deferred_overflow() {
+        let limit = 3;
+        let ties = limit + SCORE_FLOOR_RESOLUTION_BATCH_SIZE + 1;
+        let boundary_docs = ["required padding padding", "alpha beta padding"];
+        let tie_docs = vec!["required alpha beta"; ties];
+        let tie_addresses = (0..ties as u64).rev().collect::<Vec<_>>();
+        let (_dir, index) = build_multi_partition_segment(
+            &[
+                (&boundary_docs, &[1_000, 1_001]),
+                (&tie_docs, &tie_addresses),
+            ],
+            InvertedIndexParams::default()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        assert_eq!(index.partitions.len(), 2);
+
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(limit));
+        let metrics = Arc::new(NoOpMetricsCollector);
+        let mask = Arc::new(RowAddrMask::all_rows());
+        let (plan, leaves) = prepare_compound_query(
+            std::slice::from_ref(&index),
+            &query,
+            &params,
+            metrics.as_ref(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let eligibility = reqopt_bulk::query_eligibility(&query, &leaves);
+        assert!(eligibility.is_some());
+
+        let collect = async |partition_ordinal: usize, floor, bulk: Option<_>| {
+            let partition = load_compound_partition(
+                0,
+                partition_ordinal,
+                index.partitions[partition_ordinal].clone(),
+                &leaves,
+                mask.clone(),
+                metrics.clone(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(eligibility.unwrap().partition(&partition.leaves).is_some());
+            let required = &partition.leaves[2].postings[0];
+            assert!(required.impact_block_size_for_test().is_some());
+            let competitive_score = Arc::new(CompetitiveScore::default());
+            competitive_score.raise(floor);
+            reqopt_bulk::DISPATCHED.set(false);
+            let result = collect_single_partition(
+                partition,
+                &plan,
+                mask.as_ref(),
+                metrics.as_ref(),
+                limit,
+                competitive_score,
+                bulk,
+            )
+            .unwrap();
+            assert_eq!(reqopt_bulk::DISPATCHED.get(), bulk.is_some());
+            result
+        };
+
+        let term_weight = |i: usize| {
+            let query = &leaves[i].query;
+            query.scorer().query_weight(query.tokens().get_token(0))
+        };
+        // The lone MUST hit has the maximum frequency and minimum length in
+        // its impact block. At frequency one the bound equals its exact score.
+        let scorer = leaves.last().unwrap().query.scorer();
+        let required_floor = term_weight(2) * scorer.doc_weight(1, 3);
+        assert!(required_floor > 0.0);
+        assert_eq!(
+            required_floor.to_bits(),
+            (term_weight(2) * scorer.impact_doc_weight_upper_bound(1, 3)).to_bits()
+        );
+        for bulk in [eligibility, None] {
+            let SinglePartitionOutcome::Deferred(result) = collect(0, required_floor, bulk).await
+            else {
+                panic!("expected deferred row at the MUST bound");
+            };
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0].score.to_bits(), required_floor.to_bits());
+        }
+
+        let optional_score = |i: usize| term_weight(i) * leaves[i].query.scorer().doc_weight(1, 3);
+        let tie_floor = required_floor + (optional_score(0) + optional_score(1));
+        assert!(tie_floor > required_floor);
+        for bulk in [eligibility, None] {
+            assert!(matches!(
+                collect(1, tie_floor, bulk).await,
+                SinglePartitionOutcome::Overflow(_)
+            ));
+        }
+
+        let prefilter = Arc::new(MaskPreFilter(mask));
+        let indices = [index];
+        let (rows, scores) = compound_search(
+            &indices,
+            &query,
+            &params,
+            prefilter.clone(),
+            metrics.clone(),
+        )
+        .await
+        .unwrap();
+        let (scalar_rows, scalar_scores) = compound_search_with_scorer_plan(
+            &indices,
+            &query,
+            &params,
+            prefilter,
+            metrics,
+            None,
+            Some(tie_floor),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, (0..limit as u64).collect::<Vec<_>>());
+        assert_eq!(rows, scalar_rows);
+        assert!(
+            scores
+                .into_iter()
+                .chain(scalar_scores)
+                .all(|score| score.to_bits() == tie_floor.to_bits())
+        );
+    }
+
+    async fn assert_reqopt_bulk_partition_parity(
+        index: &Arc<InvertedIndex>,
+        query: &FtsQuery,
+        mask: RowAddrMask,
+        expected_bulk: bool,
+        impact_block_size: Option<usize>,
+        limit: usize,
+    ) -> Vec<u64> {
+        let params = FtsSearchParams::new().with_limit(Some(limit));
+        let metrics = Arc::new(NoOpMetricsCollector);
+        let mask = Arc::new(mask);
+        if let Some(block_size) = impact_block_size {
+            let (plan, leaves) = prepare_compound_query(
+                std::slice::from_ref(index),
+                query,
+                &params,
+                metrics.as_ref(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let partition = load_compound_partition(
+                0,
+                0,
+                index.partitions[0].clone(),
+                &leaves,
+                mask.clone(),
+                metrics.clone(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                reqopt_bulk::query_eligibility(query, &leaves)
+                    .unwrap()
+                    .partition(&partition.leaves)
+                    .unwrap()
+                    .1
+                    > 2 * block_size
+            );
+            for (leaf, prepared) in partition.leaves.iter().zip(&leaves) {
+                assert_eq!(leaf.postings.len(), prepared.query.tokens().len());
+                for posting in &leaf.postings {
+                    assert_eq!(posting.impact_block_size_for_test(), Some(block_size));
+                }
+            }
+
+            // Keep the impact kernel on this thread for kernel-local assertions.
+            reqopt_bulk::DISPATCHED.set(false);
+            collect_single_partition(
+                partition,
+                &plan,
+                mask.as_ref(),
+                metrics.as_ref(),
+                limit,
+                Arc::new(CompetitiveScore::default()),
+                reqopt_bulk::query_eligibility(query, &leaves),
+            )
+            .unwrap();
+            assert_eq!(reqopt_bulk::DISPATCHED.get(), expected_bulk);
+        }
+
+        let prefilter = Arc::new(MaskPreFilter(mask));
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let (rows, scores) = reqopt_bulk::DISPATCH_OBSERVER
+            .scope(
+                dispatched.clone(),
+                compound_search(
+                    std::slice::from_ref(index),
+                    query,
+                    &params,
+                    prefilter.clone(),
+                    metrics.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dispatched.load(Ordering::Relaxed), expected_bulk);
+
+        dispatched.store(false, Ordering::Relaxed);
+        let (scalar_rows, scalar_scores) = reqopt_bulk::DISPATCH_OBSERVER
+            .scope(
+                dispatched.clone(),
+                compound_search_with_scorer_plan(
+                    std::slice::from_ref(index),
+                    query,
+                    &params,
+                    prefilter,
+                    metrics,
+                    None,
+                    Some(0.0),
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(!dispatched.load(Ordering::Relaxed));
+        assert_eq!(rows.len(), limit);
+        assert_eq!(rows, scalar_rows);
+        assert_eq!(
+            scores.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            scalar_scores
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+        );
+        rows
+    }
+
     async fn build_multi_partition_segment(
         parts: &[(&[&str], &[u64])],
         params: InvertedIndexParams,
@@ -1026,7 +1854,7 @@ mod tests {
         let merged_dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
         let merged_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(merged_dir.path()).unwrap(),
             cache.clone(),
         ));
@@ -1992,5 +2820,192 @@ mod tests {
         .await;
         assert!(!dispatched);
         assert_eq!(to_bit_pairs(actual.unwrap()), to_bit_pairs(unfolded));
+    }
+
+    async fn assert_tie_rerun(
+        indices: &[Arc<InvertedIndex>],
+        query: &FtsQuery,
+        limit: usize,
+        expect_rerun: bool,
+        label: &str,
+    ) -> (Vec<u64>, Vec<f32>) {
+        let params = FtsSearchParams::new().with_limit(Some(limit));
+        let (res, rerun) = track_folded_after_search(assert_exact_parity(
+            indices,
+            query,
+            &params,
+            Arc::new(NoFilter),
+            true,
+            label,
+        ))
+        .await;
+        assert_eq!(rerun, expect_rerun, "{label}: unexpected tie rerun");
+        res
+    }
+
+    #[rstest]
+    #[case::block128(128)]
+    #[case::block256(256)]
+    #[tokio::test]
+    async fn folded_and_ordered_single_partition_skips_tie_rerun(#[case] block_size: usize) {
+        let docs: Vec<&str> = (0..300)
+            .map(|i| match i {
+                5 | 145 | 275 => "alpha alpha beta common",
+                _ if i % 20 == 0 => "rare alpha beta common",
+                _ if i % 20 == 19 => "alpha common pad0 pad1",
+                _ => "alpha beta common pad0",
+            })
+            .collect();
+        let row_ids: Vec<u64> = (0..300u64).map(|i| 100 + i * 2).collect();
+        let idx_params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false)
+            .block_size(block_size)
+            .unwrap()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_dir, index) = build_segment(&docs, &row_ids, idx_params).await;
+        let indices = std::slice::from_ref(&index);
+        let pair = make_boolean(
+            true,
+            [
+                match_leaf("alpha", Operator::Or, 1.0),
+                match_leaf("beta", Operator::Or, 1.0),
+            ],
+        );
+
+        // Cold: reruns on cutoff tie without triggering ordered validation.
+        let params10 = FtsSearchParams::new().with_limit(Some(10));
+        let ((cold, cold_dispatched), cold_rerun) =
+            track_folded_after_search(track_folded_wand_dispatch(compound_search(
+                indices,
+                &pair,
+                &params10,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )))
+            .await;
+        let cold = cold.unwrap();
+        assert!(cold_dispatched && cold_rerun);
+        let part_docs = index.partitions[0].docs.modern().unwrap();
+        assert!(!part_docs.prewarm_status().ascending_addresses_ready);
+        assert!(
+            part_docs
+                .resident_address_projection()
+                .is_none_or(|p| p.ordered_validation_visited_docs() == 0)
+        );
+
+        // Warm ordered single partition: skips rerun across narrow, wide, and prefilter.
+        index.prewarm().await.unwrap();
+        let warm = assert_tie_rerun(indices, &pair, 10, false, "warm narrow").await;
+        assert_eq!(to_bit_pairs(warm.clone()), to_bit_pairs(cold));
+        assert_eq!(warm.0[..3], [110, 390, 650]);
+        assert_eq!(warm.1[8].to_bits(), warm.1[9].to_bits());
+
+        let wide_q = make_boolean(
+            true,
+            [
+                match_leaf("rare", Operator::Or, 1.0),
+                match_leaf("alpha", Operator::Or, 1.0),
+                match_leaf("common", Operator::Or, 1.0),
+            ],
+        );
+        let wide = assert_tie_rerun(indices, &wide_q, 10, false, "warm wide").await;
+        assert_eq!(wide.1[0].to_bits(), wide.1[9].to_bits());
+
+        let allow = Arc::new(MaskPreFilter(Arc::new(RowAddrMask::from_allowed(
+            RowAddrTreeMap::from_iter(row_ids.iter().step_by(3).copied()),
+        ))));
+        let (_, pf_rerun) = track_folded_after_search(assert_exact_parity(
+            indices,
+            &pair,
+            &params10,
+            allow,
+            true,
+            "warm prefilter",
+        ))
+        .await;
+        assert!(!pf_rerun);
+    }
+
+    #[tokio::test]
+    async fn folded_and_tie_falls_back_on_unordered_and_excluded_boundaries() {
+        let idx_params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false)
+            .num_workers(1);
+        let pair = make_boolean(
+            true,
+            [
+                match_leaf("alpha", Operator::Or, 1.0),
+                match_leaf("beta", Operator::Or, 1.0),
+            ],
+        );
+
+        // Unordered [30, 20, 10], K=1: Pass 1 retains {30, 20}; rerun recovers 10.
+        let (_uo_dir, unordered) = build_segment(
+            &["alpha beta", "alpha beta", "alpha beta", "gamma"],
+            &[30, 20, 10, 40],
+            idx_params.clone(),
+        )
+        .await;
+        unordered.prewarm().await.unwrap();
+        let uo = assert_tie_rerun(&[unordered], &pair, 1, true, "unordered").await;
+        assert_eq!(uo.0, [10]);
+
+        // Multi-partition (internally Ordered) and multi-segment both rerun.
+        let tied = ["alpha beta"; 10];
+        let high: Vec<u64> = (100..110).collect();
+        let low: Vec<u64> = (10..20).collect();
+        let (_mp_dir, multi_part) =
+            build_multi_partition_segment(&[(&tied, &high), (&tied, &low)], idx_params.clone())
+                .await;
+        assert_eq!(multi_part.partition_count(), 2);
+        multi_part.prewarm().await.unwrap();
+        let mp = assert_tie_rerun(&[multi_part], &pair, 5, true, "multi-partition").await;
+        assert_eq!(mp.0, [10, 11, 12, 13, 14]);
+
+        let (_s0_dir, seg0) = build_segment(&tied, &high, idx_params.clone()).await;
+        let (_s1_dir, seg1) = build_segment(&tied, &low, idx_params.clone()).await;
+        seg0.prewarm().await.unwrap();
+        seg1.prewarm().await.unwrap();
+        let ms = assert_tie_rerun(&[seg0.clone(), seg1], &pair, 5, true, "multi-segment").await;
+        assert_eq!(ms.0, [10, 11, 12, 13, 14]);
+
+        // Non-unit boost collapse: r1 < r2 collapse to f32::from_bits(1), so rerun recovers 10.
+        let (_b_dir, boost_idx) = build_segment(
+            &["alpha beta pad", "alpha beta", "alpha beta", "gamma"],
+            &[10, 20, 30, 40],
+            idx_params,
+        )
+        .await;
+        boost_idx.prewarm().await.unwrap();
+        let boost = f32::from_bits(1);
+        let boost_q = make_boolean(true, [match_leaf("alpha beta", Operator::And, boost)]);
+        let b_res = assert_tie_rerun(&[boost_idx], &boost_q, 1, true, "non-unit boost").await;
+        assert_eq!(b_res.0, [10]);
+        assert_eq!(b_res.1[0].to_bits(), boost.to_bits());
+
+        // External score_floor reruns on the same prewarmed single partition that skips without a floor.
+        let base = assert_tie_rerun(std::slice::from_ref(&seg0), &pair, 5, false, "no-floor").await;
+        let params5 = FtsSearchParams::new().with_limit(Some(5));
+        let stats =
+            prepare_fts_global_statistics(std::slice::from_ref(&seg0), &pair, &params5, None)
+                .await
+                .unwrap();
+        let ((floor_res, floor_dispatched), floor_rerun) = track_folded_after_search(
+            track_folded_wand_dispatch(compound_search_with_base_scorer_and_score_floor(
+                std::slice::from_ref(&seg0),
+                &pair,
+                &params5,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                stats.scorer().clone(),
+                base.1[0],
+            )),
+        )
+        .await;
+        assert!(floor_dispatched && floor_rerun);
+        assert_eq!(to_bit_pairs(floor_res.unwrap()), to_bit_pairs(base));
     }
 }

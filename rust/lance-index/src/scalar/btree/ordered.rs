@@ -45,7 +45,7 @@ use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::remap_record_batch_async;
 use lance_index_core::scalar::OrderedScalarIndex;
-use tracing::info;
+use tracing::debug;
 
 use crate::metrics::reserve_index_load;
 
@@ -364,7 +364,7 @@ impl BTreeIndex {
             .await?;
         metrics.record_single_page_read();
         metrics.record_part_load();
-        info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=visit.page);
+        debug!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=visit.page);
         let page = match (&self.batch_remapper, &self.frag_reuse_index) {
             (Some(remapper), _) => remap_record_batch_async(remapper.as_ref(), page, 1).await?,
             (None, Some(frag_reuse_index)) => {
@@ -723,7 +723,7 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_core::{Error, ROW_ADDR, ROW_ID};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use uuid::Uuid;
 
@@ -771,7 +771,7 @@ mod tests {
     fn new_store() -> (Arc<LanceIndexStore>, TempObjDir) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1883,10 +1883,10 @@ mod tests {
         // them never reaches the object store.
         const PAGE_SIZE: u64 = 4096;
         let rows: Vec<Row> = (0..8 * PAGE_SIZE).map(|i| (Some(i as i32), i)).collect();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1902,7 +1902,7 @@ mod tests {
         let index = BTreeIndex::load(store.clone(), None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
-        let take_reads = || object_store.io_stats_incremental().read_iops;
+        let take_reads = || storage.io_stats_incremental().read_iops;
         take_reads();
         let page_file = store.open_index_file(BTREE_PAGES_NAME).await.unwrap();
         let open_reads = take_reads();

@@ -1757,7 +1757,11 @@ impl Scanner {
                 .filter_map(|s| s.metadata.fragment_bitmap.as_ref())
                 .fold(RoaringBitmap::new(), |acc, bm| acc | bm);
             let prefilter_src = base_scanner
-                .prefilter_source(&filter_plan.expr_filter_plan, all_indexed_frags)
+                .prefilter_source(
+                    &filter_plan.expr_filter_plan,
+                    all_indexed_frags,
+                    MaskDomain::RowId,
+                )
                 .await?;
             // Every accepted segment is in the row-id domain.
             let shared_filter_mask: Option<Arc<RowAddrMask>> = match source_mask_in_domain(
@@ -2714,8 +2718,10 @@ mod tests {
         assert_eq!(uniq.len(), 1100);
 
         // 2. Steward Constraint 2 hard regression test:
-        //    `page_size = 600` crosses the 512-row band boundary, while `max_page_bytes = 4096`
-        //    MUST NEVER admit a row from Band 1 that pushes total bytes > 4096!
+        //    `page_size = 600` crosses the 512-row band boundary, while `max_page_bytes`
+        //    MUST NEVER admit a row from Band 1 that pushes total bytes over the cap!
+        //    The cap fits 64 rows (~656 B each), and 64 divides `W_band = 512`, so every
+        //    band's last page is full when the next band's first row is tried.
         let (byte_capped, byte_pages, _) = drain_vector_pages(
             &ds,
             &query,
@@ -2724,12 +2730,12 @@ mod tests {
             Some(8),
             VectorPaginationMode::ProgressiveRelaxed,
             None,
-            Some(4096),
+            Some(42_240),
             true,
             None,
         )
         .await;
-        assert!(byte_pages > 100);
+        assert_eq!(byte_pages, 1100_usize.div_ceil(64));
         assert_eq!(byte_capped, banded_small);
 
         // 3. Mode 1 (`StrictDistanceOrder`) with quantized `refine_factor` MUST be rejected.
@@ -3560,7 +3566,7 @@ mod tests {
             .clone()
             .join("data")
             .join(filename.as_str());
-        let obj_writer = ds.table_state.object_store.create(&path).await.unwrap();
+        let obj_writer = ds.table_state.storage.create(&path).await.unwrap();
         let file_version = ds.manifest.data_storage_format.lance_file_format();
         let mut writer = lance_file::versions::create_writer(
             file_version,
