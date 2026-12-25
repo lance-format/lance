@@ -669,6 +669,10 @@ impl CacheBackend for QuickCacheBackend {
         ImmediateCacheRead::Ready(self.get_entry(key, codec))
     }
 
+    fn get_resident_immediate(&self, key: &InternalCacheKey) -> ImmediateCacheRead {
+        ImmediateCacheRead::Ready(self.get_entry(key, None))
+    }
+
     fn uses_entry_sizes(&self) -> bool {
         self.capacity.load(Ordering::Acquire) > 0
     }
