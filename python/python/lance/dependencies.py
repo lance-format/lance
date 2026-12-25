@@ -260,22 +260,47 @@ def _enum_values(value: Any, preserve_tuples: bool = False) -> Any:
     if isinstance(value, Enum):
         return _enum_values(value.value, preserve_tuples)
     if isinstance(value, dict):
-        return {
-            (
+        normalized: dict[Any, Any] = {}
+        key_origins: dict[Any, Any] = {}
+        for key, item in value.items():
+            normalized_key = (
                 key
                 if type(key) in _PLAIN_SCALAR_TYPES
                 else _enum_values(key, preserve_tuples=True)
-            ): _enum_values(item, preserve_tuples)
-            for key, item in value.items()
-        }
+            )
+            if normalized_key in normalized:
+                first_key = key_origins[normalized_key]
+                raise ValueError(
+                    f"Conflicting dictionary keys {first_key!r} and {key!r} "
+                    f"both normalize to {normalized_key!r}"
+                )
+            key_origins[normalized_key] = key
+            normalized[normalized_key] = _enum_values(item, preserve_tuples)
+        return normalized
     if isinstance(value, tuple):
-        if not value or all(type(item) in _PLAIN_SCALAR_TYPES for item in value):
+        if not value or (
+            type(value) is tuple
+            and all(type(item) in _PLAIN_SCALAR_TYPES for item in value)
+        ):
             return value
-        if preserve_tuples:
-            return tuple(_enum_values(item, preserve_tuples) for item in value)
-        return [_enum_values(item, preserve_tuples) for item in value]
+        converted = [_enum_values(item, preserve_tuples) for item in value]
+        if not preserve_tuples and all(
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], (str, bytes))
+            for item in converted
+        ):
+            return converted
+        if type(value) is tuple and all(
+            new is old for new, old in zip(converted, value)
+        ):
+            return value
+        return tuple(converted)
     if isinstance(value, list):
-        if not value or all(type(item) in _PLAIN_SCALAR_TYPES for item in value):
+        if not value or (
+            type(value) is list
+            and all(type(item) in _PLAIN_SCALAR_TYPES for item in value)
+        ):
             return value
         return [_enum_values(item, preserve_tuples) for item in value]
     return value
