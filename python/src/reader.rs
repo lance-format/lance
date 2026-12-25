@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use lance::dataset::scanner::{DatasetRecordBatchStream, Scanner as LanceScanner};
 use lance_io::stream::RecordBatchStream;
 
-use crate::rt;
+use crate::{executor::error_message, rt};
 
 const READER_CHANNEL_CAPACITY: usize = 4;
 
@@ -133,7 +133,9 @@ impl LanceReader {
             }
             Err(error) => {
                 self.cancel_producer();
-                Some(Err(ArrowError::ExternalError(Box::new(error))))
+                Some(Err(ArrowError::ExternalError(Box::new(
+                    std::io::Error::other(error_message(error)),
+                ))))
             }
         }
     }

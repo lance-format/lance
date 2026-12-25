@@ -1007,7 +1007,8 @@ impl LanceReaderAdapter {
             Err(error) => {
                 self.is_finished = true;
                 return Some(Err(arrow::error::ArrowError::ComputeError(format!(
-                    "File read interrupted: {error}"
+                    "File read interrupted: {}",
+                    crate::executor::error_message(error)
                 ))));
             }
         };

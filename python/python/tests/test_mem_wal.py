@@ -884,6 +884,33 @@ def test_shard_writer_lsm_scanner_reads_frozen_memtables(tmp_path):
             assert sorted(table["id"].to_pylist()) == list(range(row_id + 1))
 
 
+@pytest.mark.parametrize("source", ["dataset", "scanner", "reader"])
+def test_shard_writer_takes_lance_sources(tmp_path, source):
+    # Reading a Lance stream inside `put` or `delete` used to crash the process.
+    ds = lance.write_dataset(
+        _lookup_table([1, 2, 3], "base"), tmp_path / "base", schema=_LOOKUP_SCHEMA
+    )
+    ds.initialize_mem_wal()
+
+    def lance_source(name, ids):
+        src = lance.write_dataset(
+            _lookup_table(ids, name), tmp_path / name, schema=_LOOKUP_SCHEMA
+        )
+        return {
+            "dataset": lambda: src,
+            "scanner": src.scanner,
+            "reader": lambda: src.scanner(batch_size=1).to_reader(),
+        }[source]()
+
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(lance_source("new", [3, 4]))
+        writer.delete(lance_source("old", [2]))
+        table = writer.lsm_scanner().to_table()
+
+    rows = {row["id"]: row["name"] for row in table.to_pylist()}
+    assert rows == {1: "base_1", 3: "new_3", 4: "new_4"}
+
+
 def test_shard_writer_delete_binding_masks_base_row(tmp_path):
     ds_path = str(tmp_path / "base")
     shard_id = str(uuid.uuid4())
