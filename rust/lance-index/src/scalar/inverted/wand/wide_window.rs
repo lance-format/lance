@@ -33,63 +33,51 @@ use super::{NormKCache, Wand};
 /// `BlockMaxConjunctionBulkScorer`, so a very sparse lead block is split.
 pub(super) const WIDE_MAX_SPAN: u64 = 1 << 16;
 
-/// Follower densities at which a conjunction opens wide windows. They are
-/// tuned with benchmarks, not derived, so a change needs a benchmark rerun.
-const WIDE_GATE_K: u64 = 8;
-const WIDE_GATE_K_WIDE: u64 = 13;
+/// Minimum densest-follower to lead posting ratio for `Auto` to open wide
+/// windows. Because every compressed posting list uses the same block size, the
+/// densest physical follower crosses roughly `max_follower_cost / lead_cost`
+/// blocks per lead block regardless of block size. Once that ratio reaches 4,
+/// wide windows amortize their setup over skipped narrow windows while keeping
+/// balanced queries (where narrow synchronized leapfrog wins) on the narrow
+/// path.
+const WIDE_AUTO_MIN_RATIO: u64 = 4;
 
-/// Whether a conjunction opens wide windows. Narrow windows end at follower
-/// block ends, so one lead block is cut into about `followers_cost /
-/// lead_cost` of them; the wide window pays off once that reaches
-/// `block_size / K`. A narrow window decodes a block per clause, so four or
-/// more clauses open wide windows at a lower follower density.
-pub(super) fn wide_gate(
-    lead_cost: u64,
-    followers_cost: u64,
-    block_size: u64,
-    num_clauses: usize,
-) -> bool {
-    let k = if num_clauses >= 4 {
-        WIDE_GATE_K_WIDE
-    } else {
-        WIDE_GATE_K
-    };
-    followers_cost.saturating_mul(k) >= block_size.saturating_mul(lead_cost)
+/// Whether the densest physical follower is dense enough relative to the lead
+/// for wide windows to pay off.
+pub(super) fn wide_gate(lead_cost: u64, max_follower_cost: u64) -> bool {
+    lead_cost > 0 && max_follower_cost / WIDE_AUTO_MIN_RATIO >= lead_cost
 }
 
-/// Auto also requires enough physical follower postings to cover about two
-/// follower blocks in each estimated [`WIDE_MAX_SPAN`] window.
+/// Auto also requires the densest physical follower to cover at least two
+/// follower blocks per estimated [`WIDE_MAX_SPAN`] window so very sparse
+/// `<1ms` queries do not pay `WideState` setup to span ~1 follower block.
 ///
-/// The span count is `min(lead_cost, ceil(num_docs / WIDE_MAX_SPAN))`. That
-/// estimate assumes postings are spread uniformly over the partition document
-/// count. It does not scan posting blocks and does not read visibility or
-/// filter counts. Clustered postings, deletions, and an early Top-K stop can
-/// make the real number of wide-window spans differ from this estimate.
-/// Equality still opens Auto: `followers_cost >= 2 * spans * block_size`.
+/// This estimate assumes postings are spread uniformly over `num_docs` and does
+/// not read visibility or filter counts.
 pub(super) fn wide_span_gate(
     lead_cost: u64,
-    followers_cost: u64,
+    max_follower_cost: u64,
     block_size: u64,
     num_docs: u64,
 ) -> bool {
     let spans = lead_cost.min(num_docs.div_ceil(WIDE_MAX_SPAN));
-    followers_cost >= 2u64.saturating_mul(spans).saturating_mul(block_size)
+    max_follower_cost >= 2u64.saturating_mul(spans).saturating_mul(block_size)
 }
 
 /// Auto opens wide windows only when both [`wide_gate`] and [`wide_span_gate`]
 /// pass. Always and Off stay outside this check.
 pub(super) fn wide_auto_gate(
     lead_cost: u64,
-    followers_cost: u64,
+    max_follower_cost: u64,
     block_size: u64,
-    num_clauses: usize,
     num_docs: u64,
 ) -> bool {
-    wide_gate(lead_cost, followers_cost, block_size, num_clauses)
-        && wide_span_gate(lead_cost, followers_cost, block_size, num_docs)
+    wide_gate(lead_cost, max_follower_cost)
+        && wide_span_gate(lead_cost, max_follower_cost, block_size, num_docs)
 }
 
-/// Lead cost, follower cost, block size and clause count fed to [`wide_gate`].
+/// Lead cost, densest physical follower cost, and block size fed to
+/// [`wide_auto_gate`].
 ///
 /// Shared posting sources contribute one physical representative. Scoring
 /// still walks every logical clause. Without reuse the inputs are the
@@ -97,7 +85,7 @@ pub(super) fn wide_auto_gate(
 pub(super) fn wide_gate_inputs(
     lead: &[Box<super::posting::PostingIterator>],
     reuse: Option<&PostingReuse>,
-) -> (u64, u64, u64, usize) {
+) -> (u64, u64, u64) {
     let block_size = lead
         .iter()
         .map(|posting| match &posting.list {
@@ -106,21 +94,19 @@ pub(super) fn wide_gate_inputs(
         })
         .max()
         .unwrap_or(MAX_POSTING_BLOCK_SIZE) as u64;
-    if let Some(reuse) = reuse {
-        let physical = reuse.physical_count();
-        let followers_cost = (1..physical)
+    let max_follower_cost = if let Some(reuse) = reuse {
+        (1..reuse.physical_count())
             .map(|index| lead[reuse.physical_rep(index)].cost() as u64)
-            .sum();
-        (lead[0].cost() as u64, followers_cost, block_size, physical)
+            .max()
+            .unwrap_or(0)
     } else {
-        let followers_cost = lead[1..].iter().map(|posting| posting.cost() as u64).sum();
-        (
-            lead[0].cost() as u64,
-            followers_cost,
-            block_size,
-            lead.len(),
-        )
-    }
+        lead[1..]
+            .iter()
+            .map(|posting| posting.cost() as u64)
+            .max()
+            .unwrap_or(0)
+    };
+    (lead[0].cost() as u64, max_follower_cost, block_size)
 }
 
 const NO_POSITION_HINT: u64 = u64::MAX;

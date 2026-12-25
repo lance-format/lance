@@ -169,7 +169,9 @@ static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(|| {
 //
 // `LANCE_FTS_WIDE_WINDOW` is the single process-wide migration switch and
 // accepts `auto` (default), `on`/`1`, or `off`/`0`:
-// - `auto`: keeps the V3 density and span gate (`wide_auto_gate`).
+// - `auto`: opens wide windows whenever the densest physical follower has at
+//   least 4x the lead's postings and a lead block spans multiple follower
+//   blocks (`wide_auto_gate`).
 // - `off`/`0`: single-parameter legacy narrow-window fallback; disables wide
 //   windows for all queries so callers can roll back without code changes.
 // - `on`/`1`: opens wide windows for every wide-eligible query while preserving

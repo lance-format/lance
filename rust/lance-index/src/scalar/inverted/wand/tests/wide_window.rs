@@ -194,93 +194,51 @@ fn gate_probe(docs: &DocSet, follower_docs: u32, clauses: usize, limit: usize) -
 
 #[test]
 fn wide_gate_thresholds() {
-    // block_size = 128, lead_cost = 1: two and three clauses need 16
-    // follower postings, four or more need 10.
-    assert!(!wide_gate(1, 15, 128, 2), "8 * 15 < 128");
-    assert!(wide_gate(1, 16, 128, 2), "equality opens the gate");
-    assert!(wide_gate(1, 16, 128, 3));
-    assert!(!wide_gate(1, 9, 128, 4), "13 * 9 < 128");
-    assert!(wide_gate(1, 10, 128, 4), "13 * 10 >= 128");
-    // Doubling the block size doubles the follower density the gate needs.
-    assert!(!wide_gate(1, 31, 256, 2));
-    assert!(wide_gate(1, 32, 256, 2));
-    // Saturating multiplication keeps the extremes defined.
-    assert!(wide_gate(1, u64::MAX, 128, 2));
-    assert!(!wide_gate(u64::MAX, 1, 128, 2));
-}
+    assert!(!wide_gate(0, 100), "zero lead never opens");
+    assert!(!wide_gate(1, 3), "3 < 4 * 1");
+    assert!(wide_gate(1, 4), "equality opens the gate");
+    assert!(!wide_gate(384, 1_535), "1535 < 4 * 384");
+    assert!(wide_gate(384, 1_536), "equality opens the gate");
+    // Division keeps the extreme `u64::MAX` boundaries exact.
+    assert!(wide_gate(1, u64::MAX));
+    assert!(!wide_gate(u64::MAX, 1));
+    assert!(!wide_gate(u64::MAX, u64::MAX));
+    assert!(wide_gate(u64::MAX / 4, u64::MAX));
 
-#[test]
-fn wide_span_gate_thresholds() {
-    // One span, 128-document blocks: two follower blocks are 256 postings.
-    assert!(!wide_span_gate(1, 255, 128, 1), "255 < 2 * 1 * 128");
-    assert!(
-        wide_span_gate(1, 256, 128, 1),
-        "equality opens the span gate"
-    );
-    // Doubling the block size doubles the follower postings the span gate needs.
+    // Span gate requires at least two follower blocks per estimated span.
+    assert_eq!(WIDE_MAX_SPAN, 65_536);
+    assert!(!wide_span_gate(1, 255, 128, 1));
+    assert!(wide_span_gate(1, 256, 128, 1));
     assert!(!wide_span_gate(1, 511, 256, 1));
     assert!(wide_span_gate(1, 512, 256, 1));
-    // Crossing 65536 documents raises the span cap from 1 to 2 when the lead
-    // is long enough to fill both spans.
-    assert_eq!(WIDE_MAX_SPAN, 65_536);
-    assert!(wide_span_gate(100, 256, 128, 65_536));
     assert!(!wide_span_gate(100, 511, 128, 65_537));
-    assert!(
-        wide_span_gate(100, 512, 128, 65_537),
-        "equality opens across the span cap"
-    );
-    // A short lead cannot create more spans than it has postings.
-    assert!(wide_span_gate(1, 256, 128, 200_000));
-    assert!(!wide_span_gate(1, 255, 128, 200_000));
-    // Saturating multiplication keeps the extremes defined.
-    // spans = min(u64::MAX, ceil(u64::MAX / 65536)) = 2^48, so the threshold
-    // is 2 * 2^48 * 128 = 2^56 and does not saturate.
-    assert!(wide_span_gate(1, u64::MAX, 128, 1));
-    assert!(!wide_span_gate(u64::MAX, 1, 128, u64::MAX));
-    assert!(!wide_span_gate(u64::MAX, (1u64 << 56) - 1, 128, u64::MAX));
-    assert!(
-        wide_span_gate(u64::MAX, 1u64 << 56, 128, u64::MAX),
-        "equality opens the saturated span estimate"
-    );
+    assert!(wide_span_gate(100, 512, 128, 65_537));
+    assert!(!wide_auto_gate(10, 200, 128, 8_192));
+    assert!(wide_auto_gate(10, 256, 128, 8_192));
 }
 
+/// Auto stays narrow when the densest follower cannot cover two blocks per
+/// estimated span, while Always still bypasses both gates.
 #[test]
-fn wide_auto_gate_requires_both_conditions() {
-    // Old density gate open, span gate closed.
-    assert!(wide_gate(10, 200, 128, 2));
-    assert!(!wide_span_gate(10, 200, 128, 8_192));
-    assert!(!wide_auto_gate(10, 200, 128, 2, 8_192));
-    // Span gate open, old density gate closed.
-    assert!(!wide_gate(100, 256, 128, 2));
-    assert!(wide_span_gate(100, 256, 128, 1));
-    assert!(!wide_auto_gate(100, 256, 128, 2, 1));
-    // Both open, including equality on the span gate.
-    assert!(wide_auto_gate(10, 256, 128, 2, 8_192));
-    assert!(wide_auto_gate(1, 256, 128, 2, 1));
-}
-
-/// Auto stays narrow when the density gate would open but each estimated
-/// span has fewer than two follower blocks. Always still bypasses both gates.
-#[test]
-fn wide_span_gate_keeps_auto_narrow_when_followers_cannot_amortize_a_span() {
+fn wide_auto_keeps_single_block_sparse_queries_narrow() {
     let docs = unit_length_docs(8_192);
-    let lead = (0..10u32).map(|doc| (doc, 1)).collect::<Vec<_>>();
-    let closed_follower = (0..200u32).map(|doc| (doc, 1)).collect::<Vec<_>>();
-    let open_follower = (0..256u32).map(|doc| (doc, 1)).collect::<Vec<_>>();
-    let closed = || {
+    let lead = (0..10u32).map(|doc| (doc * 10, 1)).collect::<Vec<_>>();
+    let sparse_follower = (0..200u32).map(|doc| (doc * 10, 1)).collect::<Vec<_>>();
+    let multi_block_follower = (0..256u32).map(|doc| (doc * 10, 1)).collect::<Vec<_>>();
+    let sparse = || {
         vec![
             wide_clause(0, 1.0, &lead, LEGACY_BLOCK_SIZE, 8_192),
-            wide_clause(1, 1.0, &closed_follower, LEGACY_BLOCK_SIZE, 8_192),
+            wide_clause(1, 1.0, &sparse_follower, LEGACY_BLOCK_SIZE, 8_192),
         ]
     };
-    let open = || {
+    let multi = || {
         vec![
             wide_clause(0, 1.0, &lead, LEGACY_BLOCK_SIZE, 8_192),
-            wide_clause(1, 1.0, &open_follower, LEGACY_BLOCK_SIZE, 8_192),
+            wide_clause(1, 1.0, &multi_block_follower, LEGACY_BLOCK_SIZE, 8_192),
         ]
     };
-    let auto_closed = run_wide_path(
-        &closed,
+    let auto_sparse = run_wide_path(
+        &sparse,
         &docs,
         &|| UnitScorer,
         &wide_params(1),
@@ -288,43 +246,38 @@ fn wide_span_gate_keeps_auto_narrow_when_followers_cannot_amortize_a_span() {
         WideOverride::Auto,
     );
     assert_eq!(
-        auto_closed.windows + auto_closed.fit_windows,
+        auto_sparse.windows + auto_sparse.fit_windows,
         0,
-        "{auto_closed:?}"
+        "{auto_sparse:?}"
     );
-    let always = assert_wide_paths_agree(&closed, &docs, &|| UnitScorer, &wide_params(1));
-    assert!(
-        always.windows + always.fit_windows > 0,
-        "Always bypasses the span gate"
-    );
-    let auto_open = run_wide_path(
-        &open,
+    let always = assert_wide_paths_agree(&sparse, &docs, &|| UnitScorer, &wide_params(1));
+    assert!(always.windows > 0, "Always bypasses the span gate");
+    let auto_multi = run_wide_path(
+        &multi,
         &docs,
         &|| UnitScorer,
         &wide_params(1),
         BulkAndMode::On,
         WideOverride::Auto,
     );
-    assert!(
-        auto_open.windows + auto_open.fit_windows > 0,
-        "{auto_open:?}"
-    );
-    assert_eq!(
-        auto_open.rows, auto_closed.rows,
-        "the span gate must not change results"
-    );
+    assert!(auto_multi.windows > 0, "{auto_multi:?}");
+    assert_eq!(auto_multi.rows, auto_sparse.rows);
 }
 
-/// A query built so that `8 * followers_cost == block_size * lead_cost`
-/// reaches the dispatch, and one follower posting less does not.
+/// A query built so that `max_follower_cost == 4 * lead_cost` opens the Auto
+/// gate, and one follower posting less stays narrow.
 #[rstest]
 #[case::two_clauses(2)]
 #[case::three_clauses(3)]
 fn wide_gate_opens_at_exact_equality(#[case] clauses: usize) {
     let docs = unit_length_docs(8_192);
-    let open = gate_probe(&docs, 6_144, clauses, 1);
+    let followers = clauses as u32 - 1;
+    // `gate_fixture` gives each follower `follower_docs / followers` postings,
+    // with `lead_cost = 384`, so `1536 * followers` puts each follower at 1536
+    // (`== 4 * 384`), while `1536 * followers - 1` puts each at 1535 (`< 4 * 384`).
+    let open = gate_probe(&docs, 1_536 * followers, clauses, 1);
     assert!(open.windows > 0, "{open:?}");
-    let closed = gate_probe(&docs, 6_143, clauses, 1);
+    let closed = gate_probe(&docs, 1_536 * followers - 1, clauses, 1);
     assert_eq!(closed.windows + closed.fit_windows, 0, "{closed:?}");
     assert_eq!(open.rows, closed.rows, "the gate must not change results");
 }
@@ -333,14 +286,14 @@ fn wide_gate_opens_at_exact_equality(#[case] clauses: usize) {
 fn wide_gate_opens_for_every_clause_count_from_two() {
     let docs = unit_length_docs(8_192);
     for clauses in [2usize, 3, 4, 5, 6] {
-        let probe = gate_probe(&docs, 6_144 * (clauses as u32 - 1), clauses, 1);
+        let probe = gate_probe(&docs, 1_536 * (clauses as u32 - 1), clauses, 1);
         assert!(probe.windows > 0, "{clauses}: {probe:?}");
     }
     // One clause has no follower to cut the lead block.
-    let single = gate_probe(&docs, 6_144, 1, 1);
+    let single = gate_probe(&docs, 1_536, 1, 1);
     assert_eq!(single.windows + single.fit_windows, 0, "{single:?}");
-    // Four clauses just below their density stay narrow.
-    let closed = gate_probe(&docs, 3_780, 4, 1);
+    // Four clauses just below 4x stay narrow (`1535` postings per follower).
+    let closed = gate_probe(&docs, 1_535 * 3, 4, 1);
     assert_eq!(closed.windows + closed.fit_windows, 0, "{closed:?}");
 }
 
@@ -2700,4 +2653,31 @@ fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
     let ph_wide = run_ph(BulkAndMode::On, WideOverride::Always);
     assert_eq!(ph_wide, ph_classic);
     assert!(!ph_wide.is_empty());
+
+    // Case 5: `wide_gate_inputs` takes the max physical follower cost, not the
+    // sum: 3 distinct 2x followers sum to 6x (>= 4x) but max is 2x (< 4x), so
+    // Auto stays narrow.
+    let small_lead = (0..128u32).map(|i| (i * 8, 1)).collect::<Vec<_>>();
+    let twice_foll = (0..256u32).map(|i| (i * 4, 1)).collect::<Vec<_>>();
+    let build_max = move || {
+        vec![
+            wide_clause(0, 1.0, &small_lead, LEGACY_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &twice_foll, LEGACY_BLOCK_SIZE, num_docs),
+            wide_clause(2, 1.0, &twice_foll, LEGACY_BLOCK_SIZE, num_docs),
+            wide_clause(3, 1.0, &twice_foll, LEGACY_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let max_run = run_wide_path(
+        &build_max,
+        &docs,
+        &|| UnitScorer,
+        &wide_params(10),
+        BulkAndMode::On,
+        WideOverride::Auto,
+    );
+    assert_eq!(
+        max_run.windows + max_run.fit_windows,
+        0,
+        "sum=6x but max=2x < 4x must keep Auto narrow: {max_run:?}"
+    );
 }

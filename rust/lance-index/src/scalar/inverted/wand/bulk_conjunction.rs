@@ -134,13 +134,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if !wide_supported {
             return false;
         }
-        let (lead_cost, followers_cost, block_size, num_clauses) =
-            wide_gate_inputs(&self.lead, reuse);
+        let (lead_cost, max_follower_cost, block_size) = wide_gate_inputs(&self.lead, reuse);
         wide_auto_gate(
             lead_cost,
-            followers_cost,
+            max_follower_cost,
             block_size,
-            num_clauses,
             self.documents.len() as u64,
         )
     }
