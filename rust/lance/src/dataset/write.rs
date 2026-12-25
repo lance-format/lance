@@ -536,6 +536,15 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        let (storage, base_dir) = s3_store_at(&server, disable_conditional_put).await;
+        (server, storage, base_dir)
+    }
+
+    #[cfg(feature = "aws")]
+    async fn s3_store_at(
+        server: &MockServer,
+        disable_conditional_put: bool,
+    ) -> (Arc<Storage>, Path) {
         let mut storage_options = HashMap::from([
             ("endpoint".into(), server.uri()),
             ("region".into(), "us-east-1".into()),
@@ -553,14 +562,13 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let (storage, base_dir) = Storage::from_uri_and_params(
+        Storage::from_uri_and_params(
             Arc::new(StorageRegistry::default()),
             "s3://bucket/table",
             &store_params,
         )
         .await
-        .unwrap();
-        (server, storage, base_dir)
+        .unwrap()
     }
 
     #[cfg(feature = "aws")]
@@ -569,11 +577,18 @@ mod tests {
         data_dir: &str,
         expected_header: Option<&str>,
     ) -> Request {
-        let mut requests = server.received_requests().await.unwrap();
+        // A refused create reads the object back once to check whether it is ours.
+        let mut requests: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() != "GET")
+            .collect();
         assert_eq!(
             requests.len(),
             1,
-            "expected one PUT and no other S3 requests, got {:?}",
+            "expected one PUT and no other S3 writes, got {:?}",
             requests
                 .iter()
                 .map(|request| (&request.method, &request.url))
@@ -660,6 +675,106 @@ mod tests {
                 request.body.len() as u64,
             );
         }
+    }
+
+    /// A store that accepts the first PUT but answers it with a 503, as when the
+    /// response to a write that landed is lost. The client retries, and the retry
+    /// finds the object. `ours` decides whether that object is the body the
+    /// first PUT sent or another one.
+    #[cfg(feature = "aws")]
+    struct LandedPut {
+        ours: bool,
+        stored: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    #[cfg(feature = "aws")]
+    impl wiremock::Respond for LandedPut {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let mut stored = self.stored.lock().unwrap();
+            let existing = stored.clone();
+            match (request.method.as_str(), existing) {
+                ("PUT", None) => {
+                    *stored = Some(if self.ours {
+                        request.body.clone()
+                    } else {
+                        vec![0; request.body.len()]
+                    });
+                    ResponseTemplate::new(503).set_body_string(
+                        "<Error><Code>SlowDown</Code><Message>Reduce your request rate</Message></Error>",
+                    )
+                }
+                ("PUT", Some(_)) => ResponseTemplate::new(412).set_body_string(
+                    "<Error><Code>PreconditionFailed</Code><Message>Object exists</Message></Error>",
+                ),
+                ("GET", Some(body)) => ResponseTemplate::new(200)
+                    .insert_header("etag", "\"data-file\"")
+                    .insert_header("last-modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+                    .set_body_bytes(body),
+                _ => ResponseTemplate::new(404),
+            }
+        }
+    }
+
+    /// A create-only data file PUT whose first attempt landed must not fail the
+    /// write when the client's retry is refused by that same object.
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::retry_finds_our_object(true)]
+    #[case::retry_finds_another_object(false)]
+    #[tokio::test]
+    async fn test_s3_create_only_put_retried_after_landing(#[case] ours: bool) {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(LandedPut {
+                ours,
+                stored: Default::default(),
+            })
+            .mount(&server)
+            .await;
+        let (storage, base_dir) = s3_store_at(&server, false).await;
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+
+        let result = write_fragments_internal(
+            ConcreteFileVersion::V2_2,
+            None,
+            storage,
+            &base_dir,
+            schema,
+            stream,
+            WriteParams::default(),
+            None,
+        )
+        .await;
+
+        let puts: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .collect();
+        assert_eq!(puts.len(), 2, "the client must have retried the PUT");
+        assert_eq!(puts[0].body, puts[1].body);
+        if !ours {
+            assert_s3_conditional_create_conflict(&result.unwrap_err());
+            return;
+        }
+        let (fragments, _) = result.expect("the retried PUT found the object it wrote");
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].physical_rows, Some(3));
+        assert_eq!(
+            puts[0].url.path(),
+            format!("/bucket/table/data/{}", fragments[0].files[0].path),
+        );
+        assert_eq!(
+            fragments[0].files[0].file_size_bytes.get().unwrap().get(),
+            puts[0].body.len() as u64,
+        );
     }
 
     #[cfg(feature = "aws")]

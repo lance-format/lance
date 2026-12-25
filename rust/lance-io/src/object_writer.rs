@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use crate::storage::Storage;
 use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
-use crate::storage::{Error as StorageError, MultipartUpload, Path, PutMode, StorageBackend};
+use crate::storage::{
+    Error as StorageError, MultipartUpload, Path, PutMode, PutResult, StorageBackend,
+};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -380,6 +382,50 @@ fn upload_settings() -> String {
     )
 }
 
+/// A single PUT of `data` to `path` with `mode`.
+///
+/// A create-only PUT is not idempotent. When its first attempt lands but the
+/// response is lost (a timeout, a dropped connection or a 5xx after the store
+/// accepted the body), the client's retry finds our own object and is refused.
+/// So a refused create is confirmed against the object at the path: if it holds
+/// exactly the bytes we sent, the write is ours and succeeded. Anything else
+/// keeps the original error.
+async fn put_single(
+    store: &dyn StorageBackend,
+    path: &Path,
+    data: Bytes,
+    mode: PutMode,
+) -> crate::storage::Result<PutResult> {
+    let is_create = matches!(mode, PutMode::Create);
+    let error = match store.put_opts(path, data.clone().into(), mode.into()).await {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    if !is_create
+        || !matches!(
+            error,
+            StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }
+        )
+    {
+        return Err(error);
+    }
+    let Ok(existing) = store.get_opts(path, Default::default()).await else {
+        return Err(error);
+    };
+    if existing.meta.size != data.len() as u64 {
+        return Err(error);
+    }
+    let (e_tag, version) = (existing.meta.e_tag.clone(), existing.meta.version.clone());
+    match existing.bytes().await {
+        Ok(bytes) if bytes == data => Ok(PutResult {
+            e_tag,
+            version,
+            extensions: Default::default(),
+        }),
+        _ => Err(error),
+    }
+}
+
 enum UploadState {
     /// The writer has been opened but no data has been written yet. Will be in
     /// this state until the buffer is full or the writer is shut down.
@@ -421,7 +467,7 @@ impl UploadState {
                     let res = diagnostics
                         .run(
                             CopyOperation::SinglePut,
-                            store.put_opts(&path, buffer.into(), mode.into()),
+                            put_single(store.as_ref(), &path, buffer.into(), mode),
                         )
                         .await
                         .map_err(|source| {
@@ -941,7 +987,7 @@ impl AsyncWrite for ObjectWriter {
                                 diagnostics
                                     .run(
                                         CopyOperation::SinglePut,
-                                        store.put_opts(&path, part.into(), mode.into()),
+                                        put_single(store.as_ref(), &path, part.into(), mode),
                                     )
                                     .await
                                     .map_err(|source| {
