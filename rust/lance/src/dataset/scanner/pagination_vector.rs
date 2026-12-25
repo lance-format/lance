@@ -58,6 +58,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::details::rq_ignores_lower_bound;
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_type, has_zero_norm, validate_distance_type_for,
 };
@@ -628,6 +629,8 @@ struct FrontierScanContext<'a> {
     options: LanceExecutionOptions,
     context: Arc<TaskContext>,
     apply_distance_bounds: bool,
+    /// The caller's lower bound, unless [`rq_ignores_lower_bound`].
+    lower_bound: Option<f32>,
 }
 
 impl<'a> FrontierScanContext<'a> {
@@ -638,7 +641,7 @@ impl<'a> FrontierScanContext<'a> {
         if !self.apply_distance_bounds {
             return true;
         }
-        if let Some(lb) = self.resolved.query.lower_bound
+        if let Some(lb) = self.lower_bound
             && dist < lb
         {
             return false;
@@ -1815,6 +1818,13 @@ impl Scanner {
             options: options.clone(),
             context: context.clone(),
             apply_distance_bounds: resolved.band_width.is_none(),
+            lower_bound: resolved.query.lower_bound.filter(|_| {
+                !rq_ignores_lower_bound(
+                    resolved.metric,
+                    resolved.query.lower_bound,
+                    resolved.segments.iter().map(|segment| segment.index_type),
+                )
+            }),
         };
 
         let (batches, out_schema, next_token) = if let Some(w_band) = resolved.band_width {

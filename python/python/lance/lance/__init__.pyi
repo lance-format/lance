@@ -40,6 +40,7 @@ from .._dataset.merge_insert import MergeInsertAnalysis
 from .._dataset.refs import (
     Branch,
     BranchDeletionBlockers,
+    BranchDeletionInspection,
     Tag,
     TransactionHistoryPage,
     Version,
@@ -924,6 +925,10 @@ class _Dataset:
     # Branch operations
     def get_branch(self, branch: str) -> Branch: ...
     def branch_deletion_blockers(self, branch: str) -> BranchDeletionBlockers: ...
+    def inspect_branch_deletion(self, branch: str) -> BranchDeletionInspection: ...
+    def delete_branch_if_matches(
+        self, branch: str, branch_identifier: list[tuple[int, str]]
+    ) -> None: ...
     def branches(self) -> Dict[str, Branch]: ...
     def branches_page(
         self, limit: int, start_after: str | None

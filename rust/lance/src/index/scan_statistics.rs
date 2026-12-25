@@ -77,8 +77,9 @@ pub struct IndexScanStatisticsOptions {
 }
 
 impl IndexScanStatisticsOptions {
-    /// Allow fragment-reuse resolution, legacy FTS, JSON and vector coverage
-    /// verification, and IVF model inspection.
+    /// Allow fragment-reuse resolution, FTS, legacy JSON, v0 ZoneMap,
+    /// BloomFilter, and legacy vector coverage verification, and IVF model
+    /// inspection.
     ///
     /// This may read index files and open a handle per eligible segment.
     /// The layout occupies space proportional to the sum of their partition counts.
@@ -273,7 +274,8 @@ impl Dataset {
     ///
     /// By default, only the pinned manifest may be read. Missing facts remain
     /// absent. This includes current coverage on fragment-reuse snapshots,
-    /// some legacy JSON indices, and legacy vector segments with overlapping
+    /// some legacy JSON indices, v0 ZoneMap and BloomFilter indices on
+    /// stable-row-ID tables, and legacy vector segments with overlapping
     /// declared coverage. Coverage for overlapping legacy vector segments
     /// that store stable row IDs also remains unavailable in detailed mode.
     /// [IndexScanStatisticsOptions::with_segment_stats] permits additional
@@ -725,6 +727,27 @@ async fn collect_manifest_statistics(
         {
             if options.include_segment_stats && reuse_coverage.is_none() {
                 dataset.verified_legacy_json_query_fragments(stored).await
+            } else {
+                None
+            }
+        } else if dataset.manifest().uses_stable_row_ids()
+            && stored.zone_coverage_requires_verification()
+            && participates_in_domain_agreement
+        {
+            if reuse_coverage.is_some() {
+                registered
+            } else if options.include_segment_stats {
+                let (verified, unverifiable, _) =
+                    Box::pin(dataset.verify_zone_coverage_in_listing(
+                        Arc::new(vec![(**stored).clone()]),
+                        None,
+                        None,
+                    ))
+                    .await?;
+                unverifiable
+                    .is_empty()
+                    .then(|| verified[0].effective_fragment_bitmap(dataset.fragment_bitmap()))
+                    .flatten()
             } else {
                 None
             }

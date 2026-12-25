@@ -306,6 +306,11 @@ public class Query {
      * <p>In a cosine multivector query, remove all-zero vectors first. Depending on the index, each
      * one adds 1 to the distance or the search returns no rows.
      *
+     * <p>Without a refine factor, an RQ index compares and returns estimated distances, which can
+     * be negative even for L2 and cosine, with or without a range. For these metrics a lower bound
+     * of zero or less excludes no result of an RQ index, not even one whose estimate is below it,
+     * because no exact distance is.
+     *
      * @param lowerBound The inclusive lower distance bound.
      * @return The Builder instance for method chaining.
      */
