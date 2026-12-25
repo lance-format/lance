@@ -29,7 +29,9 @@ use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+use lance_core::{
+    ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION,
+};
 use lance_datafusion::exec::{
     ExecutionSummaryCounts, LanceExecutionOptions, collect_execution_metrics, execute_plan,
 };
@@ -51,6 +53,7 @@ use lance_index::vector::storage::{DistCalculator, VectorStore};
 use lance_index::vector::{ApproxMode, DIST_COL, Query, VectorIndex};
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, IndexType};
 use lance_linalg::distance::{DistanceType, MetricType};
+use lance_table_runtime::caches::RowIdSequenceKey;
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
@@ -71,7 +74,9 @@ use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::v2::{IvfHnswSqIndex, PartitionEntry};
-use crate::index::vector::{StageParams, VectorIndexParams};
+use crate::index::vector::{
+    StageParams, VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams,
+};
 use crate::io::exec::PreFilterSource;
 use crate::session::index_caches::{
     DSIndexCache, QuantizedRefinementCache, QuantizedRefinementOptions,
@@ -1168,6 +1173,103 @@ async fn test_batch_knn_flat_respects_distance_range() {
         None,
     )
     .await;
+}
+
+#[rstest]
+#[case::batch(false, "ANNIvfBatch:", &[4, 5, 6, 7], &[1, 2])]
+#[case::warp(true, "Warp:", &[4, 5], &[1])]
+#[tokio::test]
+async fn top_k_loads_row_ids_only_for_hit_fragments(
+    #[case] multivector: bool,
+    #[case] node: &str,
+    #[case] expected_ids: &[u64],
+    #[case] expected_fragments: &[u64],
+) {
+    // One fragment pointing away from both queries, then one per query.
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![
+            -1., -1., -2., -1., -1., -2., 1., 0., 2., 1., 1., 1., 0., 1., -1., 2., -1., 1.,
+        ]),
+        2,
+    )
+    .unwrap();
+    let column: ArrayRef = if multivector {
+        Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", vectors.data_type().clone(), true)),
+            OffsetBuffer::from_lengths(vec![1; vectors.len()]),
+            Arc::new(vectors),
+            None,
+        ))
+    } else {
+        Arc::new(vectors)
+    };
+    let batch = RecordBatch::try_from_iter([("vec", column)]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, DistanceType::Cosine),
+            false,
+        )
+        .await
+        .unwrap();
+    // Delete the exact match for the first query, leaving two hits in its fragment.
+    dataset.delete("_rowid = 3").await.unwrap();
+
+    let queries =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![1., 0., 0., 1.]), 2)
+            .unwrap();
+    let mut scan = dataset.scan();
+    let query = if multivector {
+        queries.slice(0, 1)
+    } else {
+        queries
+    };
+    scan.nearest("vec", &query, 2)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine)
+        .nprobes(1);
+    scan.project(&[ROW_ID]).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains(node), "{plan}");
+
+    dataset.table_state.metadata_cache.clear().await;
+    let hits = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch_row_ids(&hits), expected_ids);
+    let mut loaded = Vec::new();
+    for fragment in dataset.fragments().iter() {
+        let key = RowIdSequenceKey {
+            fragment_id: fragment.id,
+            row_id_meta: fragment.row_id_meta.as_ref().unwrap(),
+            lineage_file: fragment.row_lineage_file(ROW_ID_FIELD_ID).unwrap(),
+        };
+        if dataset
+            .table_state
+            .metadata_cache
+            .get_with_key(&key)
+            .await
+            .is_some()
+        {
+            loaded.push(fragment.id);
+        }
+    }
+    assert_eq!(loaded, expected_fragments);
 }
 
 #[tokio::test]
