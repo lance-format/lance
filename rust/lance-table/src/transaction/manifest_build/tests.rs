@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod append;
+mod delete;
+mod rewrite;
 
 use super::*;
 use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS};
@@ -2412,70 +2414,6 @@ fn test_update_build_manifest_does_not_restore_projected_files(
     assert_eq!(fragment.physical_rows, Some(42));
     assert_eq!(new_manifest.fragments[3].files, expected_inserted_files);
     assert_eq!(new_manifest.max_field_id(), 0);
-}
-
-#[test]
-fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
-    let mut manifest = sample_manifest_with_fragments(0..5);
-    manifest.version = 2;
-    let projected_file = DataFile::new_legacy_from_fields("projected.lance", vec![0], None);
-    let current_fragment = &mut Arc::make_mut(&mut manifest.fragments)[2];
-    current_fragment.files = vec![projected_file.clone()];
-    current_fragment.physical_rows = Some(42);
-    current_fragment.overlays = vec![overlay_with_field(0, 2)];
-    current_fragment.last_updated_at_version_meta = Some(
-        RowDatasetVersionMeta::from_sequence(&RowDatasetVersionSequence::from_uniform_row_count(
-            42, 2,
-        ))
-        .unwrap(),
-    );
-
-    // Model a delete staged before a projection removed field 1's file.
-    let mut updated2 = Fragment::new(2);
-    updated2.physical_rows = Some(42);
-    updated2.files = vec![
-        projected_file.clone(),
-        DataFile::new_legacy_from_fields("dropped.lance", vec![1], None),
-    ];
-    let deletion_file = DeletionFile {
-        read_version: 1,
-        id: 10,
-        file_type: DeletionFileType::Array,
-        num_deleted_rows: Some(1),
-        base_id: None,
-        path: None,
-        inline: None,
-    };
-    updated2.deletion_file = Some(deletion_file.clone());
-
-    let transaction = Transaction::new(
-        1,
-        Operation::Delete {
-            updated_fragments: vec![updated2],
-            deleted_fragment_ids: vec![1, 3],
-            predicate: "id > 0".to_string(),
-        },
-        None,
-    );
-
-    let (new_manifest, _) = transaction
-        .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
-        .unwrap();
-
-    let ids: Vec<u64> = new_manifest.fragments.iter().map(|f| f.id).collect();
-    assert_eq!(ids, vec![0, 2, 4]);
-    let fragment2 = new_manifest
-        .fragments
-        .iter()
-        .find(|fragment| fragment.id == 2)
-        .unwrap();
-    assert_eq!(fragment2.files, vec![projected_file]);
-    assert_eq!(fragment2.deletion_file, Some(deletion_file));
-    assert_eq!(fragment2.overlays.len(), 1);
-    assert_eq!(fragment2.overlays[0].committed_version, 2);
-    assert_eq!(fragment2.physical_rows, Some(42));
-    assert_eq!(new_manifest.max_field_id(), 0);
-    assert_eq!(last_updated_at_versions(&new_manifest, 2), vec![2; 42]);
 }
 
 #[test]

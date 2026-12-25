@@ -24,7 +24,7 @@ use lance_table_runtime::{BaseSchedulers, FragReadConfig, TakeOptions, TakeSelec
 
 use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::vector::details::vector_index_distance_scales;
+use crate::index::vector::details::{rq_ignores_lower_bound, vector_index_distance_scales};
 use crate::index::vector::utils::{
     get_vector_dim, get_vector_type, has_zero_norm, validate_distance_type_for,
 };
@@ -301,6 +301,9 @@ pub enum VectorScoringMode {
 
 /// Classify candidate budgets and distance-bound units for `query` against
 /// `target`.
+///
+/// An L2 or cosine RQ index gets no lower bound when `query` has one of zero or
+/// less: its scores are estimates that can be negative, but no exact distance is.
 pub fn classify_vector_scoring(
     target: &ResolvedVectorTarget,
     query: &Query,
@@ -341,10 +344,17 @@ pub fn classify_vector_scoring(
             reason: "quantized refinement",
         });
     }
+    let index_types = target
+        .segments
+        .iter()
+        .map(|segment| segment.index.index_type());
+    let lower_bound = query
+        .lower_bound
+        .filter(|_| !rq_ignores_lower_bound(target.index_metric, query.lower_bound, index_types));
     if query.refine_factor.is_some() || has_tail_or_overlay {
         let (coarse_lower_bound, coarse_upper_bound) = ScoreDomain::scale_metric_bounds(
             target.distance_scale,
-            query.lower_bound,
+            lower_bound,
             query.upper_bound,
         )?;
         Ok(VectorScoringMode::SameColExact {
@@ -356,13 +366,9 @@ pub fn classify_vector_scoring(
         })
     } else {
         let (index_lower_bound, index_upper_bound) = if target.output_distance_scale != 1.0 {
-            ScoreDomain::scale_metric_bounds(
-                target.distance_scale,
-                query.lower_bound,
-                query.upper_bound,
-            )?
+            ScoreDomain::scale_metric_bounds(target.distance_scale, lower_bound, query.upper_bound)?
         } else {
-            (query.lower_bound, query.upper_bound)
+            (lower_bound, query.upper_bound)
         };
         Ok(VectorScoringMode::QuantizedOnly {
             coarse_k,

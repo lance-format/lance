@@ -2947,6 +2947,36 @@ async fn vector_segment_search_and_scoring_scales(
     let mode = classify_vector_scoring(&target, &query, false, None, false).unwrap();
     assert!(matches!(mode, VectorScoringMode::QuantizedOnly { .. }));
 
+    // A lower bound of zero does not apply to RQ scores, only to the exact
+    // distances of a refined search.
+    let index_bound =
+        (target.segments()[0].index().index_type() != IndexType::IvfRq).then_some(0.0);
+    let bounded = |refine_factor| {
+        let query = Query {
+            lower_bound: Some(0.0),
+            refine_factor,
+            ..query.clone()
+        };
+        classify_vector_scoring(&target, &query, false, None, false).unwrap()
+    };
+    let VectorScoringMode::QuantizedOnly {
+        index_lower_bound, ..
+    } = bounded(None)
+    else {
+        panic!("expected index scores");
+    };
+    assert_eq!(index_lower_bound, index_bound);
+    let VectorScoringMode::SameColExact {
+        coarse_lower_bound,
+        final_lower_bound,
+        ..
+    } = bounded(Some(2))
+    else {
+        panic!("expected exact scores");
+    };
+    assert_eq!(coarse_lower_bound, index_bound);
+    assert_eq!(final_lower_bound, Some(0.0));
+
     let prefilter = target
         .query_prefilter(None, MaskDomain::RowId)
         .await

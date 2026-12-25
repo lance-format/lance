@@ -816,53 +816,6 @@ pub(crate) async fn indexed_fts_document_granularities(
     Ok(by_name.into_iter().collect())
 }
 
-/// The effective [`InvertedIndexParams`] of every persisted FTS index on
-/// `column`, paired with the document granularity it was built for.
-///
-/// The analyzer and positional settings are part of the query contract, not an
-/// implementation detail: a phrase query needs positions, and a stemming or
-/// n-gram tokenizer changes which terms a document produces. Anything that
-/// evaluates the same query over rows an index does not cover — an unindexed
-/// fragment, or a MemWAL active memtable — has to analyze them the same way or
-/// the two disagree about what matches.
-///
-/// Keyed by granularity rather than flattened, because row and list-element
-/// indexes may coexist on one column with *different* settings, and
-/// `load_segments` selects between them by the query's resolved granularity.
-/// Picking the first match instead would rebuild against the wrong contract —
-/// a list-element phrase query could be analyzed with the row index's
-/// positionless settings and silently match nothing.
-pub(crate) async fn indexed_fts_index_params(
-    dataset: &Dataset,
-    column: &str,
-) -> Result<Vec<(DocumentGranularity, InvertedIndexParams)>> {
-    let resolved = resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
-    let mut found = Vec::new();
-    for index in dataset.load_indices().await?.iter() {
-        if index.keyed_field() != Some(resolved.final_field_id) {
-            continue;
-        }
-        let details_any = fetch_index_details(dataset, &resolved.canonical_path, index).await?;
-        if !is_inverted_details_type(&details_any.type_url) {
-            continue;
-        }
-        let details =
-            InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
-                Error::corrupt_file(
-                    dataset.indices_dir().join(index.uuid.to_string()),
-                    format!(
-                        "failed to decode InvertedIndexDetails for FTS index '{}': {error}",
-                        index.name
-                    ),
-                )
-            })?;
-        let document_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-        let params = InvertedIndexParams::try_from(&details)?;
-        found.push((document_granularity, params));
-    }
-    Ok(found)
-}
-
 /// Resolve an optional query granularity against persisted FTS index metadata.
 ///
 /// A unique indexed granularity is authoritative and also controls flat search
@@ -1101,6 +1054,24 @@ pub(crate) fn transform_fts_document_stream(
         output_schema,
         stream,
     )))
+}
+
+/// Whether `details` is a legacy blank `InvertedIndexDetails` (Lance 0.20-0.34),
+/// possibly with only `posting_format_version` filled in.
+pub(crate) fn is_blank_inverted_details(details: &InvertedIndexDetails) -> bool {
+    *details
+        == InvertedIndexDetails {
+            posting_format_version: details.posting_format_version,
+            ..Default::default()
+        }
+}
+
+/// Whether `details` carries an inverted-index type URL with a blank payload.
+pub(crate) fn has_blank_inverted_details(details: &prost_types::Any) -> bool {
+    is_inverted_details_type(&details.type_url)
+        && (details.value.is_empty()
+            || InvertedIndexDetails::decode(details.value.as_slice())
+                .is_ok_and(|decoded| is_blank_inverted_details(&decoded)))
 }
 
 /// Fill legacy posting-format metadata while leaving protobuf-default row
@@ -1699,14 +1670,8 @@ async fn load_whole_fts_segment_uncached(
                 .await?
         }
     };
-    let inverted = loaded
-        .as_any()
-        .downcast_ref::<InvertedIndex>()
-        .cloned()
-        .ok_or_else(|| {
-            Error::internal("uncached FTS segment load returned an unexpected index type")
-        })?;
-    Ok(Arc::new(inverted))
+    lance_index::scalar::downcast_scalar_index::<InvertedIndex>(loaded)
+        .map_err(|_| Error::internal("uncached FTS segment load returned an unexpected index type"))
 }
 
 async fn uncached_index_store_for_existing(
@@ -1999,7 +1964,7 @@ fn stream_fts_source_partitions<'a>(
 
 /// A segment rebuilt entirely from rows never enters the partition stream.
 /// Read its physical settings here, including stop words absent from the manifest.
-async fn load_segment_training_params(
+pub(crate) async fn load_segment_training_params(
     dataset: &Dataset,
     column: &str,
     segment: &IndexMetadata,
@@ -2102,18 +2067,9 @@ pub(in crate::index) async fn try_promote_segment(
     {
         return Ok(None);
     }
-    let details = match segment.index_details.as_ref() {
-        Some(details_any) => {
-            let details =
-                InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
-                    Error::io(format!(
-                        "failed to decode InvertedIndexDetails payload: {error}"
-                    ))
-                })?;
-            normalize_inverted_details(segment, details)?
-        }
-        None => normalize_inverted_details(segment, InvertedIndexDetails::default())?,
-    };
+    let raw_field_path = dataset.schema().field_path(segment.fields[0])?;
+    let details_any = fetch_index_details(dataset, &raw_field_path, segment).await?;
+    let details = InvertedIndexDetails::decode(details_any.value.as_slice())?;
     let field = resolve_fts_field_by_id(
         dataset.schema(),
         segment.fields[0],

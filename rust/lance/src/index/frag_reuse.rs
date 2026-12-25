@@ -280,6 +280,7 @@ const PLAN_MISS: SegmentRemappingPlan =
 pub(crate) struct FriQueryPlan {
     pub(crate) segments: HashMap<Uuid, SegmentRemappingPlan>,
     fts_withdrawals: HashMap<Uuid, RoaringBitmap>,
+    zone_withdrawals: HashMap<Uuid, RoaringBitmap>,
 }
 
 impl DeepSizeOf for FriQueryPlan {
@@ -308,6 +309,11 @@ impl DeepSizeOf for FriQueryPlan {
             + self.segments.len() * std::mem::size_of::<(Uuid, SegmentRemappingPlan)>()
             + self
                 .fts_withdrawals
+                .values()
+                .map(RoaringBitmap::serialized_size)
+                .sum::<usize>()
+            + self
+                .zone_withdrawals
                 .values()
                 .map(RoaringBitmap::serialized_size)
                 .sum::<usize>()
@@ -430,8 +436,41 @@ async fn fri_query_plan_for_listing(
             (&full.indices, &full.unverifiable)
         }
     };
-    let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
-        stored.iter().map(|entry| (entry.uuid, entry)).collect();
+    let narrowed_zone = if dataset.manifest.uses_stable_row_ids()
+        && stored
+            .iter()
+            .any(IndexMetadata::zone_coverage_requires_verification)
+    {
+        Some(
+            Box::pin(dataset.verify_zone_coverage_in_listing(
+                Arc::new(stored.to_vec()),
+                Some(fri),
+                Some(mapping.as_ref()),
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+    let (effective_stored, zone_withdrawals) = match &narrowed_zone {
+        Some((narrowed, _, bad_uuids)) => {
+            let withdrawals: HashMap<Uuid, RoaringBitmap> = stored
+                .iter()
+                .zip(narrowed.iter())
+                .filter(|(raw, _)| !bad_uuids.contains(&raw.uuid))
+                .filter_map(|(raw, nar)| {
+                    let removed = raw.fragment_bitmap.as_ref()? - nar.fragment_bitmap.as_ref()?;
+                    (!removed.is_empty()).then_some((raw.uuid, removed))
+                })
+                .collect();
+            (narrowed.as_slice(), withdrawals)
+        }
+        None => (stored, HashMap::new()),
+    };
+    let stored_by_uuid: HashMap<Uuid, &IndexMetadata> = effective_stored
+        .iter()
+        .map(|entry| (entry.uuid, entry))
+        .collect();
     // Group the filtered listing by logical index name; the
     // backtrack derives each member's sibling exclusions from the
     // stored provenance of the whole group in one pass, so
@@ -462,9 +501,14 @@ async fn fri_query_plan_for_listing(
             parts_by_uuid.insert(*uuid, parts);
         }
     }
-    let mut segments = HashMap::with_capacity(stored.len());
-    for source in stored.iter() {
-        let plan = if source
+    let mut segments = HashMap::with_capacity(effective_stored.len());
+    for source in effective_stored.iter() {
+        let plan = if narrowed_zone
+            .as_ref()
+            .is_some_and(|(_, _, uuids)| uuids.contains(&source.uuid))
+        {
+            SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)
+        } else if source
             .fragment_bitmap
             .as_ref()
             .is_some_and(|bitmap| bitmap.is_empty())
@@ -503,7 +547,11 @@ async fn fri_query_plan_for_listing(
                 fingerprint,
                 keeps_live_addresses: false,
             }
-        } else if unverifiable.contains(&source.name) {
+        } else if unverifiable.contains(&source.name)
+            || narrowed_zone
+                .as_ref()
+                .is_some_and(|(_, names, _)| names.contains(&source.name))
+        {
             // This segment's own logical group lost a segment to an
             // unreadable marker, so its absence here says nothing
             // about its coverage. Re-probing could answer a definitive
@@ -522,6 +570,7 @@ async fn fri_query_plan_for_listing(
     let plan = Arc::new(FriQueryPlan {
         segments,
         fts_withdrawals,
+        zone_withdrawals,
     });
     // A reason of `Unverifiable`, or a listing that lost a segment to an
     // unreadable marker, holds for this call alone: caching the plan would
@@ -623,6 +672,9 @@ pub(crate) fn tagged_segment_coverages(
                 })?;
                 let mut coverage = direct_coverage(dataset, stored)?;
                 if let Some(removed) = plan.fts_withdrawals.get(&segment.uuid) {
+                    coverage -= removed;
+                }
+                if let Some(removed) = plan.zone_withdrawals.get(&segment.uuid) {
                     coverage -= removed;
                 }
                 Ok(coverage)
@@ -757,6 +809,9 @@ pub(crate) async fn tagged_merge_claim(
                 .effective_fragment_bitmap(dataset.fragment_bitmap())
                 .map(|mut coverage| {
                     if let Some(removed) = plan.fts_withdrawals.get(&entry.uuid) {
+                        coverage -= removed;
+                    }
+                    if let Some(removed) = plan.zone_withdrawals.get(&entry.uuid) {
                         coverage -= removed;
                     }
                     coverage

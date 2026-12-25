@@ -43,7 +43,9 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{
+    BranchContents, BranchDeletionBlockers, BranchIdentifier, BranchLocation, Ref, TagContents,
+};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -575,6 +577,13 @@ fn branch_read_error(err: Error) -> PyErr {
     }
 }
 
+fn blockers_to_py(py: Python<'_>, blockers: BranchDeletionBlockers) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("branches", blockers.branches)?;
+    result.set_item("tags", blockers.tags)?;
+    Ok(result)
+}
+
 fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("parent_branch", branch.parent_branch)?;
@@ -647,6 +656,15 @@ impl PyTagSnapshot {
             .take()
             .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
         tag_update_result(rt().block_on(None, snapshot.publish(target.as_ref(), metadata))?)
+    }
+
+    /// Consume the observation and delete this generation on supported local filesystems.
+    fn delete(&mut self) -> PyResult<()> {
+        let snapshot = self
+            .0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
+        tag_update_result(rt().block_on(None, snapshot.delete())?)
     }
 
     /// Release the observation without updating the tag.
@@ -2300,7 +2318,8 @@ impl Dataset {
                 {
                     Ok((start, end)) => Some(Ok(start..end)),
                     Err(err) if err.is_instance_of::<PyStopIteration>(py) => None,
-                    Err(err) => Some(Err(lance::Error::invalid_input_source(Box::new(err)))),
+                    // Text only: the stream's consumer may drop the error without the GIL.
+                    Err(err) => Some(Err(lance::Error::invalid_input(err.to_string()))),
                 }
             })
         });
@@ -3209,10 +3228,35 @@ impl Dataset {
         let blockers = rt()
             .block_on(None, self.ds.branches().deletion_blockers(branch))?
             .map_err(branch_read_error)?;
-        let result = PyDict::new(py);
-        result.set_item("branches", blockers.branches)?;
-        result.set_item("tags", blockers.tags)?;
+        Ok(blockers_to_py(py, blockers)?.unbind())
+    }
+
+    fn inspect_branch_deletion(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let (id, blockers) = rt()
+            .block_on(None, self.ds.branches().inspect_deletion(branch))?
+            .map_err(branch_read_error)?;
+        let result = blockers_to_py(py, blockers)?;
+        result.set_item("branch_identifier", id.version_mapping)?;
         Ok(result.unbind())
+    }
+
+    fn delete_branch_if_matches(
+        &self,
+        branch: &str,
+        branch_identifier: Vec<(u64, String)>,
+    ) -> PyResult<()> {
+        let expected = BranchIdentifier {
+            version_mapping: branch_identifier,
+        };
+        match rt().block_on(
+            None,
+            self.ds.branches().delete_if_matches(branch, &expected),
+        )? {
+            Err(err @ (Error::InvalidRef { .. } | Error::RefConflict { .. })) => {
+                Err(PyValueError::new_err(err.to_string()))
+            }
+            result => result.infer_error(),
+        }
     }
 
     /// List branches as a Python dictionary mapping name -> metadata

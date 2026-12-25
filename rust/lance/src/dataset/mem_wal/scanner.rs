@@ -57,6 +57,8 @@ pub(crate) mod sstable_cache;
 mod vector_search;
 
 #[cfg(test)]
+mod append_only_tests;
+#[cfg(test)]
 mod bloom_lookup_tests;
 #[cfg(test)]
 mod overlay_tests;

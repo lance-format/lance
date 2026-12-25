@@ -892,10 +892,18 @@ async fn merge_scalar_indices<'a>(
     // such segment into this rebuild, regardless of which ones the
     // trailing-window heuristic already picked, so the named index never
     // ends up straddling both domains.
+    let mut zone_has_stale_claim = false;
     if dataset.manifest.uses_stable_row_ids() {
         for idx in old_indices {
-            if migrated_to_row_addrs(idx)
-                && !idx.results_are_row_addrs()
+            let fold_legacy_domain = migrated_to_row_addrs(idx) && !idx.results_are_row_addrs();
+            let fold_stale_zone = matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter)
+                && idx.zone_coverage_requires_verification()
+                && idx
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_disjoint(&base_unindexed_bitmap));
+            zone_has_stale_claim |= fold_stale_zone;
+            if (fold_legacy_domain || fold_stale_zone)
                 && !selected_old_indices
                     .iter()
                     .any(|selected| selected.uuid == idx.uuid)
@@ -1117,7 +1125,7 @@ async fn merge_scalar_indices<'a>(
             fragment_reuse_affects_segments(reuse, selected_old_indices.iter().copied())
         });
 
-    let zonemap_requires_rebuild = if zonemap_has_aliases {
+    let zonemap_requires_rebuild = if zonemap_has_aliases || zone_has_stale_claim {
         true
     } else if index_type == IndexType::ZoneMap
         && let [segment] = selected_old_indices.as_slice()
@@ -1142,9 +1150,10 @@ async fn merge_scalar_indices<'a>(
     };
 
     let bloomfilter_requires_rebuild = index_type == IndexType::BloomFilter
-        && selected_old_indices
-            .iter()
-            .any(|segment| !segment.local_fragment_aliases.is_empty());
+        && (zone_has_stale_claim
+            || selected_old_indices
+                .iter()
+                .any(|segment| !segment.local_fragment_aliases.is_empty()));
 
     // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.

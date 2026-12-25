@@ -60,6 +60,7 @@ from ._dataset.scanner import (
     VectorSearchQuery,
     _check_non_negative,
     _check_positive,
+    _contains_blob_field,
     _serialize_expression,
     _slice_tuples,
     _without_pagination_and_ordering,
@@ -804,8 +805,9 @@ class LanceDataset(pa.dataset.Dataset):
         The default reads only the pinned manifest. Unknown measurements are
         returned as ``None``. An empty ``covered_fragment_ids`` bitmap means
         the segment covers zero fragments. Set ``include_segment_stats=True``
-        to resolve fragment-reuse coverage, verify legacy JSON and legacy
-        vector address coverage, and inspect IVF models. This may read index
+        to resolve fragment-reuse coverage, verify legacy JSON, v0 ZoneMap and
+        BloomFilter coverage on stable-row-ID tables, and legacy vector address
+        coverage, and inspect IVF models. This may read index
         files, including partitions when verifying legacy vector coverage.
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics
@@ -3687,10 +3689,20 @@ class LanceDataset(pa.dataset.Dataset):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_merge_reader(data_obj, schema)
         if ignore_overlapping_columns:
             # Not `self.schema`, which holds only the columns of the default scan.
             left_names = {*self._ds.schema.names, *_ROW_METADATA_COLUMNS}
+            if isinstance(data_obj, LanceDataset):
+                data_obj = data_obj.scanner()
+            if type(data_obj) is LanceScanner and not any(
+                _contains_blob_field(field)
+                for field in data_obj.projected_schema
+                if field.name not in left_names
+            ):
+                # Do not read the values of blobs that are ignored.
+                data_obj = data_obj.to_reader()
+        reader = _coerce_merge_reader(data_obj, schema)
+        if ignore_overlapping_columns:
             right_schema = reader.schema
             keep = [
                 i
@@ -6007,10 +6019,17 @@ class LanceDataset(pa.dataset.Dataset):
                             f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
                             f"but num_partitions={num_partitions}"
                         )
-                    if ivf_centroids.dtype not in [np.float16, np.float32, np.float64]:
+                    is_hamming = metric.lower() == "hamming"
+                    allowed_dtypes = (
+                        (np.float16, np.float32, np.float64, np.uint8)
+                        if is_hamming
+                        else (np.float16, np.float32, np.float64)
+                    )
+                    if ivf_centroids.dtype not in allowed_dtypes:
+                        expected = "floating or uint8" if is_hamming else "floating"
                         raise TypeError(
-                            "IVF centroids must be floating number"
-                            + f"got {ivf_centroids.dtype}"
+                            f"IVF centroids must be {expected} number, "
+                            f"got {ivf_centroids.dtype}"
                         )
                     dim = ivf_centroids.shape[1]
                     values = pa.array(ivf_centroids.reshape(-1))
@@ -8365,7 +8384,10 @@ class LanceDataset(pa.dataset.Dataset):
               ``data file``, ``deletion file``, ``transaction file``,
               ``index file``, ``blob file``
 
-            Output order is non-deterministic.
+            Output order is non-deterministic. Read to completion before using
+            the inventory. A named branch can be deleted or recreated during
+            the scan, even after some batches arrive. Discard all rows on
+            error. Progress alone does not signal success.
         """
         return self._ds.tracked_files(min_version=min_version, progress=progress)
 
@@ -8469,6 +8491,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - LanceDataset or LanceScanner. Blobs are copied. The write fails if a
+          row to copy has an external Blob v2 value.
         - An object exposing the Arrow PyCapsule stream protocol (requires
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)

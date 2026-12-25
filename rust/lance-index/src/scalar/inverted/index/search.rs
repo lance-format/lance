@@ -307,7 +307,7 @@ impl InvertedIndex {
         while candidates.len() > limit {
             candidates.pop_last();
         }
-        for partition in &self.partitions {
+        for partition in self.partitions.iter() {
             partition.collect_fuzzy_candidates_with_automaton(automaton, limit, candidates)?;
             while candidates.len() > limit {
                 candidates.pop_last();
@@ -468,7 +468,7 @@ impl InvertedIndex {
         let io_stats = metrics.and_then(|metrics| metrics.io_stats().map(|stats| stats.recorder()));
         let mut total_tokens = 0_u64;
         let mut num_docs = 0_usize;
-        for partition in &self.partitions {
+        for partition in self.partitions.iter() {
             let stats = partition.docs.stats_with_io_stats(io_stats.clone()).await?;
             total_tokens = total_tokens
                 .checked_add(stats.total_tokens)
@@ -814,7 +814,7 @@ impl InvertedIndex {
                     self.validate_admitted_row_documents(budget)?;
                     let mut total_tokens = 0_u64;
                     let mut num_docs = 0_usize;
-                    for partition in &self.partitions {
+                    for partition in self.partitions.iter() {
                         let stats = partition.docs.stats_with_io_stats(io_stats.clone()).await?;
                         total_tokens = total_tokens
                             .checked_add(stats.total_tokens)

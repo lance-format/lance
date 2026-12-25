@@ -592,6 +592,24 @@ ds = lance.write_dataset(
 )
 ```
 
+### Copy blobs from another dataset
+
+A dataset or a scanner can be the source of `write_dataset`, `write_fragments`,
+`merge_insert` and `merge`:
+
+```python
+import lance
+
+source = lance.dataset("./blobs_v22.lance")
+lance.write_dataset(source.scanner(filter="id < 3"), "./blobs_copy.lance")
+```
+
+The payloads that the source stores are copied. The write fails if a row to copy has an
+external blob: storage options such as the endpoint or the account also decide which object a
+URI finds, so a copied link could find another object. Write such links again with
+`Blob.from_uri`. A scanner with `blob_handling="all_binary"` reads external blobs too, and
+writes Blob v2 columns as plain binary columns.
+
 ## Blob v2: Read Patterns
 
 Choose the read API based on the payload shape you want:

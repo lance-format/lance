@@ -2700,6 +2700,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         "ZoneMap"
     }
 
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
+    }
+
     fn provides_exact_answer(&self) -> bool {
         false
     }

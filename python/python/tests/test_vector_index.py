@@ -1486,6 +1486,38 @@ def test_validate_vector_index_null_vectors(tmp_path):
     validate_vector_index(dataset, "vector")
 
 
+@pytest.mark.parametrize("sample_size", [None, 31])
+def test_validate_vector_index_nested_column(tmp_path, sample_size):
+    rng = np.random.default_rng(13004)
+    for idx, mode in enumerate(("create", "append")):
+        raw = rng.standard_normal((16, 8)).astype(np.float32)
+        if idx == 0:
+            raw[3, 0] = np.nan
+        vecs = pa.FixedSizeListArray.from_arrays(
+            pa.array(raw.ravel()),
+            8,
+            mask=pa.array([i == 1 for i in range(16)]),
+        )
+        inner = pa.StructArray.from_arrays(
+            [vecs], names=["v-1"], mask=pa.array([i == 2 for i in range(16)])
+        )
+        outer = pa.StructArray.from_arrays(
+            [vecs, inner],
+            names=["v", "mid"],
+            mask=pa.array([i == 0 for i in range(16)]),
+        )
+        tbl = pa.table({"id": range(idx * 16, (idx + 1) * 16), "top": outer})
+        dataset = lance.write_dataset(tbl, tmp_path, mode=mode)
+    dataset.delete("id = 4")
+    dataset = dataset.create_index("top.v", index_type="IVF_FLAT", num_partitions=1)
+    dataset = dataset.create_index(
+        "top.mid.`v-1`", index_type="IVF_FLAT", num_partitions=1, metric="dot"
+    )
+    validate_vector_index(dataset, "top.v", sample_size=sample_size)
+    validate_vector_index(dataset, "top.mid.`v-1`", sample_size=sample_size)
+    validate_vector_index(dataset, "`top`.`mid`.`v-1`", sample_size=sample_size)
+
+
 @pytest.mark.parametrize("precision", ["highest", "medium"])
 def test_torch_cpu_index_preserves_matmul_precision(tmp_path, precision):
     import subprocess
@@ -3340,6 +3372,33 @@ def test_ivf_centroids_file_num_partitions_mismatch(dataset, tmp_path: Path):
     )
     stats = indexed.stats.index_stats("vector_idx")
     assert stats["indices"][0]["num_partitions"] == 4
+
+
+def test_hamming_uint8_numpy_ivf_centroids(tmp_path: Path):
+    raw = np.random.default_rng(13005).integers(0, 256, size=(64, 8), dtype=np.uint8)
+    vecs = pa.FixedSizeListArray.from_arrays(pa.array(raw.ravel()), 8)
+    tbl = pa.table({"id": range(64), "bv": vecs})
+    ds_pa = lance.write_dataset(tbl, tmp_path / "pa", max_rows_per_file=32)
+    ds_np = lance.write_dataset(tbl, tmp_path / "np", max_rows_per_file=32)
+    c_np = np.asfortranarray(raw[:2])
+    c_pa = pa.FixedSizeListArray.from_arrays(pa.array(c_np.reshape(-1)), 8)
+    ds_pa.create_index("bv", "IVF_FLAT", metric="hamming", ivf_centroids=c_pa)
+    ds_np.create_index("bv", "IVF_FLAT", metric="HAMMING", ivf_centroids=c_np)
+    nearest = {"column": "bv", "q": raw[10], "k": 10, "nprobes": 1, "metric": "hamming"}
+    res_pa = ds_pa.to_table(columns=["id"], nearest=nearest)
+    res_np = ds_np.to_table(columns=["id"], nearest=nearest)
+    assert res_np.equals(res_pa)
+    assert res_np["id"][0].as_py() == 10 and res_np["_distance"][0].as_py() == 0.0
+    for bad in (np.int8, np.int32, np.uint16, np.bool_):
+        bad_c = c_np.astype(bad)
+        with pytest.raises(TypeError, match="IVF centroids must be"):
+            ds_np.create_index(
+                "bv", "IVF_FLAT", metric="hamming", ivf_centroids=bad_c, replace=True
+            )
+    ds_f = lance.write_dataset(create_table(nvec=32, ndim=8), tmp_path / "f")
+    for metric in ("l2", "cosine", "dot"):
+        with pytest.raises(TypeError, match="IVF centroids must be"):
+            ds_f.create_index("vector", "IVF_FLAT", metric=metric, ivf_centroids=c_np)
 
 
 def test_create_ivf_pq_skip_transpose(dataset, tmp_path: Path):
