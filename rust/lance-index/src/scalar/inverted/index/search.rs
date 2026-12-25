@@ -1179,7 +1179,15 @@ impl InvertedIndex {
                 if qw <= 0.0 {
                     continue;
                 }
-                let idf_loc_scale = f64::from(idf(df_loc as usize, stats.num_docs)) * k1_plus_1;
+                // Segments written before Lance v2.0.0 (e.g. v0.38.0) stored
+                // `_max_score` without the `K1 + 1` factor and carry none of
+                // the v4.0.0+ format/codec metadata markers. Only divide out
+                // `K1 + 1` when the posting file schema proves it is included.
+                let idf_loc_scale = if part.inverted_list.max_score_includes_k1_plus_1() {
+                    f64::from(idf(df_loc as usize, stats.num_docs)) * k1_plus_1
+                } else {
+                    f64::from(idf(df_loc as usize, stats.num_docs))
+                };
                 let doc_weight_ub = if idf_loc_scale.is_finite()
                     && idf_loc_scale > 0.0
                     && max_score_stored.is_finite()
@@ -3608,6 +3616,379 @@ mod tests {
                 .cached_bm25_upper_bound(&p_legacy, &default_params, Operator::Or, None)
                 .await
                 .is_none()
+        );
+    }
+
+    async fn build_v038_style_segment(
+        docs: &[TestDoc<'_>],
+        scale_max_score_by_k1_plus_1: bool,
+        posting_schema_metadata: HashMap<String, String>,
+        cache: &Arc<LanceCache>,
+    ) -> (lance_core::utils::tempfile::TempObjDir, Arc<InvertedIndex>) {
+        use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
+        use crate::scalar::inverted::index::{InvertedIndexParams, TokenSetFormat};
+        use crate::scalar::inverted::scorer::{bm25_length_norm, idf};
+        use crate::scalar::lance_format::LanceIndexStore;
+        use lance_core::utils::tempfile::TempObjDir;
+        use lance_io::storage::Storage;
+
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::with_format_version(
+            Storage::local().into(),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            lance_file::version::ConcreteFileVersion::V2_2,
+        ));
+        let params = InvertedIndexParams::default()
+            .block_size(LEGACY_BLOCK_SIZE)
+            .unwrap();
+        let format = InvertedListFormatVersion::V1;
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            0,
+            false,
+            TokenSetFormat::Fst,
+            format,
+            LEGACY_BLOCK_SIZE,
+        );
+        for &(row_id, doc_len, terms) in docs {
+            let doc_id = builder.docs.append(row_id, doc_len);
+            for &(term, freq) in terms {
+                let token_id = builder.tokens.get_or_add(term) as usize;
+                while builder.posting_lists.len() <= token_id {
+                    builder.posting_lists.push(
+                        PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                            false,
+                            PostingTailCodec::Fixed32,
+                            LEGACY_BLOCK_SIZE,
+                        ),
+                    );
+                }
+                builder.posting_lists[token_id].add(doc_id, PositionRecorder::Count(freq));
+            }
+        }
+        builder.write(store.as_ref()).await.unwrap();
+
+        // Rewrite part_0_invert.lance with the target historical schema metadata
+        // and `_max_score` formula (v0.38.0 stored `idf * freq / (freq + norm)`
+        // without the `K1 + 1` factor and wrote no format/codec metadata keys).
+        let posting_path = posting_file_path(0);
+        let orig_reader = store.open_index_file(&posting_path).await.unwrap();
+        let orig_batch = orig_reader
+            .read_range(0..orig_reader.num_rows(), None)
+            .await
+            .unwrap();
+        let num_docs = docs.len();
+        let avgdl = docs.iter().map(|d| d.1 as u64).sum::<u64>() as f32 / num_docs as f32;
+        let orig_max_scores = orig_batch[MAX_SCORE_COL]
+            .as_primitive::<Float32Type>()
+            .values();
+        let lengths = orig_batch[LENGTH_COL].as_primitive::<UInt32Type>().values();
+        let new_max_scores: Vec<f32> = if scale_max_score_by_k1_plus_1 {
+            orig_max_scores.to_vec()
+        } else {
+            // Recompute exact v0.38.0 `_max_score` from doc frequencies without `K1 + 1`.
+            let mut max_scores = Vec::with_capacity(orig_batch.num_rows());
+            let mut token_rows: Vec<(String, usize)> = Vec::new();
+            for &(_, _, terms) in docs {
+                for &(term, _) in terms {
+                    if !token_rows.iter().any(|(t, _)| t == term) {
+                        token_rows.push((term.to_owned(), token_rows.len()));
+                    }
+                }
+            }
+            for (token_idx, (term, _)) in token_rows.iter().enumerate() {
+                let df = lengths[token_idx] as usize;
+                let mut best = f32::MIN;
+                for &(_, doc_len, terms) in docs {
+                    if let Some(&(_, freq)) = terms.iter().find(|&&(t, _)| t == term) {
+                        let doc_norm = bm25_length_norm(doc_len as f32, avgdl);
+                        let freq = freq as f32;
+                        let s = freq / (freq + doc_norm);
+                        if s > best {
+                            best = s;
+                        }
+                    }
+                }
+                max_scores.push(best * idf(df, num_docs));
+            }
+            max_scores
+        };
+        // v0.38.0 `part_0_invert.lance` (without positions) had only
+        // `_posting`, `_max_score`, and `_length` (no `_impacts` column).
+        let keep_cols = [POSTING_COL, MAX_SCORE_COL, LENGTH_COL];
+        let orig_schema = orig_batch.schema();
+        let mut fields = Vec::with_capacity(keep_cols.len());
+        let mut columns = Vec::with_capacity(keep_cols.len());
+        for col_name in keep_cols {
+            let idx = orig_schema.index_of(col_name).unwrap();
+            fields.push(orig_schema.field(idx).clone());
+            if col_name == MAX_SCORE_COL {
+                columns.push(Arc::new(Float32Array::from(new_max_scores.clone())) as ArrayRef);
+            } else {
+                columns.push(orig_batch.column(idx).clone());
+            }
+        }
+        let new_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            posting_schema_metadata,
+        ));
+        let rewritten = RecordBatch::try_new(new_schema.clone(), columns).unwrap();
+        let mut posting_writer = store
+            .new_index_file(&posting_path, new_schema)
+            .await
+            .unwrap();
+        posting_writer.write_record_batch(rewritten).await.unwrap();
+        posting_writer.finish().await.unwrap();
+
+        // v0.38.0 metadata.lance carried only `partitions`, `params`, and `token_set_format`.
+        let metadata = HashMap::from([
+            ("partitions".to_owned(), "[0]".to_owned()),
+            ("params".to_owned(), serde_json::to_string(&params).unwrap()),
+            (
+                TOKEN_SET_FORMAT_KEY.to_owned(),
+                TokenSetFormat::Fst.to_string(),
+            ),
+        ]);
+        let mut writer = store
+            .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::empty()))
+            .await
+            .unwrap();
+        writer.finish_with_metadata(metadata).await.unwrap();
+        let index = InvertedIndex::load(store, None, cache.as_ref())
+            .await
+            .unwrap();
+        (tmpdir, index)
+    }
+
+    #[tokio::test]
+    async fn test_cached_bm25_upper_bound_v038_unscaled_max_score_is_sound() {
+        use crate::scalar::inverted::document_tokenizer::DocType;
+        use crate::scalar::inverted::prepare_bm25_query_with_operator;
+        use lance_core::cache::QuickCacheBackend;
+
+        // Exact @Xuanwo counterexample from lance#13905:
+        // Segment A: ['alpha alpha', 'beta beta']
+        // Segment B: ['alpha beta', 'gamma gamma']
+        // Query: `alpha OR beta`, k = 1, wand_factor = 1.0, cached metadata, serial execution.
+        let seg_a_docs: &[TestDoc<'_>] = &[(0, 2, &[("alpha", 2)]), (1, 2, &[("beta", 2)])];
+        let seg_b_docs: &[TestDoc<'_>] = &[
+            (2, 2, &[("alpha", 1), ("beta", 1)]),
+            (3, 2, &[("gamma", 2)]),
+        ];
+
+        let new_cache = || {
+            Arc::new(LanceCache::with_backend(Arc::new(
+                QuickCacheBackend::with_capacity(64 * 1024),
+            )))
+        };
+        let cache_a = new_cache();
+        let cache_b = new_cache();
+        let (_dir_a, seg_a) =
+            build_v038_style_segment(seg_a_docs, false, HashMap::new(), &cache_a).await;
+        let (_dir_b, seg_b) =
+            build_v038_style_segment(seg_b_docs, false, HashMap::new(), &cache_b).await;
+        assert!(!seg_a.is_legacy() && !seg_b.is_legacy());
+
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(1)));
+        let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+        let prepared = Arc::new(
+            prepare_bm25_query_with_operator(
+                &[seg_a.clone(), seg_b.clone()],
+                tokens.clone(),
+                &params,
+                Operator::Or,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let ub_a = seg_a
+            .cached_bm25_upper_bound(&prepared, &params, Operator::Or, None)
+            .await
+            .expect("v0.38.0-style segment A should return a sound cached UB");
+        let ub_b = seg_b
+            .cached_bm25_upper_bound(&prepared, &params, Operator::Or, None)
+            .await
+            .expect("v0.38.0-style segment B should return a sound cached UB");
+
+        let hits_a = seg_a
+            .bm25_search_prepared_documents(
+                prepared.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        let hits_b = seg_b
+            .bm25_search_prepared_documents(
+                prepared.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits_a.len(), 1);
+        assert_eq!(hits_b.len(), 1);
+        let score_a = hits_a[0].score.0;
+        let score_b = hits_b[0].score.0;
+        assert_eq!(
+            hits_b[0].row_id, 2,
+            "row 2 ('alpha beta') must win in segment B"
+        );
+        assert!(
+            score_b > score_a,
+            "expected score_b ({score_b}) > score_a ({score_a})"
+        );
+
+        assert!(
+            ub_a >= score_a,
+            "segment A UB ({ub_a}) must be >= actual score ({score_a})"
+        );
+        assert!(
+            ub_b >= score_b,
+            "segment B UB ({ub_b}) must be >= actual score ({score_b})"
+        );
+
+        // Simulate serial execution starting with segment A raising the floor.
+        let floor = score_a;
+        assert!(
+            ub_b >= floor,
+            "segment B (UB={ub_b}) must not be pruned by segment A floor ({floor})"
+        );
+
+        // Also check v2.0/v3.0-style segment (no schema metadata keys, K1+1-scaled `_max_score`).
+        let cache_v2 = new_cache();
+        let (_dir_v2, seg_v2) =
+            build_v038_style_segment(seg_b_docs, true, HashMap::new(), &cache_v2).await;
+        let prepared_v2 = Arc::new(
+            prepare_bm25_query_with_operator(
+                std::slice::from_ref(&seg_v2),
+                tokens.clone(),
+                &params,
+                Operator::Or,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let ub_v2 = seg_v2
+            .cached_bm25_upper_bound(&prepared_v2, &params, Operator::Or, None)
+            .await
+            .unwrap();
+        let hits_v2 = seg_v2
+            .bm25_search_prepared_documents(
+                prepared_v2,
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ub_v2 >= hits_v2[0].score.0,
+            "v2/v3-style UB ({ub_v2}) must be >= actual score ({})",
+            hits_v2[0].score.0
+        );
+
+        // And check v4.0-style segment (`posting_tail_codec` present, K1+1-scaled `_max_score`)
+        // keeps the tighter K1+1-divided bound.
+        let v4_meta = HashMap::from([(
+            POSTING_TAIL_CODEC_KEY.to_owned(),
+            POSTING_TAIL_CODEC_FIXED32_V1.to_owned(),
+        )]);
+        let cache_v4 = new_cache();
+        let (_dir_v4, seg_v4) =
+            build_v038_style_segment(seg_b_docs, true, v4_meta, &cache_v4).await;
+        let prepared_v4 = Arc::new(
+            prepare_bm25_query_with_operator(
+                std::slice::from_ref(&seg_v4),
+                tokens,
+                &params,
+                Operator::Or,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let ub_v4 = seg_v4
+            .cached_bm25_upper_bound(&prepared_v4, &params, Operator::Or, None)
+            .await
+            .unwrap();
+        let hits_v4 = seg_v4
+            .bm25_search_prepared_documents(
+                prepared_v4,
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ub_v4 >= hits_v4[0].score.0,
+            "v4-style UB ({ub_v4}) must be >= actual score ({})",
+            hits_v4[0].score.0
+        );
+        assert!(
+            ub_v4 < ub_v2,
+            "v4-style UB ({ub_v4}) should remain tighter than unproven v2/v3 UB ({ub_v2})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_bm25_upper_bound_released_fixture_markers() {
+        use crate::scalar::lance_format::LanceIndexStore;
+        use lance_io::storage::Storage;
+
+        let load_fixture = |rel_path: &str| {
+            let rel_path = rel_path.to_owned();
+            async move {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+                let store = Arc::new(LanceIndexStore::new(
+                    Storage::local().into(),
+                    lance_io::storage::Path::from_filesystem_path(&path).unwrap(),
+                    Arc::new(LanceCache::no_cache()),
+                ));
+                let cache = LanceCache::with_capacity(64 * 1024);
+                let index = InvertedIndex::load(store, None, &cache)
+                    .in_legacy_row_id_domain()
+                    .await
+                    .unwrap();
+                (cache, index)
+            }
+        };
+
+        // Released pre-v4.0.0 segment has no format/codec metadata markers or modern columns.
+        let (_cache_v3, v3_index) = load_fixture(
+            "../../test_data/v3.0.1/fts_v1/_indices/450d1cd4-9eb2-4a11-8eac-ab1b64b1ea31",
+        )
+        .await;
+        assert!(!v3_index.is_legacy());
+        assert!(
+            !v3_index.partitions[0]
+                .inverted_list
+                .max_score_includes_k1_plus_1()
+        );
+
+        // Released v4.0.1 segment carries v4.0.0+ format/codec metadata markers.
+        let (_cache_v4, v4_index) = load_fixture(
+            "../../test_data/v4.0.1/fts_v2/_indices/1fb8e405-43d0-4707-be37-64eadc3d5e97",
+        )
+        .await;
+        assert!(!v4_index.is_legacy());
+        assert!(
+            v4_index.partitions[0]
+                .inverted_list
+                .max_score_includes_k1_plus_1()
         );
     }
 }

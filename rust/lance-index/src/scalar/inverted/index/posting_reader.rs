@@ -198,6 +198,10 @@ pub struct PostingListReader {
 
     pub(super) has_position: bool,
     pub(super) has_impacts: bool,
+    /// True iff the posting file schema carries a format/codec marker or modern
+    /// column introduced in Lance v4.0.0+, guaranteeing stored `_max_score`
+    /// includes the BM25 `K1 + 1` factor (added in v2.0.0).
+    max_score_includes_k1_plus_1: bool,
     pub(super) posting_tail_codec: PostingTailCodec,
     pub(super) block_size: usize,
     pub(super) positions_layout: PositionsLayout,
@@ -347,6 +351,14 @@ impl PostingListReader {
         let block_size = parse_posting_block_size(&reader.schema().metadata)?;
         let has_position = positions_layout != PositionsLayout::None;
         let has_impacts = reader.schema().field(IMPACT_COL).is_some();
+        let schema_metadata = &reader.schema().metadata;
+        let max_score_includes_k1_plus_1 = schema_metadata.contains_key(FTS_FORMAT_VERSION_KEY)
+            || schema_metadata.contains_key(POSTING_TAIL_CODEC_KEY)
+            || schema_metadata.contains_key(POSTING_BLOCK_SIZE_KEY)
+            || schema_metadata.contains_key(POSITIONS_LAYOUT_KEY)
+            || schema_metadata.contains_key(POSITIONS_CODEC_KEY)
+            || has_impacts
+            || matches!(positions_layout, PositionsLayout::SharedStream(_));
         let metadata = if reader.schema().field(POSTING_COL).is_none() {
             if budget.is_some() {
                 return Err(Error::backpressure(
@@ -401,6 +413,7 @@ impl PostingListReader {
             metadata,
             has_position,
             has_impacts,
+            max_score_includes_k1_plus_1,
             posting_tail_codec,
             block_size,
             positions_layout,
@@ -444,6 +457,7 @@ impl PostingListReader {
             },
             has_position: self.has_position,
             has_impacts: self.has_impacts,
+            max_score_includes_k1_plus_1: self.max_score_includes_k1_plus_1,
             posting_tail_codec: self.posting_tail_codec,
             block_size: self.block_size,
             positions_layout: self.positions_layout,
@@ -510,6 +524,13 @@ impl PostingListReader {
 
     pub(crate) fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    /// Whether stored `_max_score` values are guaranteed to include the BM25
+    /// `K1 + 1` factor. Pre-v2.0.0 segments (such as v0.38.0) omit both the
+    /// factor and modern format/codec metadata markers.
+    pub(super) fn max_score_includes_k1_plus_1(&self) -> bool {
+        self.max_score_includes_k1_plus_1
     }
 
     pub(super) fn is_legacy_layout(&self) -> bool {
