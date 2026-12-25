@@ -67,6 +67,13 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   64-dimensional vectors were divided into 14 sub-vectors. Writers at this
   version silently omitted the final eight dimensions from the PQ codebook.
   Readers should preserve that prefix-only search behavior.
+* `v0.18.2/ivf_hnsw_sq` and `v0.24.1/ivf_flat_single_partition`: v3 vector
+  indices whose `auxiliary.idx` file retains the legacy `__ivf_part_id`
+  column (`_rowid`, `__ivf_part_id`, code/vector). Releases before 0.21.0
+  wrote it for all shuffled partitions; releases 0.23.0 through 0.25.0 wrote
+  it for single-partition indices when shuffling was skipped. Readers drop
+  `__ivf_part_id` on load so search, compaction, and index optimization merge
+  cleanly with newly written 2-column batches.
 * `v0.16.1/legacy_ivf_hnsw_pq`, `v0.18.2/ivf_hnsw_pq` and
   `v0.24.1/ivf_hnsw_pq`: IVF_HNSW_PQ indices from releases before 0.25, whose
   PQ storage metadata names the bit width `num_bits` instead of `nbits` and has
