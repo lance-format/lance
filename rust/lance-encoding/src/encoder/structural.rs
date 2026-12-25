@@ -127,7 +127,14 @@ impl PrimitiveFieldEncoding {
         column_index: &mut ColumnIndexSequence,
         context: &FieldEncodingContext<'_>,
     ) -> Result<Option<Box<dyn FieldEncoder>>> {
-        if field.is_blob() {
+        let logical = &field.logical_type;
+        if field.is_blob()
+            || logical.is_list()
+            || logical.is_large_list()
+            || logical.is_map()
+            || logical.is_fixed_size_list_struct()
+            || (logical.is_struct() && !field.children.is_empty() && !field.is_packed_struct())
+        {
             return Ok(None);
         }
 
@@ -236,10 +243,7 @@ pub fn try_create_list(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    if !matches!(
-        field.data_type(),
-        DataType::List(_) | DataType::LargeList(_)
-    ) {
+    if !field.logical_type.is_list() && !field.logical_type.is_large_list() {
         return Ok(None);
     }
     reject_repeated_binary_blob(field)?;
@@ -259,10 +263,7 @@ pub fn try_create_structural_fixed_size_list(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    if !matches!(
-        field.data_type(),
-        DataType::FixedSizeList(inner, _) if matches!(inner.data_type(), DataType::Struct(_))
-    ) {
+    if !field.logical_type.is_fixed_size_list_struct() {
         return Ok(None);
     }
     let child = field.children.first().expect_ok()?;
@@ -281,6 +282,9 @@ pub fn try_create_map(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
+    if !field.logical_type.is_map() {
+        return Ok(None);
+    }
     let DataType::Map(_, keys_sorted) = field.data_type() else {
         return Ok(None);
     };
@@ -331,10 +335,11 @@ pub fn try_create_struct(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    let DataType::Struct(fields) = field.data_type() else {
-        return Ok(None);
-    };
-    if field.is_blob() || field.is_packed_struct() || fields.is_empty() {
+    if !field.logical_type.is_struct()
+        || field.is_blob()
+        || field.is_packed_struct()
+        || field.children.is_empty()
+    {
         return Ok(None);
     }
     let children_encoders = field

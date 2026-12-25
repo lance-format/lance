@@ -156,6 +156,11 @@ pub trait BlockCompressor: std::fmt::Debug + Send + Sync {
 ///   used for narrow data types (both fixed and variable length) where we can
 ///   fit many values into an 16KiB block.
 pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
+    /// Whether to try building a page dictionary from the input values.
+    fn allows_dictionary(&self) -> bool {
+        true
+    }
+
     /// Create a block compressor for the given data.
     fn create_block_compressor(
         &self,
