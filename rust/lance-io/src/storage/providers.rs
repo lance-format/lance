@@ -799,6 +799,9 @@ impl StorageRegistry {
             config.native_s3_lister_backend = false;
             config.builtin_physical_store = None;
             config.opendal_path_encoding = false;
+            // A replacement backend may enforce its own read policy. A factory
+            // installed for the delegated backend must not bypass it.
+            config.range_reader_factory = None;
         }
         let builtin_physical_store = provider
             .builtin_physical_provider_token()

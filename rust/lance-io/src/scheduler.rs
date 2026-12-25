@@ -2788,7 +2788,7 @@ impl FileScheduler {
     /// allocations. Uses the standard buffered scheduler, which completes a
     /// batch only after all its physical requests settle.
     fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Result<Self> {
-        if self.supports_whole_page_reads() || matches!(self.root.io_queue, IoQueueType::Lite(_)) {
+        if self.is_direct_io() || matches!(self.root.io_queue, IoQueueType::Lite(_)) {
             return Err(Error::not_supported(
                 "admitted payload reads require the standard buffered scheduler",
             ));

@@ -7593,6 +7593,7 @@ mod pr1_tests {
     async fn test_open_admitted_range_reader_skips_factory() {
         let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
         let mut store = Storage::memory();
+        store.whole_page_reads = true;
         store.range_reader_factory = Some(factory.clone());
         let path = Path::from("admitted");
         store.put(&path, b"backend").await.unwrap();
@@ -7602,6 +7603,71 @@ mod pr1_tests {
             .unwrap();
         assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend");
         assert!(factory.calls.lock().unwrap().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::generation_checked(true)]
+    #[tokio::test]
+    async fn gate_replaced_backend_must_not_keep_factory(#[case] generation_checked: bool) {
+        use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let params = StorageParams::default();
+        let url = Url::parse("factorytest:///").unwrap();
+        let mut config = FactoryProvider {
+            factory: factory.clone(),
+        }
+        .new_backend(url.clone(), &params)
+        .await
+        .unwrap();
+        let path = Path::from("secret");
+        config
+            .backend
+            .put(&path, Bytes::from_static(b"factory-reader").into())
+            .await
+            .unwrap();
+        let meta = config.backend.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let mut policy = ProxyBackendPolicy::new();
+        policy.set_before_policy(
+            "deny reads",
+            Arc::new(|method, _| {
+                if method == "get_opts" {
+                    Err(lance_core::Error::io("provider read denied"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        config.backend = Arc::new(ProxyBackend::new(
+            config.backend.clone(),
+            Arc::new(Mutex::new(policy)),
+        ));
+        let store = TestStorageProvider(config).build(url, &params);
+        assert!(
+            store
+                .size(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("provider read denied")
+        );
+        let opened = if generation_checked {
+            store
+                .open_with_expected_generation(&path, meta.size, &etag)
+                .await
+        } else {
+            store.open(&path).await
+        };
+        let result = match opened {
+            Ok(reader) => reader.get_all().await,
+            Err(error) => Err(error),
+        };
+        assert!(
+            result.is_err(),
+            "replaced backend denied reads, but factory returned {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -7649,9 +7715,11 @@ mod pr1_tests {
             .unwrap_err();
         assert!(matches!(err, crate::storage::Error::InvalidInput { .. }));
 
-        // Missing files report the logical path.
-        let missing = std::path::Path::new("/definitely/not/a/real/pr1/file");
-        let err = ctx.open_local_fallback(missing).await.unwrap_err();
+        // Missing files report the logical path. Use a sibling of the absolute
+        // temporary path so this remains absolute on Windows too.
+        let missing = local_path.with_file_name("pr1-missing-local-file");
+        assert!(!missing.exists());
+        let err = ctx.open_local_fallback(&missing).await.unwrap_err();
         assert!(err.to_string().contains("logical/local"));
 
         // Generation checks still apply.
@@ -7695,26 +7763,38 @@ mod pr1_tests {
     }
 
     #[tokio::test]
-    async fn test_whole_page_reads_payload_budget_rejected() {
+    async fn test_whole_page_reads_payload_budget_standard_queue_accepted() {
         let store = Arc::new({
             let mut s = Storage::memory();
             s.whole_page_reads = true;
             s
         });
+        let path = Path::from("budget");
+        let payload = b"budgeted";
+        store.put(&path, payload).await.unwrap();
         let scheduler = Arc::new(crate::scheduler::ScanScheduler::new(
             store,
-            crate::scheduler::SchedulerConfig::default_for_testing(),
+            crate::scheduler::SchedulerConfig {
+                // Memory stores prefer the lite queue; use the standard queue to
+                // verify whole-page admission itself is not rejected.
+                use_lite_scheduler: Some(false),
+                ..crate::scheduler::SchedulerConfig::default_for_testing()
+            },
         ));
-        let path = Path::from("budget");
-        let err = scheduler
+        let file = scheduler
             .open_file_with_payload_read_budget(
                 &path,
                 0,
-                &crate::utils::CachedFileSize::unknown(),
+                &crate::utils::CachedFileSize::new(payload.len() as u64),
                 Arc::new(DummyBudget),
             )
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("admitted payload reads"));
+            .unwrap();
+        assert!(file.supports_whole_page_reads());
+        let bytes = file
+            .submit_single(0..payload.len() as u64, 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_slice());
     }
 }

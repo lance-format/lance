@@ -3623,6 +3623,7 @@ mod tests {
             inner: Arc::new(StubIo),
             entries: Arc::from([]),
             holds: Arc::from([]),
+            batch_workspace: batch_decode_workspace([DataType::Int32]).unwrap(),
         });
         assert!(io.has_payload_read_budget());
         assert!(io.supports_whole_page_reads());

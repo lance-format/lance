@@ -2354,14 +2354,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::budget(false)]
-    #[case::budget_then_io_buffer_size(true)]
+    #[case::budget(false, false)]
+    #[case::budget_then_io_buffer_size(true, false)]
+    #[case::whole_page_budget(false, true)]
     #[tokio::test]
     async fn admitted_index_reader_keeps_decode_reservation_with_the_result(
         #[case] resize_io_buffer: bool,
+        #[case] whole_page_reads: bool,
     ) {
         let store = LanceIndexStore::with_format_version(
-            Arc::new(Storage::memory()),
+            Arc::new(Storage::memory().with_whole_page_reads_for_test(whole_page_reads)),
             Path::from("reserved-decode"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
