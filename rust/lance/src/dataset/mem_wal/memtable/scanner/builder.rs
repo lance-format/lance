@@ -651,6 +651,10 @@ impl MemTableScanner {
     ///
     /// Special columns:
     /// - `_rowid`: Returns the row position (global row offset in MemTable)
+    ///
+    /// After [`Self::with_row_id`] or [`Self::with_row_address`], an empty list
+    /// returns only those columns. To keep every data column, do not call this
+    /// method.
     pub fn project<T: AsRef<str>>(&mut self, columns: &[T]) -> Result<&mut Self> {
         // Check if _rowid is requested in projection
         let mut filtered_columns = Vec::new();
