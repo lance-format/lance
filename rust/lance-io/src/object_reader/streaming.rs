@@ -267,12 +267,13 @@ impl StreamingDownload {
     }
 }
 
-#[cfg(all(test, feature = "gcp"))]
+#[cfg(all(test, any(feature = "aws", feature = "gcp")))]
 mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use crate::storage::Path;
+    #[cfg(any(feature = "gcp", feature = "huggingface"))]
     use rstest::rstest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -281,8 +282,11 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
+    #[cfg(feature = "gcp")]
+    use crate::storage::Storage;
+    use crate::storage::{StorageOptionsAccessor, StorageParams, StorageRegistry};
 
+    #[cfg(any(feature = "gcp", feature = "huggingface"))]
     const DATA: &str = "abcdefghijklmnop";
     const UNAVAILABLE: &str =
         "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -344,6 +348,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "gcp", feature = "huggingface"))]
     fn response(range: Range<usize>, is_partial: bool, etag: &str) -> String {
         let status = if range == (0..16) {
             "200 OK"
@@ -365,6 +370,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "gcp")]
     async fn gcs_store(
         server: &PartialBodyServer,
         client_retries: usize,
@@ -391,6 +397,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "gcp")]
     #[rstest]
     #[case::resume(1, false, false)]
     #[case::changed_object(1, true, false)]
@@ -489,6 +496,74 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn weak_etag_snapshot_never_accepts_mixed_representations() {
+        let first = r#"{"a":1,"b":2}"#;
+        let second = r#"{"b":2,"a":1}"#;
+        let responses = [
+            ("200 OK", "13", "0-12", &first[..4]),
+            ("206 Partial Content", "9", "4-12", &second[4..]),
+        ]
+        .map(|(status, size, range, body)| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nContent-Range: bytes {range}/13\r\n\
+                 ETag: W/\"same\"\r\nLast-Modified: Wed, 01 Jul 2026 00:00:00 GMT\r\n\
+                 Connection: close\r\n\r\n{body}"
+            )
+        });
+        let server = PartialBodyServer::start(responses.into(), 0).await;
+        let options = HashMap::from([
+            ("use_opendal".into(), "false".into()),
+            ("aws_endpoint".into(), server.endpoint.clone()),
+            ("aws_region".into(), "us-east-1".into()),
+            ("aws_access_key_id".into(), "test".into()),
+            ("aws_secret_access_key".into(), "test".into()),
+            ("allow_http".into(), "true".into()),
+            ("client_max_retries".into(), "1".into()),
+            ("download_retry_count".into(), "0".into()),
+        ]);
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let store = StorageRegistry::default()
+            .new_store(Url::parse("s3://bucket").unwrap(), &params)
+            .await
+            .unwrap();
+        match store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await
+        {
+            Err(error) => {
+                assert!(
+                    matches!(error, StorageError::Precondition { .. }),
+                    "{error}"
+                );
+                assert!(error.to_string().contains("weak ETag"), "{error}");
+                assert_eq!(server.requests.lock().unwrap().len(), 1);
+            }
+            Ok((_, _, mut body)) => {
+                let mut bytes = body.next().await.unwrap().unwrap().to_vec();
+                server.close_body.notify_one();
+                while let Some(chunk) = body.next().await {
+                    match chunk {
+                        Ok(chunk) => bytes.extend_from_slice(&chunk),
+                        Err(_) => return,
+                    }
+                }
+                assert!(
+                    bytes == first.as_bytes() || bytes == second.as_bytes(),
+                    "snapshot accepted mixed bytes: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "gcp")]
     #[tokio::test]
     async fn snapshot_resume_rejects_shifted_response_range() {
         let server = PartialBodyServer::start(
@@ -515,6 +590,7 @@ mod tests {
         assert!(requests[1].contains("range: bytes=4-15\r\n"));
     }
 
+    #[cfg(feature = "gcp")]
     #[tokio::test]
     async fn snapshot_full_get_rejects_partial_content_range() {
         let shifted =
@@ -531,6 +607,7 @@ mod tests {
         assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 
+    #[cfg(feature = "gcp")]
     #[tokio::test]
     async fn expected_generation_does_not_resume_inside_opendal() {
         let server = PartialBodyServer::start(

@@ -340,6 +340,18 @@ impl StorageBackend for ObjectStoreBackend {
         let range = response.range.clone();
         let meta = metadata(response.meta.clone())?;
         verify_guard(&meta, &opts.guard)?;
+        // object_store can retry the body internally on ETag equality, even
+        // when Lance never reopens it. Only a version on the original request
+        // pins those retries; a version discovered in the response cannot.
+        if opts.snapshot
+            && meta.e_tag.as_deref().is_some_and(|tag| !strong_etag(tag))
+            && !matches!(&opts.guard, Some(ReadGuard::Version(id)) if version && !id.is_empty())
+        {
+            return Err(Error::Precondition {
+                path: path.to_string(),
+                source: "cannot verify a snapshot download with a weak ETag".into(),
+            });
+        }
         let expected = match &opts.span {
             ReadSpan::Full => 0..meta.size,
             ReadSpan::Range(r) if r.start >= meta.size => return Err(invalid()),
