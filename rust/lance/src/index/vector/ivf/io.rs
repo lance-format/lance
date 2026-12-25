@@ -290,10 +290,11 @@ mod tests {
     };
     use arrow_array::{RecordBatchIterator, UInt8Array, UInt64Array};
     use arrow_schema::{Field, Schema};
-    use lance_core::utils::tempfile::{TempObjFile, TempStrDir};
+    use lance_core::utils::tempfile::TempStrDir;
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjFile;
     use lance_linalg::distance::MetricType;
     use lance_testing::datagen::generate_random_array;
 

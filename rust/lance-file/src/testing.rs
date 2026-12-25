@@ -6,8 +6,9 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::ArrowError;
 use futures::TryStreamExt;
-use lance_core::{cache::LanceCache, datatypes::Schema, utils::tempfile::TempObjFile};
+use lance_core::{cache::LanceCache, datatypes::Schema};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
+use lance_io::utils::tempfile::TempObjFile;
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},

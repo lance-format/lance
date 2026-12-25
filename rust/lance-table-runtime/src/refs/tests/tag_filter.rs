@@ -317,7 +317,7 @@ async fn unrelated_corrupt_body_is_ignored_but_exact_request_fails() {
 
     let err = tags.list_by_name("broken").await.unwrap_err();
     assert!(
-        matches!(&err, Error::CorruptFile { path, .. } if path == &broken_path),
+        matches!(&err, Error::CorruptFile { path, .. } if path == broken_path.as_ref()),
         "{err}"
     );
     assert!(err.to_string().contains(broken_path.as_ref()), "{err}");

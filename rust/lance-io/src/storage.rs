@@ -32,14 +32,21 @@ use list_retry::ListRetryStream;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 use object_store::{ClientOptions, HeaderMap, HeaderValue};
 pub mod backend;
+mod error;
 pub(crate) mod operations;
+pub mod path;
+mod payload;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 pub mod transport;
+mod types;
 
 pub use backend::{BackendWrapper, ReadResponse, StorageBackend, StorageWriter};
-pub use lance_core::storage::{path::PathPart, *};
+pub use error::{Error, Result};
 pub use operations::{ListResult, PaginatedListResult};
+pub use path::{Path, PathPart};
+pub use payload::WritePayload;
 use tokio::io::AsyncWriteExt;
+pub use types::*;
 use url::Url;
 
 use super::local::LocalObjectReader;

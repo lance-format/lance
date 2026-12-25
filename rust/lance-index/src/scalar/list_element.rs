@@ -1685,9 +1685,9 @@ mod tests {
     use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow_array::{Float32Array, ListArray, StringArray};
     use futures::stream;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_datafusion::planner::Planner;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use rstest::rstest;
 
     /// label, confidence

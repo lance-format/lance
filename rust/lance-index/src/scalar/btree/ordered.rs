@@ -721,9 +721,9 @@ mod tests {
     use datafusion_common::ScalarValue;
     use futures::{TryStreamExt, stream};
     use lance_core::cache::LanceCache;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_core::{Error, ROW_ADDR, ROW_ID};
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use rstest::rstest;
     use uuid::Uuid;
 

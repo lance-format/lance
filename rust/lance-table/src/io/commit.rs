@@ -2658,12 +2658,12 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
     use lance_io::storage::{
         Metadata, ReadOptions, ReadResponse, StatOptions, StorageBackend, StorageWriter,
         WriteCondition, WritePayload,
     };
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_io::utils::testing::{
         CountingBackend, ProxyBackend, ProxyBackendPolicy, TestBackendWrapper,
     };

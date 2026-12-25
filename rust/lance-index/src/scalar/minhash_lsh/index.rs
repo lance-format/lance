@@ -2255,8 +2255,8 @@ mod selection_tests {
     use super::*;
     use arrow_array::StringArray;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use rstest::rstest;
     use std::collections::{BTreeMap, HashSet};
 

@@ -1642,7 +1642,7 @@ mod tests {
         };
         let err = resolve().await.unwrap_err();
         assert!(
-            matches!(&err, Error::CorruptFile { path, .. } if path == &registered),
+            matches!(&err, Error::CorruptFile { path, .. } if path == registered.as_ref()),
             "{err}"
         );
         assert!(err.to_string().contains("version 1"), "{err}");

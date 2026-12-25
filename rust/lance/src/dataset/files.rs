@@ -31,8 +31,8 @@ use crate::dataset::files::arrow::{TRACKED_FILES_SCHEMA, TrackedFileBatch};
 use crate::dataset::files::file_types::FileType;
 use crate::dataset::files::scan::{ManifestScan, scan_manifests};
 use crate::dataset::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
-use lance_core::utils::blob::blob_path;
 use lance_core::{Error, Result};
+use lance_io::utils::blob::blob_path;
 use lance_table::io::deletion::relative_deletion_file_path;
 
 mod arrow;

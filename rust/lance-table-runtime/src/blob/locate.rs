@@ -19,8 +19,9 @@ use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
 use crate::session::UnregisteredExternalBlobPolicy;
 use crate::{Table, TableView};
 use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion};
-use lance_core::utils::blob::{blob_path, validate_managed_reference};
+use lance_core::utils::blob::validate_managed_reference;
 use lance_core::{Error, Result, utils::address::RowAddress};
+use lance_io::utils::blob::blob_path;
 
 fn blob_descriptor_fields_match(
     actual: &arrow_schema::Fields,

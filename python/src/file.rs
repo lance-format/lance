@@ -24,7 +24,6 @@ use futures::stream::StreamExt;
 use lance::io::{RecordBatchStream, Storage};
 use lance_arrow::json::convert_json_columns;
 use lance_core::cache::LanceCache;
-use lance_core::utils::path::LancePathExt;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::reader::{
     BufferDescriptor, CachedFileMetadata, FileReader, FileReaderOptions, FileStatistics,

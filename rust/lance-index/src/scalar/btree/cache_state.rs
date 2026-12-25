@@ -2258,7 +2258,7 @@ mod tests {
         assert_eq!(wrapper_opens.load(Ordering::SeqCst), 0);
 
         // 2. Local Storage::local() under both enabled cache and `no_cache()`: 0 prefetch opens.
-        let tmp = lance_core::utils::tempfile::TempObjDir::default();
+        let tmp = lance_io::utils::tempfile::TempObjDir::default();
         let (local_os, local_page_gets) = wrap_counting(Storage::local());
         let local_store = Arc::new(LanceIndexStore::new(
             local_os,

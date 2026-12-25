@@ -3906,12 +3906,12 @@ pub(crate) mod test_util {
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_common::ScalarValue;
     use lance_core::cache::LanceCache;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_encoding::constants::{
         COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
     };
     use lance_file::version::ConcreteFileVersion;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_select::RowAddrTreeMap;
 
     use super::{BITMAP_LOOKUP_KEYS_COLUMN, BITMAP_LOOKUP_NAME, BitmapIndex};
@@ -4092,9 +4092,10 @@ mod tests {
     }
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
-    use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
+    use lance_core::utils::address::RowAddress;
     use lance_file::version::ConcreteFileVersion;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_select::RowSetOps;
     use rand::{Rng, SeedableRng, rngs::SmallRng};
     use rstest::rstest;

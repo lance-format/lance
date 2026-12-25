@@ -24,11 +24,11 @@ use datafusion_common::ScalarValue;
 use futures::stream;
 use lance_core::cache::LanceCache;
 use lance_core::utils::address::RowAddress;
-use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{ROW_ADDR, Result};
 use lance_derive::async_trait;
 use lance_index_core::remapping::BatchRowIdRemapper;
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempObjDir;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 
 use super::{

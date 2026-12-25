@@ -12,8 +12,6 @@ categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-thiserror.workspace = true
-percent-encoding.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-data.workspace = true
@@ -22,7 +20,6 @@ async-trait.workspace = true
 lance-arrow.workspace = true
 blake3.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 datafusion-common = { workspace = true, optional = true }
 datafusion-sql = { workspace = true, optional = true }
 lance-derive.workspace = true
@@ -36,6 +33,7 @@ num_cpus = "1.0"
 pin-project.workspace = true
 prost.workspace = true
 rand.workspace = true
+ref-cast.workspace = true
 roaring.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
