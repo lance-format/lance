@@ -62,9 +62,19 @@ public abstract class SchemaOperation implements Operation {
     return cSchema.memoryAddress();
   }
 
+  /** Free the exported schema. The next {@link #exportSchema} call exports it again. */
   public void release() {
     if (cSchema != null) {
-      cSchema.close();
+      ArrowSchema exported = cSchema;
+      cSchema = null;
+      try {
+        // Closing the struct does not free its content if no commit has taken it.
+        if (exported.snapshot().release != 0) {
+          exported.release();
+        }
+      } finally {
+        exported.close();
+      }
     }
   }
 

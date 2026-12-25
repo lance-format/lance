@@ -368,6 +368,10 @@ the scan:
   across regions or over the public internet.
 * `io_buffer_size` limits buffered I/O bytes and applies backpressure when decoding falls behind.
 * `batch_readahead` limits concurrent batch decoding. It does not control the size of storage range requests.
+  An ordered scan also reads the columns it fetches after the filter this many batches at a time, and at least 4.
+  The default follows the number of CPU cores, so such reads hold more memory on larger machines, even if you
+  configure nothing. If they use too much, lower `batch_readahead` or `batch_size`, or set `read_memory_limit` on the
+  session. On a machine with few cores, raise `batch_readahead` if such reads from object storage are slow.
 
 For a bandwidth-constrained remote connection, start with conservative settings and tune upward:
 

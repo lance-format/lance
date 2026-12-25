@@ -421,7 +421,7 @@ pub fn is_merge_candidate(segment: &IndexMetadata) -> bool {
                 details.hnsw_index_config.is_none()
                     && matches!(
                         details.compression,
-                        Some(Compression::Flat(_) | Compression::Sq(_))
+                        Some(Compression::Flat(_) | Compression::Sq(_) | Compression::Pq(_))
                     )
             })
 }

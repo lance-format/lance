@@ -23,6 +23,7 @@ use futures::TryStreamExt;
 use futures::stream::StreamExt;
 use half::f16;
 use lance_arrow::SchemaExt;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::ROW_ID;
 use lance_core::cache::{CacheSnapshotMode, LanceCache};
 use lance_core::utils::tempfile::TempStrDir;
@@ -55,13 +56,19 @@ use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::fragment::FileFragment;
+use crate::dataset::merge_join::{MergeJoinOptions, MergeJoinStrategy, merge_dataset_with_options};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::test_dataset::{
     TestVectorDataset, assert_scan_slice_matches, find_filtered_read,
 };
 use crate::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream, MaterializationStyle};
-use crate::dataset::{Dataset, NewColumnTransform, WriteMode, WriteParams};
+use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
+use crate::dataset::{
+    CommitBuilder, Dataset, MergeInsertBuilder, MergeInsertJob, NewColumnTransform, UpdateBuilder,
+    UpdateJoinOptions, UpdateJoinStrategy, WriteMode, WriteParams,
+};
 use crate::datatypes::Schema;
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -1939,9 +1946,6 @@ async fn filtered_scan_reads_a_wide_keyed_dictionary_with_more_entries_than_its_
 async fn writes_read_a_dictionary_with_more_entries_than_its_keys_address(
     #[values("column", "list", "map")] shape: &str,
 ) {
-    use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
-    use crate::dataset::{MergeInsertBuilder, UpdateBuilder};
-
     const ROWS: i32 = 1000;
     let batch = rows_with_spare_dictionary_entries(shape, &DataType::Int8, true, ROWS);
     let schema = batch.schema();
@@ -2062,6 +2066,310 @@ async fn scalar_index_builds_over_a_dictionary_with_more_entries_than_its_keys_a
         .await
         .unwrap();
     assert_eq!(count, 10);
+}
+
+/// A table of 200 rows that holds no spare dictionary entry, and the rows 10 to 289 to
+/// merge into it, whose dictionary has two entries more than its keys address.
+async fn merge_of_spare_dictionary_entries(shape: &str) -> (Arc<Dataset>, RecordBatch) {
+    let table = rows_with_spare_dictionary_entries(shape, &DataType::Int8, false, 200);
+    // Reading a table back drops the spare entries, and only the source is to have some.
+    let table = trim_batch_dictionaries(table);
+    let nullable = |count: ArrayRef, rows: &RecordBatch| {
+        RecordBatch::try_from_iter_with_nullable([
+            ("id", rows["id"].clone(), false),
+            ("count", count, true),
+            ("value", rows["value"].clone(), true),
+        ])
+        .unwrap()
+    };
+    let table = nullable(table["count"].clone(), &table);
+    let schema = table.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(table)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let source = rows_with_spare_dictionary_entries(shape, &DataType::Int8, true, 290);
+    let counts = Int32Array::from_iter_values((0..290).map(|id| id + 1000));
+    let source = nullable(Arc::new(counts), &source);
+    (Arc::new(dataset), source.slice(10, 280))
+}
+
+fn merge_by_id(dataset: Arc<Dataset>, insert: bool) -> MergeInsertJob {
+    let mut builder = MergeInsertBuilder::try_new(dataset, vec!["id".to_string()]).unwrap();
+    builder.when_matched(WhenMatched::UpdateAll);
+    builder.when_not_matched(if insert {
+        WhenNotMatched::InsertAll
+    } else {
+        WhenNotMatched::DoNothing
+    });
+    builder.try_build().unwrap()
+}
+
+async fn sorted_tags(dataset: &Dataset, shape: &str) -> Vec<(i32, i32, Option<String>)> {
+    let batches = dataset
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut rows = tags_read(&batches, shape);
+    rows.sort();
+    rows
+}
+
+/// The join of a merge combines source rows, and arrow panics on them when their
+/// dictionary has more entries than its keys address.
+#[rstest]
+#[case::upsert(true, true)]
+#[case::matched_only(false, true)]
+#[case::part_of_the_schema(false, false)]
+#[tokio::test]
+async fn merge_insert_takes_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("column", "struct", "list", "large_list", "list_of_struct", "map")] shape: &str,
+    #[case] insert: bool,
+    #[case] whole_rows: bool,
+) {
+    let (dataset, mut source) = merge_of_spare_dictionary_entries(shape).await;
+    if !whole_rows {
+        source = source.project(&[0, 2]).unwrap();
+    }
+    let schema = source.schema();
+    // Only rows of several batches make the join rebuild a plain or struct column.
+    let batches = [source.slice(0, 140), source.slice(140, 140)].map(Ok);
+    let (dataset, stats) = merge_by_id(dataset, insert)
+        .execute_reader(RecordBatchIterator::new(batches, schema))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 190);
+    assert_eq!(stats.num_inserted_rows, if insert { 90 } else { 0 });
+
+    let expected = (0..if insert { 290 } else { 200 })
+        .map(|id| {
+            let merged = id >= 10;
+            let count = if merged && whole_rows { id + 1000 } else { id };
+            (id, count, spare_dictionary_tag(id, merged))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sorted_tags(&dataset, shape).await, expected);
+}
+
+/// Every way to hand a merge its rows, other than a table provider.
+#[rstest]
+#[tokio::test]
+async fn merge_insert_trims_the_dictionaries_of_every_kind_of_source(
+    #[values(
+        "stream",
+        "stream_without_retries",
+        "batches",
+        "uncommitted_stream",
+        "uncommitted_batches",
+        "analyzed_stream",
+        "analyzed_batches"
+    )]
+    source_kind: &str,
+) {
+    let (dataset, source) = merge_of_spare_dictionary_entries("list").await;
+    let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
+    let job = merge_by_id(dataset.clone(), true);
+    let merged = match source_kind {
+        "stream" => job.execute_reader(reader).await.unwrap().0,
+        "stream_without_retries" => {
+            let mut builder =
+                MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()]).unwrap();
+            builder.when_matched(WhenMatched::UpdateAll);
+            builder.when_not_matched(WhenNotMatched::InsertAll);
+            builder.conflict_retries(0);
+            let job = builder.try_build().unwrap();
+            job.execute_reader(reader).await.unwrap().0
+        }
+        "batches" => job.execute_batches(vec![source]).await.unwrap().0,
+        "uncommitted_stream" | "uncommitted_batches" => {
+            let uncommitted = if source_kind == "uncommitted_stream" {
+                job.execute_uncommitted(reader).await.unwrap()
+            } else {
+                job.execute_uncommitted_batches(vec![source]).await.unwrap()
+            };
+            let committed = CommitBuilder::new(dataset)
+                .execute(uncommitted.transaction)
+                .await
+                .unwrap();
+            Arc::new(committed)
+        }
+        // These run the merge to measure it and commit nothing.
+        "analyzed_stream" => {
+            let stream = lance_datafusion::utils::reader_to_stream(Box::new(reader));
+            job.analyze_plan(stream).await.unwrap();
+            return;
+        }
+        "analyzed_batches" => {
+            job.analyze_plan_batches(vec![source]).await.unwrap();
+            return;
+        }
+        other => panic!("unknown source {other}"),
+    };
+    let expected = (0..290)
+        .map(|id| {
+            let count = if id >= 10 { id + 1000 } else { id };
+            (id, count, spare_dictionary_tag(id, id >= 10))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sorted_tags(&merged, "list").await, expected);
+}
+
+/// The sort-merge join of a column update rebuilds the caller's rows as well.  With
+/// `skip_null`, so does the filter that drops rows without any value, before either join.
+#[rstest]
+#[case::sort_merge(UpdateJoinStrategy::SortMerge, false)]
+#[case::sort_merge_skip_null(UpdateJoinStrategy::SortMerge, true)]
+#[case::hash_skip_null(UpdateJoinStrategy::Hash, true)]
+#[tokio::test]
+async fn update_columns_takes_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("column", "struct", "list", "large_list", "list_of_struct", "map")] shape: &str,
+    #[case] strategy: UpdateJoinStrategy,
+    #[case] skip_null: bool,
+) {
+    let (dataset, mut source) = merge_of_spare_dictionary_entries(shape).await;
+    // With `skip_null`, one row of the source holds nothing but its id.
+    let empty = skip_null.then_some(19);
+    if let Some(empty) = empty {
+        let ids = source["id"].as_primitive::<Int32Type>().values();
+        let not_empty = ids.iter().map(|id| *id != empty).collect::<NullBuffer>();
+        let without_row = |column: &ArrayRef| {
+            let nulls = NullBuffer::union(column.nulls(), Some(&not_empty));
+            let data = column.to_data().into_builder().nulls(nulls);
+            arrow_array::make_array(data.build().unwrap())
+        };
+        let columns = vec![
+            source["id"].clone(),
+            without_row(&source["count"]),
+            without_row(&source["value"]),
+        ];
+        source = RecordBatch::try_new(source.schema(), columns).unwrap();
+    }
+    let schema = source.schema();
+    let updated = dataset
+        .get_fragments()
+        .remove(0)
+        .update_columns_with_options(
+            RecordBatchIterator::new([Ok(source)], schema),
+            "id",
+            "id",
+            UpdateJoinOptions::default()
+                .with_strategy(strategy)
+                .with_skip_null(skip_null),
+        )
+        .await
+        .unwrap()
+        .fragment;
+
+    let batch = FileFragment::new(dataset, updated)
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = (0..200)
+        .map(|id| {
+            if id < 10 || Some(id) == empty {
+                return (id, id, spare_dictionary_tag(id, false));
+            }
+            // `skip_null` keeps the old value of a null column, not of a null inside one.
+            let nulls = !(skip_null && shape == "column");
+            (id, id + 1000, spare_dictionary_tag(id, nulls))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tags_read(&[batch], shape), expected);
+}
+
+/// So does the sort-merge join that adds the columns of a table too large for a hash join.
+#[rstest]
+#[tokio::test]
+async fn merge_takes_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("column", "struct", "list", "large_list", "list_of_struct", "map")] shape: &str,
+) {
+    let rows = rows_with_spare_dictionary_entries(shape, &DataType::Int8, true, 200);
+    let table = rows.project(&[0, 1]).unwrap();
+    let source = rows.project(&[0, 2]).unwrap();
+    let schema = table.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(table)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let schema = source.schema();
+    let options = MergeJoinOptions {
+        strategy: MergeJoinStrategy::SortMerge,
+        ..MergeJoinOptions::resolve_default()
+    };
+    merge_dataset_with_options(
+        &mut dataset,
+        Box::new(RecordBatchIterator::new([Ok(source)], schema)),
+        "id",
+        "id",
+        options,
+    )
+    .await
+    .unwrap();
+
+    let expected = (0..200)
+        .map(|id| (id, id, spare_dictionary_tag(id, true)))
+        .collect::<Vec<_>>();
+    assert_eq!(sorted_tags(&dataset, shape).await, expected);
+}
+
+/// Adding a column writes a value for the deleted rows too.  When one is deleted after the
+/// first batch, a row of the caller's first batch is kept to build it from, and arrow
+/// panicked on a list of a dictionary with more entries than its keys address.
+#[rstest]
+#[tokio::test]
+async fn add_columns_takes_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("list", "large_list", "list_of_struct", "map")] shape: &str,
+) {
+    let rows = rows_with_spare_dictionary_entries(shape, &DataType::Int8, true, 30);
+    let (table, column) = (
+        rows.project(&[0, 1]).unwrap(),
+        rows.project(&[2]).unwrap().slice(0, 29),
+    );
+    let schema = table.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(table)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 25").await.unwrap();
+
+    let schema = column.schema();
+    let reader = RecordBatchIterator::new([Ok(column)], schema);
+    dataset
+        .add_columns(NewColumnTransform::Reader(Box::new(reader)), None, Some(10))
+        .await
+        .unwrap();
+
+    // The rows after the deleted one take the value one place earlier.
+    let expected = (0..30)
+        .filter(|id| *id != 25)
+        .map(|id| (id, id, spare_dictionary_tag(id - i32::from(id > 25), true)))
+        .collect::<Vec<_>>();
+    assert_eq!(sorted_tags(&dataset, shape).await, expected);
 }
 
 /// The batches split for their dictionaries are one output for blob materialization:

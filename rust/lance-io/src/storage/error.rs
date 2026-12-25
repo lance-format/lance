@@ -321,9 +321,25 @@ mod tests {
 
     #[test]
     fn nested_storage_failures_preserve_the_outer_io_category() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("missing file")]
+        struct BackendCause;
+
+        fn assert_backend_cause(error: &LanceError) {
+            let LanceError::IO { source, .. } = error else {
+                panic!("expected I/O error, got {error:?}");
+            };
+            let storage = source.downcast_ref::<Error>().unwrap();
+            let mut cause = std::error::Error::source(storage).unwrap();
+            while let Some(next) = cause.source() {
+                cause = next;
+            }
+            assert!(cause.is::<BackendCause>(), "unexpected cause: {cause:?}");
+        }
+
         let missing = || Error::NotFound {
             path: "data.lance".into(),
-            source: "missing file".into(),
+            source: Box::new(BackendCause),
         };
         let wrapped = |source| {
             LanceError::from(Error::Io {
@@ -333,7 +349,7 @@ mod tests {
             })
         };
         let error = wrapped(Box::new(missing()));
-        assert!(matches!(error, LanceError::IO { .. }));
+        assert_backend_cause(&error);
         assert!(error.is_not_found());
         assert!(error.to_string().contains("data.lance"));
         assert!(LanceError::wrapped(Box::new(missing())).is_not_found());
@@ -348,6 +364,7 @@ mod tests {
             path: "manifest".into(),
             source: Box::new(missing()),
         }));
+        assert_backend_cause(&error);
         assert!(!error.is_not_found());
         assert!(!error.is_storage_outcome_unknown());
     }

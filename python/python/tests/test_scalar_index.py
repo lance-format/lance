@@ -10,6 +10,7 @@ import random
 import re
 import shutil
 import string
+import struct
 import subprocess
 import sys
 import textwrap
@@ -665,12 +666,159 @@ def test_assigned_scalar_custom_sequence(assigned_scalar_dataset):
                 _assigned_scalar(ds, **{keyword: FiniteSequence(values, failure)})
 
 
-@pytest.mark.parametrize("family", ["BLOOMFILTER", "ZONEMAP"])
+@pytest.mark.parametrize("family", ["NGRAM"])
 def test_assigned_scalar_unadmitted_family(tmp_path, family):
-    ds = lance.write_dataset(pa.table({"value": [0, 1, None]}), tmp_path)
+    ds = lance.write_dataset(pa.table({"value": ["alpha", "beta", None]}), tmp_path)
     ds.create_scalar_index("value", family, name="value_idx")
-    with pytest.raises(NotImplementedError, match="B-tree, Bitmap, and LabelList"):
-        _assigned_scalar(ds)
+    with pytest.raises(
+        NotImplementedError,
+        match="B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
+    ):
+        _assigned_scalar(ds, "value = 'alpha'")
+
+
+def test_assigned_zonemap_pruning_and_nulls(tmp_path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(8),
+                "value": [0, 5, 100, 105, None, 205, 300, 305],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", "ZONEMAP")
+    pruned = _assigned_scalar(ds, "value = 105")
+    assert pruned.requires_residual and not pruned.bounds_are_exact
+    assert pruned.evaluated_fragments == ds.fragment_ids()
+    with pytest.raises(ValueError, match="exact"):
+        pruned.iter_row_addresses()
+    batch = pruned.to_arrow()
+    assert batch.num_rows == 2
+    assert batch["mask_domain"].to_pylist() == [1, 1]
+    assert batch["lower"][0].as_py() is None
+    assert batch["lower"][1].as_py() is not None
+    assert batch["upper"][0].as_py() is None
+    assert batch["upper"][1].as_py() is not None
+    assert batch["lower"][1].as_py() != batch["upper"][1].as_py()
+    assert batch["fragments_covered"][0].as_py() is not None
+    # Decode `upper` AllowList to confirm ZoneMap pruned to only fragment 1 (2 rows).
+    raw_upper = batch["upper"][1].as_py()
+    (num_entries,) = struct.unpack_from("<I", raw_upper, 0)
+    offset = 4
+    candidates = []
+    for _ in range(num_entries):
+        fragment_id, bitmap_size = struct.unpack_from("<II", raw_upper, offset)
+        offset += 8
+        if bitmap_size == 0:
+            row_count = ds.get_fragment(fragment_id).count_rows()
+            candidates.extend((fragment_id << 32) | row for row in range(row_count))
+        else:
+            local = Bitmap._from_bytes(raw_upper[offset : offset + bitmap_size])
+            offset += bitmap_size
+            candidates.extend((fragment_id << 32) | row for row in local)
+    assert offset == len(raw_upper)
+    oracle = _assigned_oracle(ds, "value = 105")
+    assert len(candidates) == 2
+    assert set(oracle).issubset(candidates)
+    # Arrow IPC round-trip preserves metadata and conservative bounds.
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    restored = pa.ipc.open_stream(sink.getvalue()).read_next_batch()
+    assert restored.equals(batch, check_metadata=True)
+
+    # Standalone IS NULL with default null bitmap is exact.
+    nulls = _assigned_scalar(ds, "value IS NULL")
+    assert nulls.bounds_are_exact and not nulls.requires_residual
+    assert nulls.evaluated_fragments == ds.fragment_ids()
+    assert _assigned_addresses(nulls) == _assigned_oracle(ds, "value IS NULL")
+
+    # Mixed conjunct with an unindexed filter clamps exact IS NULL to AtMost.
+    mixed = _assigned_scalar(ds, "value IS NULL AND id > 1")
+    assert mixed.requires_residual and not mixed.bounds_are_exact
+    assert mixed.evaluated_fragments == ds.fragment_ids()
+    with pytest.raises(ValueError, match="exact"):
+        mixed.iter_row_addresses()
+
+    # Partial assignment remains unpruned unknown (empty evaluated_fragments).
+    segments = next(d for d in ds.describe_indices() if d.name == "value_idx").segments
+    partial = _assigned_scalar(ds, "value = 105", assigned_segments=[segments[0].uuid])
+    assert partial.requires_residual and not partial.evaluated_fragments
+
+
+def test_assigned_bloomfilter_pruning_and_nulls(tmp_path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(8),
+                "value": [0, 5, 100, 105, None, 205, 300, 305],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", "BLOOMFILTER")
+    pruned = _assigned_scalar(ds, "value = 105")
+    assert pruned.requires_residual and not pruned.bounds_are_exact
+    assert pruned.evaluated_fragments == ds.fragment_ids()
+    with pytest.raises(ValueError, match="exact"):
+        pruned.iter_row_addresses()
+    batch = pruned.to_arrow()
+    assert batch.num_rows == 2
+    assert batch["mask_domain"].to_pylist() == [1, 1]
+    assert batch["upper"][0].as_py() is None
+    raw_upper = batch["upper"][1].as_py()
+    assert raw_upper is not None
+    (num_entries,) = struct.unpack_from("<I", raw_upper, 0)
+    offset = 4
+    candidates = []
+    for _ in range(num_entries):
+        fragment_id, bitmap_size = struct.unpack_from("<II", raw_upper, offset)
+        offset += 8
+        if bitmap_size == 0:
+            row_count = ds.get_fragment(fragment_id).count_rows()
+            candidates.extend((fragment_id << 32) | row for row in range(row_count))
+        else:
+            local = Bitmap._from_bytes(raw_upper[offset : offset + bitmap_size])
+            offset += bitmap_size
+            candidates.extend((fragment_id << 32) | row for row in local)
+    assert offset == len(raw_upper)
+    oracle = _assigned_oracle(ds, "value = 105")
+    assert len(candidates) < 8
+    assert set(oracle).issubset(candidates)
+
+    # Standalone IS NULL with modern null bitmap is exact.
+    nulls = _assigned_scalar(ds, "value IS NULL")
+    assert nulls.bounds_are_exact and not nulls.requires_residual
+    assert nulls.evaluated_fragments == ds.fragment_ids()
+    assert _assigned_addresses(nulls) == _assigned_oracle(ds, "value IS NULL")
+
+    # Mixed conjunct with an unindexed filter clamps exact IS NULL to AtMost.
+    mixed = _assigned_scalar(ds, "value IS NULL AND id > 1")
+    assert mixed.requires_residual and not mixed.bounds_are_exact
+    assert mixed.evaluated_fragments == ds.fragment_ids()
+
+    # Non-null mixed conjunct also stays pruned AtMost over the full scope.
+    mixed_eq = _assigned_scalar(ds, "value = 105 AND id > 1")
+    assert mixed_eq.requires_residual and not mixed_eq.bounds_are_exact
+    assert mixed_eq.evaluated_fragments == ds.fragment_ids()
+
+    # Unsupported range predicate and partial assignment remain unknown.
+    for result in (
+        _assigned_scalar(ds, "value > 100"),
+        _assigned_scalar(
+            ds,
+            "value = 105",
+            assigned_segments=[
+                next(d for d in ds.describe_indices() if d.name == "value_idx")
+                .segments[0]
+                .uuid
+            ],
+        ),
+    ):
+        assert result.requires_residual and not result.evaluated_fragments
 
 
 @pytest.mark.parametrize("stable", [False, True])
@@ -5391,6 +5539,23 @@ def test_fts_optimize_num_indices_to_merge(tmp_path):
     assert num_indices(ds) == 1
     assert ds.to_table(full_text_query="alpha")["id"].to_pylist() == [0]
     assert ds.to_table(full_text_query="iota")["id"].to_pylist() == [5]
+
+
+def test_fts_optimize_segment_size_ratio(tmp_path):
+    def rows(start, count):
+        text = [f"word{i} phrase" for i in range(start, start + count)]
+        return pa.table({"id": range(start, start + count), "text": text})
+
+    ds = lance.write_dataset(rows(0, 100), tmp_path)
+    ds.create_scalar_index("text", index_type="INVERTED")
+    segments = []
+    for i in range(4):
+        ds = lance.write_dataset(rows(100 + 10 * i, 10), tmp_path, mode="append")
+        ds.optimize.optimize_indices(segment_size_ratio=1.5)
+        segments.append(ds.stats.index_stats("text_idx")["num_indices"])
+    assert segments == [2, 2, 3, 2]
+    for i in [0, 105, 139]:
+        assert ds.to_table(full_text_query=f"word{i}")["id"].to_pylist() == [i]
 
 
 @pytest.mark.parametrize("base_tokenizer", ["simple", "icu"])

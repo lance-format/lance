@@ -57,6 +57,20 @@ Next, each candidate run is split wherever adjacent fragments differ in the set 
 - For example, if fragments `0..=2` are covered by an index `idx_a` and fragment `3` is unindexed, the planner splits the run into `[0, 1, 2]` and `[3]` rather than mixing indexed and unindexed fragments in one rewrite task.
 - **Atomic vector segment replacement**: When `defer_index_remap` is `false`, the table does not use stable row IDs, and the commit remapper supports atomic vector segment replacement, compatible vector segments across a shared candidate window can be grouped so they no longer force a split.
 
+To diagnose an empty or unexpectedly small whole-dataset rewrite plan, enable debug logging for
+`lance_table_runtime::optimize::planning` (for example, set
+`RUST_LOG=lance_table_runtime::optimize::planning=debug` with a Rust logger that reads `RUST_LOG`).
+The `Compaction index coverage` message compares `candidate_runs` with `constrained_bins`
+before size and budget checks. Each entry in `boundaries_preview` gives the adjacent fragment IDs
+and the coverage positions that changed. Look up those positions in `segments_preview`
+to find the index names and segment UUIDs. Compatible vector segments can share a position.
+Each preview lists at most 100 items, including up to 100 changed positions per boundary.
+
+For example, if eight small fragments are split before fragments `2`, `4`, `6`, and `7`,
+one run becomes five bins. Only `6` and `7` count toward `isolated_singletons` because the
+index splits leave them without a neighbor. A fragment that was already alone or needs a
+rewrite on its own does not count.
+
 ### 4. No-op pruning and task splitting
 
 After boundary splitting:
