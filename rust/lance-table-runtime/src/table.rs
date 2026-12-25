@@ -410,6 +410,16 @@ impl TableState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ManifestFragmentLookup {
+    /// `state.fragment_bitmap` matches `manifest` and every fragment has a unique ID.
+    IndexedUnique,
+    /// `state.fragment_bitmap` matches `manifest`, which contains duplicate fragment IDs.
+    IndexedDuplicate,
+    /// `manifest` was replaced independently of `state.fragment_bitmap`.
+    Detached,
+}
+
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
@@ -896,15 +906,50 @@ impl<'a> TableView<'a> {
         Ok(exists)
     }
 
-    /// Look up the fragment with `id` in the manifest.
-    pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
+    fn manifest_fragment_lookup(&self) -> ManifestFragmentLookup {
+        if !self.state.is_same_manifest(self.manifest) {
+            ManifestFragmentLookup::Detached
+        } else if self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize {
+            ManifestFragmentLookup::IndexedUnique
+        } else {
+            ManifestFragmentLookup::IndexedDuplicate
+        }
+    }
+
+    fn lookup_manifest_fragment(
+        &self,
+        id: u64,
+        mode: ManifestFragmentLookup,
+    ) -> Option<&'a Fragment> {
         let id_u32 = u32::try_from(id).ok()?;
-        if self.state.is_same_manifest(self.manifest)
-            && !self.state.fragment_bitmap.contains(id_u32)
-        {
-            return None;
+        match mode {
+            ManifestFragmentLookup::IndexedUnique => {
+                if !self.state.fragment_bitmap.contains(id_u32) {
+                    return None;
+                }
+                let index = self.state.fragment_bitmap.rank(id_u32) as usize - 1;
+                if let Some(fragment) = self
+                    .manifest
+                    .fragments
+                    .get(index)
+                    .filter(|fragment| fragment.id == id)
+                {
+                    return Some(fragment);
+                }
+            }
+            ManifestFragmentLookup::IndexedDuplicate => {
+                if !self.state.fragment_bitmap.contains(id_u32) {
+                    return None;
+                }
+            }
+            ManifestFragmentLookup::Detached => {}
         }
         self.manifest.find_present_fragment(id)
+    }
+
+    /// Look up the fragment with `id` in the manifest.
+    pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
+        self.lookup_manifest_fragment(id, self.manifest_fragment_lookup())
     }
 
     /// Look up fragments for the given ids.
@@ -914,28 +959,38 @@ impl<'a> TableView<'a> {
         &'b self,
         ids: &'b [u32],
     ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        let use_fragment_bitmap = self.state.is_same_manifest(self.manifest);
-        let allow_rank_shortcut = use_fragment_bitmap
-            && self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize;
-        ids.iter().map(move |&id| {
-            if use_fragment_bitmap {
-                if !self.state.fragment_bitmap.contains(id) {
-                    return None;
-                }
-                if allow_rank_shortcut {
-                    let index = self.state.fragment_bitmap.rank(id) as usize - 1;
-                    if let Some(fragment) = self
-                        .manifest
-                        .fragments
-                        .get(index)
-                        .filter(|fragment| fragment.id == u64::from(id))
-                    {
-                        return Some(fragment);
-                    }
-                }
-            }
-            self.manifest.find_present_fragment(u64::from(id))
-        })
+        let mode = self.manifest_fragment_lookup();
+        ids.iter()
+            .map(move |&id| self.lookup_manifest_fragment(u64::from(id), mode))
+    }
+
+    /// Load fragment metadata for `id` in this snapshot.
+    ///
+    /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
+    /// manifest without cloning; legacy manifests with out-of-order or duplicate
+    /// fragment IDs follow [`Manifest::find_present_fragment`].
+    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+        Ok(self.find_fragment(id).map(Cow::Borrowed))
+    }
+
+    /// Load fragment metadata for each requested ID in order, preserving
+    /// duplicates and returning `None` for IDs absent from this snapshot.
+    ///
+    /// Borrows directly from the loaded manifest without cloning; legacy
+    /// manifests with out-of-order or duplicate fragment IDs follow
+    /// [`Manifest::find_present_fragment`].
+    pub(crate) async fn load_fragments(
+        &self,
+        ids: &[u64],
+    ) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mode = self.manifest_fragment_lookup();
+        Ok(ids
+            .iter()
+            .map(|&id| self.lookup_manifest_fragment(id, mode).map(Cow::Borrowed))
+            .collect())
     }
 
     /// Count live rows in this snapshot.
