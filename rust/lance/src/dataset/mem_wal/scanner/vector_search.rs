@@ -123,7 +123,9 @@ fn prefilter_shadowed_flat_knn(
 /// The base table is searched with `fast_search()` — index-only — when its
 /// vector index is usable for the query (matching column and metric) and covers
 /// every fragment of the base; otherwise the arm forces the scanner's flat KNN,
-/// which reports exact distances, rescaled to the plan's scale. Each SSTable is
+/// which reports exact distances, rescaled to the plan's scale. A filtered
+/// search leaves `fast_search()` off, because it would also skip the fragments
+/// that the scalar index behind the filter does not cover. Each SSTable is
 /// searched without `fast_search()`, so its scanner plans the indexed fragments
 /// and the flat fallback together. `fast_search()` over a source without a
 /// usable, covering index returns nothing for the rows it cannot see, so gating
@@ -822,7 +824,12 @@ impl LsmVectorSearchPlanner {
                     scanner.ef(ef);
                 }
                 if indexed {
-                    scanner.fast_search();
+                    // The vector index covers the base, but the scalar index
+                    // behind a filter may not: `fast_search` would drop the rows
+                    // it misses as if they did not match.
+                    if self.filter.is_none() {
+                        scanner.fast_search();
+                    }
                     if let Some(refine_factor) = refine_factor {
                         scanner.refine(refine_factor);
                     }
@@ -2077,6 +2084,85 @@ mod tests {
             "base prefilter must return the two nearest matches (id=3, id=4), not \
              post-filter the unfiltered top-2 (id=1, id=2) down to nothing; got {ids:?}"
         );
+    }
+
+    /// The vector index covers the whole base, but the index on the filter column
+    /// was built before the nearest rows were appended. The filter must be
+    /// evaluated on those rows, not treated as if they did not match.
+    #[rstest::rstest]
+    #[case::index_answers_the_filter(false)]
+    #[case::index_answers_part_of_the_filter(true)]
+    #[tokio::test]
+    async fn test_vector_search_filters_rows_the_scalar_index_misses(#[case] residual: bool) {
+        use crate::index::DatasetIndexExt;
+        use crate::index::loading::DatasetIndexInternalExt;
+        use crate::index::vector::VectorIndexParams;
+        use datafusion::prelude::{col, lit};
+        use lance_index::IndexType;
+        use lance_index::scalar::ScalarIndexParams;
+        use lance_linalg::distance::DistanceType;
+
+        let schema = create_vector_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+        let far = create_test_batch(&schema, &(10..20).collect::<Vec<_>>());
+        let mut base = create_dataset(&base_uri, vec![far]).await;
+        base.create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let near = create_test_batch(&schema, &[1, 2]);
+        base.append(
+            RecordBatchIterator::new(vec![Ok(near)], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        base.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.unindexed_fragments("id_idx").await.unwrap().len(), 1);
+        assert!(
+            base.unindexed_fragments("vector_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut filter = col("id").gt_eq(lit(0i32));
+        if residual {
+            filter = filter.and((col("id") % lit(10i32)).not_eq(lit(5i32)));
+        }
+        let plan = LsmVectorSearchPlanner::new(
+            LsmDataSourceCollector::new(Arc::new(base), vec![]),
+            vec!["id".to_string()],
+            schema,
+            "vector".to_string(),
+            DistanceType::L2,
+        )
+        .with_filter(Some(filter))
+        .plan_search(&create_query_vector(), 3, 1, None, false, 1.0)
+        .await
+        .unwrap();
+        let batches = collect(plan, SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        let ids: Vec<i32> = collect_id_dist(&batches)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![1, 2, 10]);
     }
 
     /// The SSTable arm must also apply the filter as a true prefilter, and that
