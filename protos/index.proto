@@ -383,7 +383,15 @@ message ListElementIndexDetails {
   uint32 target_index_version = 6;
 }
 
-message BloomFilterIndexDetails {}
+message BloomFilterIndexDetails {
+  /* Whether this index tracks exact null row addresses in a separate bitmap.
+   * Absent or false means legacy format: null positions are not tracked and
+   * IS NULL searches fall back to approximate zone-level statistics. Present
+   * true means IS NULL is exact and IS NOT NULL can be answered without a
+   * full scan.
+   */
+  optional bool has_null_bitmap = 1;
+}
 
 message RTreeIndexDetails {}
 

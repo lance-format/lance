@@ -570,7 +570,15 @@ impl ::prost::Name for ListElementIndexDetails {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct BloomFilterIndexDetails {}
+pub struct BloomFilterIndexDetails {
+    /// Whether this index tracks exact null row addresses in a separate bitmap.
+    /// Absent or false means legacy format: null positions are not tracked and
+    /// IS NULL searches fall back to approximate zone-level statistics. Present
+    /// true means IS NULL is exact and IS NOT NULL can be answered without a
+    /// full scan.
+    #[prost(bool, optional, tag = "1")]
+    pub has_null_bitmap: ::core::option::Option<bool>,
+}
 impl ::prost::Name for BloomFilterIndexDetails {
     const NAME: &'static str = "BloomFilterIndexDetails";
     const PACKAGE: &'static str = "lance.index.pb";

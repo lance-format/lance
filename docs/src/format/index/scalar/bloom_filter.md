@@ -5,7 +5,10 @@ They are space-efficient and can test whether an element is a member of a set.
 It's an inexact filter - they may include false positives but never false negatives.
 
 In addition, since finding NULLs is a common query pattern, the index also maintains a
-bitmap of null rows which allows it to return exact results for IS NULL queries.
+bitmap of null rows which allows it to return exact results for `IS NULL` queries and,
+when `BloomFilterIndexDetails.has_null_bitmap` is `true`, for `IS NOT NULL` queries as
+well. Absent or `false` indicates a legacy segment without a null bitmap, where `IS NULL`
+falls back to approximate zone-level statistics and `IS NOT NULL` requires a scan.
 
 ## Index Details
 
@@ -139,4 +142,5 @@ return exact results):
 |------------|---------------------------|-------------------------------------------|-------------|
 | **Equals** | `column = value`          | Tests if value exists in bloom filter     | AtMost      |
 | **IsIn**   | `column IN (v1, v2, ...)` | Tests if any value exists in bloom filter | AtMost      |
-| **IsNull** | `column IS NULL`          | Returns zones where has_null is true      | Exact       |
+| **IsNull** | `column IS NULL`          | Returns exact null bitmap when `has_null_bitmap` is true; otherwise zones where `has_null` is true | Exact / AtMost |
+| **IsNotNull** | `column IS NOT NULL`   | Complements the exact null bitmap when `BloomFilterIndexDetails.has_null_bitmap` is true | Exact |
