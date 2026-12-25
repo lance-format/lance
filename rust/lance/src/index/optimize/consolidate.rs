@@ -318,6 +318,7 @@ async fn plan_unit_rebuild(
             .map(|segment| (*segment).clone())
             .collect(),
         num_indices_to_merge: None,
+        segment_size_ratio: None,
         enable_partition_rebalancing: false,
         retrain: false,
         rebuild: true,
@@ -380,6 +381,7 @@ async fn plan_scalar_upgrade(
             reference: reference.clone(),
             old_segments: Vec::new(),
             num_indices_to_merge: Some(0),
+            segment_size_ratio: None,
             enable_partition_rebalancing: false,
             retrain: false,
             rebuild: true,
@@ -588,6 +590,7 @@ async fn plan_selection(
                 reference: reference.clone(),
                 old_segments: Vec::new(),
                 num_indices_to_merge: Some(0),
+                segment_size_ratio: None,
                 enable_partition_rebalancing: false,
                 retrain: false,
                 rebuild: false,
