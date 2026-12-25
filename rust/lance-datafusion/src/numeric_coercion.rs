@@ -49,37 +49,61 @@ pub fn extract_literal(expr: &Expr) -> Option<ScalarValue> {
     }
 }
 
-/// Casts a double to a decimal from its digits. Arrow multiplies the double by
-/// a power of ten instead, so `8.05` at scale 15 is `8.050000000000001`.
+/// Casts a literal like Arrow, except that a double keeps the number it was
+/// written as when it becomes a decimal. Every cast of a literal to a decimal
+/// takes this path, so that a filter compares with the value that a projection
+/// or an update produces.
 fn cast_literal(value: &ScalarValue, data_type: &DataType) -> DFResult<ScalarValue> {
-    match value {
-        ScalarValue::Float64(Some(double)) if data_type.is_decimal() => {
-            ScalarValue::Utf8(Some(double.to_string())).cast_to(data_type)
-        }
-        _ => value.cast_to(data_type),
+    if let ScalarValue::Float64(Some(double)) = value
+        && let Some(decimal) = double_as_decimal(*double, data_type)
+    {
+        return Ok(decimal);
     }
+    value.cast_to(data_type)
 }
 
-/// Folds the casts of a double literal to a decimal with `cast_literal`.
-/// Coercion adds one to the default in `coalesce(price, 8.05)`, while a number
-/// compared with the result is read as an exact decimal.
-pub fn fold_decimal_casts(expr: Expr) -> Result<Expr> {
+/// The number that `double` was written as, or `None` if `data_type` is not a
+/// decimal or does not hold it. Arrow multiplies the double by a power of ten,
+/// so `8.05` at scale 15 is `8.050000000000001`.
+fn double_as_decimal(double: f64, data_type: &DataType) -> Option<ScalarValue> {
+    let (DataType::Decimal32(_, scale)
+    | DataType::Decimal64(_, scale)
+    | DataType::Decimal128(_, scale)
+    | DataType::Decimal256(_, scale)) = data_type
+    else {
+        return None;
+    };
+    // Arrow does not parse decimals of a negative scale.
+    let scale = u8::try_from(*scale).ok()?;
+    // A double keeps any 15 digits. With more, its shortest digits may not be
+    // the written ones, and it is taken as it is if the decimal can hold that:
+    // 2^63 is 9223372036854775808, not 9223372036854776000.
+    let shortest = format!("{double:e}");
+    let (mantissa, _) = shortest.split_once('e')?;
+    let num_digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    let is_exact = (double * 2_f64.powi(scale.into())).fract() == 0.0;
+    let text = if num_digits > 15 && is_exact {
+        format!("{double:.*}", usize::from(scale))
+    } else {
+        double.to_string()
+    };
+    ScalarValue::Utf8(Some(text)).cast_to(data_type).ok()
+}
+
+/// Folds the casts of literals to a decimal with `extract_literal`. Coercion adds
+/// one to the default in `coalesce(price, 8.05)`.
+pub fn fold_decimal_casts(expr: Expr) -> DFResult<Expr> {
     Ok(expr
-        .transform_up(|expr| {
-            let decimal = match &expr {
-                Expr::Cast(cast) if cast.field.data_type().is_decimal() => {
-                    match cast.expr.as_ref() {
-                        Expr::Literal(value @ ScalarValue::Float64(Some(_)), _) => {
-                            cast_literal(value, cast.field.data_type()).ok()
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
+        .transform_down(|expr| {
+            let is_decimal_cast = match &expr {
+                Expr::Cast(cast) => cast.field.data_type().is_decimal(),
+                Expr::TryCast(cast) => cast.field.data_type().is_decimal(),
+                _ => false,
             };
             // A cast that fails is left to report its error.
-            Ok(match decimal {
-                Some(decimal) => Transformed::yes(lit(decimal)),
+            let value = is_decimal_cast.then(|| extract_literal(&expr)).flatten();
+            Ok(match value {
+                Some(value) => Transformed::yes(lit(value)),
                 None => Transformed::no(expr),
             })
         })?
@@ -786,6 +810,7 @@ mod tests {
         ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
         Float32Array, Int64Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
     };
+    use arrow_cast::display::array_value_to_string;
     use datafusion::prelude::col;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use rstest::rstest;
@@ -1234,6 +1259,7 @@ mod tests {
     #[case::large("coalesce(d, 99999999.5) = 99999999.5", [false, true])]
     #[case::case_when("CASE WHEN d IS NULL THEN 8.05 ELSE d END = 8.05", [true, true])]
     #[case::explicit_cast("coalesce(d, CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
+    #[case::try_cast("coalesce(d, TRY_CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
     #[case::cast_operand("d = CAST(8.05 AS DECIMAL(30, 15))", [true, false])]
     fn double_literal_as_decimal(#[case] sql: &str, #[case] expected: [bool; 2]) {
         let batch = decimal_batch(&PRICE, 805);
@@ -1243,6 +1269,42 @@ mod tests {
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let matches = result.as_boolean().iter().map(|value| value == Some(true));
         assert_eq!(matches.collect::<Vec<_>>(), expected, "{sql}");
+    }
+
+    /// A filter compares with the value that a projection of the same cast
+    /// returns.
+    #[rstest]
+    #[case::cast("CAST(8.05 AS DECIMAL(30, 15))", "8.050000000000000")]
+    #[case::try_cast("TRY_CAST(8.05 AS DECIMAL(30, 15))", "8.050000000000000")]
+    #[case::nested("CAST(CAST(8.05 AS DOUBLE) AS DECIMAL(30, 15))", "8.050000000000000")]
+    #[case::arithmetic("CAST(8.05 AS DECIMAL(30, 15)) * 1", "8.050000000000000")]
+    #[case::exact_integer("CAST(9223372036854775808.0 AS DECIMAL(20, 0))", "9223372036854775808")]
+    #[case::sixteen_digits(
+        "CAST(1234567890.123456 AS DECIMAL(30, 15))",
+        "1234567890.123456000000000"
+    )]
+    #[case::negative_scale("TRY_CAST(8.05 AS DECIMAL(5, -1))", "10")]
+    #[case::rounds_out_of_range("TRY_CAST(9.995 AS DECIMAL(3, 2))", "9.99")]
+    #[case::out_of_range("TRY_CAST(10.5 AS DECIMAL(3, 2))", "")]
+    fn decimal_cast_in_projection_and_filter(#[case] cast: &str, #[case] expected: &str) {
+        let evaluate = |batch: &RecordBatch, sql: &str| {
+            let planner = Planner::new(batch.schema());
+            let expr = planner.optimize_expr(planner.parse_expr(sql).unwrap());
+            let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+            result.evaluate(batch).unwrap().into_array(1).unwrap()
+        };
+        let input = arrow_array::record_batch!(("x", Int64, [0])).unwrap();
+        let value = evaluate(&input, cast);
+        assert_eq!(
+            array_value_to_string(&value, 0).unwrap(),
+            expected,
+            "{cast}"
+        );
+
+        let projected = RecordBatch::try_from_iter([("d", value)]).unwrap();
+        let matches = evaluate(&projected, &format!("d = {cast}"));
+        let expected = BooleanArray::from(vec![(!expected.is_empty()).then_some(true)]);
+        assert_eq!(matches.as_boolean(), &expected, "{cast}");
     }
 
     /// A CASE left in place as a non-literal `IN` item or `BETWEEN` bound still
