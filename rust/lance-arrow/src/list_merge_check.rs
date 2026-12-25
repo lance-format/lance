@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Checking that the lists of two tables merge, one batch at a time.
+//! Checking that the lists and structs of two tables merge, one batch at a time.
 //!
 //! This module is internal to Lance. It is public only because the fragment
 //! updater, which lives in another crate, uses it, and it may change without
@@ -18,7 +18,7 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Fields};
 
-use self::required::{first_unfilled_row, list_items_type};
+use self::required::{first_unfilled_row, holds_required_field, list_items_type, struct_fields};
 use crate::{adjust_child_validity, hide_items_revealed_by, holds_struct, trim_list};
 
 /// Two lists that [`RecordBatchExt::merge`](crate::RecordBatchExt::merge) cannot
@@ -31,6 +31,20 @@ pub struct ListMismatch {
     pub left_len: usize,
     /// The length of the right list in the same place.
     pub right_len: usize,
+}
+
+/// A required field that has no value in a row of the merged table, found by a
+/// [`ListMergeCheck`]. The struct that holds it is null on the side that has the
+/// field, and valid on the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingValue {
+    /// The field names from the column down to the required field. The items of a
+    /// list are not named if they are structs.
+    pub path: Vec<String>,
+    /// The row, counted over everything observed.
+    pub row: usize,
+    /// Whether the field is on the left side, whose struct is then null.
+    pub on_left: bool,
 }
 
 /// What the batches seen so far say about one list that both sides hold.
@@ -79,23 +93,33 @@ impl ListLevel {
 /// always merges. The answer for the whole is therefore the one that holds for
 /// every way of slicing the rows.
 ///
+/// The merge also fails where a struct, or an item of a list, is null on one side
+/// and valid on the other, if the null side has a required field of its own. That
+/// is a matter of one row, so no way of slicing the rows changes the answer.
+///
 /// Two lists are compared even when both sides have the same Arrow type, a
 /// case in which the merge keeps the left column without a look at the right.
 /// A side that was read through a projection can have the type of the other and
 /// still come from another file.
 ///
-/// Pass every pair of batches to [`Self::observe`], then read
-/// [`Self::mismatch`]. Memory use does not grow with the number of rows. The
-/// lists of a column are compared in one pass over the batch, however its
-/// deleted rows are spread. A list inside the items of a list is walked once
-/// for each run of live rows.
+/// Pass every pair of batches to [`Self::observe`], then read [`Self::mismatch`]
+/// and [`Self::missing_value`]. The tables merge if both are `None`. Memory use does
+/// not grow with the number of rows. The lists of a column are compared in one pass
+/// over the batch, however its deleted rows are spread. The items of a list are
+/// walked once for each run of live rows, if they hold another list or a required
+/// field.
 ///
 /// Internal to Lance, see the [module documentation](self).
 #[derive(Default)]
 pub struct ListMergeCheck {
-    /// All fields of the left table, if the batches hold only some of them.
+    /// All fields of the left and the right table, if the batches hold only some.
     left_fields: Option<Fields>,
+    right_fields: Option<Fields>,
     levels: BTreeMap<Vec<String>, ListLevel>,
+    /// The number of rows observed.
+    rows: usize,
+    /// The first row in which a required field has no value.
+    missing: Option<MissingValue>,
 }
 
 /// Whether `data_type` is or holds a list that the check compares: a
@@ -113,13 +137,15 @@ fn holds_struct_list(data_type: &DataType) -> bool {
 }
 
 impl ListMergeCheck {
-    /// A check for left batches that hold only some of `left_fields`, the fields of
-    /// the left table. One leaf of a list is enough to compare its lengths, but a
-    /// left list that is null in every row lacks a value for every required field.
-    pub fn with_left_fields(left_fields: Fields) -> Self {
+    /// A check for batches that hold only some of the fields of their tables, which
+    /// are `left_fields` and `right_fields`. One leaf of a list is enough to compare
+    /// its lengths, but a null list or struct lacks a value for every required field
+    /// that the other table does not have.
+    pub fn with_fields(left_fields: Fields, right_fields: Fields) -> Self {
         Self {
             left_fields: Some(left_fields),
-            levels: BTreeMap::new(),
+            right_fields: Some(right_fields),
+            ..Default::default()
         }
     }
 
@@ -135,17 +161,38 @@ impl ListMergeCheck {
     /// counted, and neither is a required field that a side which is all null
     /// lacks there. The caller therefore has to pass rows in which such a list is
     /// empty or null on both sides, or has another length on each side, which is
-    /// what a fragment holds after an update. Without `live` every row is merged
-    /// as it is.
+    /// what a fragment holds after an update. A struct that only one side has in a
+    /// deleted row is not a [`MissingValue`] either. Without `live` every row is
+    /// merged as it is.
     pub fn observe(&mut self, left: &RecordBatch, right: &RecordBatch, live: Option<&NullBuffer>) {
         debug_assert_eq!(left.num_rows(), right.num_rows());
         debug_assert!(live.is_none_or(|live| live.len() == left.num_rows()));
-        self.walk_struct(
-            &mut Vec::new(),
+        let (left, right) = (
             &StructArray::from(left.clone()),
             &StructArray::from(right.clone()),
-            live,
         );
+        let found_before = self.missing.is_some();
+        self.walk_struct(&mut Vec::new(), left, right, live);
+        if !found_before && self.missing.is_some() {
+            // Below a list the walk sees items and not rows, so look at the rows of
+            // this batch one by one. This happens once, for a table that is refused.
+            let missing_in = |row: usize| {
+                let mut check = Self {
+                    left_fields: self.left_fields.clone(),
+                    right_fields: self.right_fields.clone(),
+                    rows: self.rows + row,
+                    ..Default::default()
+                };
+                let live = live.map(|live| live.slice(row, 1));
+                let (left, right) = (left.slice(row, 1), right.slice(row, 1));
+                check.walk_struct(&mut Vec::new(), &left, &right, live.as_ref());
+                check.missing
+            };
+            let first = (0..left.len()).find_map(missing_in);
+            debug_assert!(first.is_some());
+            self.missing = first.or(self.missing.take());
+        }
+        self.rows += left.len();
     }
 
     /// The first pair of lists that fails the merge of everything observed.
@@ -166,6 +213,69 @@ impl ListMergeCheck {
         })
     }
 
+    /// The first row in which a required field has no value in the merged table.
+    ///
+    /// A side without a single valid list is reported by [`Self::mismatch`], also
+    /// if the merge would fail for a required field.
+    pub fn missing_value(&self) -> Option<&MissingValue> {
+        self.missing.as_ref()
+    }
+
+    /// Look for a live row in which one side's struct is null, the other's is valid,
+    /// and the null side has a required field that the other side does not have.
+    fn find_missing_value(
+        &mut self,
+        path: &[String],
+        left: &StructArray,
+        right: &StructArray,
+        live: Option<&NullBuffer>,
+    ) {
+        if self.missing.is_some() {
+            return;
+        }
+        let shown_by_other = |nulls: Option<&NullBuffer>, other: Option<&NullBuffer>| {
+            let Some(nulls) = nulls.filter(|nulls| nulls.null_count() > 0) else {
+                return false;
+            };
+            let mut shown = !nulls.inner();
+            for valid in [other, live].into_iter().flatten() {
+                shown = &shown & valid.inner();
+            }
+            shown.count_set_bits() > 0
+        };
+        // A field with the same name on both sides is merged further down, or written
+        // again on the right.
+        let required = |fields: &Fields, other: &Fields| {
+            let mut fields = fields.iter().filter(|field| !field.is_nullable());
+            fields
+                .find(|field| other.find(field.name()).is_none())
+                .map(|field| field.name().clone())
+        };
+        let (all_left, all_right) = (self.left_fields.as_ref(), self.right_fields.as_ref());
+        let left_fields = all_left
+            .and_then(|fields| struct_fields(fields, path))
+            .unwrap_or(left.fields());
+        let right_fields = all_right
+            .and_then(|fields| struct_fields(fields, path))
+            .unwrap_or(right.fields());
+        let (field, on_left) = if shown_by_other(left.nulls(), right.nulls())
+            && let Some(field) = required(left_fields, right_fields)
+        {
+            (field, true)
+        } else if shown_by_other(right.nulls(), left.nulls())
+            && let Some(field) = required(right_fields, left_fields)
+        {
+            (field, false)
+        } else {
+            return;
+        };
+        self.missing = Some(MissingValue {
+            path: [path, &[field]].concat(),
+            row: self.rows,
+            on_left,
+        });
+    }
+
     fn walk_struct(
         &mut self,
         path: &mut Vec<String>,
@@ -173,6 +283,7 @@ impl ListMergeCheck {
         right: &StructArray,
         live: Option<&NullBuffer>,
     ) {
+        self.find_missing_value(path, left, right, live);
         for (left_field, left_column) in left.fields().iter().zip(left.columns()) {
             let Some((index, right_field)) = right.fields().find(left_field.name()) else {
                 continue;
@@ -284,13 +395,14 @@ impl ListMergeCheck {
         else {
             unreachable!()
         };
+        let all_left = self.left_fields.as_ref();
+        let left_items_type = all_left
+            .and_then(|fields| list_items_type(fields, path))
+            .unwrap_or(left_item.data_type());
         // A side that is null here may be null in every row, and then stands in.
         let lengths_at = |row| (length(left_offsets, row), length(right_offsets, row));
         if level.left_unfilled.is_none() && left.null_count() == left.len() {
-            let all_fields = self.left_fields.as_ref();
-            let absent = all_fields.and_then(|fields| list_items_type(fields, path));
-            let absent = absent.unwrap_or(left_item.data_type());
-            level.left_unfilled = first_unfilled_row(absent, right, &runs).map(lengths_at);
+            level.left_unfilled = first_unfilled_row(left_items_type, right, &runs).map(lengths_at);
         }
         if level.right_unfilled.is_none() && right.null_count() == right.len() {
             level.right_unfilled =
@@ -308,9 +420,15 @@ impl ListMergeCheck {
             level.mismatch.get_or_insert(mismatch);
             return;
         }
-        // Only a list further down has anything to record. The items of the
-        // deleted rows differ between the sides, so each run is walked on its own.
-        if !holds_struct_list(left_item.data_type()) || !holds_struct_list(right_item.data_type()) {
+        // Only a list further down or a required field has anything to record. The
+        // items of the deleted rows differ between the sides, so each run is walked
+        // on its own.
+        let holds_lists =
+            holds_struct_list(left_item.data_type()) && holds_struct_list(right_item.data_type());
+        if !holds_lists
+            && !holds_required_field(left_items_type)
+            && !holds_required_field(right_item.data_type())
+        {
             return;
         }
         for (start, end) in runs {

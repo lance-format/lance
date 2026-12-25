@@ -1349,8 +1349,10 @@ class LanceFragment(pa.dataset.Fragment):
         These can be used in a later operation to commit the changes to the dataset.
 
         A child added to a stored ``list<struct>`` column needs lists of the same
-        length as the stored lists in every row. Otherwise this raises
-        ``ValueError`` and the new data file is removed.
+        length as the stored lists in every row. A child added to a stored struct
+        must not leave a row without a value for a required field: see
+        :meth:`lance.LanceDataset.add_columns`. Otherwise this raises ``ValueError`` and
+        the new data file is removed.
 
         Set ``return_cleanup=True`` to also return a cleanup token that owns only
         the files staged by this operation. Retain the token until the outer merge

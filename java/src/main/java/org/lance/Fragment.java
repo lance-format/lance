@@ -274,7 +274,8 @@ public class Fragment {
    * @param batchSize read batch size for zipping, or empty for the default
    * @return the fragment metadata and new schema
    * @throws IllegalArgumentException if a child added to a stored list of structs has lists of
-   *     other lengths than the stored column; the new data file is removed
+   *     other lengths than the stored column, or if a row of a struct would have no value for a
+   *     required field; the new data file is removed
    */
   public FragmentMergeResult addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
     return addColumnsFromStream(stream, null, batchSize);
@@ -291,7 +292,8 @@ public class Fragment {
    * @param batchSize read batch size, or empty for the default
    * @return the fragment metadata and new schema to commit
    * @throws IllegalArgumentException if a child added to a stored list of structs has lists of
-   *     other lengths than the stored column; the new data file is removed
+   *     other lengths than the stored column, or if a row of a struct would have no value for a
+   *     required field; the new data file is removed
    */
   public FragmentMergeResult addColumns(
       ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
