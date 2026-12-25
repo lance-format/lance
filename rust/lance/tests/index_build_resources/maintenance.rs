@@ -17,6 +17,7 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::Field;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::IndexBuildProcessStats;
+use lance::dataset::optimize::{CompactionOptions, compact_files, remapping::remap_column_index};
 use lance::index::vector::{
     PartitionArtifactBuilder, builder::IvfIndexBuilder, ivf::write_ivf_pq_file_from_existing_index,
 };
@@ -230,6 +231,97 @@ async fn scalar_remap_admission(#[case] family: &str) {
 }
 
 #[rstest::rstest]
+#[case::zonemap("zonemap", BuiltinIndexType::ZoneMap)]
+#[case::bloom_filter("bloom-filter", BuiltinIndexType::BloomFilter)]
+#[tokio::test]
+async fn zoned_remap_refuses_before_source_reads(
+    #[case] case: &str,
+    #[case] index_type: BuiltinIndexType,
+) {
+    let directory = TempStrDir::default();
+    let uri = directory.as_ref();
+    let batch = record_batch!(("value", Int32, [1, 2, 3, 4])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            max_rows_per_group: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    dataset
+        .create_index(
+            &["value"],
+            IndexType::Scalar,
+            Some(INDEX.to_owned()),
+            &ScalarIndexParams::for_builtin(index_type),
+            false,
+        )
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 4,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 1);
+    let history = dataset
+        .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.index_version, 0);
+
+    child_cases(case, uri);
+}
+
+async fn check_zoned_remap_read_admission(bounded: bool) {
+    if bounded {
+        install_policy();
+    }
+    let uri = std::env::var(SOURCE).unwrap();
+    let mut dataset = DatasetBuilder::from_uri(&uri).load().await.unwrap();
+    let version = dataset.version_id();
+    let metadata = dataset.load_index_by_name(INDEX).await.unwrap().unwrap();
+    let source_path = format!("_indices/{}/", metadata.uuid);
+    let storage = dataset.storage(None).await.unwrap();
+    storage.io_stats_incremental();
+
+    let result = remap_column_index(&mut dataset, &["value"], Some(INDEX.to_owned())).await;
+    let stats = storage.io_stats_incremental();
+    let touched_source = stats
+        .requests
+        .iter()
+        .any(|request| request.path.as_ref().contains(&source_path));
+    let reopened = DatasetBuilder::from_uri(&uri).load().await.unwrap();
+    let published = reopened.load_index_by_name(INDEX).await.unwrap().unwrap();
+    if bounded {
+        assert_unsupported(result.unwrap_err(), "index remap");
+        assert!(!touched_source, "read the source index before admission");
+        assert_eq!(stats.write_iops, 0);
+        assert_eq!(dataset.version_id(), version);
+        assert_eq!(reopened.version_id(), version);
+        assert_eq!(published.uuid, metadata.uuid);
+    } else {
+        result.unwrap();
+        assert!(touched_source, "the fixture did not exercise a source read");
+        assert!(reopened.version_id() > version);
+        assert_ne!(published.uuid, metadata.uuid);
+    }
+}
+
+#[rstest::rstest]
 #[case::lazy_merge("fts-merge")]
 #[case::partition_write("fts-write")]
 #[tokio::test]
@@ -377,6 +469,10 @@ async fn direct_maintenance_child() {
     };
     let bounded = std::env::var(POLICY).unwrap() == "1";
     match case.as_str() {
+        "zonemap" | "bloom-filter" => {
+            check_zoned_remap_read_admission(bounded).await;
+            return;
+        }
         "artifact-uri" | "artifact-store" => {
             check_partition_artifact(case == "artifact-uri", bounded).await;
             return;

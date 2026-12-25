@@ -81,6 +81,8 @@ async fn open_raw(
     else {
         return Ok(None);
     };
+    // The generic remapper checks process admission before source reads.
+    lance_index::resources::admission::check_unscoped_index_build("index remap")?;
     let details = segment
         .index_details
         .as_deref()
