@@ -14,6 +14,7 @@ use lance_core::ROW_ID;
 use lance_index::MAX_PARTITION_SIZE_FACTOR;
 use lance_index::scalar::IndexStore;
 use lance_index::scalar::inverted::METADATA_FILE;
+use lance_index::scalar::inverted::query::MatchQuery;
 use lance_index::scalar::lance_format::LanceIndexStore;
 
 #[tokio::test]
@@ -2548,4 +2549,131 @@ async fn test_append_with_rebalancing_grows_partitions(
     }
     let recall = hits as f32 / (NUM_QUERIES * K) as f32;
     assert!(recall >= 0.5, "recall@{K} = {recall}");
+}
+
+async fn fts_query_ids(dataset: &Dataset, query: FtsQuery) -> Vec<i64> {
+    let mut scan = dataset.scan();
+    scan.project(&["id"]).unwrap();
+    scan.full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["id"].as_primitive::<Int64Type>().values().to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+#[tokio::test]
+async fn test_blank_fts_details_append_optimize_and_describe() {
+    let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let initial = dataset.load_indices_by_name("ws_idx").await.unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].index_details.as_ref().unwrap().value.is_empty());
+
+    let extra = arrow_array::record_batch!(
+        ("id", Int64, [Some(4)]),
+        ("tag", Utf8, [Some("a")]),
+        ("ws", Utf8, [Some("Quick BROWN cat")])
+    )
+    .unwrap();
+    let extra_schema = extra.schema();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(extra)], extra_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("ws_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(
+        segments
+            .iter()
+            .filter(|s| s.index_details.as_ref().unwrap().value.is_empty())
+            .count(),
+        1
+    );
+
+    let match_query =
+        FtsQuery::Match(MatchQuery::new("Quick".into()).with_column(Some("ws".into())));
+    assert_eq!(fts_query_ids(&dataset, match_query).await, vec![1, 3, 4]);
+
+    let phrase_query =
+        FtsQuery::Phrase(PhraseQuery::new("Quick BROWN".into()).with_column(Some("ws".into())));
+    assert_eq!(fts_query_ids(&dataset, phrase_query).await, vec![1, 4]);
+
+    let descriptions = dataset.describe_indices(None).await.unwrap();
+    let ws_desc = descriptions.iter().find(|d| d.name() == "ws_idx").unwrap();
+    let details: serde_json::Value = serde_json::from_str(&ws_desc.details().unwrap()).unwrap();
+    assert_eq!(details["base_tokenizer"], "whitespace");
+    assert_eq!(details["lower_case"], false);
+    assert_eq!(details["stem"], false);
+    assert_eq!(details["with_position"], true);
+}
+
+#[tokio::test]
+async fn test_blank_fts_details_promote_segment() {
+    let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let ws_seg = dataset.load_indices_by_name("ws_idx").await.unwrap()[0].clone();
+
+    let promoted = dataset
+        .merge_existing_index_segments(vec![ws_seg])
+        .await
+        .unwrap();
+    let details = promoted
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<InvertedIndexDetails>()
+        .unwrap();
+    assert_eq!(details.base_tokenizer.as_deref(), Some("whitespace"));
+    assert!(details.with_position);
+    assert!(!details.lower_case);
+    assert_eq!(
+        details.posting_format_version,
+        Some(INVERTED_INDEX_VERSION_V1)
+    );
+}
+
+#[tokio::test]
+async fn test_plain_filter_ignores_unreadable_blank_fts_index() {
+    // A plain filter on another column must not read or fail on an unreadable
+    // blank-details FTS index.
+    let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
+    let ws_uuid = Dataset::open(&test_dir.path_str())
+        .await
+        .unwrap()
+        .load_indices_by_name("ws_idx")
+        .await
+        .unwrap()[0]
+        .uuid;
+    std::fs::remove_dir_all(
+        test_dir
+            .std_path()
+            .join("_indices")
+            .join(ws_uuid.to_string()),
+    )
+    .unwrap();
+
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let batch = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .filter("tag = 'a'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = batch["id"].as_primitive::<Int64Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 3]);
 }
