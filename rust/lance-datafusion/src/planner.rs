@@ -624,12 +624,15 @@ impl Planner {
         match expr {
             Expr::Column(column) => self.schema.field_with_name(&column.name).ok(),
             Expr::ScalarFunction(function) if function.name() == GetFieldFunc::default().name() => {
-                let ArrowDataType::Struct(fields) = self.field(function.args.first()?)?.data_type()
-                else {
-                    return None;
-                };
-                let name = get_as_string_scalar_opt(function.args.get(1)?)?;
-                Some(fields.find(name)?.1)
+                let (base, names) = function.args.split_first().filter(|(_, n)| !n.is_empty())?;
+                let mut field = self.field(base)?;
+                for name in names {
+                    let ArrowDataType::Struct(fields) = field.data_type() else {
+                        return None;
+                    };
+                    field = fields.find(get_as_string_scalar_opt(name)?)?.1;
+                }
+                Some(field)
             }
             _ => None,
         }
@@ -3291,6 +3294,78 @@ mod tests {
         );
     }
 
+    /// One `get_field` call can name every step to a nested field.
+    #[rstest]
+    #[case::float("st.a.f > 0.3", "get_field(st, 'a', 'f') > 0.3", [false, true])]
+    #[case::long_decimal(
+        "st.a.d = 0.10000000000000000001",
+        "get_field(st, 'a', 'd') = 0.10000000000000000001",
+        [true, false]
+    )]
+    fn test_get_field_with_several_names(
+        #[case] path: &str,
+        #[case] variadic: &str,
+        #[case] expected: [bool; 2],
+    ) {
+        fn parent(children: Vec<(&str, ArrayRef)>) -> ArrayRef {
+            let children = children.into_iter().map(|(name, array)| {
+                let field = Field::new(name, array.data_type().clone(), true);
+                (Arc::new(field), array)
+            });
+            Arc::new(StructArray::from(children.collect::<Vec<_>>()))
+        }
+        let decimals = Decimal128Array::from(vec![10_000_000_000_000_000_001, 10_i128.pow(19)])
+            .with_precision_and_scale(38, 20)
+            .unwrap();
+        let a = parent(vec![
+            (
+                "f",
+                Arc::new(Float32Array::from(vec![0.3, 0.5])) as ArrayRef,
+            ),
+            ("d", Arc::new(decimals) as ArrayRef),
+        ]);
+        let batch = RecordBatch::try_from_iter([("st", parent(vec![("a", a)]))]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        for sql in [path, variadic] {
+            let expr = planner.parse_filter(sql).unwrap();
+            let expr = planner.optimize_expr(expr).unwrap();
+            let matches = planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                matches.as_boolean(),
+                &BooleanArray::from(expected.to_vec()),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Too few arguments used to panic instead of returning an error.
+    #[rstest]
+    #[case::no_arguments("get_field() = 1", &[])]
+    #[case::no_name("get_field(st) IS NULL", &["st"])]
+    #[case::decimal_without_name("get_field(d) = 1e200", &["d"])]
+    fn test_get_field_without_name(#[case] filter: &str, #[case] columns: &[&str]) {
+        let children = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let schema = Schema::new(vec![
+            Field::new("st", DataType::Struct(children), true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+        ]);
+        let planner = Planner::new(Arc::new(schema));
+
+        let result = planner.parse_filter(filter).and_then(|expr| {
+            assert_eq!(Planner::column_names_in_expr(&expr), columns);
+            planner.optimize_expr(expr)
+        });
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("get_field requires"), "{message}");
+    }
+
     #[test]
     fn test_parse_filter_with_schema_matches_parse_filter() {
         let schema = Arc::new(Schema::new(vec![
@@ -5734,6 +5809,11 @@ mod tests {
         let mut expected = vec!["s0", child, nested];
         expected.sort_unstable();
         assert_eq!(columns, expected);
+
+        // A call that names several fields reads all of the first one.
+        let args = vec![Expr::Column(Column::from_name(root)), lit("s1"), lit("s2")];
+        let several = datafusion_functions::core::get_field().call(args);
+        assert_eq!(Planner::column_names_in_expr(&several.field("s3")), [child]);
     }
 
     #[test]
