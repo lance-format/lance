@@ -307,6 +307,22 @@ pub fn index_details_type_name(type_url: &str) -> Option<&str> {
     (!name.is_empty() && !name.starts_with('.')).then_some(name)
 }
 
+fn is_same_details_type(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if let Some(kind) = IndexDetailsType::from_url(left) {
+        return IndexDetailsType::from_url(right) == Some(kind);
+    }
+    match (
+        index_details_type_name(left),
+        index_details_type_name(right),
+    ) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum RowIdDomain {
     StableIds,
@@ -644,6 +660,22 @@ impl IndexMetadata {
     /// ```
     pub fn declares_same_fields(&self, other: &Self) -> bool {
         self.keyed_fields() == other.keyed_fields() && self.covering_fields == other.covering_fields
+    }
+
+    /// Whether `other` holds the same type of index as `self`.
+    ///
+    /// Compare types with this and not by type URL. Some releases wrote the
+    /// details of one built-in type under another protobuf package: 0.36 wrote
+    /// `lance.index.pb.BTreeIndexDetails` where others write
+    /// `lance.table.BTreeIndexDetails`. An index can have segments of both.
+    ///
+    /// Segments without details only match each other.
+    pub fn declares_same_type(&self, other: &Self) -> bool {
+        match (&self.index_details, &other.index_details) {
+            (Some(left), Some(right)) => is_same_details_type(&left.type_url, &right.type_url),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Every field whose change can leave this index stale: [`Self::fields`],
@@ -1782,6 +1814,59 @@ mod tests {
 
         assert_eq!(left.declares_same_fields(&right), same);
         assert_eq!(right.declares_same_fields(&left), same);
+    }
+
+    #[rstest]
+    #[case::same(
+        Some("/lance.table.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::v036_scalar(
+        Some("/lance.index.pb.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::older_vector(
+        Some("/lance.table.VectorIndexDetails"),
+        Some("/lance.index.pb.VectorIndexDetails"),
+        true
+    )]
+    #[case::authority(
+        Some("type.googleapis.com/lance.table.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::plugin(Some("/acme.MyIndexDetails"), Some("/acme.myindexdetails"), true)]
+    #[case::other_type(
+        Some("/lance.table.BTreeIndexDetails"),
+        Some("/lance.table.BitmapIndexDetails"),
+        false
+    )]
+    #[case::other_plugin_package(
+        Some("/acme.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        false
+    )]
+    #[case::one_without_details(Some("/lance.table.BTreeIndexDetails"), None, false)]
+    #[case::both_without_details(None, None, true)]
+    fn test_declares_same_type(
+        #[case] left: Option<&str>,
+        #[case] right: Option<&str>,
+        #[case] same: bool,
+    ) {
+        let [left, right] = [left, right].map(|type_url| IndexMetadata {
+            index_details: type_url.map(|type_url| {
+                Arc::new(prost_types::Any {
+                    type_url: type_url.to_string(),
+                    value: vec![],
+                })
+            }),
+            ..index_metadata_with(vec![7], vec![])
+        });
+
+        assert_eq!(left.declares_same_type(&right), same);
+        assert_eq!(right.declares_same_type(&left), same);
     }
 
     /// The dependency set is the same whether or not `fields` repeats the
