@@ -1528,6 +1528,185 @@ async fn test_copy_of_detached_version_is_rejected(
     assert_eq!(copied.count_rows(None).await.unwrap(), 15);
 }
 
+#[rstest]
+#[case::earlier(true, true, 1.into())]
+#[case::tag(true, false, "release".into())]
+#[case::added(false, true, 1.into())]
+#[case::held_without_uuid(false, false, 2.into())]
+#[case::earlier_without_uuid(false, false, 1.into())]
+#[case::tag_without_uuid(false, false, "release".into())]
+#[tokio::test]
+async fn clone_rejects_replaced_source(
+    #[case] original: bool,
+    #[case] replacement: bool,
+    #[case] reference: Ref,
+) {
+    let dir = TempDir::default();
+    let path = dir.std_path().join("source");
+    let write = async |start, enable_table_uuid| {
+        let mut ds = Dataset::write(
+            id_rows(start, 2),
+            path.to_str().unwrap(),
+            Some(WriteParams {
+                enable_table_uuid,
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.append(id_rows(start + 2, 1), None).await.unwrap();
+        ds.tags().create("release", 1).await.unwrap();
+        ds
+    };
+    let original_table = write(10, original).await;
+    let target = dir.std_path().join("target");
+    let uri = target.to_str().unwrap();
+    let preview = original_table
+        .explain_deep_clone(uri, reference.clone(), None)
+        .await
+        .unwrap();
+    // Keep the preview's version out of the stale handle's session cache.
+    let mut stale = Dataset::open(path.to_str().unwrap()).await.unwrap();
+    std::fs::rename(&path, dir.std_path().join("old")).unwrap();
+    let mut current = write(90, replacement).await;
+
+    for result in [
+        stale
+            .explain_deep_clone(uri, reference.clone(), None)
+            .await
+            .map(|_| ()),
+        stale
+            .shallow_clone(uri, reference.clone(), None)
+            .await
+            .map(|_| ()),
+        stale
+            .deep_clone(uri, reference.clone(), None)
+            .await
+            .map(|_| ()),
+        stale
+            .deep_clone_with_resume(uri, reference.clone(), None, true)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(Error::RefConflict { .. })),
+            "{result:?}"
+        );
+    }
+    assert!(!target.exists());
+    let cloned = current.deep_clone(uri, reference, None).await.unwrap();
+    let rows = if preview.version == 1 { 2 } else { 3 };
+    assert_eq!(
+        cloned.count_rows(Some("id >= 90".into())).await.unwrap(),
+        rows
+    );
+    if replacement {
+        assert_ne!(cloned.uuid().unwrap(), current.uuid().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn clone_rechecks_source_before_publication() {
+    let dir = TempDir::default();
+    let path = dir.std_path().join("source");
+    let uri = path.to_str().unwrap();
+    let target = dir.std_path().join("target");
+    let source = Dataset::write(id_rows(10, 2), uri, None).await.unwrap();
+    let held = source.table_view().to_table();
+    let clone = Operation::Clone {
+        is_shallow: true,
+        ref_name: None,
+        ref_version: 1,
+        ref_path: source.uri().to_owned(),
+        branch_name: None,
+    };
+    std::fs::rename(&path, dir.std_path().join("old")).unwrap();
+    Dataset::write(id_rows(90, 2), uri, None).await.unwrap();
+    let result = CommitBuilder::new(target.to_str().unwrap())
+        .execute_with_initial_history_lock(Transaction::new(1, clone, None), None, Some(&held))
+        .await;
+    assert!(
+        matches!(result, Err(Error::RefConflict { .. })),
+        "{result:?}"
+    );
+    assert!(Dataset::open(target.to_str().unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn deep_clone_rejects_changed_index_section() {
+    use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+    use lance_index::{IndexType, metrics::NoOpMetricsCollector, scalar::ScalarIndexParams};
+
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}/source", dir.path_str());
+    let mut source = Dataset::write(id_rows(0, 2), &uri, None).await.unwrap();
+    let mut index = source
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let version = source.version().version;
+    let original = index.uuid;
+    let clean = format!("{}/clean", dir.path_str());
+    source.deep_clone(&clean, version, None).await.unwrap();
+    Dataset::open(&clean)
+        .await
+        .unwrap()
+        .open_scalar_index("id", &original, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+
+    // Change only the index UUID. The manifest still points at the same offset.
+    index.uuid = uuid::Uuid::new_v4();
+    let replacement = source.table_state.base.clone().join("replacement.manifest");
+    let transaction = source.read_transaction().await.unwrap().unwrap();
+    let mut manifest = source.manifest().clone();
+    write_manifest_file_to_path(
+        &source.table_state.storage,
+        &mut manifest,
+        Some(vec![index]),
+        &replacement,
+        Some(
+            lance_table::format::pb::Transaction::try_from(&transaction)
+                .unwrap()
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(&manifest, source.manifest());
+
+    let path = source.manifest_location().path.clone();
+    let original = original.to_string();
+    let mut policy = ProxyBackendPolicy::new();
+    policy.set_before_policy(
+        "change_index",
+        Arc::new(move |method, key| {
+            if method == "list" && key.filename() == Some(original.as_str()) {
+                std::fs::rename(to_local_path(&replacement), to_local_path(&path))?;
+            }
+            Ok(())
+        }),
+    );
+    let mut source = source
+        .with_backend_wrappers([Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
+    let target = format!("{}/target", dir.path_str());
+    let result = source.deep_clone(&target, version, None).await;
+    assert!(
+        matches!(result, Err(Error::RefConflict { .. })),
+        "{result:?}"
+    );
+    assert!(Dataset::open(&target).await.is_err());
+}
+
 /// The commit API takes the clone source as plain fields, so the check cannot
 /// rely on `shallow_clone` having resolved the reference.
 #[tokio::test]

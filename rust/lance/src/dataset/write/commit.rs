@@ -441,6 +441,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_deep_clone_indices(mut self, indices: &'a [IndexMetadata]) -> Self {
+        self.inner = self.inner.with_deep_clone_indices(indices);
+        self.with_deep_clone_files_copied()
+    }
+
     /// Opt in to committing an action-based transaction.
     ///
     /// Transaction V2 -- a [`Transaction`] whose operation is a
