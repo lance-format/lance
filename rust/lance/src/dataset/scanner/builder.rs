@@ -2652,6 +2652,7 @@ mod tests {
             index.index_details = Some(Arc::new(vector_index_details(
                 &VectorIndexParams::ivf_flat(1, DistanceType::L2),
                 None,
+                None,
             )));
             let transaction = Transaction::new(
                 dataset.manifest.version,

@@ -14,10 +14,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use lance_file::reader::FileReaderOptions;
-use lance_index::pb::VectorIndexDetails;
 use lance_index::pb::VectorMetricType;
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
+use lance_index::pb::{CoarseRoutingIdentity, VectorIndexDetails};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
@@ -88,9 +88,11 @@ enum CompressionDetailsJson {
 /// `built_target` is the vectors per partition the build settled on, which
 /// `params` may not carry: an index built from a partition count or centroids
 /// records the size they gave. A target in `params` wins.
+/// The optional routing identity describes the final model and its output segment.
 pub fn vector_index_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
+    coarse_routing_identity: Option<CoarseRoutingIdentity>,
 ) -> prost_types::Any {
     let metric_type = match params.metric_type {
         lance_linalg::distance::DistanceType::L2 => VectorMetricType::L2,
@@ -170,7 +172,7 @@ pub fn vector_index_details(
         hnsw_index_config,
         compression,
         runtime_hints,
-        coarse_routing_identity: None,
+        coarse_routing_identity,
     };
     prost_types::Any::from_msg(&details).unwrap()
 }
@@ -1296,7 +1298,7 @@ mod tests {
             },
         );
 
-        let any = vector_index_details(&params, None);
+        let any = vector_index_details(&params, None, None);
         let details = any.to_msg::<VectorIndexDetails>().unwrap();
         assert_eq!(
             details
@@ -1413,7 +1415,7 @@ mod tests {
         );
         params.skip_transpose = true;
 
-        let any = vector_index_details(&params, None);
+        let any = vector_index_details(&params, None, None);
         let details = any.to_msg::<VectorIndexDetails>().unwrap();
         assert_eq!(
             details.runtime_hints.get("lance.hnsw.prefetch_distance"),
@@ -1466,7 +1468,7 @@ mod tests {
         };
         let params = VectorIndexParams::ivf_hnsw(DistanceType::L2, IvfBuildParams::default(), hnsw);
 
-        let any = vector_index_details(&params, None);
+        let any = vector_index_details(&params, None, None);
         let details = any.to_msg::<VectorIndexDetails>().unwrap();
         assert_eq!(
             details.runtime_hints.get("lance.hnsw.prefetch_distance"),
@@ -1504,7 +1506,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let any = vector_index_details(&params, None);
+        let any = vector_index_details(&params, None, None);
         let json = vector_details_as_json(&any).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["runtime_hints"]["lance.ivf.max_iters"], "100");
@@ -1608,7 +1610,7 @@ mod tests {
 
         let params = build_roundtrip_params(combo, metric);
 
-        let any = vector_index_details(&params, None);
+        let any = vector_index_details(&params, None, None);
         let restored = vector_params_from_details(&any)
             .expect("non-empty details should round-trip to params");
 

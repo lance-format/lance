@@ -595,6 +595,7 @@ async fn test_cosine_pq_sq_scanner_scales_scores_and_bounds(
             Arc::new(crate::index::vector::details::vector_index_details(
                 &VectorIndexParams::ivf_flat(1, MetricType::Cosine),
                 Some(X.len()),
+                None,
             ))
         });
         let modified = lance_table::format::IndexMetadata {

@@ -15,6 +15,7 @@ use lance_core::utils::address::RowAddress;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use prost::Message;
+use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -388,7 +389,106 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
         .is_some_and(|version| index_version >= version)
 }
 
+// lance-index depends on lance-table. Read just the binding in index.proto's
+// CoarseRoutingIdentity so remapping also preserves unknown nested fields.
+fn routing_uuid_offset(identity: &[u8], source: Uuid) -> Option<usize> {
+    const SEGMENT_UUID: u32 = 1;
+    const FINGERPRINT: u32 = 2;
+    let mut remaining = identity;
+    let mut uuid_offset = None;
+    let mut has_digest = false;
+    while !remaining.is_empty() {
+        let (tag, wire) = decode_key(&mut remaining).ok()?;
+        if !matches!(tag, SEGMENT_UUID | FINGERPRINT) {
+            skip_field(wire, tag, &mut remaining, DecodeContext::default()).ok()?;
+            continue;
+        }
+        if wire != WireType::LengthDelimited {
+            return None;
+        }
+        let len = prost::decode_length_delimiter(&mut remaining).ok()?;
+        let offset = identity.len() - remaining.len();
+        let (bytes, rest) = remaining.split_at_checked(len)?;
+        remaining = rest;
+        match tag {
+            SEGMENT_UUID if uuid_offset.is_none() && bytes == source.as_bytes() => {
+                uuid_offset = Some(offset);
+            }
+            FINGERPRINT if !has_digest && len == 32 => has_digest = true,
+            _ => return None,
+        }
+    }
+    uuid_offset.filter(|_| has_digest)
+}
+
 impl IndexMetadata {
+    /// Preserve the source details across a row-address remap. Only the UUID
+    /// of a valid IVF routing identity changes. Stale or malformed identities
+    /// are removed when the enclosing fields can be read. Missing details stay absent.
+    ///
+    /// ```
+    /// # use lance_table::format::IndexMetadata;
+    /// # fn example(source: &IndexMetadata) {
+    /// assert_eq!(source.remapped_index_details(source.uuid), source.index_details);
+    /// # }
+    /// ```
+    pub fn remapped_index_details(&self, new_id: Uuid) -> Option<Arc<prost_types::Any>> {
+        const COARSE_ROUTING_IDENTITY: u32 = 10;
+        let source = self.index_details.as_ref()?;
+        if self.uuid == new_id
+            || index_details_type_name(&source.type_url)
+                != Some("lance.index.pb.VectorIndexDetails")
+        {
+            return Some(source.clone());
+        }
+
+        // Only a physical merge may replace the configuration. Keep opaque
+        // details intact when their protobuf framing cannot be read.
+        let mut remaining = source.value.as_slice();
+        let mut identities = Vec::new();
+        let mut binding = None;
+        while !remaining.is_empty() {
+            let start = source.value.len() - remaining.len();
+            let Ok((tag, wire)) = decode_key(&mut remaining) else {
+                return Some(source.clone());
+            };
+            if tag == COARSE_ROUTING_IDENTITY && wire == WireType::LengthDelimited {
+                let Ok(len) = prost::decode_length_delimiter(&mut remaining) else {
+                    return Some(source.clone());
+                };
+                let offset = source.value.len() - remaining.len();
+                let Some((identity, rest)) = remaining.split_at_checked(len) else {
+                    return Some(source.clone());
+                };
+                remaining = rest;
+                identities.push(start..offset + len);
+                binding = routing_uuid_offset(identity, self.uuid).map(|pos| offset + pos);
+            } else if skip_field(wire, tag, &mut remaining, DecodeContext::default()).is_err() {
+                return Some(source.clone());
+            }
+        }
+        if identities.is_empty() {
+            return Some(source.clone());
+        }
+        let mut value = Vec::with_capacity(source.value.len());
+        if let Some(offset) = binding.filter(|_| identities.len() == 1) {
+            value.extend_from_slice(&source.value);
+            value[offset..offset + 16].copy_from_slice(new_id.as_bytes());
+        } else {
+            // Never make a stale binding valid by adopting its UUID.
+            let mut start = 0;
+            for range in identities {
+                value.extend_from_slice(&source.value[start..range.start]);
+                start = range.end;
+            }
+            value.extend_from_slice(&source.value[start..]);
+        }
+        Some(Arc::new(prost_types::Any {
+            type_url: source.type_url.clone(),
+            value,
+        }))
+    }
+
     /// Returns the run-optimized serialized size of this fragment bitmap.
     ///
     /// Fragment bitmaps are run-optimized before they are persisted. This method

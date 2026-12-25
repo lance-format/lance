@@ -1075,16 +1075,15 @@ impl Transaction {
                 replacement.base_id = None;
                 replacement.local_fragment_aliases.clear();
             }
-            // Independent remaps preserve the source's historical metadata. Only
-            // a physical merge publishes a new segment's details and version,
-            // and a merged segment is a new object: it carries neither the
-            // first source's clustering reference nor its metadata.
+            // Only a physical merge replaces the configuration and clears source labels.
             if replacements.len() > 1 {
                 replacement.index_details =
                     Some(Arc::new(rewritten_index.new_index_details.clone()));
                 replacement.index_version = rewritten_index.new_index_version as i32;
                 replacement.clustering_id = None;
                 replacement.metadata = Default::default();
+            } else {
+                replacement.index_details = first_source.remapped_index_details(replacement.uuid);
             }
             // A remapped segment has the minor version its writer stated, not
             // the one it inherited from the segment it was copied from.
@@ -2033,10 +2032,18 @@ mod tests {
         assert!(indices[0].metadata.is_empty());
     }
 
-    /// A single-source remap is the same segment under a new UUID: it keeps
-    /// its clustering reference and metadata.
-    #[test]
-    fn test_handle_rewrite_indices_single_source_remap_keeps_labels() {
+    /// Single-source remaps preserve labels and all configuration, including
+    /// fields unknown to this writer. Only a valid routing binding changes.
+    #[rstest]
+    #[case::valid(Some(1), 32, Some(2))]
+    #[case::stale_matches_destination(Some(2), 32, None)]
+    #[case::short_digest(Some(1), 31, None)]
+    #[case::absent(None, 0, None)]
+    fn test_handle_rewrite_indices_single_source_remap(
+        #[case] binding: Option<u128>,
+        #[case] digest_len: usize,
+        #[case] expected_binding: Option<u128>,
+    ) {
         let mut source = create_test_index(
             "vector_idx",
             1,
@@ -2044,16 +2051,35 @@ mod tests {
             Some(RoaringBitmap::from_iter([1])),
             true,
         );
+        source.uuid = Uuid::from_u128(1);
+        let new_id = Uuid::from_u128(2);
+        let type_url = "type.googleapis.com/lance.index.pb.VectorIndexDetails";
+        let details = |binding: Option<u128>| {
+            // Write the digest before the UUID, with unknown fields at both levels.
+            let mut value = vec![0x08, 0x01];
+            if let Some(id) = binding {
+                let mut identity = Vec::new();
+                prost::encoding::bytes::encode(2, &vec![0xab; digest_len], &mut identity);
+                identity.extend([0x18, 0x01]);
+                prost::encoding::bytes::encode(1, &id.to_be_bytes().to_vec(), &mut identity);
+                prost::encoding::bytes::encode(10, &identity, &mut value);
+            }
+            value.extend([0x98, 0x06, 0x01]);
+            prost_types::Any {
+                type_url: type_url.into(),
+                value,
+            }
+        };
+        source.index_details = Some(Arc::new(details(binding)));
         source.clustering_id = Some(1);
         source.metadata = HashMap::from([("org.example.k".to_string(), "a".to_string())]);
-        let old_id = source.uuid;
-        let new_id = Uuid::new_v4();
         let rewritten_indices = vec![RewrittenIndex {
-            old_id,
+            old_id: source.uuid,
             new_id,
+            // A custom remapper cannot replace the source metric or drop unknown fields.
             new_index_details: prost_types::Any {
-                type_url: "type.googleapis.com/lance.index.VectorIndexDetails".to_string(),
-                value: vec![],
+                type_url: type_url.into(),
+                value: vec![0x08, 0x02],
             },
             new_index_version: 1,
             new_index_files: None,
@@ -2067,6 +2093,10 @@ mod tests {
         Transaction::handle_rewrite_indices(&mut indices, &rewritten_indices, &groups).unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].uuid, new_id);
+        assert_eq!(
+            indices[0].index_details.as_deref(),
+            Some(&details(expected_binding))
+        );
         assert_eq!(indices[0].clustering_id, Some(1));
         assert_eq!(
             indices[0].metadata,

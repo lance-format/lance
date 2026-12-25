@@ -69,6 +69,7 @@ use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::FragReuseGroup;
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
@@ -1607,9 +1608,24 @@ async fn check_vector_remap_and_trim(
         remapped.uuid, original_uuid,
         "index should have been physically remapped"
     );
+    let mut expected = original
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<VectorIndexDetails>()
+        .unwrap();
+    let identity = expected.coarse_routing_identity.as_mut().unwrap();
+    assert_eq!(identity.segment_uuid.as_slice(), original_uuid.as_bytes());
+    identity.segment_uuid = remapped.uuid.as_bytes().to_vec();
     assert_eq!(
-        remapped.index_details, original.index_details,
-        "a remap keeps the index's details"
+        remapped
+            .index_details
+            .as_ref()
+            .unwrap()
+            .to_msg::<VectorIndexDetails>()
+            .unwrap(),
+        expected,
+        "a remap keeps the model and binds it to the new segment"
     );
     if let Some(meta) = dataset
         .load_index_by_name(FRAG_REUSE_INDEX_NAME)

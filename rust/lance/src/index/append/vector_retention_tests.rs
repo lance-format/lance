@@ -1240,6 +1240,7 @@ async fn test_h1_without_admission_nonzero_cache_cold_warm_and_release() {
             RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
         ),
         None,
+        None,
     ));
     let mut mismatched_indices = rq_ds.load_indices().await.unwrap().as_ref().clone();
     for meta in &mut mismatched_indices {

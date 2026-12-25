@@ -155,6 +155,7 @@ use super::segment::{
     segment_has_vector_details, segment_has_zonemap_details, segment_is_behind,
     unsupported_index_version, validate_segment_metadata,
 };
+use super::vector::coarse_quantizer::with_fingerprint;
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::descriptor::{
     PhysicalVectorSegmentDescriptor, check_vector_descriptors_compatibility,
@@ -1393,6 +1394,7 @@ async fn train_model_segment(
         index_details: Some(Arc::new(vector_index_details(
             params,
             built.target_partition_size,
+            built.coarse_quantizer_fingerprint.map(|fp| fp.bind(uuid)),
         ))),
         // A freshly trained model segment is built from the dataset the way
         // any new index is, so it is labelled the same way.
@@ -1887,6 +1889,7 @@ async fn merge_vector_segments(
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
     let super::vector::ivf::VectorIndexOptimizeResult {
         uuid,
+        coarse_quantizer_fingerprint,
         indices_merged: merged_count,
         files,
         refreshed_at,
@@ -1926,11 +1929,11 @@ async fn merge_vector_segments(
         // Split plans exclude legacy writers and tagged histories. The writer
         // drops postings from fragments retired at the plan's read version.
         fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
-        index_details: last.index_details.clone().or_else(|| {
-            Some(Arc::new(
-                super::vector::details::vector_index_details_default(),
-            ))
-        }),
+        index_details: Some(Arc::new(with_fingerprint(
+            last.index_details.as_deref(),
+            uuid,
+            coarse_quantizer_fingerprint,
+        )?)),
         index_version: last.index_version,
         created_at: Some(Utc::now()),
         base_id: None,
@@ -2215,6 +2218,7 @@ mod tests {
     };
     use crate::index::provenance::STAGED_COVERAGE_FILE;
     use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
+    use crate::index::vector::coarse_quantizer::{CoarseQuantizerFingerprint, common_fingerprint};
     use crate::session::Session;
 
     #[rstest::rstest]
@@ -2710,6 +2714,7 @@ mod tests {
         assert_eq!(dataset.manifest.version, before_commit + 1);
         let segments = segments(&dataset, VECTOR_INDEX).await;
         assert_eq!(segments.len(), 3);
+        assert!(common_fingerprint(&segments).is_some());
         assert_eq!(coverage(&segments), RoaringBitmap::from_iter(0u32..=5));
         assert_eq!(indexed_rows(&dataset, &segments).await, 2000);
 
@@ -2808,6 +2813,7 @@ mod tests {
             vec![(0, vec![0]), (1, vec![1]), (2, vec![2, 3])]
         );
         let model = &plan.tasks[0].reference;
+        let fingerprint = CoarseQuantizerFingerprint::from_metadata(model).unwrap();
         assert_ne!(model.uuid, original);
         assert_eq!(model.fragment_bitmap, Some(RoaringBitmap::new()));
         // The model segment carries the trained model only: no rows, no graphs.
@@ -2829,6 +2835,7 @@ mod tests {
             .unwrap();
         let rebuilt = segments(&dataset, VECTOR_INDEX).await;
         assert_eq!(rebuilt.len(), 1);
+        assert_eq!(common_fingerprint(&rebuilt), Some(fingerprint));
         assert_ne!(rebuilt[0].uuid, original);
         assert_eq!(coverage(&rebuilt), RoaringBitmap::from_iter([0u32]));
 

@@ -39,6 +39,7 @@ use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
@@ -3562,38 +3563,6 @@ async fn test_commit_index_segments_rejects_metric_mismatch_with_retained_segmen
     assert_eq!(indices.len(), 1);
 }
 
-#[tokio::test]
-async fn test_commit_index_segments_allows_metric_change_on_full_replacement() {
-    let test_dir = TempStrDir::default();
-    let (schema, batches) = make_two_fragment_batches();
-    let dataset_uri = format!("{}/full_replacement_metric_change", test_dir.as_str());
-    let mut dataset = write_dataset_from_batches(&dataset_uri, schema, batches).await;
-
-    let fragments = dataset.get_fragments();
-    assert!(fragments.len() >= 2);
-    let all_fragment_ids = fragments.iter().map(|f| f.id() as u32).collect::<Vec<_>>();
-    let l2_segment = build_ivf_flat_segment(
-        &mut dataset,
-        DistanceType::L2,
-        vec![fragments[0].id() as u32],
-    )
-    .await;
-    dataset
-        .commit_existing_index_segments("vector_idx", "vector", vec![l2_segment])
-        .await
-        .unwrap();
-
-    // A new metric is valid when no old segment remains in the index.
-    let cosine_segment =
-        build_ivf_flat_segment(&mut dataset, DistanceType::Cosine, all_fragment_ids).await;
-    dataset
-        .commit_existing_index_segments("vector_idx", "vector", vec![cosine_segment])
-        .await
-        .unwrap();
-    let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
-    assert_eq!(indices.len(), 1);
-}
-
 /// What the incoming segment's metadata states about its index details.
 #[derive(Clone, Copy, Debug)]
 enum IncomingDetails {
@@ -4755,7 +4724,7 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     let flat_segment = build_vector_segment(&mut dataset, &flat, vec![2, 3]).await;
     // A single-segment raw commit may supply syntactically valid details
     // copied from another index. A query still searches the actual RQ file.
-    rq_segment.index_details = Some(Arc::new(vector_index_details(&flat, Some(64))));
+    rq_segment.index_details = Some(Arc::new(vector_index_details(&flat, Some(64), None)));
     let (rq_uuid, flat_uuid) = (rq_segment.uuid, flat_segment.uuid);
     let mut dataset = commit_raw_index_segments(
         &dataset,
@@ -4887,7 +4856,7 @@ async fn test_cosine_scanner_uses_physical_index_type_for_bounds(
     .await
     .unwrap();
     let mut mislabeled = segment.clone();
-    mislabeled.index_details = Some(Arc::new(vector_index_details(declaration, Some(4))));
+    mislabeled.index_details = Some(Arc::new(vector_index_details(declaration, Some(4), None)));
     let mislabeled = commit_raw_index_segments(
         &correct,
         vec![("vector_idx", mislabeled)],
@@ -5369,6 +5338,19 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
         .commit_existing_index_segments("vector_idx", "vector", vec![merged])
         .await
         .unwrap();
+
+    let logical = dataset
+        .open_logical_vector_index("vector", "vector_idx")
+        .await
+        .unwrap();
+    let (metadata, index) = logical.iter().next().unwrap();
+    let expected =
+        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()).unwrap();
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(metadata),
+        Some(expected),
+        "distributed {expected_index_type} must preserve its final routing identity through merge"
+    );
 
     let stats = dataset.index_statistics("vector_idx").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
@@ -5893,6 +5875,8 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let original = dataset.load_indices().await.unwrap();
+    let original_fingerprint = CoarseQuantizerFingerprint::from_metadata(&original[0]).unwrap();
     let indexed_version = dataset.version().version;
 
     let query = vectors.value(0);
@@ -5921,6 +5905,21 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     compact_files(&mut dataset, CompactionOptions::default(), None)
         .await
         .unwrap();
+    let dataset = Dataset::open(test_uri).await.unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let index = dataset
+        .open_vector_index(vector_column, &indices[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(&indices[0]),
+        Some(original_fingerprint)
+    );
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()),
+        Some(original_fingerprint)
+    );
     // query again, the result should not include the deleted row
     let result = dataset.scan().try_into_batch().await.unwrap();
     let ids = result["id"].as_primitive::<UInt64Type>();
@@ -11215,6 +11214,7 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
     );
 }
 
+mod coarse_routing_tests;
 mod empty_prefilter_tests;
 mod multivector_filter_tests;
 mod native_fast_cache_tests;

@@ -262,17 +262,11 @@ pub(crate) async fn remap_index_with_budget(
         )
         .await?;
 
-        (
-            // A remap keeps the IVF model, quantizer and sub-index; only row
-            // addresses change, so the details carry over.
-            matched
-                .index_details
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(vector_index_details_default),
-            index_version,
-            files,
-        )
+        let details = matched
+            .remapped_index_details(new_id)
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_else(vector_index_details_default);
+        (details, index_version, files)
     } else {
         let generic = match dataset
             .open_generic_index(&field_path, index_id, &NoOpMetricsCollector)

@@ -22,9 +22,9 @@ use crate::{
         scalar::build_scalar_index,
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
-            LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
-            build_empty_vector_index, build_filtered_vector_index, build_vector_index,
-            vector_index_version_for,
+            BuiltVectorSegment, LANCE_VECTOR_INDEX, StageParams, VectorIndexParams,
+            build_distributed_vector_index, build_empty_vector_index, build_filtered_vector_index,
+            build_vector_index, vector_index_version_for,
         },
     },
 };
@@ -676,12 +676,12 @@ fn execute_segment<'a>(
 
                 let effective_fragments =
                     effective_vector_fragments(dataset, options.fragments.as_deref());
-                let (files, built_target) = if train {
+                let built = if train {
                     // Only vector index builds consume the fragment reuse index during build.
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
                     if let Some(fragments) = effective_fragments.as_deref() {
                         if vector_params_have_precomputed_ivf(vec_params) {
-                            let (segment_uuid, files) = Box::pin(build_distributed_vector_index(
+                            let (segment_uuid, output) = Box::pin(build_distributed_vector_index(
                                 dataset,
                                 column,
                                 vector_label,
@@ -693,9 +693,13 @@ fn execute_segment<'a>(
                             ))
                             .await?;
                             output_index_uuid = segment_uuid;
-                            (files, None)
+                            BuiltVectorSegment {
+                                files: output.summary.files,
+                                target_partition_size: None,
+                                coarse_quantizer_fingerprint: output.coarse_quantizer_fingerprint,
+                            }
                         } else {
-                            let built = Box::pin(build_filtered_vector_index(
+                            Box::pin(build_filtered_vector_index(
                                 dataset,
                                 column,
                                 vector_label,
@@ -705,11 +709,10 @@ fn execute_segment<'a>(
                                 fragments,
                                 progress.clone(),
                             ))
-                            .await?;
-                            (built.files, built.target_partition_size)
+                            .await?
                         }
                     } else {
-                        let built = Box::pin(build_vector_index(
+                        Box::pin(build_vector_index(
                             dataset,
                             column,
                             vector_label,
@@ -718,8 +721,7 @@ fn execute_segment<'a>(
                             fri,
                             progress.clone(),
                         ))
-                        .await?;
-                        (built.files, built.target_partition_size)
+                        .await?
                     }
                 } else {
                     let files = build_empty_vector_index(
@@ -730,12 +732,22 @@ fn execute_segment<'a>(
                         vec_params,
                     )
                     .await?;
-                    (files, None)
+                    BuiltVectorSegment {
+                        files,
+                        target_partition_size: None,
+                        coarse_quantizer_fingerprint: None,
+                    }
                 };
                 (
-                    vector_index_details(vec_params, built_target),
+                    vector_index_details(
+                        vec_params,
+                        built.target_partition_size,
+                        built
+                            .coarse_quantizer_fingerprint
+                            .map(|fp| fp.bind(output_index_uuid)),
+                    ),
                     index_version,
-                    files,
+                    built.files,
                 )
             }
             (IndexType::Vector, name)
@@ -1634,6 +1646,7 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
+    use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
@@ -1652,6 +1665,7 @@ mod tests {
     use lance_core::utils::{address::RowAddress, tempfile::TempStrDir};
     use lance_datagen::{self, ArrayGeneratorExt, gen_batch};
     use lance_index::optimize::OptimizeOptions;
+    use lance_index::pb::VectorIndexDetails;
     use lance_index::progress::IndexBuildProgress;
     use lance_index::scalar::{
         AnyQuery, BloomFilterQuery, FullTextSearchQuery, LabelListQuery, SargableQuery,
@@ -4792,9 +4806,23 @@ mod tests {
             .iter()
             .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
             .collect::<RoaringBitmap>();
-        let expected_merged_details = compatible_tail.last().unwrap().index_details.clone();
+        let mut expected_merged_details = compatible_tail
+            .last()
+            .unwrap()
+            .index_details
+            .as_ref()
+            .unwrap()
+            .to_msg::<VectorIndexDetails>()
+            .unwrap();
         assert_ne!(
-            independent_segment.index_details, expected_merged_details,
+            independent_segment
+                .index_details
+                .as_ref()
+                .unwrap()
+                .to_msg::<VectorIndexDetails>()
+                .unwrap()
+                .runtime_hints,
+            expected_merged_details.runtime_hints,
             "test setup must distinguish base and suffix metadata"
         );
         let mut segments = vec![independent_segment];
@@ -4831,8 +4859,20 @@ mod tests {
             merged.fragment_bitmap.as_ref().unwrap(),
             &expected_merged_fragments
         );
+        // The merged segment keeps the suffix model but owns a new UUID.
+        expected_merged_details
+            .coarse_routing_identity
+            .as_mut()
+            .unwrap()
+            .segment_uuid = merged.uuid.as_bytes().to_vec();
         assert_eq!(
-            merged.index_details, expected_merged_details,
+            merged
+                .index_details
+                .as_ref()
+                .unwrap()
+                .to_msg::<VectorIndexDetails>()
+                .unwrap(),
+            expected_merged_details,
             "merged metadata must come from the selected suffix, not an incompatible base segment"
         );
     }
@@ -6544,7 +6584,7 @@ mod tests {
                     uuid,
                     dataset.table_state.fragment_bitmap.as_ref().clone(),
                     [dataset.schema().field("vector").unwrap().id],
-                    Arc::new(vector_index_details(&params, None)),
+                    Arc::new(vector_index_details(&params, None, None)),
                     IndexType::IvfHnswFlat.version(),
                     source_dataset_version,
                     vec![],
@@ -6570,7 +6610,7 @@ mod tests {
                     Uuid::new_v4(),
                     dataset.table_state.fragment_bitmap.as_ref().clone(),
                     [dataset.schema().field("vector").unwrap().id],
-                    Arc::new(vector_index_details(&params, None)),
+                    Arc::new(vector_index_details(&params, None, None)),
                     IndexType::IvfHnswFlat.version(),
                     dataset.manifest.version + 1,
                     vec![],
@@ -6601,10 +6641,7 @@ mod tests {
             );
         let mut dataset = Dataset::write(reader, &dataset_uri, None).await.unwrap();
 
-        let params = VectorIndexParams::with_ivf_flat_params(
-            DistanceType::L2,
-            prepare_vector_ivf(&dataset, "vector").await,
-        );
+        let params = VectorIndexParams::ivf_flat(4, DistanceType::L2);
 
         let committed = dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, false)
@@ -6622,6 +6659,7 @@ mod tests {
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].uuid, committed.uuid);
+        assert!(CoarseQuantizerFingerprint::from_metadata(&loaded[0]).is_some());
         assert!(
             loaded[0]
                 .files
