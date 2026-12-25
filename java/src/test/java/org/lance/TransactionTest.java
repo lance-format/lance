@@ -28,12 +28,15 @@ import org.lance.operation.DataOverlay;
 import org.lance.operation.DataReplacement;
 import org.lance.operation.Delete;
 import org.lance.operation.KeyExistenceFilter;
+import org.lance.operation.Merge;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
+import org.lance.operation.Project;
 import org.lance.operation.ReserveFragments;
 import org.lance.operation.Restore;
 import org.lance.operation.Rewrite;
 import org.lance.operation.RewrittenIndex;
+import org.lance.operation.SchemaOperation;
 import org.lance.operation.Update;
 import org.lance.operation.UpdateBases;
 import org.lance.operation.UpdateMemWalState;
@@ -1320,6 +1323,112 @@ public class TransactionTest {
           assertEquals(123, readFile.getSizeBytes());
         }
       }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"Overwrite", "Merge", "Project"})
+  public void testReuseSchemaOperationAcrossCommits(String opName, @TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("reuse_" + opName).toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      Schema schema = testDataset.getSchema();
+      try (Dataset ignored = testDataset.createEmptyDataset()) {}
+      try (Dataset initial = testDataset.write(1, 5)) {
+        SchemaOperation op;
+        if ("Overwrite".equals(opName)) {
+          op =
+              Overwrite.builder()
+                  .fragments(Collections.singletonList(testDataset.createNewFragment(5)))
+                  .schema(schema)
+                  .build();
+        } else if ("Merge".equals(opName)) {
+          op =
+              Merge.builder()
+                  .fragments(Collections.singletonList(initial.getFragments().get(0).metadata()))
+                  .schema(schema)
+                  .build();
+        } else {
+          Schema reversed =
+              new Schema(Arrays.asList(schema.getFields().get(1), schema.getFields().get(0)));
+          op = Project.builder().schema(reversed).build();
+        }
+
+        // firstTx stays open, as when a caller retries before cleaning up.
+        Transaction firstTx =
+            new Transaction.Builder().readVersion(initial.version()).operation(op).build();
+        try (Dataset v3 = new CommitBuilder(initial).execute(firstTx);
+            Transaction secondTx =
+                new Transaction.Builder().readVersion(v3.version()).operation(op).build();
+            Dataset v4 = new CommitBuilder(v3).execute(secondTx)) {
+          assertEquals(3, v3.version());
+          assertEquals(4, v4.version());
+          assertEquals(5, v4.countRows());
+          assertEquals(op.schema(), v4.getSchema());
+        }
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
+  @Test
+  public void testFailedSchemaOperationCommitAndRetry(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("failed_schema_operation_retry").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      Schema schema = testDataset.getSchema();
+      try (Dataset v1 = testDataset.createEmptyDataset()) {
+        try (Transaction advanceTx =
+                new Transaction.Builder()
+                    .readVersion(v1.version())
+                    .operation(
+                        Overwrite.builder()
+                            .fragments(Collections.singletonList(testDataset.createNewFragment(5)))
+                            .schema(schema)
+                            .build())
+                    .build();
+            Dataset v2 = new CommitBuilder(v1).execute(advanceTx)) {
+          assertEquals(2, v2.version());
+        }
+
+        Overwrite overwrite =
+            Overwrite.builder()
+                .fragments(Collections.singletonList(testDataset.createNewFragment(10)))
+                .schema(schema)
+                .build();
+
+        // Fail before native takes the schema, which the caller has already exported.
+        overwrite.exportSchema(allocator);
+        try (Transaction invalidTx =
+            new Transaction.Builder().readVersion(v1.version()).operation(overwrite).build()) {
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new CommitBuilder(v1).storageFormat("invalid_format").execute(invalidTx).close());
+        }
+
+        // Fail after native takes the schema (stale readVersion), close tx, then retry on latest.
+        try (Transaction staleTx =
+            new Transaction.Builder().readVersion(v1.version()).operation(overwrite).build()) {
+          RuntimeException conflict =
+              assertThrows(
+                  RuntimeException.class, () -> new CommitBuilder(v1).execute(staleTx).close());
+          assertTrue(
+              conflict.getMessage().contains("Retryable commit conflict"), conflict.getMessage());
+        }
+
+        v1.checkoutLatest();
+        try (Transaction retryTx =
+                new Transaction.Builder().readVersion(v1.version()).operation(overwrite).build();
+            Dataset committed = new CommitBuilder(v1).execute(retryTx)) {
+          assertEquals(3, committed.version());
+          assertEquals(10, committed.countRows());
+          assertEquals(schema, committed.getSchema());
+        }
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
     }
   }
 }
