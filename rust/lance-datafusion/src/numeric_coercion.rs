@@ -15,6 +15,7 @@ use arrow_buffer::i256;
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{Between, BinaryExpr, ExprSchemable, Operator};
 use datafusion::prelude::{Expr, lit};
@@ -38,15 +39,51 @@ fn int_bounds(data_type: &DataType) -> Option<(f64, f64)> {
 pub fn extract_literal(expr: &Expr) -> Option<ScalarValue> {
     match expr {
         Expr::Literal(value, _) => Some(value.clone()),
-        Expr::Cast(cast) => extract_literal(&cast.expr)?
-            .cast_to(cast.field.data_type())
-            .ok(),
-        Expr::TryCast(cast) => extract_literal(&cast.expr)?
-            .cast_to(cast.field.data_type())
+        Expr::Cast(cast) => {
+            cast_literal(&extract_literal(&cast.expr)?, cast.field.data_type()).ok()
+        }
+        Expr::TryCast(cast) => cast_literal(&extract_literal(&cast.expr)?, cast.field.data_type())
             .or_else(|_| ScalarValue::try_new_null(cast.field.data_type()))
             .ok(),
         _ => None,
     }
+}
+
+/// Casts a double to a decimal from its digits. Arrow multiplies the double by
+/// a power of ten instead, so `8.05` at scale 15 is `8.050000000000001`.
+fn cast_literal(value: &ScalarValue, data_type: &DataType) -> DFResult<ScalarValue> {
+    match value {
+        ScalarValue::Float64(Some(double)) if data_type.is_decimal() => {
+            ScalarValue::Utf8(Some(double.to_string())).cast_to(data_type)
+        }
+        _ => value.cast_to(data_type),
+    }
+}
+
+/// Folds the casts of a double literal to a decimal with `cast_literal`.
+/// Coercion adds one to the default in `coalesce(price, 8.05)`, while a number
+/// compared with the result is read as an exact decimal.
+pub fn fold_decimal_casts(expr: Expr) -> Result<Expr> {
+    Ok(expr
+        .transform_up(|expr| {
+            let decimal = match &expr {
+                Expr::Cast(cast) if cast.field.data_type().is_decimal() => {
+                    match cast.expr.as_ref() {
+                        Expr::Literal(value @ ScalarValue::Float64(Some(_)), _) => {
+                            cast_literal(value, cast.field.data_type()).ok()
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            // A cast that fails is left to report its error.
+            Ok(match decimal {
+                Some(decimal) => Transformed::yes(lit(decimal)),
+                None => Transformed::no(expr),
+            })
+        })?
+        .data)
 }
 
 /// A comparison of a column against one operand, lowered to the column type.
@@ -1186,6 +1223,26 @@ mod tests {
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let expected = BooleanArray::from(vec![expected, None]);
         assert_eq!(result.as_boolean(), &expected, "{sql}");
+    }
+
+    /// A double literal keeps its digits as a decimal, as the default of a
+    /// decimal expression or under a cast. `d` holds 8.05 and a NULL.
+    #[rstest]
+    #[case::coalesce("coalesce(d, 8.05) = 8.05", [true, true])]
+    #[case::not_equal("coalesce(d, 8.05) != 8.05", [false, false])]
+    #[case::negative("coalesce(d, -8.05) = -8.05", [false, true])]
+    #[case::large("coalesce(d, 99999999.5) = 99999999.5", [false, true])]
+    #[case::case_when("CASE WHEN d IS NULL THEN 8.05 ELSE d END = 8.05", [true, true])]
+    #[case::explicit_cast("coalesce(d, CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
+    #[case::cast_operand("d = CAST(8.05 AS DECIMAL(30, 15))", [true, false])]
+    fn double_literal_as_decimal(#[case] sql: &str, #[case] expected: [bool; 2]) {
+        let batch = decimal_batch(&PRICE, 805);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        assert_eq!(matches.collect::<Vec<_>>(), expected, "{sql}");
     }
 
     /// A CASE left in place as a non-literal `IN` item or `BETWEEN` bound still
