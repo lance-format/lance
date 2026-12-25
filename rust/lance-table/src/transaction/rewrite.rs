@@ -132,7 +132,11 @@ impl Transaction {
         finalize_fragment_changes(
             parent,
             LogicalChangesDraft {
-                fragments: FragmentChanges { removed, added },
+                fragments: FragmentChanges {
+                    removed,
+                    deletion_updates: Vec::new(),
+                    added,
+                },
                 was_auto_ids,
                 original_indices,
                 final_indices,

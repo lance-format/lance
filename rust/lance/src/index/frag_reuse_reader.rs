@@ -288,7 +288,7 @@ impl FragmentReuseIndex {
         }
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.table_state.fragment_bitmap.clone(),
+            live_fragments: dataset.fragment_bitmap().clone(),
             readers,
         }))
     }
@@ -1045,18 +1045,14 @@ pub mod tests {
             minor_version: 0,
         };
         indices.push(fri.clone());
-        let manifest = Arc::make_mut(&mut dataset.manifest);
+        let mut manifest = dataset.manifest.as_ref().clone();
         manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        Arc::make_mut(&mut dataset.manifest).fragments = destinations.into();
-        dataset.table_state.fragment_bitmap = Arc::new(
-            dataset
-                .manifest
-                .fragments
-                .iter()
-                .map(|f| f.id as u32)
-                .collect(),
-        );
+        manifest.fragments = destinations.into();
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
         dataset.index_cache.clear().await;
         let key = IndexMetadataKey {
             version: dataset.manifest.version,
@@ -1373,8 +1369,7 @@ pub mod tests {
             .unwrap();
         assert!(result[0].is_some_and(|a| {
             dataset
-                .table_state
-                .fragment_bitmap
+                .fragment_bitmap()
                 .contains(RowAddress::from(a).fragment_id())
         }));
         assert_eq!(
@@ -1488,14 +1483,13 @@ pub mod tests {
         assert!(Arc::ptr_eq(&first.readers[0], &current.readers[0]));
         assert!(Arc::ptr_eq(
             &first.live_fragments,
-            &previous.table_state.fragment_bitmap
+            previous.fragment_bitmap()
         ));
         assert!(Arc::ptr_eq(
             &current.live_fragments,
-            &dataset.table_state.fragment_bitmap
+            dataset.fragment_bitmap()
         ));
-        let added = (&*dataset.table_state.fragment_bitmap
-            - &*previous.table_state.fragment_bitmap)
+        let added = (dataset.fragment_bitmap().as_ref() - previous.fragment_bitmap().as_ref())
             .min()
             .unwrap();
         let added = u64::from(RowAddress::new_from_parts(added, 0));

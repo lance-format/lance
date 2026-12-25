@@ -597,7 +597,7 @@ async fn collect_segment_formats(
         let behind = segment_is_behind(&ds.manifest, metadata)
             && (tagged
                 || metadata
-                    .effective_fragment_bitmap(&ds.table_state.fragment_bitmap)
+                    .effective_fragment_bitmap(ds.fragment_bitmap())
                     .is_none_or(|coverage| !coverage.is_empty()));
         num_segments_behind += behind as usize;
         segment_formats.push(json!({

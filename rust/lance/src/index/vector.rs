@@ -3221,7 +3221,7 @@ pub async fn initialize_vector_index(
         ))
     })?;
 
-    let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
+    let fragment_bitmap = Some(target_dataset.fragment_bitmap().as_ref().clone());
 
     let mut new_idx = IndexMetadata {
         uuid: new_uuid,

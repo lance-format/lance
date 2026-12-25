@@ -765,8 +765,8 @@ fn existing_index_sources(
         .segments()
         .map(|(metadata, index)| {
             let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap),
-                metadata.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap),
+                metadata.effective_fragment_bitmap(dataset.fragment_bitmap()),
+                metadata.deleted_fragment_bitmap(dataset.fragment_bitmap()),
             ) else {
                 return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
             };
@@ -1008,9 +1008,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
         let coverage = merged_metadata
             .iter()
-            .filter_map(|metadata| {
-                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            })
+            .filter_map(|metadata| metadata.effective_fragment_bitmap(dataset.fragment_bitmap()))
             .fold(RoaringBitmap::new(), |coverage, fragments| {
                 coverage | fragments
             });
@@ -7063,7 +7061,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: INDEX_NAME.to_string(),
-            fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset.fragment_bitmap().as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -7171,7 +7169,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: format!("{}_remapped", INDEX_NAME),
-            fragment_bitmap: Some(dataset_mut.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset_mut.fragment_bitmap().as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -10528,7 +10526,7 @@ mod tests {
             .unwrap();
             let segment = IndexSegment::new(
                 uuid,
-                dataset.table_state.fragment_bitmap.as_ref().clone(),
+                dataset.fragment_bitmap().as_ref().clone(),
                 [dataset.schema().field("vector").unwrap().id],
                 Arc::new(vector_index_details(&params, None)),
                 crate::index::vector::vector_index_version_for(

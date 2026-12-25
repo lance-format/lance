@@ -38,8 +38,8 @@ pub(super) fn record_clustering_visits(visits: usize) {
 use crate::format::overlay::OverlayCoverage;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
-    DataFile, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
-    overlay::DataOverlayFile,
+    DataFile, DataStorageFormat, DeletionFile, Fragment, IndexMetadata, Manifest,
+    ManifestBuildConfig, RowIdMeta, overlay::DataOverlayFile,
 };
 use crate::format::{
     apply_complete_clustering_definitions, refuse_key_fields_that_changed_identity,
@@ -330,8 +330,8 @@ fn parent_header_from_manifest<'a, 'b>(
 /// Feature-flag derivation always runs once inside `assemble_manifest` and
 /// `finalize_manifest` via `feature_flags.rs`. Only blob-nesting, range-segment
 /// re-encoding, and clustering-reference validation differ because pure
-/// logical preparation (`prepare_append` / `prepare_rewrite`) already executed
-/// them on the operation's added fragments and index segments.
+/// logical preparation (`prepare_append` / `prepare_delete` /
+/// `prepare_rewrite`) already executed them on the operation's changes.
 enum FinalizationScope {
     Full(ChangedReferences),
     Precomputed {
@@ -1130,13 +1130,14 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
-        // Append and Rewrite against an existing manifest run pure logical
-        // preparation once (preconditions, write gate, claim checks, added
-        // fragment normalization/carriers/blobs/range-segments, and clustering
-        // validation) and then enter the shared manifest finalization pipeline.
+        // Append, Delete, and Rewrite against an existing manifest run pure
+        // logical preparation once (preconditions, write gate, claim checks,
+        // added fragment normalization/carriers/blobs/range-segments, and
+        // clustering validation) and then enter the shared manifest
+        // finalization pipeline.
         if matches!(
             self.operation,
-            Operation::Append { .. } | Operation::Rewrite { .. }
+            Operation::Append { .. } | Operation::Delete { .. } | Operation::Rewrite { .. }
         ) && let Some(current_manifest) = current_manifest
         {
             let prepared_manifest =
@@ -1289,7 +1290,7 @@ impl Transaction {
                     self.uuid
                 )));
             }
-            Operation::Append { .. } | Operation::Rewrite { .. } => {
+            Operation::Append { .. } | Operation::Delete { .. } | Operation::Rewrite { .. } => {
                 // Handled before the operation match by
                 // `prepare_fragment_changes_for_manifest` + `finalize_manifest`
                 // whenever `current_manifest` is `Some`; `current_manifest == None`
@@ -1298,28 +1299,6 @@ impl Transaction {
                     "No current manifest was provided while building manifest for operation {}",
                     self.operation.name()
                 )));
-            }
-            Operation::Delete {
-                updated_fragments,
-                deleted_fragment_ids,
-                ..
-            } => {
-                // Remove the deleted fragments
-                // Hash lookups keep this linear on tables with many fragments.
-                let deleted_ids: HashSet<u64> = deleted_fragment_ids.iter().copied().collect();
-                let updated_by_id: HashMap<u64, &Fragment> =
-                    updated_fragments.iter().map(|f| (f.id, f)).collect();
-                final_fragments.extend(maybe_existing_fragments?.clone());
-                final_fragments.retain(|f| !deleted_ids.contains(&f.id));
-                final_fragments.iter_mut().for_each(|f| {
-                    if let Some(updated) = updated_by_id.get(&f.id) {
-                        // The post-image was built at the transaction's read
-                        // version. Only its deletion file is new; retain all
-                        // other state from the current fragment when rebasing.
-                        f.deletion_file = updated.deletion_file.clone();
-                    }
-                });
-                Self::retain_relevant_indices(&mut final_indices, &schema, &final_fragments)
             }
             Operation::Update {
                 removed_fragment_ids,
@@ -2003,9 +1982,10 @@ impl Transaction {
         )?))
     }
 
-    /// Run pure logical preparation (`prepare_append` / `prepare_rewrite`) once
-    /// and combine its [`PreparedFragmentChanges`] with the parent manifest's
-    /// surviving fragments for the shared manifest finalization pipeline.
+    /// Run pure logical preparation (`prepare_append` / `prepare_delete` /
+    /// `prepare_rewrite`) once and combine its [`PreparedFragmentChanges`]
+    /// with the parent manifest's surviving fragments for the shared manifest
+    /// finalization pipeline.
     fn prepare_fragment_changes_for_manifest(
         &self,
         current_manifest: &Manifest,
@@ -2028,6 +2008,34 @@ impl Transaction {
                 };
                 let parent = parent_header_from_manifest(current_manifest, fragments);
                 self.prepare_append(&parent, prepared, &existing_claimed_ids, config)?
+            }
+            Operation::Delete {
+                deleted_fragment_ids,
+                ..
+            } => {
+                let parent = parent_header_from_manifest(current_manifest, std::iter::empty());
+                let mut surviving_fragments: Option<RoaringBitmap> = None;
+                self.prepare_delete(
+                    &parent,
+                    prepared,
+                    |index| {
+                        let surviving = surviving_fragments.get_or_insert_with(|| {
+                            let deleted_ids: HashSet<u64> =
+                                deleted_fragment_ids.iter().copied().collect();
+                            current_manifest
+                                .fragments
+                                .iter()
+                                .filter(|fragment| !deleted_ids.contains(&fragment.id))
+                                .map(|fragment| fragment.id as u32)
+                                .collect()
+                        });
+                        index
+                            .effective_fragment_bitmap(surviving)
+                            .as_ref()
+                            .is_some_and(|bitmap| !bitmap.is_empty())
+                    },
+                    config,
+                )?
             }
             Operation::Rewrite { groups, .. } => {
                 let lookup = ParentFragmentLookup::new(&current_manifest.fragments);
@@ -2079,7 +2087,12 @@ impl Transaction {
         let PreparedFragmentChanges {
             version: new_version,
             promoted_schema,
-            fragments: FragmentChanges { removed, added },
+            fragments:
+                FragmentChanges {
+                    removed,
+                    deletion_updates,
+                    added,
+                },
             final_indices,
             max_fragment_id,
             next_row_id,
@@ -2088,14 +2101,21 @@ impl Transaction {
 
         // Collect, normalize, and carrier-check ONLY surviving carried-over
         // parent fragments; `added` was already normalized, sorted, and
-        // checked during logical preparation. Skip `HashSet` construction
-        // completely when no parent fragments are removed (Append fast path).
-        let mut final_fragments = if removed.is_empty() {
+        // checked during logical preparation. Skip set/map lookups on the
+        // Append fast path.
+        let mut final_fragments = if removed.is_empty() && deletion_updates.is_empty() {
             let mut frags = Vec::with_capacity(current_manifest.fragments.len() + added.len());
             frags.extend(current_manifest.fragments.iter().cloned());
             frags
         } else {
             let removed_set: HashSet<u64> = removed.iter().copied().collect();
+            let updates_by_id: Option<HashMap<u64, &Option<DeletionFile>>> =
+                (!deletion_updates.is_empty()).then(|| {
+                    deletion_updates
+                        .iter()
+                        .map(|update| (update.fragment_id, &update.deletion_file))
+                        .collect()
+                });
             let mut frags = Vec::with_capacity(
                 current_manifest
                     .fragments
@@ -2103,13 +2123,23 @@ impl Transaction {
                     .saturating_sub(removed_set.len())
                     + added.len(),
             );
-            frags.extend(
-                current_manifest
-                    .fragments
-                    .iter()
-                    .filter(|fragment| !removed_set.contains(&fragment.id))
-                    .cloned(),
-            );
+            for fragment in current_manifest.fragments.iter() {
+                if !removed_set.is_empty() && removed_set.contains(&fragment.id) {
+                    continue;
+                }
+                let mut fragment = fragment.clone();
+                if let Some(&deletion_file) =
+                    updates_by_id.as_ref().and_then(|map| map.get(&fragment.id))
+                {
+                    // Apply only the replacement deletion file onto the current
+                    // fragment, preserving data files, projected fields,
+                    // overlays, stable row IDs & lineage, row version metadata,
+                    // physical row counts, clustering, metadata, and storage
+                    // references.
+                    fragment.deletion_file = deletion_file.clone();
+                }
+                frags.push(fragment);
+            }
             frags
         };
         let parent_len = final_fragments.len();
@@ -2384,9 +2414,9 @@ impl Transaction {
         // Every schema change lands here: the Blob v2 promotion and the field
         // metadata updates above, which can turn a nested field into a blob.
         // An Overwrite defines a new table, so its schema is checked in full.
-        // For Append and Rewrite, pure logical preparation already checked any
-        // new-fragment Blob v2 promotion, so finalization only re-checks if the
-        // legacy-parent fallback promoted an additional field.
+        // For Append, Delete, and Rewrite, pure logical preparation already
+        // checked any new-fragment Blob v2 promotion, so finalization only
+        // re-checks if the legacy-parent fallback promoted an additional field.
         if matches!(
             scope,
             FinalizationScope::Full(_)
@@ -2415,9 +2445,9 @@ impl Transaction {
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
 
-        // For Append and Rewrite, pure logical preparation already re-encoded
-        // added fragments when range segments are enabled, and carried-over
-        // parent fragments are unchanged.
+        // For Append, Delete, and Rewrite, pure logical preparation already
+        // re-encoded added fragments when range segments are enabled, and
+        // carried-over parent fragments keep their existing inline row-ID bytes.
         if matches!(scope, FinalizationScope::Full(_)) {
             apply_range_segments(&mut manifest, current_manifest)?;
         }
@@ -2867,15 +2897,6 @@ impl Transaction {
                 .collect::<Vec<_>>()
         };
         match &self.operation {
-            Operation::Delete {
-                updated_fragments,
-                deleted_fragment_ids,
-                ..
-            } => {
-                let mut changed: Vec<u64> = updated_fragments.iter().map(|f| f.id).collect();
-                changed.extend(deleted_fragment_ids);
-                Some(changed)
-            }
             Operation::Update {
                 removed_fragment_ids,
                 updated_fragments,
@@ -2906,6 +2927,7 @@ impl Transaction {
             | Operation::UpdateBases { .. }
             | Operation::UpdateMemWalState { .. } => Some(vec![]),
             Operation::Append { .. }
+            | Operation::Delete { .. }
             | Operation::Rewrite { .. }
             | Operation::Overwrite { .. }
             | Operation::Merge { .. }
