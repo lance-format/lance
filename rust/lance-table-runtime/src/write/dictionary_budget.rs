@@ -11,6 +11,9 @@
 //! their dictionaries too. The file reader decodes each data file on its own, so the
 //! writer finishes a file before its dictionary columns would hold more distinct values
 //! than their keys address, and continues in a new one.
+//!
+//! The 2.0 encoder merges dictionaries the same way. It also stores nulls in the
+//! dictionary, as one more value, so its files hold one value less when a column has nulls.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -22,6 +25,7 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use lance_arrow::list::ListArrayExt;
 use lance_core::{Error, Result};
 use lance_encoding::encodings::logical::primitive::dict::encoded_dictionary_values;
+use lance_file::version::ConcreteFileVersion;
 
 /// A 128-bit BLAKE3 digest of a value's row encoding.
 ///
@@ -36,6 +40,11 @@ fn digest(row: &[u8]) -> ValueDigest {
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&blake3::hash(row).as_bytes()[..16]);
     ValueDigest::from_le_bytes(bytes)
+}
+
+/// The digest of the null value of a 2.0 dictionary. No value has an empty row encoding.
+fn null_digest() -> ValueDigest {
+    digest(&[])
 }
 
 /// How to reach a nested dictionary array from its parent array.
@@ -60,6 +69,8 @@ struct TrackedDictionary {
     /// Declared value type, which `converter` encodes
     value_type: DataType,
     converter: RowConverter,
+    /// Whether the encoder stores nulls as a value of the dictionary, as 2.0 does
+    stores_null: bool,
     /// Digests of the values written to the current file
     values: HashSet<ValueDigest>,
 }
@@ -97,6 +108,28 @@ impl DictionaryValueBudget {
             )?;
         }
         Ok((!dictionaries.is_empty()).then_some(Self { dictionaries }))
+    }
+
+    /// The budget for data files of `version`, or `None` when they need no tracking. The v1
+    /// writer keeps one dictionary per column for the whole dataset.
+    pub fn try_new_for_version(
+        schema: &ArrowSchema,
+        version: ConcreteFileVersion,
+    ) -> Result<Option<Self>> {
+        let stores_null = match version {
+            ConcreteFileVersion::V1 => return Ok(None),
+            ConcreteFileVersion::V2_0 => true,
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
+                false
+            }
+        };
+        let mut budget = Self::try_new(schema)?;
+        if let Some(budget) = budget.as_mut() {
+            for dictionary in &mut budget.dictionaries {
+                dictionary.stores_null = stores_null;
+            }
+        }
+        Ok(budget)
     }
 
     /// Checks a whole write against the remaining capacity without changing the budget.
@@ -264,6 +297,7 @@ fn collect_dictionaries(
                 capacity,
                 value_type: value_type.as_ref().clone(),
                 converter,
+                stores_null: false,
                 values: HashSet::new(),
             });
         }
@@ -299,6 +333,7 @@ impl TrackedDictionary {
         if array.as_any_dictionary_opt().is_none() {
             return Ok(HashSet::new());
         }
+        let null = (self.stores_null && array.logical_null_count() > 0).then(null_digest);
         let mut values = encoded_dictionary_values(array)?;
         // A batch can carry a view type the schema records as its offset counterpart.
         if values.data_type() != &self.value_type {
@@ -308,6 +343,7 @@ impl TrackedDictionary {
         Ok(rows
             .iter()
             .map(|row| digest(row.as_ref()))
+            .chain(null)
             .filter(|digest| !self.values.contains(digest))
             .collect())
     }
@@ -597,6 +633,31 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("129 distinct encoded values"));
         assert!(budget.is_empty());
+    }
+
+    /// 64 values and a null in one batch, 64 other values in the next: 128 values, plus the
+    /// null that only the 2.0 encoder stores as a value.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0, true)]
+    #[case::v2_1(ConcreteFileVersion::V2_1, false)]
+    #[case::v2_2(ConcreteFileVersion::V2_2, false)]
+    fn counts_a_null_where_the_encoder_stores_it_as_a_value(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_full: bool,
+    ) {
+        let validity = (0..65).map(|row| row != 64).collect();
+        let keys = (0..64).chain([0]).collect();
+        let first = dictionary_batch(strings("a", 64), keys, Some(validity));
+        let second = dictionary_batch(strings("b", 64), (0..64).collect(), None);
+        let mut budget = DictionaryValueBudget::try_new_for_version(&first.schema(), version)
+            .unwrap()
+            .unwrap();
+        let expected = Admission {
+            rows: if is_full { 65 } else { usize::MAX },
+            is_full,
+        };
+        let batches = VecDeque::from([first, second]);
+        assert_eq!(budget.admit(&batches, usize::MAX).unwrap(), expected);
     }
 
     #[test]

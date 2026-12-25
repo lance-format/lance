@@ -1915,8 +1915,8 @@ async fn filtered_scan_reads_a_dictionary_with_more_entries_than_its_keys_addres
     #[values("column", "struct", "list", "large_list", "list_of_struct")] shape: &str,
     #[values(DataType::Int8, DataType::UInt8)] key_type: DataType,
 ) {
-    // The 2.0 writer stores a null as an entry.  These dictionaries have none, so it
-    // would add one past the key range and then refuse the column.
+    // The 2.0 writer stores a null as an entry.  These dictionaries have no index left for
+    // one, so it would drop the spare entries this test is about.
     let nulls = version != LanceFileVersion::V2_0;
     check_scans_of_spare_dictionary_entries(version, shape, &key_type, nulls, 1000).await;
 }

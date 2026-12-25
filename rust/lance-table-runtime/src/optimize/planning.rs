@@ -1919,7 +1919,8 @@ impl DefaultCompactionPlanner {
             CompactionMode::ForceBinaryCopy
         );
 
-        let dictionary_boundaries = dictionary_limited_boundaries(dataset).await;
+        let dictionary_boundaries =
+            dictionary_limited_boundaries(dataset, self.options.write_version(dataset)).await;
 
         let mut candidate_bins: Vec<CandidateBin> = Vec::new();
         let mut current_bin: Option<CandidateBin> = None;
@@ -2159,8 +2160,11 @@ const DICTIONARY_CHECK_BATCH_SIZE: u32 = 8192;
 /// and lets the pairs be planned together again.
 ///
 /// This is best effort: if the check fails, no boundary is kept.
-async fn dictionary_limited_boundaries(dataset: &Table) -> HashSet<(u64, u64)> {
-    match dictionary_limited_rewrite_boundaries(dataset).await {
+async fn dictionary_limited_boundaries(
+    dataset: &Table,
+    write_version: ConcreteFileVersion,
+) -> HashSet<(u64, u64)> {
+    match dictionary_limited_rewrite_boundaries(dataset, write_version).await {
         Ok(boundaries) => boundaries,
         Err(err) => {
             warn!(
@@ -2173,7 +2177,10 @@ async fn dictionary_limited_boundaries(dataset: &Table) -> HashSet<(u64, u64)> {
     }
 }
 
-async fn dictionary_limited_rewrite_boundaries(dataset: &Table) -> Result<HashSet<(u64, u64)>> {
+async fn dictionary_limited_rewrite_boundaries(
+    dataset: &Table,
+    write_version: ConcreteFileVersion,
+) -> Result<HashSet<(u64, u64)>> {
     // Only dictionaries narrower than 32-bit keys make the writer keep small files
     // apart, so other datasets skip reading the transaction.
     let dictionary_fields = arrow_schema::Schema::from(dataset.schema())
@@ -2229,7 +2236,9 @@ async fn dictionary_limited_rewrite_boundaries(dataset: &Table) -> Result<HashSe
             let [Some(left), Some(right)] = pair else {
                 continue;
             };
-            if overflow_dictionaries(dataset, &dictionary_schema, &[left, right]).await? {
+            if overflow_dictionaries(dataset, &dictionary_schema, write_version, &[left, right])
+                .await?
+            {
                 boundaries.insert((left.id, right.id));
             }
         }
@@ -2238,8 +2247,8 @@ async fn dictionary_limited_rewrite_boundaries(dataset: &Table) -> Result<HashSe
 }
 
 /// Whether `fragments` together hold more distinct values in some dictionary column
-/// than its key type addresses, so a rewrite that reads each of them whole would split
-/// them apart again.
+/// than one file of `write_version` addresses, so a rewrite that reads each of them
+/// whole would split them apart again.
 ///
 /// A rewrite can also keep its fragment count for other reasons, such as a row target
 /// smaller than the one the next run uses; such neighbors fit and stay mergeable.
@@ -2249,9 +2258,12 @@ async fn dictionary_limited_rewrite_boundaries(dataset: &Table) -> Result<HashSe
 async fn overflow_dictionaries(
     dataset: &Table,
     dictionary_schema: &arrow_schema::Schema,
+    write_version: ConcreteFileVersion,
     fragments: &[&Fragment],
 ) -> Result<bool> {
-    let Some(mut budget) = DictionaryValueBudget::try_new(dictionary_schema)? else {
+    let Some(mut budget) =
+        DictionaryValueBudget::try_new_for_version(dictionary_schema, write_version)?
+    else {
         return Ok(false);
     };
     let columns = dictionary_schema

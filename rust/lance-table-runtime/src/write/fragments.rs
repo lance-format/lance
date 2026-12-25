@@ -889,19 +889,12 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
-    // The 2.0 writer stores a null as one more dictionary value and keeps its own key-type
-    // check, so its files are not split here. Neither is a write that must produce one
-    // file, the preassigned one or a MemWAL generation's; the encoder's key-type check
-    // applies to it instead.
-    let dictionary_budget = match version {
-        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            if preassigned_data_file_name.is_some() || disable_dictionary_split {
-                None
-            } else {
-                DictionaryValueBudget::try_new(&ArrowSchema::from(schema))?
-            }
-        }
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
+    // A write that must produce one file, the preassigned one or a MemWAL generation's, is
+    // not split here; the encoder's key-type check applies to it instead.
+    let dictionary_budget = if preassigned_data_file_name.is_some() || disable_dictionary_split {
+        None
+    } else {
+        DictionaryValueBudget::try_new_for_version(&ArrowSchema::from(schema), version)?
     };
     let pending_for_open = pending_single_puts.clone();
     do_write_fragments_impl(

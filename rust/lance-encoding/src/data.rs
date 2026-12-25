@@ -20,7 +20,8 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, OffsetSizeTrait, UInt32Array, UInt64Array,
+    AnyDictionaryArray, Array, ArrayRef, DictionaryArray, OffsetSizeTrait, UInt32Array,
+    UInt64Array,
     cast::AsArray,
     make_array, new_empty_array, new_null_array,
     types::{
@@ -3068,6 +3069,16 @@ fn max_index_val(index_type: &DataType) -> u64 {
     }
 }
 
+/// Whether the keys of `dictionary` can address its null value, or one appended to it.
+fn has_index_for_null(dictionary: &dyn AnyDictionaryArray) -> bool {
+    let values = dictionary.values();
+    let null_index = values
+        .nulls()
+        .and_then(|nulls| (!nulls.inner()).set_indices().next())
+        .unwrap_or(values.len());
+    null_index as u64 <= max_index_val(dictionary.keys().data_type())
+}
+
 // If we get multiple dictionary arrays and they don't all have the same dictionary
 // then we need to normalize the indices.  Otherwise we might have something like:
 //
@@ -3086,7 +3097,14 @@ fn max_index_val(index_type: &DataType) -> u64 {
 // In addition, we want to normalize the representation of nulls.  The cheapest thing to
 // do (space-wise) is to put the nulls in the dictionary.
 fn arrow_dictionary_to_data_block(arrays: &[ArrayRef], validity: Option<NullBuffer>) -> DataBlock {
-    let array = concat_dict_arrays(arrays);
+    let mut array = concat_dict_arrays(arrays);
+    if validity.is_some()
+        && !has_index_for_null(array.as_any_dictionary())
+        && let Some(compacted) = reencode_dict_arrays(&[array.as_ref()])
+    {
+        // Dropping the entries that no key uses can free an index for the null.
+        array = compacted;
+    }
     let array_dict = array.as_any_dictionary();
     let mut indices = array_dict.keys();
     let num_values = indices.len() as u64;
@@ -4110,6 +4128,36 @@ mod tests {
         let data = DataBlock::from_array(dict);
 
         check_common(data);
+    }
+
+    /// Int8 keys cannot address a null appended to 128 entries, nor one stored as entry 129.
+    /// Dropping the entries no key uses makes room for it without widening the keys.
+    #[rstest]
+    #[case::appended_null(128, None)]
+    #[case::unaddressable_null(130, Some(129))]
+    fn test_dictionary_nulls_replace_unused_entries(
+        #[case] num_entries: usize,
+        #[case] null_entry: Option<usize>,
+    ) {
+        let items = (0..num_entries)
+            .map(|i| (Some(i) != null_entry).then(|| format!("v{i}")))
+            .collect::<StringArray>();
+        let indices = (0..101_i8)
+            .map(|i| (i != 50).then_some(i))
+            .collect::<Int8Array>();
+        let dict = DictionaryArray::new(indices, Arc::new(items));
+
+        let data = DataBlock::from_array(dict.clone());
+        let block = data.as_dictionary_ref().unwrap();
+        assert_eq!(block.indices.bits_per_value, 8);
+        // The 100 values in use and the null
+        assert_eq!(block.dictionary.num_values(), 101);
+
+        let read = make_array(data.into_arrow(dict.data_type().clone(), true).unwrap());
+        assert_eq!(
+            arrow_cast::cast(&read, &DataType::Utf8).unwrap().as_ref(),
+            arrow_cast::cast(&dict, &DataType::Utf8).unwrap().as_ref()
+        );
     }
 
     #[test]
