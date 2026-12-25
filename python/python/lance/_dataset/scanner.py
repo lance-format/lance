@@ -1084,6 +1084,14 @@ def _coerce_query_vector(
             )
         if not is_int8_target:
             query = query.cast(query_float_type)
+    elif (
+        target_element_type is not None
+        and not is_int8_target
+        and query.type != target_element_type
+    ):
+        # Arrow arrays and Series keep their own precision up to here, and the
+        # scanner only converts Float32 queries to the column's element type.
+        query = _cast_query_array(query, query_float_type)
 
     if is_int8_target:
         query = query.cast(target_element_type)
@@ -1145,7 +1153,7 @@ def _build_vector_search_query(
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
         vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
-        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        accepted. Arrow inputs may be chunked. Arrow and pandas inputs keep their
         element type when it matches the search column and use Float32 otherwise.
         Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a
