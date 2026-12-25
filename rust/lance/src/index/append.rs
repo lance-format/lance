@@ -55,7 +55,7 @@ use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
 };
-use crate::index::segment::segment_has_merge_primitive;
+use crate::index::segment::{declared_scalar_index_type, segment_has_merge_primitive};
 use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::details::vector_index_details_default;
 
@@ -924,6 +924,7 @@ async fn merge_scalar_indices<'a>(
             field_path,
             reference,
             old_indices,
+            |segment, err| segment_open_error(segment, field_path, err),
         )
         .await?;
         if learned.uuid != reference.uuid {
@@ -931,7 +932,8 @@ async fn merge_scalar_indices<'a>(
         }
         let index = dataset
             .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
-            .await?;
+            .await
+            .map_err(|err| segment_open_error(learned, field_path, err))?;
         super::scalar::json::needs_type_rebuild(
             dataset.as_ref(),
             field_path,
@@ -1006,13 +1008,23 @@ async fn merge_scalar_indices<'a>(
     }
     let reference_index = dataset
         .open_scalar_index_for_maintenance(field_path, &reference_idx.uuid, &NoOpMetricsCollector)
-        .await?;
+        .await
+        .map_err(|err| segment_open_error(reference_idx, field_path, err))?;
+    // Some paths below rebuild from the column without reading the segments they
+    // replace. Report a replaced segment that cannot be opened on all of them.
+    for segment in selected_old_indices.iter().skip(1) {
+        dataset
+            .open_scalar_index_for_maintenance(field_path, &segment.uuid, &NoOpMetricsCollector)
+            .await
+            .map_err(|err| segment_open_error(segment, field_path, err))?;
+    }
     // A sibling supplies learned parameters, never the data being merged:
     // coverage, filters and removal all refer to the selected source segment.
     let training_reference = if let Some(learned) = learned_json_reference {
         dataset
             .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
-            .await?
+            .await
+            .map_err(|err| segment_open_error(learned, field_path, err))?
     } else {
         reference_index.clone()
     };
@@ -2402,34 +2414,33 @@ async fn merge_indices_impl<'a>(
                 }
             }
         } else {
-            let index_type = if old_indices
-                .iter()
-                .all(|idx| super::segment::segment_has_inverted_details(idx))
-            {
-                IndexType::Inverted
-            } else {
-                let mut kind = None;
-                for idx in old_indices {
-                    let index = dataset
+            let mut kind = None;
+            for idx in old_indices {
+                // Most of these segments may stay out of the merge, so open one
+                // only if its metadata does not tell the type.
+                let segment_type = match declared_scalar_index_type(idx) {
+                    Some(declared) => declared,
+                    None => dataset
                         .open_generic_index_for_maintenance(
                             &field_path,
                             &idx.uuid,
                             &NoOpMetricsCollector,
                         )
                         .await
-                        .map_err(|err| segment_open_error(idx, &field_path, err))?;
-                    if kind
-                        .replace(index.index_type())
-                        .is_some_and(|previous| previous != index.index_type())
-                    {
-                        return Err(Error::index(format!(
-                            "Append index: invalid index deltas: {:?}",
-                            old_indices
-                        )));
-                    }
+                        .map_err(|err| segment_open_error(idx, &field_path, err))?
+                        .index_type(),
+                };
+                if kind
+                    .replace(segment_type)
+                    .is_some_and(|previous| previous != segment_type)
+                {
+                    return Err(Error::index(format!(
+                        "Append index: invalid index deltas: {:?}",
+                        old_indices
+                    )));
                 }
-                kind.expect("old_indices is nonempty")
-            };
+            }
+            let index_type = kind.expect("old_indices is nonempty");
             match index_type {
                 IndexType::Inverted => {
                     let selected = if upgrade || !fts_segments_to_replace.is_empty() {
@@ -8256,6 +8267,97 @@ mod tests {
         let scanned = sorted_ids(&dataset, filter, false).await;
         assert!(!scanned.is_empty());
         assert_eq!(sorted_ids(&dataset, filter, true).await, scanned);
+    }
+
+    #[tokio::test]
+    async fn test_declared_scalar_index_type_matches_opened_segment() {
+        async fn assert_types_match(dataset: &Dataset, count: usize) {
+            let segments = dataset.load_indices().await.unwrap();
+            assert_eq!(segments.len(), count);
+            for segment in segments.iter() {
+                let column = dataset.schema().field_path(segment.fields[0]).unwrap();
+                let opened = dataset
+                    .open_generic_index_for_maintenance(
+                        &column,
+                        &segment.uuid,
+                        &NoOpMetricsCollector,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    declared_scalar_index_type(segment),
+                    Some(opened.index_type()),
+                    "{}",
+                    segment.name
+                );
+            }
+        }
+
+        let mut dataset = Dataset::write(scalar_segment_rows(0), "memory://", None)
+            .await
+            .unwrap();
+        let builtin = [
+            (BuiltinIndexType::BTree, "id"),
+            (BuiltinIndexType::Bitmap, "id"),
+            (BuiltinIndexType::ZoneMap, "id"),
+            (BuiltinIndexType::BloomFilter, "id"),
+            (BuiltinIndexType::NGram, "text"),
+            (BuiltinIndexType::Fm, "text"),
+            (BuiltinIndexType::MinHashLsh, "text"),
+            (BuiltinIndexType::LabelList, "labels"),
+        ];
+        let count = builtin.len();
+        for (index_type, column) in builtin {
+            let name = index_type.as_str().to_string();
+            dataset
+                .create_index_builder(
+                    &[column],
+                    IndexType::Scalar,
+                    &ScalarIndexParams::for_builtin(index_type),
+                )
+                .name(name)
+                .await
+                .unwrap();
+        }
+        dataset
+            .create_index_builder(
+                &["text"],
+                IndexType::Inverted,
+                &InvertedIndexParams::default(),
+            )
+            .name("inverted".into())
+            .await
+            .unwrap();
+        assert_types_match(&dataset, count + 1).await;
+
+        // The metadata of these segments does not tell their type.
+        let mut segment = dataset.load_index_by_name("bitmap").await.unwrap().unwrap();
+        for type_url in [
+            "type.googleapis.com/example.BitmapIndexDetails",
+            "type.googleapis.com/lance.index.pb.MyBitmapIndexDetails",
+        ] {
+            Arc::make_mut(segment.index_details.as_mut().unwrap()).type_url = type_url.into();
+            assert_eq!(declared_scalar_index_type(&segment), None, "{type_url}");
+        }
+        segment.index_details = Some(Arc::new(vector_index_details_default()));
+        assert_eq!(declared_scalar_index_type(&segment), None);
+        segment.index_details = None;
+        assert_eq!(declared_scalar_index_type(&segment), None);
+
+        let (schema, batch) = json_btree_schema_and_batch(0..4);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index_builder(&["doc"], IndexType::Scalar, &json_wrapped_params("btree"))
+            .name("json".into())
+            .await
+            .unwrap();
+        assert_types_match(&dataset, 1).await;
     }
 
     #[tokio::test]

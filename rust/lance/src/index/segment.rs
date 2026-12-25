@@ -276,6 +276,32 @@ pub(crate) fn segment_has_ngram_details(segment: &IndexMetadata) -> bool {
         .is_some_and(|details| details.type_url.ends_with("NGramIndexDetails"))
 }
 
+/// The [`IndexType`] that a reader of this segment reports, if its details name
+/// a built-in scalar index.
+///
+/// `None` for segments without details, for external plugins and for vector
+/// indices, whose details do not name the subtype: opening the segment is the
+/// only way to learn its type. The complete details name has to match, so an
+/// external type that ends in a built-in name is not mistaken for it.
+pub(crate) fn declared_scalar_index_type(segment: &IndexMetadata) -> Option<IndexType> {
+    let details = segment.index_details.as_ref()?;
+    Some(match IndexDetailsType::from_url(&details.type_url)? {
+        IndexDetailsType::BTree => IndexType::BTree,
+        IndexDetailsType::Bitmap => IndexType::Bitmap,
+        IndexDetailsType::LabelList => IndexType::LabelList,
+        IndexDetailsType::NGram => IndexType::NGram,
+        IndexDetailsType::RTree => IndexType::RTree,
+        IndexDetailsType::MinHashLsh => IndexType::MinHashLsh,
+        IndexDetailsType::ZoneMap => IndexType::ZoneMap,
+        IndexDetailsType::BloomFilter => IndexType::BloomFilter,
+        IndexDetailsType::Fm => IndexType::Fm,
+        IndexDetailsType::Inverted => IndexType::Inverted,
+        // Wrappers report the generic type whatever their target is.
+        IndexDetailsType::Json | IndexDetailsType::ListElement => IndexType::Scalar,
+        IndexDetailsType::Vector => return None,
+    })
+}
+
 /// `None` when this build supports the index's version, otherwise the highest
 /// version it does support.
 ///

@@ -62,11 +62,13 @@ pub(in crate::index) async fn needs_type_rebuild(
 }
 
 /// Prefer a learned type over a null-only Utf8 delta that looks like a fallback.
+/// `open_error` adds the caller's context to the failure to open a segment.
 pub(in crate::index) async fn reference_with_learned_type<'a>(
     dataset: &Dataset,
     field_path: &str,
     preferred: &'a IndexMetadata,
     segments: &[&'a IndexMetadata],
+    open_error: impl Fn(&IndexMetadata, Error) -> Error,
 ) -> Result<&'a IndexMetadata> {
     if !preferred.index_details.as_ref().is_some_and(|details| {
         IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
@@ -82,7 +84,8 @@ pub(in crate::index) async fn reference_with_learned_type<'a>(
     ) {
         let index = dataset
             .open_scalar_index_for_maintenance(field_path, &candidate.uuid, &NoOpMetricsCollector)
-            .await?;
+            .await
+            .map_err(|err| open_error(candidate, err))?;
         if index
             .as_any()
             .downcast_ref::<JsonIndex>()

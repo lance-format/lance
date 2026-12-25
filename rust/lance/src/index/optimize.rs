@@ -1379,7 +1379,10 @@ async fn plan_split_scalar_index(
 ) -> Result<Option<SplitInputs>> {
     let last = *segments.last().expect("an index has at least one segment");
     let last =
-        scalar::json::reference_with_learned_type(dataset, field_path, last, segments).await?;
+        scalar::json::reference_with_learned_type(dataset, field_path, last, segments, |_, err| {
+            err
+        })
+        .await?;
     let reference_index = dataset
         .open_scalar_index_for_maintenance(field_path, &last.uuid, &NoOpMetricsCollector)
         .await?;
