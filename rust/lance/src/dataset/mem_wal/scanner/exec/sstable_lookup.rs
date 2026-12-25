@@ -4,6 +4,7 @@
 //! Resolve a flushed primary key before reading its projected payload.
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -26,11 +27,13 @@ use lance_core::{Error, Result};
 use lance_datafusion::projection::ProjectionPlan;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::{SargableQuery, SearchResult};
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 
 use crate::Dataset;
-use crate::dataset::fragment::{FileFragment, FragReadConfig};
-use crate::dataset::mem_wal::scanner::block_list::{load_pk_index, on_disk_pk_key};
+use crate::dataset::fragment::{BaseSchedulers, FileFragment, FragReadConfig};
+use crate::dataset::mem_wal::scanner::block_list::{load_pk_index_with_scheduler, on_disk_pk_key};
 
 /// The primary-key probe keys of a lookup arm.
 #[derive(Debug, Clone)]
@@ -54,6 +57,9 @@ pub(in crate::dataset::mem_wal::scanner) struct SsTablePointLookupExec {
     /// Optional per-exec fragment concurrency cap used when multiple SSTables
     /// share the backing store's `io_parallelism` budget.
     frag_concurrency_cap: Option<usize>,
+    /// Optional per-exec read-ahead buffer budget used when multiple SSTables
+    /// share the scan's default read-ahead allowance.
+    io_buffer_size: Option<u64>,
 }
 
 impl SsTablePointLookupExec {
@@ -100,6 +106,12 @@ impl SsTablePointLookupExec {
         self
     }
 
+    /// Override the shared scheduler's read-ahead buffer budget (in bytes).
+    pub(in crate::dataset::mem_wal::scanner) fn with_io_buffer_size(mut self, bytes: u64) -> Self {
+        self.io_buffer_size = Some(bytes.max(1));
+        self
+    }
+
     fn with_keys(dataset: Arc<Dataset>, keys: PkLookupKeys, projection: Schema) -> Result<Self> {
         let projection = Arc::new(ProjectionPlan::from_schema(dataset.clone(), &projection)?);
         let schema = Arc::new(projection.output_schema()?);
@@ -114,6 +126,7 @@ impl SsTablePointLookupExec {
                 Boundedness::Bounded,
             )),
             frag_concurrency_cap: None,
+            io_buffer_size: None,
         })
     }
 }
@@ -196,13 +209,25 @@ impl ExecutionPlan for SsTablePointLookupExec {
         let schema = self.schema();
         // Stop stream adapters' Send proofs at a trait object rather than
         // repeatedly traversing the row read's nested future types.
+        let has_budget_cap = self.frag_concurrency_cap.is_some() || self.io_buffer_size.is_some();
         let stream: BatchStream = match keys {
             PkLookupKeys::Single(key) => {
+                let io_cap = effective_frag_concurrency(&dataset, self.frag_concurrency_cap);
+                let io_buffer_size = self
+                    .io_buffer_size
+                    .unwrap_or_else(SchedulerConfig::default_io_buffer_bytes);
                 let lookup: futures::future::BoxFuture<'static, DFResult<RecordBatch>> =
                     Box::pin(async move {
-                        take_matching_row(dataset, key, projection)
-                            .await
-                            .map_err(Into::into)
+                        take_matching_row(
+                            dataset,
+                            key,
+                            projection,
+                            io_cap,
+                            io_buffer_size,
+                            has_budget_cap,
+                        )
+                        .await
+                        .map_err(Into::into)
                     });
                 Box::pin(futures::stream::once(lookup))
             }
@@ -210,15 +235,27 @@ impl ExecutionPlan for SsTablePointLookupExec {
                 let empty_schema = schema.clone();
                 let frag_concurrency =
                     effective_frag_concurrency(&dataset, self.frag_concurrency_cap);
+                let io_buffer_size = self
+                    .io_buffer_size
+                    .unwrap_or_else(SchedulerConfig::default_io_buffer_bytes);
                 let plan_stream: BoxFuture<'static, DFResult<BatchStream>> = Box::pin(async move {
-                    let matched = matching_fragments(dataset, &keys, frag_concurrency)
-                        .await
-                        .map_err(DataFusionError::from)?;
+                    let read_config = shared_frag_read_config(
+                        dataset.table_state.storage.clone(),
+                        frag_concurrency,
+                        io_buffer_size,
+                    );
+                    let index_scheduler = has_budget_cap
+                        .then(|| read_config.scan_scheduler.clone())
+                        .flatten();
+                    let matched =
+                        matching_fragments(dataset, &keys, frag_concurrency, index_scheduler)
+                            .await
+                            .map_err(DataFusionError::from)?;
                     let inner: BatchStream = if matched.is_empty() {
                         let empty = RecordBatch::new_empty(empty_schema);
                         Box::pin(futures::stream::once(async move { Ok(empty) }))
                     } else {
-                        stream_matched_fragments(matched, projection, frag_concurrency)
+                        stream_matched_fragments(matched, projection, frag_concurrency, read_config)
                     };
                     Ok(inner)
                 });
@@ -232,6 +269,24 @@ impl ExecutionPlan for SsTablePointLookupExec {
 fn effective_frag_concurrency(dataset: &Dataset, cap: Option<usize>) -> usize {
     let store_cap = dataset.table_state.storage.io_parallelism().max(1);
     cap.map_or(store_cap, |c| c.min(store_cap)).max(1)
+}
+
+/// Build a [`FragReadConfig`] backed by one shared [`ScanScheduler`] enforcing
+/// both `io_parallelism` (using the standard scheduler even when
+/// `LANCE_USE_LITE_SCHEDULER` is set) and `io_buffer_size` across all fragment
+/// takes in this exec.
+fn shared_frag_read_config(
+    storage: Arc<Storage>,
+    io_parallelism: usize,
+    io_buffer_size: u64,
+) -> FragReadConfig {
+    let cap = NonZeroU32::new(u32::try_from(io_parallelism.max(1)).unwrap_or(u32::MAX))
+        .expect("io_parallelism is clamped to >= 1");
+    let scheduler =
+        ScanScheduler::new_with_io_parallelism(storage, SchedulerConfig::new(io_buffer_size), cap);
+    FragReadConfig::default()
+        .with_scan_scheduler(scheduler)
+        .with_base_schedulers(BaseSchedulers::new(io_buffer_size))
 }
 
 async fn fragment_physical_rows(fragment: &FileFragment) -> Result<u64> {
@@ -263,6 +318,9 @@ async fn take_matching_row(
     dataset: Arc<Dataset>,
     key: ScalarValue,
     projection: Arc<ProjectionPlan>,
+    io_parallelism: usize,
+    io_buffer_size: u64,
+    use_shared_index_scheduler: bool,
 ) -> Result<RecordBatch> {
     let empty = || {
         projection
@@ -272,7 +330,15 @@ async fn take_matching_row(
     if key.is_null() {
         return empty();
     }
-    let index = load_pk_index(&dataset).await?;
+    let read_config = shared_frag_read_config(
+        dataset.table_state.storage.clone(),
+        io_parallelism,
+        io_buffer_size,
+    );
+    let index_scheduler = use_shared_index_scheduler
+        .then(|| read_config.scan_scheduler.clone())
+        .flatten();
+    let index = load_pk_index_with_scheduler(&dataset, index_scheduler).await?;
     let SearchResult::Exact(matches) = index
         .search(&SargableQuery::Equals(key), &NoOpMetricsCollector)
         .await?
@@ -315,7 +381,7 @@ async fn take_matching_row(
                     .take_rows(
                         &[offset],
                         &projection.physical_projection.to_bare_schema(),
-                        FragReadConfig::default(),
+                        read_config,
                     )
                     .await?;
                 return projection.project_batch(batch).await;
@@ -426,8 +492,9 @@ async fn matching_fragments(
     dataset: Arc<Dataset>,
     keys: &[ScalarValue],
     io_parallelism: usize,
+    scheduler: Option<Arc<ScanScheduler>>,
 ) -> Result<Vec<(FileFragment, Vec<u32>)>> {
-    let index = load_pk_index(&dataset).await?;
+    let index = load_pk_index_with_scheduler(&dataset, scheduler).await?;
     let needles = ScalarValue::iter_to_array(keys.iter().cloned())?;
     let SearchResult::Exact(matches) = index
         .search(&SargableQuery::IsIn(needles), &NoOpMetricsCollector)
@@ -542,9 +609,11 @@ fn stream_matched_fragments(
     matched: Vec<(FileFragment, Vec<u32>)>,
     projection: Arc<ProjectionPlan>,
     take_concurrency: usize,
+    read_config: FragReadConfig,
 ) -> Pin<Box<dyn Stream<Item = DFResult<RecordBatch>> + Send>> {
     let futs = matched.into_iter().map(move |(fragment, offsets)| {
         let projection = projection.clone();
+        let read_config = read_config.clone();
         let fut: BoxFuture<'static, DFResult<RecordBatch>> = Box::pin(async move {
             // Dataset-level takes convert JSONB to Arrow JSON. Keep the
             // storage representation here for generation reconciliation.
@@ -552,7 +621,7 @@ fn stream_matched_fragments(
                 .take_rows(
                     &offsets,
                     &projection.physical_projection.to_bare_schema(),
-                    FragReadConfig::default(),
+                    read_config,
                 )
                 .await
                 .map_err(DataFusionError::from)?;
@@ -590,6 +659,29 @@ impl SsTablePointLookupExec {
         let peak = probe.peak_counter();
         (probe.store_params(io_parallelism), peak)
     }
+
+    pub(in crate::dataset::mem_wal::scanner) fn concurrency_requests_probe(
+        match_substr: &'static str,
+        group_before: Option<&'static str>,
+        barrier_count: usize,
+        delay: std::time::Duration,
+        io_parallelism: usize,
+    ) -> (
+        lance_io::storage::StorageParams,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let probe = tests::ConcurrencyProbe::new(match_substr, barrier_count)
+            .with_delay(delay)
+            .with_group_before(group_before);
+        let peak_files = probe.peak_counter();
+        let peak_requests = probe.peak_requests_counter();
+        (
+            probe.store_params(io_parallelism),
+            peak_files,
+            peak_requests,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -618,17 +710,21 @@ mod tests {
 
     use crate::dataset::{DatasetBuilder, WriteParams};
 
-    /// Test-only store wrapper that records peak distinct-file concurrency for
-    /// paths containing `match_substr`, and optionally holds the first
+    /// Test-only store wrapper that records peak distinct-file concurrency and
+    /// peak active-request concurrency (including multiple reads of one file)
+    /// for paths containing `match_substr`, and optionally holds the first
     /// `barrier_count` distinct matching files until all overlap in flight.
     #[derive(Debug)]
     pub(in crate::dataset::mem_wal::scanner) struct ConcurrencyProbe {
         match_substr: &'static str,
+        group_before: Option<&'static str>,
         barrier_count: usize,
         delay: Duration,
         in_flight: Mutex<HashMap<String, usize>>,
         seen_distinct: Mutex<HashSet<String>>,
+        active_requests: AtomicUsize,
         peak_files: Arc<AtomicUsize>,
+        peak_requests: Arc<AtomicUsize>,
         notify: Notify,
     }
 
@@ -636,11 +732,14 @@ mod tests {
         pub fn new(match_substr: &'static str, barrier_count: usize) -> Arc<Self> {
             Arc::new(Self {
                 match_substr,
+                group_before: None,
                 barrier_count,
                 delay: Duration::ZERO,
                 in_flight: Mutex::new(HashMap::new()),
                 seen_distinct: Mutex::new(HashSet::new()),
+                active_requests: AtomicUsize::new(0),
                 peak_files: Arc::new(AtomicUsize::new(0)),
+                peak_requests: Arc::new(AtomicUsize::new(0)),
                 notify: Notify::new(),
             })
         }
@@ -650,12 +749,25 @@ mod tests {
             self
         }
 
+        pub fn with_group_before(mut self: Arc<Self>, marker: Option<&'static str>) -> Arc<Self> {
+            Arc::get_mut(&mut self).unwrap().group_before = marker;
+            self
+        }
+
         pub fn peak_files(&self) -> usize {
             self.peak_files.load(Ordering::SeqCst)
         }
 
+        pub fn peak_requests(&self) -> usize {
+            self.peak_requests.load(Ordering::SeqCst)
+        }
+
         pub fn peak_counter(&self) -> Arc<AtomicUsize> {
             self.peak_files.clone()
+        }
+
+        pub fn peak_requests_counter(&self) -> Arc<AtomicUsize> {
+            self.peak_requests.clone()
         }
 
         pub fn store_params(self: &Arc<Self>, io_parallelism: usize) -> StorageParams {
@@ -671,7 +783,15 @@ mod tests {
             if !loc.contains(self.match_substr) {
                 return None;
             }
-            let key = loc.to_string();
+            let key = match self.group_before {
+                Some(marker) => loc
+                    .split_once(marker)
+                    .map_or(loc, |(prefix, _)| prefix)
+                    .to_string(),
+                None => loc.to_string(),
+            };
+            let reqs = self.active_requests.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_requests.fetch_max(reqs, Ordering::SeqCst);
             {
                 let mut active = self.in_flight.lock().unwrap();
                 *active.entry(key.clone()).or_insert(0) += 1;
@@ -717,6 +837,7 @@ mod tests {
 
     impl Drop for ProbeGuard<'_> {
         fn drop(&mut self) {
+            self.probe.active_requests.fetch_sub(1, Ordering::SeqCst);
             let mut active = self.probe.in_flight.lock().unwrap();
             if let Some(count) = active.get_mut(&self.key) {
                 *count -= 1;
@@ -934,26 +1055,6 @@ mod tests {
             data_probe.peak_files()
         );
         assert!(data_probe.peak_files() <= 2);
-
-        let cap1_probe = ConcurrencyProbe::new("/data/", 0).with_delay(Duration::from_millis(25));
-        let ds_one = Arc::new(
-            DatasetBuilder::from_uri(&uri)
-                .with_store_params(cap1_probe.store_params(4))
-                .load()
-                .await
-                .unwrap(),
-        );
-        let exec_one = SsTablePointLookupExec::try_new_many(ds_one, &keys, schema)
-            .unwrap()
-            .with_io_parallelism_cap(1);
-        let batches_one: Vec<RecordBatch> = exec_one
-            .execute(0, ctx)
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert_eq!(batches_one.len(), 4);
-        assert_eq!(cap1_probe.peak_files(), 1);
     }
 
     #[tokio::test]
@@ -997,7 +1098,7 @@ mod tests {
             .await
             .unwrap();
         let ds_bad = Arc::new(DatasetBuilder::from_uri(&uri).load().await.unwrap());
-        let err = matching_fragments(ds_bad, &[ScalarValue::Int32(Some(919))], 2)
+        let err = matching_fragments(ds_bad, &[ScalarValue::Int32(Some(919))], 2, None)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "got {err:?}");
@@ -1023,9 +1124,14 @@ mod tests {
         ds.table_state.storage.delete(&trailing_path).await.unwrap();
         let mut ds_uncached = (*ds).clone();
         ds_uncached.manifest = Arc::new(manifest);
-        let matched = matching_fragments(Arc::new(ds_uncached), &[ScalarValue::Int32(Some(1))], 2)
-            .await
-            .unwrap();
+        let matched = matching_fragments(
+            Arc::new(ds_uncached),
+            &[ScalarValue::Int32(Some(1))],
+            2,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].0.id(), 0);
         assert_eq!(matched[0].1, vec![1]);
@@ -1051,8 +1157,17 @@ mod tests {
         ];
         let projection = Arc::new(ProjectionPlan::from_schema(ds.clone(), ds.schema()).unwrap());
         for concurrency in [1, 2] {
-            let mut stream =
-                stream_matched_fragments(matched.clone(), projection.clone(), concurrency);
+            let read_config = shared_frag_read_config(
+                ds.table_state.storage.clone(),
+                concurrency,
+                SchedulerConfig::default_io_buffer_bytes(),
+            );
+            let mut stream = stream_matched_fragments(
+                matched.clone(),
+                projection.clone(),
+                concurrency,
+                read_config,
+            );
             let first = stream.next().await;
             assert!(
                 matches!(first, Some(Err(_))),
@@ -1066,6 +1181,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sstable_lookup_exec_wide_take_respects_request_budget() {
+        let meta = HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]);
+        let mut fields = vec![Field::new("id", DataType::Int32, false).with_metadata(meta)];
+        for i in 0..8 {
+            fields.push(Field::new(format!("c{i}"), DataType::Utf8, true));
+        }
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let mut columns: Vec<Arc<dyn arrow_array::Array>> =
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))];
+        for i in 0..8 {
+            let vals: Vec<String> = (1..=4).map(|r| format!("col{i}_row{r}")).collect();
+            columns.push(Arc::new(StringArray::from(vals)));
+        }
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = Url::from_directory_path(temp.path())
+            .unwrap()
+            .to_string()
+            .trim_end_matches('/')
+            .to_string();
+        let uri = format!("{base_uri}/_mem_wal/{}/gen_wide", Uuid::new_v4());
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], schema);
+        let ds = Dataset::write(
+            reader,
+            &uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.get_fragments().len(), 2);
+        super::super::super::block_list::write_pk_sidecar(&uri, &[batch], &["id"])
+            .await
+            .unwrap();
+
+        let keys: Vec<ScalarValue> = [1, 2, 3, 4]
+            .into_iter()
+            .map(|i| ScalarValue::Int32(Some(i)))
+            .collect();
+        let ctx = Arc::new(TaskContext::default());
+
+        for cap in [1usize, 2usize] {
+            let probe = ConcurrencyProbe::new("/data/", 0).with_delay(Duration::from_millis(25));
+            let ds = Arc::new(
+                DatasetBuilder::from_uri(&uri)
+                    .with_store_params(probe.store_params(2))
+                    .load()
+                    .await
+                    .unwrap(),
+            );
+            let exec = SsTablePointLookupExec::try_new_many(ds.clone(), &keys, ds.schema().clone())
+                .unwrap()
+                .with_io_parallelism_cap(cap);
+            let fut = exec
+                .execute(0, ctx.clone())
+                .unwrap()
+                .try_collect::<Vec<_>>();
+            assert_send(&fut);
+            let batches = fut.await.unwrap();
+            let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(total_rows, 4, "cap={cap}: expected all 4 rows");
+            let peak_reqs = probe.peak_requests();
+            assert!(
+                peak_reqs <= cap,
+                "cap={cap}: wide 2-frag x 8-col take exceeded request budget: peak_requests={peak_reqs}"
+            );
+            assert!(
+                peak_reqs >= 1,
+                "cap={cap}: expected at least 1 data read request"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_matching_fragments_all_deleted_returns_empty() {
         let (_temp, uri) = write_four_frag_sstable_with_dvs().await;
         let ds = Arc::new(DatasetBuilder::from_uri(&uri).load().await.unwrap());
@@ -1073,7 +1268,7 @@ mod tests {
             .into_iter()
             .map(|i| ScalarValue::Int32(Some(i)))
             .collect();
-        let matched = matching_fragments(ds, &keys, 2).await.unwrap();
+        let matched = matching_fragments(ds, &keys, 2, None).await.unwrap();
         assert!(
             matched.is_empty(),
             "all-deleted matches must yield empty vec"

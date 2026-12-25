@@ -564,6 +564,20 @@ async fn open_pk_index(
 
 /// Open the standalone PK sidecar using the generation's storage and session cache.
 pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn ScalarIndex>> {
+    load_pk_index_with_scheduler(dataset, None).await
+}
+
+/// Open the standalone PK sidecar, optionally binding cold page reads to a
+/// caller-supplied [`lance_io::scheduler::ScanScheduler`] so callers can enforce
+/// request concurrency and read-ahead budgets across sidecar and payload reads.
+///
+/// When a custom `scheduler` is supplied, the handle cache is bypassed so a
+/// wave-capped arm never inherits an uncapped handle (and vice versa), while
+/// the shared session `index_cache` continues to serve cached BTree pages.
+pub(super) async fn load_pk_index_with_scheduler(
+    dataset: &crate::Dataset,
+    scheduler: Option<Arc<lance_io::scheduler::ScanScheduler>>,
+) -> Result<Arc<dyn ScalarIndex>> {
     // Namespace the session index cache by the (immutable) SSTable path so this
     // sidecar's pages live alongside every other index instead of a bespoke
     // cache. `fri_uuid` is None — SSTables carry no fragment-reuse.
@@ -571,17 +585,23 @@ pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn Sc
         .index_cache
         .for_index(&path_cache_uuid(dataset.uri()), None);
     let index_dir = dataset.table_state.base.clone().join(PK_INDEX_DIR);
-    let store: Arc<dyn ScalarIndexStore> = Arc::new(LanceIndexStore::new(
+    let use_handle_cache = scheduler.is_none();
+    let mut index_store = LanceIndexStore::new(
         dataset.table_state.storage.clone(),
         index_dir,
         Arc::new(index_cache.clone()),
-    ));
+    );
+    if let Some(scheduler) = scheduler {
+        index_store = index_store.with_scheduler(scheduler);
+    }
+    let store: Arc<dyn ScalarIndexStore> = Arc::new(index_store);
 
     let plugin = PK_BTREE_REGISTRY.get_plugin_by_name("BTree")?;
     // Cache the opened index in the session cache (mirrors `open_scalar_index`).
-    if let Some(index) = plugin
-        .get_from_cache(store.clone(), None, &index_cache)
-        .await?
+    if use_handle_cache
+        && let Some(index) = plugin
+            .get_from_cache(store.clone(), None, &index_cache)
+            .await?
     {
         return Ok(index);
     }
@@ -596,9 +616,11 @@ pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn Sc
             &index_cache,
         )
         .await?;
-    plugin
-        .put_in_cache(store, &index_cache, index.clone())
-        .await?;
+    if use_handle_cache {
+        plugin
+            .put_in_cache(store, &index_cache, index.clone())
+            .await?;
+    }
     Ok(index)
 }
 
