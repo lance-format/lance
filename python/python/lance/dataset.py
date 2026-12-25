@@ -3745,6 +3745,13 @@ class LanceDataset(pa.dataset.Dataset):
         fragment are null, the others can have items only if the null side has no
         required (non-nullable) field in them.
 
+        A child can be added to a stored struct as well. In a row where the stored
+        struct is null and the new one is not, a required field of the stored struct
+        would have no value, so the new struct has to be null there too. The same
+        holds the other way round for a required new field, and for a struct in a
+        list. Making the required field nullable with :meth:`alter_columns` before
+        the child is added lifts the limit.
+
         Parameters
         ----------
         transforms : dict or AddColumnsUDF or ReaderLike
@@ -3776,7 +3783,8 @@ class LanceDataset(pa.dataset.Dataset):
         ------
         OSError
             If a child added to a stored ``list<struct>`` column has lists of
-            other lengths than the stored column. Nothing is committed.
+            other lengths than the stored column, or if a row of a struct would
+            have no value for a required field. Nothing is committed.
 
         Examples
         --------
