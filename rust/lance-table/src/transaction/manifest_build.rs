@@ -13,14 +13,14 @@
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
     FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
-    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
+    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    apply_local_fragment_alias_flag, apply_row_addr_index_feature_flag,
+    apply_zone_write_seeds_version_config, enable_managed_blobs_for_new_table,
+    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
+    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -29,6 +29,11 @@ use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 #[cfg(test)]
 thread_local! {
     static LAST_CLUSTERING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn record_clustering_visits(visits: usize) {
+    LAST_CLUSTERING_VISITS.with(|cell| cell.set(visits));
 }
 use crate::format::overlay::OverlayCoverage;
 use crate::format::overlay::staleness::field_affects_index;
@@ -54,6 +59,10 @@ use crate::system_index::mem_wal::{
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
+use crate::transaction::logical::{
+    FragmentChanges, ParentHeader, PreparedFragmentChanges, check_build_preconditions,
+    contested_claimed_fragment_ids, resolve_row_id_and_migration,
+};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::{
     init_fresh_fragment_row_metadata, resolve_update_version_metadata,
@@ -108,25 +117,38 @@ fn range_segments_enabled(manifest: &Manifest) -> bool {
 /// cannot scan. A field `parent` already nested this way may stay, e.g. to be
 /// dropped; `parent` is `None` when `manifest` defines a new table.
 pub(super) fn check_blob_nesting(manifest: &Manifest, parent: Option<&Manifest>) -> Result<()> {
-    let unsupported = |manifest: &Manifest, field: &lance_core::datatypes::Field| {
+    check_blob_nesting_schemas(
+        &manifest.schema,
+        &manifest.data_storage_format,
+        parent.map(|parent| (&parent.schema, &parent.data_storage_format)),
+    )
+}
+
+/// Schema-and-storage-format variant of [`check_blob_nesting`] for callers
+/// that validate a candidate schema without constructing a full [`Manifest`].
+pub(super) fn check_blob_nesting_schemas(
+    schema: &Schema,
+    storage_format: &DataStorageFormat,
+    parent: Option<(&Schema, &DataStorageFormat)>,
+) -> Result<()> {
+    let unsupported = |storage_format: &DataStorageFormat, field: &lance_core::datatypes::Field| {
         field.is_blob_v2()
             || matches!(
-                manifest.data_storage_format.lance_file_format(),
+                storage_format.lance_file_format(),
                 ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
             )
     };
     let already_nested: HashSet<i32> = parent
-        .map(|parent| {
-            parent
-                .schema
+        .map(|(parent_schema, parent_format)| {
+            parent_schema
                 .nested_blob_fields()
-                .filter(|prior| unsupported(parent, prior))
+                .filter(|prior| unsupported(parent_format, prior))
                 .map(|prior| prior.id)
                 .collect()
         })
         .unwrap_or_default();
-    manifest.schema.check_blob_nesting(|field| {
-        unsupported(manifest, field) && !already_nested.contains(&field.id)
+    schema.check_blob_nesting(|field| {
+        unsupported(storage_format, field) && !already_nested.contains(&field.id)
     })
 }
 
@@ -170,6 +192,18 @@ fn writes_config_key(operation: &Operation, key: &str) -> bool {
     }
 }
 
+/// Re-encode an inline row id sequence if a smaller wire form exists or if a
+/// `Range` run spans a gap.
+fn reencode_inline_row_ids(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let sequence = read_row_ids(data)?;
+    let encoded = write_row_ids(&sequence.reencode());
+    // Smaller wins. So does breaking `Range` runs that a reader would fold
+    // across a gap: the row id index then sees one interval covering every
+    // piece in between, which cost one table 278 GB of merged map; on that
+    // table the fragments concerned grew by 4 MB in all.
+    Ok((encoded.len() < data.len() || sequence.range_runs_span_a_gap()).then_some(encoded))
+}
+
 /// Re-encode inline row id sequences in their smallest wire form when the
 /// table has opted in, preserving cached encodings for untouched fragments.
 ///
@@ -206,13 +240,7 @@ pub(super) fn apply_range_segments(
         if unchanged.get(&fragment.id) == Some(&data.as_ptr()) {
             continue;
         }
-        let sequence = read_row_ids(&data[..])?;
-        let encoded = write_row_ids(&sequence.reencode());
-        // Smaller wins. So does breaking `Range` runs that a reader would fold
-        // across a gap: the row id index then sees one interval covering every
-        // piece in between, which cost one table 278 GB of merged map; on that
-        // table the fragments concerned grew by 4 MB in all.
-        if encoded.len() < data.len() || sequence.range_runs_span_a_gap() {
+        if let Some(encoded) = reencode_inline_row_ids(&data[..])? {
             rewrites.push((index, encoded));
         }
     }
@@ -234,6 +262,127 @@ pub(super) fn apply_range_segments(
     Ok(())
 }
 
+/// Re-encode inline row id sequences in-place for newly prepared fragments
+/// when `RANGE_SEGMENTS_CONFIG_KEY` is enabled.
+pub(super) fn apply_range_segments_to_fragments(fragments: &mut [Fragment]) -> Result<()> {
+    for fragment in fragments.iter_mut() {
+        let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
+            continue;
+        };
+        if let Some(encoded) = reencode_inline_row_ids(&data[..])? {
+            fragment.row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+        }
+    }
+    Ok(())
+}
+
+/// Extract the parent header and watermarks needed for pure logical
+/// preparation without scanning `manifest.fragments` in the common case.
+///
+/// Only falls back to `manifest.max_field_id()` when `max_allocated_field_id`
+/// is unset AND the schema has a legacy Blob v1 field AND at least one
+/// incoming fragment references a 2.2+ file that could trigger promotion.
+fn parent_header_from_manifest<'a, 'b>(
+    manifest: &'a Manifest,
+    incoming_fragments: impl IntoIterator<Item = &'b Fragment>,
+) -> ParentHeader<'a> {
+    let field_high_water = match manifest.max_allocated_field_id {
+        Some(id) => id,
+        None => {
+            let needs_promotion_watermark = manifest
+                .schema
+                .fields_pre_order()
+                .any(|field| field.is_blob() && !field.is_blob_v2())
+                && incoming_fragments
+                    .into_iter()
+                    .flat_map(|fragment| fragment.referenced_lance_files())
+                    .any(|file| {
+                        matches!(
+                            file.file_version(),
+                            Ok(ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3)
+                        )
+                    });
+            if needs_promotion_watermark {
+                manifest.max_field_id()
+            } else {
+                manifest.schema.max_field_id().unwrap_or(-1)
+            }
+        }
+    };
+    ParentHeader {
+        version: manifest.version,
+        schema: &manifest.schema,
+        data_storage_format: &manifest.data_storage_format,
+        fragment_count: manifest.fragments.len(),
+        max_fragment_id: manifest.max_fragment_id(),
+        next_row_id: manifest.next_row_id,
+        field_high_water,
+        uses_stable_row_ids: manifest.uses_stable_row_ids(),
+        clustering: &manifest.clustering,
+        max_clustering_id: manifest.max_clustering_id,
+        range_segments_enabled: range_segments_enabled(manifest),
+    }
+}
+
+/// Which finalization steps still need to run after operation preparation.
+///
+/// Feature-flag derivation always runs once inside `assemble_manifest` and
+/// `finalize_manifest` via `feature_flags.rs`. Only blob-nesting, range-segment
+/// re-encoding, and clustering-reference validation differ because pure
+/// logical preparation (`prepare_append`) already executed them on the
+/// operation's added fragments.
+enum FinalizationScope {
+    Full(ChangedReferences),
+    Precomputed {
+        max_fragment_id: Option<u64>,
+        parent_promoted_blob: bool,
+    },
+}
+
+/// Prepared inputs handed into the shared manifest finalization pipeline.
+struct PreparedManifest {
+    schema: Schema,
+    final_fragments: Vec<Fragment>,
+    final_indices: Vec<IndexMetadata>,
+    reference_paths: HashMap<u32, crate::format::BasePath>,
+    next_row_id: Option<u64>,
+    new_version: u64,
+    changed_fragment_ids: Option<Vec<u64>>,
+    mem_wal_segments_before: Option<LogicalIndexSegments>,
+    scope: FinalizationScope,
+}
+
+fn manifest_contains_fragment_id(fragments: &[Fragment], is_sorted: bool, id: u64) -> bool {
+    if is_sorted {
+        fragments.binary_search_by_key(&id, |f| f.id).is_ok()
+    } else {
+        fragments.iter().any(|f| f.id == id)
+    }
+}
+
+/// Scoped parent-membership check for pre-reserved non-zero fragment IDs.
+///
+/// Uses O(log N) binary search on sorted manifests first and falls back to a
+/// linear scan only for legacy unsorted manifests, avoiding full-parent
+/// `RoaringBitmap` construction.
+fn existing_fragment_ids_in_manifest(manifest: &Manifest, claimed_ids: &[u64]) -> RoaringBitmap {
+    let mut existing = RoaringBitmap::new();
+    if claimed_ids.is_empty() || manifest.fragments.is_empty() {
+        return existing;
+    }
+    let fragments = manifest.fragments.as_slice();
+    let is_sorted = fragments.is_sorted_by_key(|f| f.id);
+    for &id in claimed_ids {
+        let Ok(id_u32) = u32::try_from(id) else {
+            continue;
+        };
+        if manifest_contains_fragment_id(fragments, is_sorted, id) {
+            existing.insert(id_u32);
+        }
+    }
+    existing
+}
+
 impl Transaction {
     fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
         if new_id != fragment.id
@@ -251,7 +400,10 @@ impl Transaction {
         Ok(())
     }
 
-    fn assign_fragment_id(fragment: &mut Fragment, next_fragment_id: &mut u64) -> Result<()> {
+    pub(super) fn assign_fragment_id(
+        fragment: &mut Fragment,
+        next_fragment_id: &mut u64,
+    ) -> Result<()> {
         if fragment.id == 0 {
             Self::set_fragment_id(fragment, *next_fragment_id)?;
             *next_fragment_id += 1;
@@ -962,36 +1114,33 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
-        // The production commit loop calls this path directly, so the only
-        // operation that applies a definitions list has to be enforced here
-        // rather than in the convenience wrapper: anything else would ignore
-        // the caller's list and report success.
-        if config.clustering_definitions().is_some()
-            && !matches!(self.operation, Operation::UpdateConfig { .. })
+        // Append against an existing manifest runs pure logical preparation
+        // once (preconditions, write gate, claim checks, added fragment
+        // normalization/carriers/blobs/range-segments, and clustering
+        // validation) and then enters the shared manifest finalization
+        // pipeline below.
+        if matches!(self.operation, Operation::Append { .. })
+            && let Some(current_manifest) = current_manifest
         {
-            return Err(Error::invalid_input(
-                "a complete clustering definitions list can only be committed with UpdateConfig",
-            ));
+            let prepared_manifest =
+                self.prepare_fragment_changes_for_manifest(current_manifest, prepared, config)?;
+            return Ok(Ok(self.finalize_manifest(
+                Some(current_manifest),
+                prepared_manifest,
+                transaction_file_path,
+                config,
+                read_version_state,
+            )?));
         }
-        if prepared.manifest_version() != current_manifest.map(|manifest| manifest.version) {
-            return Err(Error::invalid_input(format!(
-                "the index list was prepared against manifest version {:?} but the manifest \
-                 being built on is at version {:?}; every commit attempt prepares against the \
-                 manifest it builds on",
-                prepared.manifest_version(),
-                current_manifest.map(|manifest| manifest.version)
-            )));
-        }
-        // The tagged-table write gate, run again at this chokepoint (it is
-        // pure) so a build cannot skip it whatever prepared the list.
-        crate::system_index::frag_reuse::gate::classify(
+
+        check_build_preconditions(
             &self.operation,
+            current_manifest.map(|manifest| manifest.version),
             current_manifest,
-            prepared.original(),
-            prepared.frag_reuse_update(),
-            config.migration_next_row_id(),
+            &prepared,
+            config,
         )?;
-        let (original_indices, prepared_indices, frag_reuse) = prepared.into_parts();
+        let (original_indices, mut final_indices, frag_reuse) = prepared.into_parts();
         if let Operation::CompositeOperation(composite_operation) = &self.operation {
             let current_manifest = current_manifest.ok_or_else(|| {
                 Error::invalid_input(
@@ -1010,37 +1159,12 @@ impl Transaction {
             ));
         }
 
-        if config.use_stable_row_ids()
-            && config.migration_next_row_id().is_none()
-            && current_manifest
-                .map(|m| !m.uses_stable_row_ids())
-                .unwrap_or_default()
-        {
-            return Err(Error::not_supported_source(
-                "This dataset was not created with the stable row ids feature.  Please run `migrate_to_stable_row_ids` before attempting to use stable row ids".into(),
-            ));
-        }
-
-        // The fragment-reuse index is internal bookkeeping registered by
-        // compaction with deferred index remap, not something a user can
-        // meaningfully drop and recreate, so it must not gate the migration.
-        // It is dropped from the migrated manifest below, which is what makes
-        // ignoring it here safe. Every other index, including the MemWAL
-        // index, still blocks: only the fragment-reuse index is known to be
-        // discardable.
-        let blocking_indices: Vec<&str> = original_indices
-            .iter()
-            .filter(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
-            .map(|idx| idx.name.as_str())
-            .collect();
-        if config.migration_next_row_id().is_some() && !blocking_indices.is_empty() {
-            return Err(Error::invalid_input(format!(
-                "Cannot migrate to stable row IDs while indexes exist on the dataset. \
-                 Drop the following indexes first, then re-run the migration, and \
-                 recreate them afterwards: {}",
-                blocking_indices.join(", ")
-            )));
-        }
+        let mut next_row_id = resolve_row_id_and_migration(
+            current_manifest.map(|m| (m.uses_stable_row_ids(), m.next_row_id)),
+            &original_indices,
+            &mut final_indices,
+            config,
+        )?;
         let mut reference_paths = match current_manifest {
             Some(m) => m.base_paths.clone(),
             None => HashMap::new(),
@@ -1106,18 +1230,11 @@ impl Transaction {
             .map(|id| id + 1)
             .unwrap_or(0);
         let mut final_fragments = Vec::new();
-        let mut final_indices = prepared_indices;
         // Only the labels this operation introduces or changes; fragments and
         // segments carried over from the current manifest are already valid,
         // so metadata-only commits contribute nothing and do no per-object
         // clustering work.
         let mut changed_clustering_references = ChangedReferences::default();
-
-        // No index needs the fragment reuse history from before a stable-row-id
-        // migration.
-        if config.migration_next_row_id().is_some() {
-            final_indices.retain(|idx| idx.name != FRAG_REUSE_INDEX_NAME);
-        }
 
         // The original list, as read from the current manifest and before
         // any preparation, so coverage can be compared against what each
@@ -1128,28 +1245,6 @@ impl Transaction {
             .iter()
             .any(|idx| idx.name == MEM_WAL_INDEX_NAME)
             .then(|| Self::logical_index_segments(&original_indices));
-
-        let mut next_row_id = {
-            // Only use row ids if the feature flag is set already, or this is
-            // a migration activation that explicitly provides the next_row_id.
-            match (current_manifest, config.use_stable_row_ids()) {
-                (Some(manifest), _) if manifest.reader_feature_flags & FLAG_STABLE_ROW_IDS != 0 => {
-                    Some(manifest.next_row_id)
-                }
-                (None, true) => Some(0),
-                (_, false) => None,
-                (Some(_), true) => {
-                    // Migration activation: use the provided next_row_id.
-                    if let Some(migration_nri) = config.migration_next_row_id() {
-                        Some(migration_nri)
-                    } else {
-                        return Err(Error::not_supported_source(
-                            "This dataset was not created with the stable row ids feature.  Please run `migrate_to_stable_row_ids` before attempting to use stable row ids".into(),
-                        ));
-                    }
-                }
-            }
-        };
 
         let maybe_existing_fragments =
             current_manifest
@@ -1176,18 +1271,15 @@ impl Transaction {
                     self.uuid
                 )));
             }
-            Operation::Append { fragments } => {
-                final_fragments.extend(maybe_existing_fragments?.clone());
-                let mut new_fragments =
-                    Self::fragments_with_ids(fragments.clone(), &mut fragment_id)
-                        .collect::<Result<Vec<_>>>()?;
-                if let Some(next_row_id) = &mut next_row_id {
-                    init_fresh_fragment_row_metadata(next_row_id, &mut new_fragments, new_version)?;
-                }
-                for fragment in &new_fragments {
-                    changed_clustering_references.fragment(fragment);
-                }
-                final_fragments.extend(new_fragments);
+            Operation::Append { .. } => {
+                // Handled before the operation match by
+                // `prepare_fragment_changes_for_manifest` + `finalize_manifest`
+                // whenever `current_manifest` is `Some`; `current_manifest == None`
+                // already returned an internal error when resolving `schema` above.
+                return Err(Error::internal(format!(
+                    "No current manifest was provided while building manifest for operation {}",
+                    self.operation.name()
+                )));
             }
             Operation::Delete {
                 updated_fragments,
@@ -2008,6 +2100,160 @@ impl Transaction {
             ids
         });
 
+        let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
+        if !blob_v2_fields.is_empty() {
+            Self::promote_blobs_to_v2(
+                &mut schema,
+                blob_v2_fields,
+                current_manifest.map(Manifest::max_field_id).unwrap_or(-1),
+            )?;
+        }
+
+        let prepared_manifest = PreparedManifest {
+            schema,
+            final_fragments,
+            final_indices,
+            reference_paths,
+            next_row_id,
+            new_version,
+            changed_fragment_ids,
+            mem_wal_segments_before,
+            scope: FinalizationScope::Full(changed_clustering_references),
+        };
+
+        Ok(Ok(self.finalize_manifest(
+            current_manifest,
+            prepared_manifest,
+            transaction_file_path,
+            config,
+            read_version_state,
+        )?))
+    }
+
+    /// Run pure logical preparation (`prepare_append`) once and combine its
+    /// [`PreparedFragmentChanges`] with the parent manifest's surviving
+    /// fragments for the shared manifest finalization pipeline.
+    fn prepare_fragment_changes_for_manifest(
+        &self,
+        current_manifest: &Manifest,
+        prepared: PreparedIndices,
+        config: &ManifestBuildConfig,
+    ) -> Result<PreparedManifest> {
+        let mem_wal_segments_before = prepared
+            .original()
+            .iter()
+            .any(|idx| idx.name == MEM_WAL_INDEX_NAME)
+            .then(|| Self::logical_index_segments(prepared.original()));
+        let prepared_changes = match &self.operation {
+            Operation::Append { fragments } => {
+                let contested = contested_claimed_fragment_ids(fragments, prepared.original());
+                let existing_claimed_ids = if contested.is_empty() {
+                    RoaringBitmap::new()
+                } else {
+                    existing_fragment_ids_in_manifest(current_manifest, &contested)
+                };
+                let parent = parent_header_from_manifest(current_manifest, fragments);
+                self.prepare_append(&parent, prepared, &existing_claimed_ids, config)?
+            }
+            other => {
+                return Err(Error::internal(format!(
+                    "prepare_fragment_changes_for_manifest called for unsupported operation {}",
+                    other.name()
+                )));
+            }
+        };
+        Self::assemble_fragment_changes_for_manifest(
+            current_manifest,
+            prepared_changes,
+            mem_wal_segments_before,
+        )
+    }
+
+    /// Combine already-normalized [`PreparedFragmentChanges`] with the parent
+    /// manifest's surviving carried-over fragments into a [`PreparedManifest`].
+    fn assemble_fragment_changes_for_manifest(
+        current_manifest: &Manifest,
+        prepared_changes: PreparedFragmentChanges,
+        mem_wal_segments_before: Option<LogicalIndexSegments>,
+    ) -> Result<PreparedManifest> {
+        let mut changed_fragment_ids = prepared_changes.changed_fragment_ids();
+        let PreparedFragmentChanges {
+            version: new_version,
+            promoted_schema,
+            fragments: FragmentChanges { added },
+            final_indices,
+            max_fragment_id,
+            next_row_id,
+        } = prepared_changes;
+        let mut schema = promoted_schema.unwrap_or_else(|| current_manifest.schema.clone());
+
+        // Collect, normalize, and carrier-check ONLY surviving carried-over
+        // parent fragments; `added` was already normalized, sorted, and
+        // checked during logical preparation.
+        let mut final_fragments =
+            Vec::with_capacity(current_manifest.fragments.len() + added.len());
+        final_fragments.extend(current_manifest.fragments.iter().cloned());
+        let parent_len = final_fragments.len();
+        let cleaned_parent_ids = Self::normalize_fragments(&mut final_fragments)?;
+        Self::check_row_lineage_carriers(&final_fragments).map_err(|(_, error)| error)?;
+        changed_fragment_ids.extend(cleaned_parent_ids);
+
+        // Preserve legacy behavior if a surviving carried-over parent fragment
+        // already referenced a 2.2+ file for an unpromoted legacy Blob v1 field.
+        let parent_blob_v2 = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
+        let parent_promoted_blob = !parent_blob_v2.is_empty();
+        if parent_promoted_blob {
+            Self::promote_blobs_to_v2(
+                &mut schema,
+                parent_blob_v2,
+                current_manifest.max_field_id(),
+            )?;
+        }
+
+        let needs_merge_sort =
+            parent_len > 0 && !added.is_empty() && final_fragments[parent_len - 1].id > added[0].id;
+        final_fragments.extend(added);
+        if needs_merge_sort {
+            final_fragments.sort_by_key(|frag| frag.id);
+        }
+
+        Ok(PreparedManifest {
+            schema,
+            final_fragments,
+            final_indices,
+            reference_paths: current_manifest.base_paths.clone(),
+            next_row_id,
+            new_version,
+            changed_fragment_ids: Some(changed_fragment_ids),
+            mem_wal_segments_before,
+            scope: FinalizationScope::Precomputed {
+                max_fragment_id,
+                parent_promoted_blob,
+            },
+        })
+    }
+
+    /// Single shared manifest finalization pipeline used by all operations.
+    fn finalize_manifest(
+        &self,
+        current_manifest: Option<&Manifest>,
+        prepared_manifest: PreparedManifest,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        let PreparedManifest {
+            schema,
+            final_fragments,
+            mut final_indices,
+            reference_paths,
+            next_row_id,
+            new_version,
+            changed_fragment_ids,
+            mem_wal_segments_before,
+            scope,
+        } = prepared_manifest;
+
         // If this is an overwrite operation and the user has requested a specific
         // version then overwrite with that version. Otherwise, if the user didn't
         // request a specific version, then keep whatever version we had before.
@@ -2025,15 +2271,13 @@ impl Transaction {
             )?;
         }
 
-        let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
-        if !blob_v2_fields.is_empty() {
-            Self::promote_blobs_to_v2(
-                &mut schema,
-                blob_v2_fields,
-                current_manifest.map(Manifest::max_field_id).unwrap_or(-1),
-            )?;
-        }
-        let mut manifest = Self::assemble_manifest(
+        let precomputed_max_fragment_id = match scope {
+            FinalizationScope::Precomputed {
+                max_fragment_id, ..
+            } => Some(max_fragment_id),
+            FinalizationScope::Full(_) => None,
+        };
+        let mut manifest = Self::assemble_manifest_inner(
             self.tag.as_deref(),
             current_manifest,
             schema,
@@ -2043,6 +2287,7 @@ impl Transaction {
             overwrite_storage_format,
             changed_fragment_ids.as_deref(),
             config,
+            precomputed_max_fragment_id,
         )?;
 
         if let Some(current_manifest) = current_manifest {
@@ -2220,10 +2465,22 @@ impl Transaction {
         // Every schema change lands here: the Blob v2 promotion and the field
         // metadata updates above, which can turn a nested field into a blob.
         // An Overwrite defines a new table, so its schema is checked in full.
-        check_blob_nesting(
-            &manifest,
-            current_manifest.filter(|_| !matches!(self.operation, Operation::Overwrite { .. })),
-        )?;
+        // For Append, pure logical preparation already checked any new-fragment
+        // Blob v2 promotion, so finalization only re-checks if the legacy-parent
+        // fallback promoted an additional field.
+        if matches!(
+            scope,
+            FinalizationScope::Full(_)
+                | FinalizationScope::Precomputed {
+                    parent_promoted_blob: true,
+                    ..
+                }
+        ) {
+            check_blob_nesting(
+                &manifest,
+                current_manifest.filter(|_| !matches!(self.operation, Operation::Overwrite { .. })),
+            )?;
+        }
         decoding_check?;
 
         if changes_auto_cleanup_config(&self.operation) {
@@ -2239,7 +2496,12 @@ impl Transaction {
         }
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)?;
 
-        apply_range_segments(&mut manifest, current_manifest)?;
+        // For Append, pure logical preparation already re-encoded added
+        // fragments when range segments are enabled, and carried-over parent
+        // fragments are unchanged.
+        if matches!(scope, FinalizationScope::Full(_)) {
+            apply_range_segments(&mut manifest, current_manifest)?;
+        }
 
         // Handle UpdateBases operation to update manifest base_paths
         if let Operation::UpdateBases { new_bases } = &self.operation {
@@ -2316,12 +2578,14 @@ impl Transaction {
             &mut final_indices,
             writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
         );
-        #[cfg(test)]
-        LAST_CLUSTERING_VISITS.with(|cell| cell.set(changed_clustering_references.visits()));
-        validate_clustering_of(&manifest, &changed_clustering_references)?;
+        if let FinalizationScope::Full(changed_clustering_references) = &scope {
+            #[cfg(test)]
+            record_clustering_visits(changed_clustering_references.visits());
+            validate_clustering_of(&manifest, changed_clustering_references)?;
+        }
 
         validate_non_reusable_field_id_flags(&manifest)?;
-        Ok(Ok((manifest, final_indices)))
+        Ok((manifest, final_indices))
     }
 
     /// Definitions key on field ids, so allocating one commits the table to
@@ -2499,6 +2763,33 @@ impl Transaction {
         changed_fragment_ids: Option<&[u64]>,
         config: &ManifestBuildConfig,
     ) -> Result<Manifest> {
+        Self::assemble_manifest_inner(
+            tag,
+            current_manifest,
+            schema,
+            fragments,
+            indices,
+            reference_paths,
+            overwrite_storage_format,
+            changed_fragment_ids,
+            config,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_manifest_inner(
+        tag: Option<&str>,
+        current_manifest: Option<&Manifest>,
+        schema: lance_core::datatypes::Schema,
+        fragments: Vec<Fragment>,
+        indices: &[IndexMetadata],
+        reference_paths: HashMap<u32, crate::format::BasePath>,
+        overwrite_storage_format: bool,
+        changed_fragment_ids: Option<&[u64]>,
+        config: &ManifestBuildConfig,
+        precomputed_max_fragment_id: Option<Option<u64>>,
+    ) -> Result<Manifest> {
         let user_requested_version = config
             .storage_format()
             .map(DataStorageFormat::lance_file_format);
@@ -2600,7 +2891,22 @@ impl Transaction {
 
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
 
-        manifest.update_max_fragment_id();
+        match precomputed_max_fragment_id {
+            Some(Some(max_id)) => {
+                let max_id_u32 = u32::try_from(max_id).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Fragment id {max_id} exceeds the row address limit"
+                    ))
+                })?;
+                manifest.max_fragment_id = Some(
+                    manifest
+                        .max_fragment_id
+                        .map_or(max_id_u32, |existing| existing.max(max_id_u32)),
+                );
+            }
+            Some(None) => {}
+            None => manifest.update_max_fragment_id(),
+        }
         manifest.update_max_field_id();
 
         Ok(manifest)
@@ -2642,7 +2948,6 @@ impl Transaction {
                 .collect::<Vec<_>>()
         };
         match &self.operation {
-            Operation::Append { fragments } => Some(ids(fragments)),
             Operation::Delete {
                 updated_fragments,
                 deleted_fragment_ids,
@@ -2690,7 +2995,8 @@ impl Transaction {
             | Operation::UpdateConfig { .. }
             | Operation::UpdateBases { .. }
             | Operation::UpdateMemWalState { .. } => Some(vec![]),
-            Operation::Overwrite { .. }
+            Operation::Append { .. }
+            | Operation::Overwrite { .. }
             | Operation::Merge { .. }
             | Operation::Project { .. }
             | Operation::Restore { .. }
