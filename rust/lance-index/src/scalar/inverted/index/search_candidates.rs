@@ -53,6 +53,8 @@ pub(super) struct ModernSearchRequest<'a> {
     pub(super) limit: usize,
     /// Exclusive raw-score floor used to seed standalone Match WAND.
     pub(super) initial_score_floor: Option<f32>,
+    /// Optional live cross-segment threshold (`AtomicU32` of `f32` bits).
+    pub(super) shared_threshold: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// Dictionary lookups already done for `tokens` while preparing the
     /// query's statistics, when they were resolved against this segment.
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
