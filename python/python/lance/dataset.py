@@ -2553,8 +2553,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         - The split does not carry a row ID mask.
         - The worker's filters do not use scalar indices.
-        - Nothing is cached between tasks: the worker's session caches are
-          neither read nor filled.
+        - Workers that share a session cache the metadata of data files
+          between tasks, but not deletion files, row ID sequences or the
+          partial manifest.
         - The bytes are opaque, valid only for the same Lance version and
           this table, and not a stable format.
         - ``_rowoffset`` counts rows in fragments outside the state, so the
