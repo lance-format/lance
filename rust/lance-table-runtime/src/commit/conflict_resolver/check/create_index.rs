@@ -108,6 +108,18 @@ impl<'a> TransactionRebase<'a> {
                             })
                         });
 
+                    // An exact-source commit re-proves its removal set, output
+                    // freshness, and coverage disjointness in the finish step,
+                    // so a same-name commit in its window is not a conflict.
+                    let exact_source_cas = self
+                        .transaction
+                        .transaction_properties
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.contains_key(
+                                lance_table::transaction::EXACT_SOURCE_CAS_PROPERTY,
+                            )
+                        });
                     // In the staged replay a same-name CreateIndex is routine
                     // maintenance of the index the segments extend, no
                     // conflict, unless it changed what the index is.
@@ -119,7 +131,8 @@ impl<'a> TransactionRebase<'a> {
                             })
                         })
                     } else {
-                        has_regular_name_conflict || has_append_drop_conflict
+                        (has_regular_name_conflict && !exact_source_cas)
+                            || has_append_drop_conflict
                     };
                     if (self_has_frag_reuse && other_has_frag_reuse)
                         || (self_has_mem_wal && other_has_mem_wal)

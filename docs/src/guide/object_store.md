@@ -519,6 +519,31 @@ Rust applications can provide a
 implementation or a custom
 [`CommitHandler`](https://docs.rs/lance-table/latest/lance_table/io/commit/trait.CommitHandler.html).
 
+!!! note "Custom commit handlers and retention"
+
+    Cleanup and version expiry resolve the snapshots they retain through
+    `resolve_cleanup_location`. If a custom `CommitHandler`'s
+    `resolve_version_location` registers, finalizes, or repairs a missing
+    version, override `resolve_cleanup_location` with a read-only lookup.
+    Otherwise `cleanup(...).explain()` or `explain_expire_versions()`
+    can publish a version simply by inspecting the table. Override
+    `cleanup_manifest` as well when a listed copy needs the same read-only
+    treatment.
+
+    ```rust
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        // Read the catalog or storage without registering, finalizing, or
+        // repairing a version. Delegate to the inner handler rather than to
+        // `self.resolve_version_location` when that method can repair.
+        ...
+    }
+    ```
+
 ### S3 Express (Directory Bucket)
 
 Lance supports [S3 Express One Zone](https://aws.amazon.com/s3/storage-classes/express-one-zone/) buckets,

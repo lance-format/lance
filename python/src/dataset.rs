@@ -43,7 +43,9 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{
+    BranchContents, BranchDeletionBlockers, BranchIdentifier, BranchLocation, Ref, TagContents,
+};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -65,7 +67,8 @@ use lance::dataset::{
 use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
-    DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
+    DatasetIndexExt, DatasetIndexInternalExt, IndexMergePlan, IndexMergeResult,
+    IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
 use lance::{dataset::builder::DatasetBuilder, index::vector::IndexFileVersion};
 use lance_arrow::as_fixed_size_list_array;
@@ -572,6 +575,13 @@ fn branch_read_error(err: Error) -> PyErr {
         }
         _ => PyIOError::new_err(err.to_string()),
     }
+}
+
+fn blockers_to_py(py: Python<'_>, blockers: BranchDeletionBlockers) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("branches", blockers.branches)?;
+    result.set_item("tags", blockers.tags)?;
+    Ok(result)
 }
 
 fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
@@ -3208,10 +3218,35 @@ impl Dataset {
         let blockers = rt()
             .block_on(None, self.ds.branches().deletion_blockers(branch))?
             .map_err(branch_read_error)?;
-        let result = PyDict::new(py);
-        result.set_item("branches", blockers.branches)?;
-        result.set_item("tags", blockers.tags)?;
+        Ok(blockers_to_py(py, blockers)?.unbind())
+    }
+
+    fn inspect_branch_deletion(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let (id, blockers) = rt()
+            .block_on(None, self.ds.branches().inspect_deletion(branch))?
+            .map_err(branch_read_error)?;
+        let result = blockers_to_py(py, blockers)?;
+        result.set_item("branch_identifier", id.version_mapping)?;
         Ok(result.unbind())
+    }
+
+    fn delete_branch_if_matches(
+        &self,
+        branch: &str,
+        branch_identifier: Vec<(u64, String)>,
+    ) -> PyResult<()> {
+        let expected = BranchIdentifier {
+            version_mapping: branch_identifier,
+        };
+        match rt().block_on(
+            None,
+            self.ds.branches().delete_if_matches(branch, &expected),
+        )? {
+            Err(err @ (Error::InvalidRef { .. } | Error::RefConflict { .. })) => {
+                Err(PyValueError::new_err(err.to_string()))
+            }
+            result => result.infer_error(),
+        }
     }
 
     /// List branches as a Python dictionary mapping name -> metadata
@@ -3669,6 +3704,66 @@ impl Dataset {
             ),
         )?
         .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    /// Plan a distributed merge and return the plan as JSON.
+    ///
+    /// JSON rather than Python objects because the plan crosses a
+    /// driver-to-executor boundary: a string pickles and ships without a
+    /// shared object graph, and all validation stays in the Rust core.
+    #[pyo3(signature = (index_name, segments_per_task, max_segments_to_merge = None))]
+    fn plan_index_segment_merge(
+        &self,
+        index_name: &str,
+        segments_per_task: usize,
+        max_segments_to_merge: Option<usize>,
+    ) -> PyResult<String> {
+        let plan = rt()
+            .block_on(
+                None,
+                self.ds.plan_index_segment_merge(
+                    index_name,
+                    segments_per_task,
+                    max_segments_to_merge,
+                ),
+            )?
+            .infer_error()?;
+        serde_json::to_string(&plan).map_err(|err| {
+            PyValueError::new_err(format!("failed to serialize index merge plan: {err}"))
+        })
+    }
+
+    /// Run one task of a merge plan and return the result as JSON.
+    fn execute_index_merge_task(&self, plan: &str, task_id: u32) -> PyResult<String> {
+        let plan: IndexMergePlan = serde_json::from_str(plan).map_err(|err| {
+            PyValueError::new_err(format!("failed to parse index merge plan: {err}"))
+        })?;
+        let result = rt()
+            .block_on(None, self.ds.execute_index_merge_task(&plan, task_id))?
+            .infer_error()?;
+        serde_json::to_string(&result).map_err(|err| {
+            PyValueError::new_err(format!("failed to serialize index merge result: {err}"))
+        })
+    }
+
+    /// Publish the merged segments reported by one fan-out round.
+    fn commit_index_merge_results(&mut self, plan: &str, results: Vec<String>) -> PyResult<()> {
+        let plan: IndexMergePlan = serde_json::from_str(plan).map_err(|err| {
+            PyValueError::new_err(format!("failed to parse index merge plan: {err}"))
+        })?;
+        let results = results
+            .iter()
+            .map(|result| {
+                serde_json::from_str::<IndexMergeResult>(result).map_err(|err| {
+                    PyValueError::new_err(format!("failed to parse index merge result: {err}"))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.commit_index_merge_results(&plan, results))?
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::make_array;
+use arrow_array::{ArrayRef, make_array};
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use bytes::Bytes;
@@ -61,8 +61,26 @@ pub(super) fn placeholder_values(data_type: &DataType, len: u64) -> Result<DataB
     }
     let len = usize::try_from(len)
         .map_err(|_| Error::invalid_input("Structural leaf length exceeds addressable memory"))?;
-    let array = make_array(valid_placeholder(ArrayData::new_null(data_type, len))?);
+    let array = new_valid_placeholder(data_type, len)?;
     Ok(DataBlock::from_decoded_array(array))
+}
+
+/// Build `len` unobservable slots of the requested Arrow type, keeping nested
+/// fields valid even where the file format cannot represent parent nulls.
+/// A [`DataType::Null`] slot is always logically null.
+///
+/// ```
+/// # use arrow_schema::DataType;
+/// # use lance_encoding::encodings::logical::primitive::new_valid_placeholder;
+/// let ty = DataType::new_fixed_size_list(DataType::Float32, 2, false);
+/// let bounds = new_valid_placeholder(&ty, 3)?;
+/// assert_eq!(bounds.data_type(), &ty);
+/// assert_eq!(bounds.null_count(), 0);
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn new_valid_placeholder(data_type: &DataType, len: usize) -> Result<ArrayRef> {
+    let data = ArrayData::new_null(data_type, len);
+    Ok(make_array(valid_placeholder(data)?))
 }
 
 pub(super) fn valid_placeholder(data: ArrayData) -> Result<ArrayData> {

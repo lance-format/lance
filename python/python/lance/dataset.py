@@ -293,6 +293,84 @@ def _explicit_scan_options(**options: Optional[bytes]) -> dict[str, bytes]:
     return {key: value for key, value in options.items() if value is not None}
 
 
+class IndexMergePlan:
+    """A coordinator's plan for merging one logical index's segments.
+
+    Produced by :meth:`LanceDataset.plan_index_segment_merge`. The wire form
+    is JSON owned by the Rust core, so the plan pickles and ships to an
+    executor without a shared object graph.
+    """
+
+    def __init__(self, payload: str):
+        self._payload = payload
+        self._fields: Dict[str, Any] = json.loads(payload)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "IndexMergePlan":
+        return cls(payload)
+
+    def to_json(self) -> str:
+        return self._payload
+
+    @property
+    def index_name(self) -> str:
+        return self._fields["index_name"]
+
+    @property
+    def read_version(self) -> int:
+        return self._fields["read_version"]
+
+    @property
+    def tasks(self) -> List[Dict[str, Any]]:
+        return self._fields["tasks"]
+
+    @property
+    def task_ids(self) -> List[int]:
+        return [task["task_id"] for task in self._fields["tasks"]]
+
+    def __len__(self) -> int:
+        return len(self._fields["tasks"])
+
+    def __repr__(self) -> str:
+        return (
+            f"IndexMergePlan(index_name={self.index_name!r}, "
+            f"read_version={self.read_version}, tasks={len(self)})"
+        )
+
+
+class IndexMergeResult:
+    """One worker attempt's report for a merge task."""
+
+    def __init__(self, payload: str):
+        self._payload = payload
+        self._fields: Dict[str, Any] = json.loads(payload)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "IndexMergeResult":
+        return cls(payload)
+
+    def to_json(self) -> str:
+        return self._payload
+
+    @property
+    def task_id(self) -> int:
+        return self._fields["task_id"]
+
+    @property
+    def attempt_id(self) -> str:
+        return self._fields["attempt_id"]
+
+    @property
+    def output_id(self) -> str:
+        return self._fields["output"]["uuid"]
+
+    def __repr__(self) -> str:
+        return (
+            f"IndexMergeResult(task_id={self.task_id}, "
+            f"attempt_id={self.attempt_id!r}, output_id={self.output_id!r})"
+        )
+
+
 class LanceDataset(pa.dataset.Dataset):
     """A Lance Dataset in Lance format where the data is stored at the given uri."""
 
@@ -726,8 +804,9 @@ class LanceDataset(pa.dataset.Dataset):
         The default reads only the pinned manifest. Unknown measurements are
         returned as ``None``. An empty ``covered_fragment_ids`` bitmap means
         the segment covers zero fragments. Set ``include_segment_stats=True``
-        to resolve fragment-reuse coverage, verify legacy JSON and legacy
-        vector address coverage, and inspect IVF models. This may read index
+        to resolve fragment-reuse coverage, verify legacy JSON, v0 ZoneMap and
+        BloomFilter coverage on stable-row-ID tables, and legacy vector address
+        coverage, and inspect IVF models. This may read index
         files, including partitions when verifying legacy vector coverage.
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics
@@ -3667,6 +3746,13 @@ class LanceDataset(pa.dataset.Dataset):
         fragment are null, the others can have items only if the null side has no
         required (non-nullable) field in them.
 
+        A child can be added to a stored struct as well. In a row where the stored
+        struct is null and the new one is not, a required field of the stored struct
+        would have no value, so the new struct has to be null there too. The same
+        holds the other way round for a required new field, and for a struct in a
+        list. Making the required field nullable with :meth:`alter_columns` before
+        the child is added lifts the limit.
+
         Parameters
         ----------
         transforms : dict or AddColumnsUDF or ReaderLike
@@ -3698,7 +3784,8 @@ class LanceDataset(pa.dataset.Dataset):
         ------
         OSError
             If a child added to a stored ``list<struct>`` column has lists of
-            other lengths than the stored column. Nothing is committed.
+            other lengths than the stored column, or if a row of a struct would
+            have no value for a required field. Nothing is committed.
 
         Examples
         --------
@@ -6660,6 +6747,41 @@ class LanceDataset(pa.dataset.Dataset):
             f"merge_index_metadata. {migration}"
         )
 
+    def plan_index_segment_merge(
+        self,
+        index_name: str,
+        segments_per_task: int,
+        max_segments_to_merge: Optional[int] = None,
+    ) -> IndexMergePlan:
+        """Plan a distributed merge of ``index_name``'s segments.
+
+        Each task merges up to ``segments_per_task`` disjoint segments. Run
+        tasks with :meth:`execute_index_merge_task` and publish the results
+        with :meth:`commit_index_merge_results`.
+        """
+        return IndexMergePlan(
+            self._ds.plan_index_segment_merge(
+                index_name, segments_per_task, max_segments_to_merge
+            )
+        )
+
+    def execute_index_merge_task(
+        self, plan: IndexMergePlan, task_id: int
+    ) -> IndexMergeResult:
+        """Run one task of ``plan``, reopening at the plan's pinned version."""
+        return IndexMergeResult(
+            self._ds.execute_index_merge_task(plan.to_json(), task_id)
+        )
+
+    def commit_index_merge_results(
+        self, plan: IndexMergePlan, results: List[IndexMergeResult]
+    ) -> "LanceDataset":
+        """Publish the merged segments of one fan-out round atomically."""
+        self._ds.commit_index_merge_results(
+            plan.to_json(), [result.to_json() for result in results]
+        )
+        return self
+
     def merge_existing_index_segments(self, segments: List[Index]) -> Index:
         """
         Merge one caller-defined group of existing uncommitted segments.
@@ -7739,6 +7861,8 @@ class LanceDataset(pa.dataset.Dataset):
         end_version: Optional[int] = None,
         begin_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
+        expected_begin_version: Optional[int] = None,
+        expected_end_version: Optional[int] = None,
     ) -> "DatasetDelta":
         """
         Compare changes between two versions of this dataset.
@@ -7784,6 +7908,15 @@ class LanceDataset(pa.dataset.Dataset):
             ``begin_date``. When omitted, the latest committed version is the
             end, including commits from another writer, and row reads use that
             same snapshot.
+        expected_begin_version : int, optional
+            Require the excluded baseline for ``begin_date`` to match this
+            saved version. Date windows search retained history, so expiry
+            can otherwise move the start back and replay earlier changes.
+        expected_end_version : int, optional
+            Require the inclusive boundary for ``end_date`` to match this
+            version. Each expectation requires its date. Accessors raise
+            ``ValueError`` on a mismatch. Zero denotes an empty snapshot.
+            These checks compare version numbers only.
 
         Returns
         -------
@@ -7821,6 +7954,11 @@ class LanceDataset(pa.dataset.Dataset):
 
             # Or using explicit version range
             delta = ds.delta(begin_version=1, end_version=2)
+
+            # Check a date checkpoint against the previously seen version.
+            delta = ds.delta(
+                begin_date=ds.versions()[0]["timestamp"], expected_begin_version=1
+            )
         """
         builder = _DatasetDeltaBuilder(self._ds.delta())
 
@@ -7836,6 +7974,10 @@ class LanceDataset(pa.dataset.Dataset):
             builder = builder.with_begin_date(begin_date)
         if end_date is not None:
             builder = builder.with_end_date(end_date)
+        if expected_begin_version is not None:
+            builder = builder.with_expected_begin_version(expected_begin_version)
+        if expected_end_version is not None:
+            builder = builder.with_expected_end_version(expected_end_version)
 
         return builder.build()
 

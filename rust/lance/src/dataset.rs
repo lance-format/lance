@@ -1566,6 +1566,10 @@ impl Dataset {
     ///
     /// Serialize same-path drop and recreation with cleanup and version expiry.
     /// Checking the snapshot cannot fence a replacement during deletion.
+    ///
+    /// Custom commit handlers must keep cleanup resolution read-only; see the
+    /// [object store guide](https://lance.org/guide/object_store/) for handler
+    /// authors.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -4221,6 +4225,14 @@ impl Dataset {
     /// stored lists in every row. If all stored lists or all new lists of a
     /// fragment are null, the others can have items only if the null side has no
     /// required (non-nullable) field in them.
+    ///
+    /// A child can be added to a stored struct as well. In a row where the stored
+    /// struct is null and the new one is not, a required field of the stored struct
+    /// would have no value, so the new struct has to be null there too. The same
+    /// holds the other way round for a required new field, and for a struct in a
+    /// list. Making the required field nullable with [`Self::alter_columns`] before
+    /// the child is added lifts the limit.
+    ///
     /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,

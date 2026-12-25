@@ -2618,11 +2618,20 @@ async fn test_blank_fts_details_append_optimize_and_describe() {
     assert_eq!(details["with_position"], true);
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_blank_fts_details_promote_segment() {
+async fn test_blank_fts_details_promote_segment(
+    #[values(None, Some(INVERTED_INDEX_VERSION_V1))] posting_format_version: Option<u32>,
+) {
     let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
     let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
-    let ws_seg = dataset.load_indices_by_name("ws_idx").await.unwrap()[0].clone();
+    let mut ws_seg = dataset.load_indices_by_name("ws_idx").await.unwrap()[0].clone();
+    // Details with only the format version are still without the settings.
+    let blank = InvertedIndexDetails {
+        posting_format_version,
+        ..Default::default()
+    };
+    ws_seg.index_details = Some(Arc::new(prost_types::Any::from_msg(&blank).unwrap()));
 
     let promoted = dataset
         .merge_existing_index_segments(vec![ws_seg])
