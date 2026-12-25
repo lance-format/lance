@@ -200,8 +200,28 @@ impl IvfBuildParams {
         })
     }
 
-    /// Validate the inputs that carry partition IDs assigned against supplied centroids.
+    /// Validate IVF build parameters and precomputed partition inputs.
     pub fn validate(&self) -> Result<()> {
+        if self.num_partitions == Some(0) {
+            return Err(Error::invalid_input(
+                "num_partitions must be positive, got 0",
+            ));
+        }
+        if self.target_partition_size == Some(0) {
+            return Err(Error::invalid_input(
+                "target_partition_size must be greater than zero",
+            ));
+        }
+        if self.centroids.is_none()
+            && (self.sample_rate == 0 || self.max_iters == 0 || self.max_iters > u32::MAX as usize)
+        {
+            return Err(Error::invalid_input(format!(
+                "sample_rate must be positive and max_iters must be in 1..={}, got sample_rate={} and max_iters={}",
+                u32::MAX,
+                self.sample_rate,
+                self.max_iters
+            )));
+        }
         let mut precomputed_inputs = [
             (
                 self.precomputed_shuffle_buffers.is_some(),

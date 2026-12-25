@@ -1158,15 +1158,12 @@ pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
 ///
 /// The returned shuffler owns the scratch directory it shuffles into, so callers
 /// do not have to keep a guard alive for the build.
-async fn prepare_vector_segment_build(
+fn validate_vector_index_build_params<'a>(
     dataset: &Dataset,
     column: &str,
-    params: &VectorIndexParams,
-    progress: Arc<dyn IndexBuildProgress>,
+    params: &'a VectorIndexParams,
     mode: &str,
-    require_precomputed_ivf: bool,
-    fragment_ids: Option<&[u32]>,
-) -> Result<(DataType, IndexType, IvfBuildParams, Box<dyn Shuffler>)> {
+) -> Result<(DataType, IndexType, &'a IvfBuildParams)> {
     let stages = &params.stages;
 
     if stages.is_empty() {
@@ -1180,6 +1177,20 @@ async fn prepare_vector_segment_build(
         )));
     };
 
+    let index_type = params.index_type();
+    if index_type == IndexType::Vector {
+        return Err(Error::index(format!(
+            "{mode}: invalid stages: {:?}",
+            stages
+        )));
+    }
+
+    ivf_params0.validate()?;
+
+    let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
+    utils::validate_vector_index(index_type, params.metric_type, &vector_type)?;
+    params.validate_quantizer_params()?;
+
     // Checked against the index metric: supplied IVF centroids skip IVF
     // training, and PQ trains with L2 whatever the metric.
     for stage in stages {
@@ -1187,18 +1198,44 @@ async fn prepare_vector_segment_build(
             StageParams::Ivf(ivf) => ivf
                 .kmeans_algorithm
                 .validate_metric(params.metric_type, "IVF")?,
-            StageParams::PQ(pq) => pq
-                .kmeans_algorithm
-                .validate_metric(params.metric_type, "PQ")?,
-            _ => {}
+            StageParams::Hnsw(hnsw) => hnsw.validate()?,
+            StageParams::PQ(pq) => {
+                pq.kmeans_algorithm
+                    .validate_metric(params.metric_type, "PQ")?;
+                let dim = utils::get_vector_dim(dataset.schema(), column)?;
+                pq.validate_for_index(dim)?;
+            }
+            StageParams::SQ(sq) => sq.validate()?,
+            StageParams::RQ(_) => {}
         }
     }
 
-    if ivf_params0.target_partition_size == Some(0) {
-        return Err(Error::invalid_input(
-            "target_partition_size must be greater than zero",
-        ));
+    if let (Some(num_partitions), Some(centroids)) =
+        (ivf_params0.num_partitions, ivf_params0.centroids.as_ref())
+        && num_partitions != centroids.len()
+    {
+        return Err(Error::index(format!(
+            "{mode}: num_partitions {} does not match precomputed IVF centroids length {}",
+            num_partitions,
+            centroids.len()
+        )));
     }
+
+    Ok((element_type, index_type, ivf_params0))
+}
+
+async fn prepare_vector_segment_build(
+    dataset: &Dataset,
+    column: &str,
+    params: &VectorIndexParams,
+    progress: Arc<dyn IndexBuildProgress>,
+    mode: &str,
+    require_precomputed_ivf: bool,
+    fragment_ids: Option<&[u32]>,
+) -> Result<(DataType, IndexType, IvfBuildParams, Box<dyn Shuffler>)> {
+    let (element_type, index_type, ivf_params0) =
+        validate_vector_index_build_params(dataset, column, params, mode)?;
+    let stages = &params.stages;
 
     if require_precomputed_ivf && ivf_params0.centroids.is_none() {
         return Err(Error::index(format!(
@@ -1207,10 +1244,6 @@ async fn prepare_vector_segment_build(
         )));
     }
 
-    let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    utils::validate_vector_index(params.index_type(), params.metric_type, &vector_type)?;
-
-    params.validate_quantizer_params()?;
     if ivf_params0.precomputed_partition_artifact_uri.is_some()
         && (require_precomputed_ivf || fragment_ids.is_some())
     {
@@ -1218,16 +1251,8 @@ async fn prepare_vector_segment_build(
             "precomputed_partition_artifact_uri requires a whole-dataset build",
         ));
     }
-    let index_type = params.index_type();
 
     let num_partitions = match (ivf_params0.num_partitions, ivf_params0.centroids.as_ref()) {
-        (Some(num_partitions), Some(centroids)) if num_partitions != centroids.len() => {
-            return Err(Error::index(format!(
-                "{mode}: num_partitions {} does not match precomputed IVF centroids length {}",
-                num_partitions,
-                centroids.len()
-            )));
-        }
         (Some(num_partitions), Some(_)) => num_partitions,
         // A partition's centroid is what search ranks to choose partitions, so
         // one built from a handful of vectors prunes nothing and still costs
@@ -2751,12 +2776,13 @@ pub(crate) async fn build_vector_index_incremental(
 /// trains it once the column holds enough vectors.
 #[instrument(level = "debug", skip_all)]
 pub(crate) async fn build_empty_vector_index(
-    _dataset: &Dataset,
-    _column: &str,
+    dataset: &Dataset,
+    column: &str,
     _name: &str,
     _uuid: Uuid,
     params: &VectorIndexParams,
 ) -> Result<Vec<IndexFile>> {
+    validate_vector_index_build_params(dataset, column, params, "Build Empty Vector Index")?;
     if matches!(params.stages.first(), Some(StageParams::Ivf(ivf)) if ivf.precomputed_partition_artifact_uri.is_some())
     {
         return Err(Error::invalid_input(
@@ -6114,5 +6140,162 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.num_rows(), 5, "Should return 5 nearest neighbors");
+    }
+
+    #[rstest::rstest]
+    #[case::hnsw_m_too_small(
+        VectorIndexParams::with_ivf_hnsw_sq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            HnswBuildParams {
+                m: 3,
+                ..Default::default()
+            },
+            SQBuildParams::default(),
+        ),
+        "HnswBuildParams::m must be at least"
+    )]
+    #[case::hnsw_zero_max_level(
+        VectorIndexParams::with_ivf_hnsw_sq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            HnswBuildParams::default().max_level(0),
+            SQBuildParams::default(),
+        ),
+        "HnswBuildParams::max_level must be greater than 0"
+    )]
+    #[case::hnsw_ef_construction_below_m(
+        VectorIndexParams::with_ivf_hnsw_sq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            HnswBuildParams {
+                m: 8,
+                ef_construction: 7,
+                ..Default::default()
+            },
+            SQBuildParams::default(),
+        ),
+        "HnswBuildParams::ef_construction must be at least m"
+    )]
+    #[case::pq4_odd_sub_vectors(
+        VectorIndexParams::ivf_pq(1, 4, 3, MetricType::L2, 10),
+        "num_sub_vectors must be divisible by 2 for num_bits=4"
+    )]
+    #[case::pq_non_dividing_sub_vectors(
+        VectorIndexParams::ivf_pq(1, 8, 5, MetricType::L2, 10),
+        "num_sub_vectors must divide vector dimension 12"
+    )]
+    #[case::pq_unsupported_num_bits(
+        VectorIndexParams::ivf_pq(1, 6, 4, MetricType::L2, 10),
+        "ProductQuantization: num_bits 6 not supported"
+    )]
+    #[case::sq_unsupported_num_bits(
+        VectorIndexParams::with_ivf_sq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            SQBuildParams {
+                num_bits: 4,
+                ..Default::default()
+            },
+        ),
+        "SQ num_bits must be 8"
+    )]
+    #[case::rq_unsupported_num_bits(
+        VectorIndexParams::ivf_rq(1, 0, MetricType::L2),
+        "IVF_RQ num_bits must be in"
+    )]
+    #[case::ivf_zero_partitions(
+        VectorIndexParams::ivf_flat(0, MetricType::L2),
+        "num_partitions must be positive"
+    )]
+    #[case::ivf_zero_target_partition_size(
+        VectorIndexParams::with_ivf_flat_params(
+            MetricType::L2,
+            IvfBuildParams {
+                target_partition_size: Some(0),
+                ..Default::default()
+            },
+        ),
+        "target_partition_size must be greater than zero"
+    )]
+    #[tokio::test]
+    async fn test_untrained_vector_index_rejects_invalid_params(
+        #[case] params: VectorIndexParams,
+        #[case] expected_err: &str,
+    ) {
+        let reader = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(12.into()))
+            .into_reader_rows(RowCount::from(64), BatchCount::from(1));
+        let mut dataset = Dataset::write(reader, "memory://invalid_untrained", None)
+            .await
+            .unwrap();
+
+        let err = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("bad".to_string())
+            .train(false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains(expected_err),
+            "expected '{expected_err}' in '{err}'"
+        );
+        assert!(
+            dataset.load_indices().await.unwrap().is_empty(),
+            "failed untrained create_index must not commit index metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_untrained_vector_index_valid_params_optimize_succeeds() {
+        let reader = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(12.into()))
+            .into_reader_rows(RowCount::from(64), BatchCount::from(1));
+        let mut dataset = Dataset::write(reader, "memory://valid_untrained", None)
+            .await
+            .unwrap();
+
+        let hnsw_params = VectorIndexParams::with_ivf_hnsw_sq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            HnswBuildParams {
+                m: 4,
+                ..Default::default()
+            },
+            SQBuildParams::default(),
+        );
+        dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &hnsw_params)
+            .name("hnsw_ok".to_string())
+            .train(false)
+            .await
+            .unwrap();
+
+        let pq_params = VectorIndexParams::ivf_pq(1, 4, 4, MetricType::L2, 10);
+        dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &pq_params)
+            .name("pq_ok".to_string())
+            .train(false)
+            .await
+            .unwrap();
+
+        dataset
+            .optimize_indices(&lance_index::optimize::OptimizeOptions::default())
+            .await
+            .unwrap();
+
+        let indices = dataset.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        for index in indices.iter() {
+            let indexed_rows = dataset.index_statistics(&index.name).await.unwrap();
+            assert!(
+                indexed_rows.contains("\"num_indexed_rows\":64"),
+                "{indexed_rows}"
+            );
+        }
     }
 }

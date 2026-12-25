@@ -162,6 +162,20 @@ impl From<&SQBuildParams> for crate::pb::vector_index_details::ScalarQuantizatio
     }
 }
 
+impl SQBuildParams {
+    /// Validate scalar quantization build parameters.
+    pub fn validate(&self) -> Result<()> {
+        self.try_sample_size()?;
+        if self.num_bits != 8 {
+            return Err(Error::invalid_input(format!(
+                "SQ num_bits must be 8, got {}",
+                self.num_bits
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for SQBuildParams {
     fn default() -> Self {
         Self {
