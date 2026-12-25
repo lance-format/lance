@@ -81,8 +81,8 @@ fn nearest_finite_f16(value: f64) -> f16 {
 /// where it is harmless, and an error the caller reports beats a wrong row set.
 /// An infinite or NaN input converts faithfully and is kept.
 ///
-/// `Float64` to `Float32` still saturates. Reaching that takes a literal above
-/// 1e38, while `f16` overflows at 65520, which an ordinary literal passes.
+/// `Float64` to `Float32` still saturates. A filter does not narrow a literal
+/// that this would turn into zero or infinity.
 fn coerce_to_f16(value: f64) -> Option<f16> {
     if value.is_nan() {
         return Some(f16::NAN);
