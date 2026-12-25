@@ -439,7 +439,10 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
 #[case::first_value("{}")]
 #[case::already_typed(r#"{"x":1}"#)]
 #[tokio::test]
-async fn test_json_optimize_reads_overlay_for_type_inference(#[case] initial: &str) {
+async fn test_json_optimize_reads_overlay_for_type_inference(
+    #[case] initial: &str,
+    #[values(false, true)] append: bool,
+) {
     let dataset = json_btree_dataset(vec![initial, "{}"], "x").await;
     let mut dataset = commit_overlay(
         dataset,
@@ -454,13 +457,24 @@ async fn test_json_optimize_reads_overlay_for_type_inference(#[case] initial: &s
         )],
     )
     .await;
-    // Trigger optimization without providing a type in the appended fragment.
-    let batch = json_batch(vec!["{}"]);
-    let schema = batch.schema();
-    dataset
-        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
-        .await
-        .unwrap();
+    if append {
+        // Trigger optimization without providing a type in the appended fragment.
+        let batch = json_batch(vec!["{}"]);
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+    let bounded = OptimizeOptions::default().max_rows_per_segment(Some(1));
+    if !append {
+        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
+            .await
+            .unwrap();
+        // Learning a different query type requires replacing the entire index.
+        assert!(plan.tasks.is_empty());
+        assert_eq!(plan.merges.len(), usize::from(initial != "{}"));
+    }
     let version = dataset.manifest.version;
     dataset
         .optimize_indices(&OptimizeOptions::default())
