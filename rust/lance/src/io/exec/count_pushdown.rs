@@ -191,8 +191,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         return Ok(None);
     }
     let dataset = filtered_read.dataset().clone();
-    let dataset_fragments: RoaringBitmap =
-        dataset.fragments().iter().map(|f| f.id as u32).collect();
+    let dataset_fragments = dataset.fragment_bitmap().as_ref().clone();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
         let fragment_scope = fragments
             .iter()
@@ -363,8 +362,7 @@ fn build_scan_branch(
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
     let dataset = filtered_read.dataset().clone();
     let uncovered_fragments: Vec<_> = dataset
-        .manifest()
-        .fragments
+        .fragments()
         .iter()
         .filter(|f| uncovered.contains(f.id as u32))
         .cloned()
@@ -714,6 +712,53 @@ mod tests {
         assert!(
             !plan_contains_pushdown(&plan),
             "a stale fragment descriptor must retain the original scan plan: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_coverage_count_matches_scan_with_stale_fragments_after_delete() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(10),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut dataset = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let old_frags: Vec<_> = dataset
+            .get_fragments()
+            .into_iter()
+            .map(|f| f.metadata().clone())
+            .collect();
+        dataset.delete("ordered = 0 OR ordered = 15").await.unwrap();
+        let dataset = Arc::new(dataset);
+
+        let mut scan = dataset.scan();
+        scan.with_fragments(old_frags.clone());
+        scan.filter("ordered < 100").unwrap();
+        let scanned_rows = scan.try_into_batch().await.unwrap().num_rows() as i64;
+
+        let mut count_scan = dataset.scan();
+        count_scan.with_fragments(old_frags);
+        count_scan.filter("ordered < 100").unwrap();
+        let (plan, count) = run_count(&mut count_scan).await;
+
+        assert_eq!(count, scanned_rows);
+        assert!(
+            !plan_contains_pushdown(&plan),
+            "stale fragments after delete must not fire count pushdown: {}",
             displayable(plan.as_ref()).indent(true)
         );
     }

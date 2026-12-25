@@ -502,6 +502,8 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
     // 4. Detached `TableView::new` where `state.fragment_bitmap` diverges from `manifest`:
     // (a) `v1.state` has bitmap {0, 1} while `v2.manifest` has {0, 1, 2}
     let detached_view = TableView::new(&v1.state, &v2.manifest, &v1.refs);
+    let detached_all = detached_view.load_all_fragments().await.unwrap();
+    assert!(Arc::ptr_eq(&detached_all, &v2.manifest.fragments));
     assert_lookup_parity(detached_view, &[0, 2, 99], &[Some(0), Some(2), None]).await;
     assert_eq!(
         values(
@@ -519,6 +521,8 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
 
     // (b) `v2.state` has bitmap {0, 1, 2} while `v1.manifest` has {0, 1}
     let stale_bitmap_view = TableView::new(&v2.state, &v1.manifest, &v2.refs);
+    let stale_all = stale_bitmap_view.load_all_fragments().await.unwrap();
+    assert!(Arc::ptr_eq(&stale_all, &v1.manifest.fragments));
     assert_lookup_parity(stale_bitmap_view, &[0, 1, 2], &[Some(0), Some(1), None]).await;
     let err = take_addrs(
         stale_bitmap_view,
