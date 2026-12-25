@@ -361,6 +361,45 @@ def test_delete_with_float_dictionary_filter(tmp_path: Path):
     assert dataset.to_table(columns=["id"])["id"].to_pylist() == [0, 3, 4, 5, 6]
 
 
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("array_has({c}, 0.0)", [0, 1, 4]),
+        ("NOT array_has({c}, 0.0)", [2, 3, 5]),
+        ("array_has({c}, CAST('NaN' AS DOUBLE))", [3, 5]),
+        ("array_has_any({c}, [0.0])", [0, 1, 4]),
+        ("array_has_all({c}, [0.0, 1.0])", [4]),
+    ],
+)
+@pytest.mark.parametrize("index", [None, "LABEL_LIST"])
+def test_list_of_float_dictionaries_membership(
+    tmp_path: Path, predicate, expected, index
+):
+    negative_nan = float(np.copysign(np.nan, -1.0))
+    values = pa.array([-0.0, 0.0, 1.0, float("nan"), negative_nan])
+    items = pa.DictionaryArray.from_arrays(pa.array([0, 1, 2, 3, 2, 0, 4]), values)
+    offsets = [0, 1, 2, 3, 4, 6, 7]
+    table = pa.table(
+        {
+            "id": range(6),
+            "plain": pa.ListArray.from_arrays(offsets, items.dictionary_decode()),
+            "encoded": pa.ListArray.from_arrays(offsets, items),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    if index is not None:
+        dataset.create_scalar_index("plain", index)
+        dataset.create_scalar_index("encoded", index)
+
+    for column in ["plain", "encoded"]:
+        scanner = dataset.scanner(columns=["id"], filter=predicate.format(c=column))
+        assert sorted(scanner.to_table()["id"].to_pylist()) == expected, column
+        if index is not None:
+            assert "ScalarIndexQuery" in scanner.explain_plan(), column
+    deleted = dataset.delete(predicate.format(c="encoded"))
+    assert deleted["num_deleted_rows"] == len(expected)
+
+
 def test_illegal_predicates(dataset):
     bad_parse = [
         "str BETWEEN 10 AND 20",
