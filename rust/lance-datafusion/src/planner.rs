@@ -780,19 +780,14 @@ impl Planner {
             }
 
             UnaryOperator::Minus => {
-                use datafusion::logical_expr::lit;
                 match expr {
-                    SQLExpr::Value(ValueWithSpan { value: Value::Number(n, _), ..}) => match n.parse::<i64>() {
-                        Ok(n) => lit(-n),
-                        Err(_) => lit(-n
-                            .parse::<f64>()
-                            .map_err(|_e| {
-                                Error::invalid_input(format!("negative operator can be only applied to integer and float operands, got: {n}"))
-                            })?),
-                    },
-                    _ => {
-                        Expr::Negative(Box::new(self.parse_sql_expr(expr)?))
-                    }
+                    // Parse the sign with the digits: 9223372036854775808 does
+                    // not fit `i64`, but -9223372036854775808 is `i64::MIN`.
+                    SQLExpr::Value(ValueWithSpan {
+                        value: Value::Number(n, _),
+                        ..
+                    }) => self.number(n, true)?,
+                    _ => Expr::Negative(Box::new(self.parse_sql_expr(expr)?)),
                 }
             }
 
@@ -4391,6 +4386,29 @@ mod tests {
             &BooleanArray::from(vec![
                 false, false, false, true, true, true, true, false, false, false
             ])
+        );
+    }
+
+    /// As a float, the literal would equal `i64::MIN + 1` cast to `Float64`,
+    /// and the filter would drop that row.
+    #[test]
+    fn test_negative_literal_i64_min() {
+        let batch = arrow_array::record_batch!(("x", Int64, [i64::MIN, i64::MIN + 1, 0])).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        assert_eq!(
+            planner.parse_expr("-9223372036854775808").unwrap(),
+            lit(i64::MIN)
+        );
+
+        let expr = planner
+            .parse_filter("x + 0 > -9223372036854775808")
+            .unwrap();
+        let physical_expr = planner.create_physical_expr(&expr).unwrap();
+        let predicates = physical_expr.evaluate(&batch).unwrap();
+        assert_eq!(
+            predicates.into_array(0).unwrap().as_ref(),
+            &BooleanArray::from(vec![false, true, true])
         );
     }
 
