@@ -20036,3 +20036,38 @@ def test_index_commit_message(tmp_path: Path):
     assert reopened.read_transaction(reopened.version).transaction_properties == {
         LANCE_COMMIT_MESSAGE_KEY: "Commit index segments"
     }
+
+
+def _read_dataset_in_callback(other):
+    """Read `other` in each way that a Python callback of another call could."""
+    assert other.count_rows() == 10
+    assert other.take([1, 3]).num_rows == 2
+    assert other.to_table().num_rows == 10
+    assert sum(batch.num_rows for batch in other.to_batches()) == 10
+    reader = other.scanner().to_reader()
+    token = lance.CancelToken()
+    token.cancel()
+    with token, pytest.raises(Exception, match="lance query cancelled"):
+        reader.read_all()
+
+    def broken_slices():
+        yield (0, 2)
+        raise ValueError("bad slice")
+
+    with pytest.raises(Exception, match="ValueError: bad slice"):
+        other._ds.take_scan(broken_slices(), ["b"], 1).read_all()
+
+
+def test_index_progress_callback_can_read_dataset(tmp_path):
+    # PyArrow releases the GIL while it reads a Lance stream. Inside a callback, Lance
+    # then used the interpreter without the GIL and crashed the process.
+    ds = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "ds")
+    other = lance.write_dataset(pa.table({"b": range(10)}), tmp_path / "other")
+    events = []
+
+    def progress(event):
+        _read_dataset_in_callback(other)
+        events.append(event)
+
+    ds.create_scalar_index("a", "BTREE", progress_callback=progress)
+    assert events

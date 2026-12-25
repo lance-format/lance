@@ -2309,7 +2309,8 @@ impl Dataset {
                 {
                     Ok((start, end)) => Some(Ok(start..end)),
                     Err(err) if err.is_instance_of::<PyStopIteration>(py) => None,
-                    Err(err) => Some(Err(lance::Error::invalid_input_source(Box::new(err)))),
+                    // Text only: the stream's consumer may drop the error without the GIL.
+                    Err(err) => Some(Err(lance::Error::invalid_input(err.to_string()))),
                 }
             })
         });
