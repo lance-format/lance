@@ -60,7 +60,7 @@ use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGran
 use tracing::instrument;
 
 use self::refill::{SourceScanner, SourceSearch};
-use super::block_list::{GenMembership, compute_source_block_lists};
+use super::block_list::{GenMembership, source_block_lists};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
 use super::exec::{FirstByPkExec, PkBlockFilterExec, SearchRefillExec};
@@ -1064,8 +1064,9 @@ impl LsmFtsSearchPlanner {
         // shard; base = union of all gens). Query-type-agnostic — same call the
         // vector planner makes. `Box::pin` keeps the future off
         // `clippy::large_futures`.
-        let block_lists = Box::pin(compute_source_block_lists(
+        let block_lists = Box::pin(source_block_lists(
             &sources,
+            &self.pk_columns,
             self.session.as_ref(),
             self.store_params.as_ref(),
             self.sstable_cache.as_ref(),
