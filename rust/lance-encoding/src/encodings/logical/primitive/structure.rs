@@ -141,6 +141,14 @@ impl EncodingsIo for StructuralMetadataIo {
         self.inner.has_payload_read_budget()
     }
 
+    fn supports_whole_page_reads(&self) -> bool {
+        self.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.inner.max_iop_size()
+    }
+
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
         self.inner.decode_reservation()
     }

@@ -61,10 +61,15 @@ async fn concat_chunks(chunks: Vec<Bytes>) -> lance_core::Result<Bytes> {
 #[derive(Clone)]
 pub struct LanceEncodingsIo {
     scheduler: FileScheduler,
-    /// Optional explicit chunk-size override for splitting large ranges.
+    /// Optional chunk-size override for splitting large ranges.
     /// When `None`, defaults to `DEFAULT_READ_CHUNK_SIZE.max(scheduler.max_iop_size())`
     /// so buffered stores do not split ranges that `FileScheduler` immediately
     /// re-coalesces and `concat_chunks` then copies.
+    ///
+    /// On whole-page backends, an explicit size is raised to at least
+    /// `scheduler.max_iop_size()`: a smaller logical split would immediately be
+    /// re-coalesced into one physical read by `FileScheduler`, while still
+    /// triggering an extra `concat_chunks` copy to reassemble the result.
     read_chunk_size: Option<u64>,
     decode_reservation: Option<Arc<dyn Send + Sync>>,
     _metadata_reservation: Option<Arc<dyn Send + Sync>>,
@@ -105,7 +110,9 @@ impl LanceEncodingsIo {
 
     fn effective_read_chunk_size(&self) -> u64 {
         match self.read_chunk_size {
-            Some(size) if self.scheduler.is_direct_io() => size.max(self.scheduler.max_iop_size()),
+            Some(size) if self.scheduler.supports_whole_page_reads() => {
+                size.max(self.scheduler.max_iop_size())
+            }
             Some(size) => size,
             None => DEFAULT_READ_CHUNK_SIZE.max(self.scheduler.max_iop_size()),
         }
@@ -115,6 +122,14 @@ impl LanceEncodingsIo {
 impl EncodingsIo for LanceEncodingsIo {
     fn has_payload_read_budget(&self) -> bool {
         self.scheduler.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.scheduler.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        Some(self.scheduler.max_iop_size())
     }
 
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
@@ -779,5 +794,105 @@ mod tests {
             assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
         }
         assert_eq!(scheduler.stats().iops - iops_before, 16);
+    }
+
+    #[tokio::test]
+    async fn test_whole_page_read_chunk_size_and_io_splitting() {
+        let dir = lance_core::utils::tempfile::TempStdDir::default();
+        let file_path = dir.join("whole_page_chunk.bin");
+        let size = 128 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let store = Arc::new(
+            lance_io::storage::Storage::local()
+                .with_whole_page_reads_for_test(true)
+                .with_max_iop_size_for_test(64 * 1024 * 1024),
+        );
+        let scheduler = lance_io::scheduler::ScanScheduler::new(
+            store.clone(),
+            lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
+        );
+        let obj_path = lance_io::storage::Path::from(file_path.to_str().unwrap());
+        let file_sched = scheduler
+            .open_file(
+                &obj_path,
+                &lance_io::utils::CachedFileSize::new(size as u64),
+            )
+            .await
+            .unwrap();
+
+        let small_range = 0..(32 * 1024 * 1024u64);
+        let io =
+            LanceEncodingsIo::new(file_sched.clone()).with_read_chunk_size(DEFAULT_READ_CHUNK_SIZE);
+        assert!(io.supports_whole_page_reads());
+        assert_eq!(io.max_iop_size(), Some(64 * 1024 * 1024));
+        assert_eq!(io.effective_read_chunk_size(), 64 * 1024 * 1024);
+
+        let iops_before = scheduler.stats().iops;
+        let bytes = io
+            .submit_request(vec![small_range.clone()], 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes[0].len(), small_range.end as usize);
+        assert_eq!(bytes[0].as_ref(), &payload[..small_range.end as usize]);
+        assert_eq!(scheduler.stats().iops - iops_before, 1);
+
+        // On a whole-page backend, explicit sizes below max_iop_size are raised
+        // to max_iop_size. The request is not split by LanceEncodingsIo (and so
+        // cannot be re-coalesced into an extra concat_chunks reassembly).
+        let explicit_small =
+            LanceEncodingsIo::new(file_sched.clone()).with_read_chunk_size(4 * 1024 * 1024);
+        assert_eq!(explicit_small.effective_read_chunk_size(), 64 * 1024 * 1024);
+        let iops_before = scheduler.stats().iops;
+        let bytes = explicit_small
+            .submit_request(vec![small_range.clone()], 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes[0].len(), small_range.end as usize);
+        assert_eq!(bytes[0].as_ref(), &payload[..small_range.end as usize]);
+        assert_eq!(scheduler.stats().iops - iops_before, 1);
+
+        // Explicit sizes above max_iop_size are honored as logical chunk sizes;
+        // the scheduler still splits each logical read at max_iop_size (64 MiB),
+        // producing two physical IOPs for a 128 MiB request.
+        let explicit_large =
+            LanceEncodingsIo::new(file_sched.clone()).with_read_chunk_size(128 * 1024 * 1024);
+        assert_eq!(
+            explicit_large.effective_read_chunk_size(),
+            128 * 1024 * 1024
+        );
+        let iops_before = scheduler.stats().iops;
+        let bytes = explicit_large
+            .submit_request(vec![0..size as u64], 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes[0].len(), size);
+        assert_eq!(bytes[0].as_ref(), payload.as_slice());
+        assert_eq!(scheduler.stats().iops - iops_before, 2);
+
+        // Plain store keeps the explicit chunk size and capability false.
+        let plain_file = dir.join("plain.bin");
+        std::fs::write(&plain_file, &payload[..8 * 1024 * 1024]).unwrap();
+        let plain_store = Arc::new(lance_io::storage::Storage::local());
+        let plain_sched = lance_io::scheduler::ScanScheduler::new(
+            plain_store.clone(),
+            lance_io::scheduler::SchedulerConfig::max_bandwidth(&plain_store),
+        );
+        let plain_path = lance_io::storage::Path::from(plain_file.to_str().unwrap());
+        let plain_file_sched = plain_sched
+            .open_file(
+                &plain_path,
+                &lance_io::utils::CachedFileSize::new(8 * 1024 * 1024),
+            )
+            .await
+            .unwrap();
+        let plain_io =
+            LanceEncodingsIo::new(plain_file_sched).with_read_chunk_size(DEFAULT_READ_CHUNK_SIZE);
+        assert!(!plain_io.supports_whole_page_reads());
+        assert_eq!(
+            plain_io.effective_read_chunk_size(),
+            DEFAULT_READ_CHUNK_SIZE
+        );
     }
 }

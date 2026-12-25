@@ -2000,6 +2000,17 @@ impl ScanScheduler {
         self.stats.snapshot()
     }
 
+    /// Whether the underlying storage supports whole-page reads without the
+    /// default chunk split.
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.storage.supports_whole_page_reads()
+    }
+
+    /// Maximum single range read size configured for the underlying storage.
+    pub fn max_iop_size(&self) -> u64 {
+        self.storage.max_iop_size()
+    }
+
     /// Whether this scheduler uses the lite queue, which cannot admit payload
     /// reads against a [`PayloadReadBudget`].
     ///
@@ -2515,7 +2526,7 @@ impl FileScheduler {
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
-        let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
         let merged_requests = match &self.request_planner {
             Some(planner) => planned_requests(planner, request, self.block_size),
             None => {
@@ -2772,7 +2783,7 @@ impl FileScheduler {
     /// allocations. Uses the standard buffered scheduler, which completes a
     /// batch only after all its physical requests settle.
     fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Result<Self> {
-        if self.is_direct_io() || matches!(self.root.io_queue, IoQueueType::Lite(_)) {
+        if self.supports_whole_page_reads() || matches!(self.root.io_queue, IoQueueType::Lite(_)) {
             return Err(Error::not_supported(
                 "admitted payload reads require the standard buffered scheduler",
             ));
@@ -3032,7 +3043,7 @@ impl FileScheduler {
                 );
             }
             let len = range.end - range.start;
-            let max_iop = self.max_iop_size.min(isize::MAX as u64);
+            let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
             if len <= max_iop {
                 let mut skip_sync_probe_idx = None;
                 if len <= MAX_SYNC_IOP_BYTES
@@ -3256,6 +3267,12 @@ impl FileScheduler {
     /// [`Storage::is_direct_io`].
     pub fn is_direct_io(&self) -> bool {
         self.root.storage.is_direct_io()
+    }
+
+    /// Whether the underlying store supports whole-page reads.
+    /// See [`Storage::supports_whole_page_reads`].
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.root.storage.supports_whole_page_reads()
     }
 }
 

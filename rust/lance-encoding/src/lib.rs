@@ -60,6 +60,18 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether this I/O service supports whole-page reads without the default
+    /// chunk split and tail parallel-read split.
+    fn supports_whole_page_reads(&self) -> bool {
+        false
+    }
+
+    /// Maximum single range read size configured for the underlying storage,
+    /// when known.
+    fn max_iop_size(&self) -> Option<u64> {
+        None
+    }
+
     /// An optional reservation that the caller already acquired for the
     /// decoded output and decoder workspace of this read.
     ///
@@ -259,5 +271,18 @@ impl EncodingsIo for BufferScheduler {
             .map(|range| self.satisfy_request(range))
             .collect::<Vec<_>>()))
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_scheduler_keeps_whole_page_defaults() {
+        let io = BufferScheduler::new(bytes::Bytes::from_static(b"abcd"));
+        assert!(!io.has_payload_read_budget());
+        assert!(!io.supports_whole_page_reads());
+        assert_eq!(io.max_iop_size(), None);
     }
 }
