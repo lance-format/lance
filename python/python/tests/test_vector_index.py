@@ -3342,6 +3342,33 @@ def test_ivf_centroids_file_num_partitions_mismatch(dataset, tmp_path: Path):
     assert stats["indices"][0]["num_partitions"] == 4
 
 
+def test_hamming_uint8_numpy_ivf_centroids(tmp_path: Path):
+    raw = np.random.default_rng(13005).integers(0, 256, size=(64, 8), dtype=np.uint8)
+    vecs = pa.FixedSizeListArray.from_arrays(pa.array(raw.ravel()), 8)
+    tbl = pa.table({"id": range(64), "bv": vecs})
+    ds_pa = lance.write_dataset(tbl, tmp_path / "pa", max_rows_per_file=32)
+    ds_np = lance.write_dataset(tbl, tmp_path / "np", max_rows_per_file=32)
+    c_np = np.asfortranarray(raw[:2])
+    c_pa = pa.FixedSizeListArray.from_arrays(pa.array(c_np.reshape(-1)), 8)
+    ds_pa.create_index("bv", "IVF_FLAT", metric="hamming", ivf_centroids=c_pa)
+    ds_np.create_index("bv", "IVF_FLAT", metric="HAMMING", ivf_centroids=c_np)
+    nearest = {"column": "bv", "q": raw[10], "k": 10, "nprobes": 1, "metric": "hamming"}
+    res_pa = ds_pa.to_table(columns=["id"], nearest=nearest)
+    res_np = ds_np.to_table(columns=["id"], nearest=nearest)
+    assert res_np.equals(res_pa)
+    assert res_np["id"][0].as_py() == 10 and res_np["_distance"][0].as_py() == 0.0
+    for bad in (np.int8, np.int32, np.uint16, np.bool_):
+        bad_c = c_np.astype(bad)
+        with pytest.raises(TypeError, match="IVF centroids must be"):
+            ds_np.create_index(
+                "bv", "IVF_FLAT", metric="hamming", ivf_centroids=bad_c, replace=True
+            )
+    ds_f = lance.write_dataset(create_table(nvec=32, ndim=8), tmp_path / "f")
+    for metric in ("l2", "cosine", "dot"):
+        with pytest.raises(TypeError, match="IVF centroids must be"):
+            ds_f.create_index("vector", "IVF_FLAT", metric=metric, ivf_centroids=c_np)
+
+
 def test_create_ivf_pq_skip_transpose(dataset, tmp_path: Path):
     ds = lance.write_dataset(
         dataset.to_table(), tmp_path / "indexed_skip_transpose.lance"
