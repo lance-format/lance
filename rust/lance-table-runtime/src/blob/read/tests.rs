@@ -859,7 +859,9 @@ async fn table_reads_blob_v2_handles_and_rejects_missing_rows() {
     let error = table.take_blobs(&[100, 103], "blob").await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(
-        error.to_string().contains("first missing row ID 103"),
+        error
+            .to_string()
+            .contains("1 of 2 requested row IDs are deleted or unknown; first missing: [103]"),
         "{error}"
     );
     let error = table
