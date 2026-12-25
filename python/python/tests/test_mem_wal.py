@@ -1374,6 +1374,55 @@ def test_lsm_vector_search_filter_mixed_case_column(tmp_path, filter):
     assert hits["id"].to_pylist() == [2]
 
 
+@pytest.mark.parametrize("with_sstable", [False, True])
+def test_lsm_vector_search_plan_runs_more_than_once(tmp_path, with_sstable):
+    """A planned search returns the same rows every time it runs.
+
+    Operators keep state from a run: a top-k sort keeps its distance threshold
+    (a second run dropped the k-th row) and a repartition consumes its input
+    channels (a second run panicked).
+    """
+    ds = lance.write_dataset(
+        _vector_search_table(range(400)),
+        str(tmp_path / "vec"),
+        schema=_vector_search_schema(),
+        max_rows_per_file=200,
+    )
+    # IVF_FLAT keeps exact distances, so the nearest ids are known.
+    ds.create_index(
+        "vector", index_type="IVF_FLAT", name="vector_idx", num_partitions=2
+    )
+    ds.initialize_mem_wal(maintained_indexes=["vector_idx"])
+    snapshots = []
+    if with_sstable:
+        with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+            # ids 400..409 get the vectors of ids 250..259.
+            moved = _vector_search_table(range(250, 260))
+            writer.put(moved.set_column(0, "id", pa.array(range(400, 410), pa.int32())))
+            writer.flush()
+        ds = lance.dataset(ds.uri)
+        snapshots = ds.mem_wal_shard_snapshots()
+        assert len(snapshots[0].sstables) == 1
+
+    planner = LsmVectorSearchPlanner(ds, snapshots, "vector")
+    query = pa.array([25.0, 25.1, 25.2, 25.3], type=pa.float32())
+    # Nearest: id 250 (and 400), then 249 and 251 (and 401) at one distance;
+    # the next rows are farther, so the top k is unique.
+    k = 5 if with_sstable else 3
+    expected_ids = [249, 250, 251] + ([400, 401] if with_sstable else [])
+
+    def ids(table):
+        return sorted(table.column("id").to_pylist())
+
+    plan = planner.plan_search(query, k=k, nprobes=2, columns=["id"])
+    for _ in range(3):
+        assert ids(plan.to_table()) == expected_ids
+    assert ids(pa.Table.from_batches(plan.to_batches())) == expected_ids
+    # A fresh plan per run gives the same rows.
+    fresh = planner.plan_search(query, k=k, nprobes=2, columns=["id"])
+    assert ids(fresh.to_table()) == expected_ids
+
+
 def test_lsm_vector_search_planner_inner_product_alias(tmp_path):
     ds = lance.write_dataset(
         _vector_search_table(range(64)),

@@ -13,6 +13,7 @@ use arrow_array::{
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ScalarValue;
+use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
@@ -674,6 +675,15 @@ impl PyExecutionPlan {
             dataset_schema,
         }
     }
+
+    /// A copy of the plan with fresh execution state, so the plan can run
+    /// more than once. Operators keep state from a run: a top-k sort keeps
+    /// the threshold of its dynamic filter (a rerun drops the k-th row) and a
+    /// repartition hands out its output channels once (a rerun panics).
+    fn plan_for_execution(&self) -> PyResult<Arc<dyn ExecutionPlan>> {
+        reset_plan_states(self.plan.clone())
+            .map_err(|e| PyIOError::new_err(format!("Plan execution failed: {}", e)))
+    }
 }
 
 #[pymethods]
@@ -721,7 +731,7 @@ impl PyExecutionPlan {
     /// Run the plan and return its batches with Lance JSON columns as Arrow
     /// JSON, as dataset scans and `LsmScanner` return them.
     fn collect_logical(&self, py: Python<'_>) -> PyResult<Vec<RecordBatch>> {
-        let plan = self.plan.clone();
+        let plan = self.plan_for_execution()?;
         let batches = rt()
             .block_on(Some(py), async move {
                 let ctx = SessionContext::new();
