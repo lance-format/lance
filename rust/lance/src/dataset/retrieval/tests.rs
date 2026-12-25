@@ -2539,6 +2539,7 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
             .await
             .unwrap();
         let mut legacy_schema = arrow_schema::Schema::from(reader.schema());
+        drop(reader);
         assert!(legacy_schema.metadata.remove("null_bitmap").is_some());
         let mut writer = store
             .new_index_file(BLOOMFILTER_FILENAME, Arc::new(legacy_schema))
@@ -2547,6 +2548,34 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
         writer.write_record_batch(rows).await.unwrap();
         writer.finish().await.unwrap();
     }
+    // Clear stored file sizes so the reader does not seek using the old
+    // pre-strip byte length (which included the removed null_bitmap buffer).
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    for index in &mut indices {
+        if index.name == "value_idx" {
+            index.files = None;
+        }
+    }
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds.checkout_version(loc.version).await.unwrap());
     let scope = ds.fragment_bitmap().as_ref().clone();
     let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
     let (bounds, covered) = evaluate_assigned_scalar_filter(
