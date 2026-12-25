@@ -392,6 +392,7 @@ impl LsmPointLookupPlanner {
     /// version is a delete); `None` still means the key is absent from every
     /// source. Partial-update merge uses this to treat a fresh-deleted PK as
     /// absent, so it never resurrects stale, not-yet-compacted base columns.
+    /// The other columns of a tombstone carry no meaning and need not be null.
     /// Always plans (no in-memory fast path) — used off the hot read path, on
     /// small partial-update batches.
     pub async fn lookup_keep_tombstone(

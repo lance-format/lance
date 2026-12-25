@@ -13,6 +13,7 @@ use lance_arrow::json::{
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
+use lance_encoding::encoder::{ArrayFieldEncodingStrategy, FieldEncodingStrategy};
 
 use super::super::reconcile::{Plan, children_of, relabel_to, with_children, without_field_ids};
 use super::super::{TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone};
@@ -57,10 +58,11 @@ fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String,
 /// must run before the WAL append, or a bad batch would fail every replay.
 pub(super) fn prepare_logical_batches(
     logical_schema: &Arc<ArrowSchema>,
+    v2_0_schema: Option<&Schema>,
     batches: &mut [RecordBatch],
 ) -> Result<()> {
     for (i, batch) in batches.iter_mut().enumerate() {
-        prepare_logical_batch(logical_schema, i, batch)?;
+        prepare_logical_batch(logical_schema, v2_0_schema, i, batch)?;
     }
     Ok(())
 }
@@ -89,6 +91,7 @@ pub(super) fn validate_wal_only_batch_schemas(batches: &[RecordBatch]) -> Result
 
 fn prepare_logical_batch(
     logical_schema: &Arc<ArrowSchema>,
+    v2_0_schema: Option<&Schema>,
     i: usize,
     batch: &mut RecordBatch,
 ) -> Result<RecordBatch> {
@@ -142,11 +145,20 @@ fn prepare_logical_batch(
         *batch = RecordBatch::try_new(Arc::new(schema), columns)
             .map_err(|e| Error::invalid_input(format!("batch {i}: {e}")))?;
     }
-    RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
-        Error::invalid_input(format!(
-            "batch {i} does not match the base table schema: {e}"
-        ))
-    })
+    let logical =
+        RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
+            Error::invalid_input(format!(
+                "batch {i} does not match the base table schema: {e}"
+            ))
+        })?;
+    if let Some(lance_schema) = v2_0_schema {
+        // File version 2.0 cannot store a null struct, so the flush would fail.
+        let strategy = ArrayFieldEncodingStrategy::new();
+        for (column, field) in logical.columns().iter().zip(&lance_schema.fields) {
+            strategy.validate_array(column.as_ref(), field)?;
+        }
+    }
+    Ok(logical)
 }
 
 /// `field` with each JSON field in it reduced to its name and nullability.
@@ -292,6 +304,7 @@ pub(in crate::dataset::mem_wal) struct WriterSchema {
     /// Primary-key column names, for each memtable's PK-position index.
     pub(super) pk_columns: Vec<String>,
     pub(super) index_specs: Arc<[MemIndexSpec]>,
+    pub(super) v2_0_schema: Option<Schema>,
 }
 
 impl WriterSchema {
@@ -361,6 +374,7 @@ impl WriterSchema {
             pk_field_ids,
             pk_columns,
             index_specs: Arc::from([]),
+            v2_0_schema: None,
         }
         .with_index_specs(index_specs)
     }
@@ -500,7 +514,12 @@ impl Incoming {
                 let has_blobs = schema.has_blob_v2();
                 for (i, batch) in batches.iter_mut().enumerate() {
                     // The caller may omit the field metadata identifying a Blob.
-                    let logical = prepare_logical_batch(&schema.logical, i, batch)?;
+                    let logical = prepare_logical_batch(
+                        &schema.logical,
+                        schema.v2_0_schema.as_ref(),
+                        i,
+                        batch,
+                    )?;
                     if has_blobs {
                         BlobPreprocessor::validate_mem_wal_batch(&logical)?;
                     }
@@ -531,7 +550,11 @@ impl Incoming {
     pub(super) fn shape(self, schema: &WriterSchema) -> Result<Vec<RecordBatch>> {
         match self {
             Self::Rows(mut batches) => {
-                prepare_logical_batches(&schema.logical, &mut batches)?;
+                prepare_logical_batches(
+                    &schema.logical,
+                    schema.v2_0_schema.as_ref(),
+                    &mut batches,
+                )?;
                 // Callers pass logical-shaped batches and never name
                 // `_tombstone`.
                 batches
