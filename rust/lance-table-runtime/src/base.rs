@@ -270,14 +270,7 @@ impl TableStorage {
                 self.uri, uri
             )));
         }
-        let params =
-            if let Some(params) = matching_base_params(uri, self.base_store_params.as_deref())? {
-                params
-            } else if is_same_storage_authority(&self.uri, self.initial_storage_options(), uri)? {
-                self.store_params.as_deref().cloned().unwrap_or_default()
-            } else {
-                independent_external_store_params(self.store_params.as_deref())
-            };
+        let params = self.unregistered_blob_params(uri)?;
         let (store, path) = Storage::from_uri_and_params_for_authorized_read(
             self.store_registry.clone(),
             uri,
@@ -285,6 +278,43 @@ impl TableStorage {
         )
         .await?;
         Ok((store.for_external_blobs(), path))
+    }
+
+    /// The storage parameters that reach `uri`, an object outside the registered bases.
+    pub(crate) fn unregistered_blob_params(&self, uri: &str) -> Result<StorageParams> {
+        Ok(
+            if let Some(params) = matching_base_params(uri, self.base_store_params.as_deref())? {
+                params
+            } else if is_same_storage_authority(&self.uri, self.initial_storage_options(), uri)? {
+                self.store_params.as_deref().cloned().unwrap_or_default()
+            } else {
+                independent_external_store_params(self.store_params.as_deref())
+            },
+        )
+    }
+
+    /// Whether `uri`, which `params` reach, names its store without them. If not, a
+    /// dataset with other storage options can find another object under the same URI.
+    pub(crate) fn uri_names_store(&self, uri: &str, params: &StorageParams) -> Result<bool> {
+        let url = uri_to_url(uri)?;
+        Ok(match url.scheme() {
+            // Without `container@account`, the options or the environment give the account.
+            "az" | "abfss" => !url.username().is_empty(),
+            // The options replace the master that the URI names.
+            "goosefs" => false,
+            scheme => {
+                // Without a provider, there are no options that could change the store.
+                let Some(provider) = self.store_registry.get_provider(scheme) else {
+                    return Ok(true);
+                };
+                let params = params.scoped_to_base(None);
+                let store = provider.calculate_storage_prefix(&url, params.storage_options())?;
+                // An error means that the provider needs an option to tell the store.
+                provider
+                    .calculate_storage_prefix(&url, None)
+                    .is_ok_and(|named| named == store)
+            }
+        })
     }
 
     async fn base_storage(
@@ -848,6 +878,49 @@ pub async fn has_any_entry(storage: &Storage, prefix: &Path) -> Result<bool> {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::memory("memory://bucket/media", ("endpoint", "value"), true)]
+    #[case::file("file:///media", ("endpoint", "value"), true)]
+    #[case::az("az://container/media", ("account_name", "account"), false)]
+    #[case::abfss("abfss://container/media", ("account_name", "account"), false)]
+    #[case::az_account(
+        "az://container@account.dfs.core.windows.net/media",
+        ("account_name", "other"),
+        true
+    )]
+    #[cfg_attr(
+        feature = "aws",
+        case::s3("s3://bucket/media", ("aws_endpoint", "http://localhost"), true)
+    )]
+    #[cfg_attr(feature = "gcp", case::gcs("gs://bucket/media", ("service_account", "a"), true))]
+    #[cfg_attr(
+        feature = "huggingface",
+        case::hf("hf://datasets/acme/repo/media", ("hf_token", "a"), true)
+    )]
+    #[cfg_attr(
+        feature = "huggingface",
+        case::hf_revision("hf://datasets/acme/repo/media", ("hf_revision", "v1"), false)
+    )]
+    #[cfg_attr(
+        feature = "goosefs",
+        case::goosefs("goosefs://master:9200/media", ("endpoint", "value"), false)
+    )]
+    fn uri_names_store_without_its_options(
+        #[case] uri: &str,
+        #[case] (key, value): (&str, &str),
+        #[case] expected: bool,
+    ) {
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(key.to_string(), value.to_string())]),
+            ))),
+            ..Default::default()
+        };
+        let storage =
+            TableStorage::simple(Arc::new(Storage::memory()), Path::default(), "memory://");
+        assert_eq!(storage.uri_names_store(uri, &params).unwrap(), expected);
+    }
 
     #[tokio::test]
     async fn explicit_azure_base_ignores_scoped_account_override() {

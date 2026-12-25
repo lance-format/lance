@@ -63,7 +63,7 @@ use lance_io::stream::RecordBatchStream;
 use lance_select::MaskDomain;
 use tracing::instrument;
 
-use crate::dataset::blob::{BlobV2BatchRewritePlan, field_contains_blob_v2};
+use crate::dataset::blob::BlobV2BatchRewritePlan;
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
@@ -76,6 +76,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::pagination_exec::field_contains_blob;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
@@ -433,13 +434,18 @@ impl Scanner {
     /// the payload bytes of every blob this dataset stores, and an External blob's
     /// absolute URI and byte range, at any depth.
     ///
-    /// This replaces the scan's [`Self::blob_handling`]. Only whole columns are
-    /// converted. The result of an expression, such as the Blob v2 field `meta.image`
-    /// of a struct, and of an aggregate keeps its descriptors, which another dataset
-    /// refuses.
+    /// The rows and their order are those of the scan itself: the payloads are read for
+    /// the rows that it returns. Blobs that [`Self::blob_handling`] already reads as
+    /// bytes stay as they are. Only whole columns are converted. The result of an
+    /// expression, such as the Blob v2 field `meta.image` of a struct, and of an aggregate
+    /// keeps its descriptors, which another dataset refuses.
     ///
-    /// The scan starts when the stream is first polled. The Blob v2 payloads of a batch
-    /// are at most 64 MiB, unless one row holds more.
+    /// The stream fails if an External blob's URI alone does not tell which store holds
+    /// it, because the other dataset could then link to another object. An example is
+    /// `az://container/path`, which takes the account from the storage options.
+    ///
+    /// The scan starts when the stream is first polled. The payloads that are read for a
+    /// batch are at most 64 MiB, unless one row holds more.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -451,21 +457,23 @@ impl Scanner {
     /// # }
     /// ```
     pub fn try_into_logical_blob_stream(&self) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
+        self.logical_blob_stream(true)
+    }
+
+    /// [`Self::try_into_logical_blob_stream`]. Without `checks_links`, the caller answers
+    /// for the store that each External blob's URI finds.
+    pub(crate) fn logical_blob_stream(
+        &self,
+        checks_links: bool,
+    ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
         async move {
             self.reject_pagination()?;
             let mut scan = self.clone();
             let mut schema = self.dataset.schema().clone();
-            scan.blob_handling(BlobHandling::SomeBlobsBinary(
-                schema
-                    .fields_pre_order()
-                    .filter(|field| field.is_blob() && !field.is_blob_v2())
-                    .filter_map(|field| u32::try_from(field.id).ok())
-                    .collect(),
-            ));
 
-            // The Blob v2 columns, under the names that the scan gives them.
+            // The blob columns, under the names that the scan gives them.
             let mut output = self.projection_plan.requested_output_expr.as_slice();
             if self.aggregate.is_some() {
                 output = &[];
@@ -479,7 +487,7 @@ impl Scanner {
                     let mut field = schema
                         .fields
                         .iter()
-                        .find(|field| field.name == source.name && field_contains_blob_v2(field))?
+                        .find(|field| field.name == source.name && field_contains_blob(field))?
                         .clone();
                     field.name.clone_from(&column.name);
                     Some(field)
@@ -490,7 +498,7 @@ impl Scanner {
                 if let Some(column) = row_addr {
                     if !matches!(&column.expr, Expr::Column(source) if source.name == ROW_ADDR) {
                         return Err(Error::invalid_input(format!(
-                            "cannot read Blob v2 values when another column is named '{ROW_ADDR}'"
+                            "cannot read blob values when another column is named '{ROW_ADDR}'"
                         )));
                     }
                 } else {
@@ -516,11 +524,11 @@ impl Scanner {
             for field in &mut schema.fields {
                 retain_scanned_children(field, scanned.field_with_name(&field.name)?);
             }
-            let plan = Arc::new(BlobV2BatchRewritePlan::try_new(
+            let plan = Arc::new(BlobV2BatchRewritePlan::try_new_for_copy(
                 &schema,
                 scanned.as_ref(),
                 row_addr.is_some(),
-                false,
+                checks_links,
             )?);
             let output_schema = plan.output_schema().clone();
             let split = plan.clone();

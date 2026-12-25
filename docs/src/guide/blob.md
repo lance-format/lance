@@ -603,8 +603,11 @@ lance.write_dataset(source.scanner(filter="id < 3"), "./blobs_copy.lance")
 
 The payloads that the source stores are copied. An external blob stays a link to the same
 object, so the write needs a base path for it or `allow_external_blob_outside_bases=True`,
-as for any other external blob. A scanner with `blob_handling="all_binary"` writes Blob v2
-columns as plain binary columns.
+as for any other external blob. The write fails if the object's URI alone does not tell which
+store holds it, because the copy could then link to another object. This is so for an Azure
+base such as `az://container/media`, which takes the account from the storage options:
+register it as `az://container@account.dfs.core.windows.net/media`. A scanner with
+`blob_handling="all_binary"` writes Blob v2 columns as plain binary columns.
 
 ## Blob v2: Read Patterns
 

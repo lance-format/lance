@@ -35,6 +35,23 @@ impl BlobV2BatchRewritePlan {
         RuntimeRewritePlan::try_new(schema, input_schema, keep_row_addr, preserve_managed).map(Self)
     }
 
+    /// Build a plan whose output another dataset can be written from.
+    ///
+    /// The input is as for [`Self::try_new`], but scan legacy blobs as descriptors as
+    /// well. They become binary columns that keep their legacy blob metadata.
+    ///
+    /// With `checks_links`, [`Self::transform_batch`] refuses an External blob if its URI
+    /// alone does not tell which store holds it, such as an Azure URI without an account.
+    pub fn try_new_for_copy(
+        schema: &Schema,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+        checks_links: bool,
+    ) -> Result<Self> {
+        RuntimeRewritePlan::try_new_for_copy(schema, input_schema, keep_row_addr, checks_links)
+            .map(Self)
+    }
+
     /// Build a plan converting scanned descriptor batches (with `_rowaddr`) from `source`
     /// into writer-prepared batches for `target`, rebinding matching managed bases zero-copy.
     pub fn try_new_for_target(

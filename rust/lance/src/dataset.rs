@@ -2049,9 +2049,11 @@ impl Dataset {
     /// dataset can be written from: the payload bytes of every blob this dataset
     /// stores, and an External blob's absolute URI and byte range, at any depth.
     ///
-    /// To copy part of the dataset, use [`Scanner::try_into_logical_blob_stream`].
+    /// Give the other dataset storage options that find the same stores: this does not
+    /// check that an External blob's URI means the same object there.
+    /// [`Scanner::try_into_logical_blob_stream`] does, and it can copy part of the dataset.
     pub async fn scan_blobs_as_logical(self: &Arc<Self>) -> Result<DatasetRecordBatchStream> {
-        self.scan().try_into_logical_blob_stream().await
+        self.scan().logical_blob_stream(false).await
     }
 
     /// Take [BlobFile] by row indices (offsets in the dataset).

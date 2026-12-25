@@ -4906,7 +4906,10 @@ def _blob_rows(dataset):
         ("2.2", "struct"),
         ("2.2", "list"),
         ("2.1", "top"),
+        ("2.1", "struct"),
         ("2.0", "top"),
+        ("2.0", "struct"),
+        ("2.0", "list"),
     ],
 )
 def test_write_blobs_from_a_dataset(tmp_path, version, shape, as_scanner):
@@ -4937,6 +4940,45 @@ def test_write_blobs_from_a_dataset(tmp_path, version, shape, as_scanner):
     )
     target.merge(source, "id")
     assert _blob_rows(target) == expected
+
+
+@pytest.mark.parametrize("version", ["2.0", "2.1"])
+@pytest.mark.parametrize(
+    "selection",
+    [{"order_by": ["blob"], "limit": 2}, {"filter": "blob IS NOT NULL"}],
+    ids=["order", "filter"],
+)
+def test_write_legacy_blobs_that_a_scanner_selects(tmp_path, version, selection):
+    metadata = {"lance-encoding:blob": "true"}
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("blob", pa.large_binary(), metadata=metadata),
+        ]
+    )
+
+    def write(name, values):
+        blobs = pa.array(values, pa.large_binary())
+        table = pa.Table.from_arrays([pa.array(range(4)), blobs], schema=schema)
+        return lance.write_dataset(table, tmp_path / name, data_storage_version=version)
+
+    values = [b"zz", b"a", b"mmm", None]
+    source = write("source", values)
+    # The scan sorts and filters descriptors, not bytes.
+    scanner = source.scanner(**selection)
+    selected = scanner.to_table()["id"].to_pylist()
+
+    copy = lance.write_dataset(
+        scanner, tmp_path / "copy", data_storage_version=version
+    ).to_table(blob_handling="all_binary")
+    assert copy["id"].to_pylist() == selected
+    assert copy["blob"].to_pylist() == [values[i] for i in selected]
+
+    target = write("target", [b"old"] * 4)
+    target.merge_insert("id").when_matched_update_all().execute(scanner)
+    assert _blob_rows(target) == [
+        {"id": i, "blob": values[i] if i in selected else b"old"} for i in range(4)
+    ]
 
 
 def test_write_part_of_a_blob_dataset(tmp_path):

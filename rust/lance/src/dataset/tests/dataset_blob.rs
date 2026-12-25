@@ -6968,6 +6968,84 @@ async fn scan_blobs_as_logical_keeps_escaped_external_names() {
     );
 }
 
+/// Each dataset can read `az://container/media` in another account, which only its
+/// storage options tell. A copy must not turn into links to the objects of that account.
+#[cfg(feature = "azure")]
+#[rstest]
+#[case::base_with_account("az://container@account-a.dfs.core.windows.net/media", false, true)]
+#[case::base("az://container/media", false, false)]
+#[case::outside_bases("az://container/media", true, false)]
+#[tokio::test]
+async fn logical_blob_stream_refuses_links_without_an_account(
+    #[case] base: &str,
+    #[case] outside_bases: bool,
+    #[case] names_account: bool,
+) {
+    use lance_io::storage::{StorageOptionsAccessor, StorageParams};
+
+    let write = async |uri: &str, batch: RecordBatch| {
+        let options = HashMap::from([
+            ("account_name".to_string(), "account-a".to_string()),
+            ("account_key".to_string(), "dGVzdA==".to_string()),
+        ]);
+        let account = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let mut params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            allow_external_blob_outside_bases: outside_bases,
+            ..Default::default()
+        };
+        if !outside_bases {
+            params.initial_bases = Some(vec![BasePath::new(1, base.to_string(), None, false)]);
+        }
+        let schema = batch.schema();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(params.with_base_store_params(base, account)),
+        )
+        .await
+        .unwrap()
+    };
+    let descriptors = async |dataset: &Dataset| dataset.scan().try_into_batch().await.unwrap();
+    async fn rows(
+        stream: Result<crate::dataset::scanner::DatasetRecordBatchStream>,
+    ) -> Result<RecordBatch> {
+        let stream = stream?;
+        let schema = stream.schema();
+        let batches: Vec<_> = stream.try_collect().await?;
+        Ok(arrow_select::concat::concat_batches(&schema, &batches).unwrap())
+    }
+
+    let (source_dir, copy_dir) = (TempStrDir::default(), TempStrDir::default());
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_uri(format!("{base}/x")).unwrap();
+    let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+    let batch = RecordBatch::try_new(schema, vec![blobs.finish().unwrap()]).unwrap();
+    let source = Arc::new(write(&source_dir, batch).await);
+
+    let checked = rows(source.scan().try_into_logical_blob_stream().await).await;
+    // This one leaves the storage options of the target to the caller.
+    let unchecked = rows(source.scan_blobs_as_logical().await).await.unwrap();
+    let copy = write(&copy_dir, unchecked.clone()).await;
+    assert_eq!(descriptors(&copy).await, descriptors(&source).await);
+    if names_account {
+        assert_eq!(checked.unwrap(), unchecked);
+    } else {
+        let err = checked.unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "Cannot copy the external blobs of column 'blob' under 'az://container/media"
+            ),
+            "{err}"
+        );
+    }
+}
+
 fn map_schema(value: Field) -> Arc<Schema> {
     let key = Field::new("key", DataType::Utf8, false);
     let entries = Field::new("entries", DataType::Struct(vec![key, value].into()), false);

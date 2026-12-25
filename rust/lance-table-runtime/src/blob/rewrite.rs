@@ -8,7 +8,7 @@
 //! offsets while Blob v2 leaves are converted from stored descriptors to the
 //! payload representation accepted by writers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::builder::{LargeBinaryBuilder, PrimitiveBuilder, StringBuilder};
@@ -16,7 +16,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, RecordBatchOptions,
-    StructArray, UInt32Array,
+    StructArray, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{
@@ -29,7 +29,9 @@ use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
 };
 use lance_core::{Error, Result};
+use lance_table::format::BasePath;
 
+use super::locate::collect_blob_files_v1;
 use super::managed::{TargetBaseMapping, preserve_managed_descriptors_with_reservation};
 use super::{collect_blob_v2_descriptor_files, read_blob_files};
 use crate::Table;
@@ -177,6 +179,58 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+/// Refuse to copy a link to `uri`, an object or a base of `dataset`, if a dataset with
+/// other storage options could find another object there.
+fn check_link(dataset: &Table, field_name: &str, base: Option<&BasePath>, uri: &str) -> Result<()> {
+    let storage = dataset.view().table_storage();
+    let params = match base {
+        Some(_) => dataset.state.store_params_for_base(base),
+        None => storage.unregistered_blob_params(uri)?,
+    };
+    if storage.uri_names_store(uri, &params)? {
+        return Ok(());
+    }
+    Err(Error::invalid_input(format!(
+        "Cannot copy the external blobs of column '{field_name}' under '{uri}': only the \
+         storage options of the source tell which store holds them, so the copy could link \
+         to other objects. An Azure URI names its store as \
+         'az://container@account.dfs.core.windows.net/path'"
+    )))
+}
+
+/// Read the blobs that legacy descriptors in `array` select, as the binary column that
+/// a writer takes for a legacy blob.
+async fn legacy_blob_array(
+    dataset: &Table,
+    blob_field_id: u32,
+    array: &StructArray,
+    row_addrs: &[u64],
+    batch_reservation: Option<&ActiveBatchReservation>,
+) -> Result<ArrayRef> {
+    let row_addrs = UInt64Array::from(row_addrs.to_vec());
+    let files = collect_blob_files_v1(dataset.view(), blob_field_id, array, &row_addrs).await?;
+    let bytes = usize::try_from(legacy_payload_bytes(array))
+        .map_err(|_| Error::internal("Legacy blob batch does not fit in memory"))?;
+    if let Some(reservation) = batch_reservation {
+        reservation.grow_by(bytes as u64);
+    }
+    let mut payloads = read_blob_files(files.iter().map(Option::as_ref))
+        .try_into_stream()
+        .await?;
+    let mut builder = LargeBinaryBuilder::with_capacity(array.len(), bytes);
+    while let Some(payload) = payloads.try_next().await? {
+        builder.append_option(payload.data);
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+fn legacy_payload_bytes(array: &StructArray) -> u64 {
+    let sizes = array.column(1).as_primitive::<UInt64Type>();
+    (0..array.len())
+        .filter(|&row| array.is_valid(row) && sizes.is_valid(row))
+        .fold(0, |bytes, row| sizes.value(row).saturating_add(bytes))
+}
+
 /// Convert a blob v2 descriptor into the logical writer representation.
 ///
 /// Reads blob data lazily using row addresses to avoid materializing all blob
@@ -190,6 +244,7 @@ async fn descriptor_to_logical_blob_array(
     classification: &RowClassification,
     row_addrs: &[u64],
     field_name: &str,
+    checks_links: bool,
     batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<StructArray> {
     if struct_arr.len() != row_addrs.len() {
@@ -265,6 +320,7 @@ async fn descriptor_to_logical_blob_array(
         .try_into_stream()
         .await?;
 
+    let mut checked_bases = HashSet::new();
     let num_rows = struct_arr.len();
     let mut data_builder = LargeBinaryBuilder::with_capacity(num_rows, data_capacity);
     let mut uri_builder = StringBuilder::with_capacity(num_rows, 0);
@@ -285,6 +341,9 @@ async fn descriptor_to_logical_blob_array(
                 let base_id = descriptor.blob_id_col.value(i);
                 let uri_val = descriptor.blob_uri_col.value(i);
                 if base_id == 0 {
+                    if checks_links {
+                        check_link(dataset, field_name, None, uri_val)?;
+                    }
                     uri_builder.append_value(uri_val);
                 } else {
                     let base = dataset.manifest().base_paths.get(&base_id).ok_or_else(|| {
@@ -293,6 +352,9 @@ async fn descriptor_to_logical_blob_array(
                             field_name, base_id
                         ))
                     })?;
+                    if checks_links && checked_bases.insert(base_id) {
+                        check_link(dataset, field_name, Some(base), &base.path)?;
+                    }
                     uri_builder.append_value(external_blob_uri(&base.path, uri_val)?);
                 }
                 let position =
@@ -351,6 +413,22 @@ fn arrow_field_with_data_type(field: &ArrowField, data_type: ArrowDataType) -> A
     )
 }
 
+/// Who reads the batches that a plan makes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RewriteTarget {
+    /// This dataset, or one that shares its storage options.
+    Same,
+    /// Any dataset. Legacy blob descriptors become bytes.
+    Other,
+    /// As `Other`, and [`check_link`] has to accept each External blob.
+    OtherWithCheckedLinks,
+}
+
+/// Whether `field` holds a blob of either kind.
+fn has_blob(field: &LanceField) -> bool {
+    field.is_blob() || field.is_blob_v2() || field.children.iter().any(has_blob)
+}
+
 pub fn field_contains_blob_v2(field: &LanceField) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_contains_blob_v2)
 }
@@ -367,8 +445,14 @@ enum BlobV2FieldRewritePlan {
     },
     Blob {
         rewrite: Option<PayloadRewrite>,
+        checks_links: bool,
         field_id: u32,
         field_name: String,
+        output_field: Arc<ArrowField>,
+    },
+    /// Descriptors of a legacy blob, which become its bytes.
+    LegacyBlob {
+        field_id: u32,
         output_field: Arc<ArrowField>,
     },
     Struct {
@@ -400,18 +484,29 @@ impl BlobV2FieldRewritePlan {
         input_field: &ArrowField,
         preserve_managed: bool,
         reject_prepared: bool,
+        reader: RewriteTarget,
     ) -> Result<Self> {
-        if !field_contains_blob_v2(field) {
+        if !(field_contains_blob_v2(field) || reader != RewriteTarget::Same && has_blob(field)) {
             return Ok(Self::passthrough(input_field));
         }
 
-        if field.is_blob_v2() {
+        if field.is_blob() || field.is_blob_v2() {
             let field_id = u32::try_from(field.id).map_err(|_| {
                 Error::internal(format!(
-                    "Blob v2 field id {} for '{}' does not fit in u32",
+                    "Blob field id {} for '{}' does not fit in u32",
                     field.id, field.name
                 ))
             })?;
+            if !field.is_blob_v2() {
+                return Ok(match input_field.data_type() {
+                    ArrowDataType::Struct(_) => Self::LegacyBlob {
+                        field_id,
+                        output_field: transformed_arrow_field(field, ArrowDataType::LargeBinary),
+                    },
+                    // The scan read the bytes already.
+                    _ => Self::passthrough(input_field),
+                });
+            }
             let ArrowDataType::Struct(input_children) = input_field.data_type() else {
                 // Legacy blob bytes: the writer converts them to Blob v2.
                 if matches!(
@@ -474,6 +569,7 @@ impl BlobV2FieldRewritePlan {
             };
             return Ok(Self::Blob {
                 rewrite: None,
+                checks_links: reader == RewriteTarget::OtherWithCheckedLinks,
                 field_id,
                 field_name: field.name.clone(),
                 output_field,
@@ -510,6 +606,7 @@ impl BlobV2FieldRewritePlan {
                         input_child,
                         preserve_managed,
                         reject_prepared,
+                        reader,
                     )?);
                 }
                 let output_children = children
@@ -537,6 +634,7 @@ impl BlobV2FieldRewritePlan {
                     input_child,
                     preserve_managed,
                     reject_prepared,
+                    reader,
                 )?);
                 Ok(Self::List {
                     field_name: field.name.clone(),
@@ -559,6 +657,7 @@ impl BlobV2FieldRewritePlan {
                     input_child,
                     preserve_managed,
                     reject_prepared,
+                    reader,
                 )?);
                 Ok(Self::LargeList {
                     field_name: field.name.clone(),
@@ -580,6 +679,7 @@ impl BlobV2FieldRewritePlan {
     fn payload_bytes(&self, array: &ArrayRef) -> Result<u64> {
         match self {
             Self::Passthrough { .. } => Ok(0),
+            Self::LegacyBlob { .. } => Ok(legacy_payload_bytes(array.as_struct())),
             Self::Blob { field_name, .. } => {
                 let array = array.as_struct();
                 if BlobV2Layout::classify(array.fields()) != Some(BlobV2Layout::Descriptor) {
@@ -614,6 +714,7 @@ impl BlobV2FieldRewritePlan {
         match self {
             Self::Passthrough { output_field }
             | Self::Blob { output_field, .. }
+            | Self::LegacyBlob { output_field, .. }
             | Self::Struct { output_field, .. }
             | Self::List { output_field, .. }
             | Self::LargeList { output_field, .. } => output_field,
@@ -631,8 +732,19 @@ impl BlobV2FieldRewritePlan {
         async move {
             match self {
                 Self::Passthrough { .. } => Ok(array),
+                Self::LegacyBlob { field_id, .. } => {
+                    legacy_blob_array(
+                        dataset,
+                        *field_id,
+                        array.as_struct(),
+                        &row_addrs,
+                        batch_reservation,
+                    )
+                    .await
+                }
                 Self::Blob {
                     rewrite,
+                    checks_links,
                     field_id,
                     field_name,
                     output_field,
@@ -691,6 +803,7 @@ impl BlobV2FieldRewritePlan {
                                 &classification,
                                 row_addrs.as_ref(),
                                 field_name,
+                                *checks_links,
                                 batch_reservation,
                             )
                             .await?;
@@ -886,7 +999,35 @@ impl BlobV2BatchRewritePlan {
         keep_row_addr: bool,
         preserve_managed: bool,
     ) -> Result<Self> {
-        Self::try_new_impl(schema, input_schema, keep_row_addr, preserve_managed, false)
+        Self::try_new_impl(
+            schema,
+            input_schema,
+            keep_row_addr,
+            preserve_managed,
+            false,
+            RewriteTarget::Same,
+        )
+    }
+
+    /// Build a plan whose output another dataset can be written from.
+    ///
+    /// The input is as for [`Self::try_new`], but scan legacy blobs as descriptors as
+    /// well. They become binary columns that keep their legacy blob metadata.
+    ///
+    /// With `checks_links`, [`Self::transform_batch`] refuses an External blob if its URI
+    /// alone does not tell which store holds it, such as an Azure URI without an account.
+    pub fn try_new_for_copy(
+        schema: &lance_core::datatypes::Schema,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+        checks_links: bool,
+    ) -> Result<Self> {
+        let reader = if checks_links {
+            RewriteTarget::OtherWithCheckedLinks
+        } else {
+            RewriteTarget::Other
+        };
+        Self::try_new_impl(schema, input_schema, keep_row_addr, false, false, reader)
     }
 
     fn try_new_impl(
@@ -895,6 +1036,7 @@ impl BlobV2BatchRewritePlan {
         keep_row_addr: bool,
         preserve_managed: bool,
         reject_prepared: bool,
+        reader: RewriteTarget,
     ) -> Result<Self> {
         let row_addr_idx = input_schema
             .column_with_name(lance_core::ROW_ADDR)
@@ -923,6 +1065,7 @@ impl BlobV2BatchRewritePlan {
                     input_field,
                     preserve_managed,
                     reject_prepared,
+                    reader,
                 )?
             } else {
                 BlobV2FieldRewritePlan::passthrough(input_field)
@@ -951,8 +1094,14 @@ impl BlobV2BatchRewritePlan {
         input_schema: &ArrowSchema,
         keep_row_addr: bool,
     ) -> Result<Self> {
-        let mut plan =
-            Self::try_new_impl(source.schema(), input_schema, keep_row_addr, true, true)?;
+        let mut plan = Self::try_new_impl(
+            source.schema(),
+            input_schema,
+            keep_row_addr,
+            true,
+            true,
+            RewriteTarget::Same,
+        )?;
         plan.target_mapping = Some(TargetBaseMapping::new(source, target)?);
         Ok(plan)
     }
@@ -985,7 +1134,8 @@ impl BlobV2BatchRewritePlan {
                 }
                 BlobV2FieldRewritePlan::List { child, .. }
                 | BlobV2FieldRewritePlan::LargeList { child, .. } => configure(child, rewrite),
-                BlobV2FieldRewritePlan::Passthrough { .. } => {}
+                BlobV2FieldRewritePlan::Passthrough { .. }
+                | BlobV2FieldRewritePlan::LegacyBlob { .. } => {}
             }
         }
         for (_, column) in &mut self.columns {
@@ -1110,9 +1260,14 @@ mod tests {
         input_schema.fields[0].unload_blobs_recursive();
         let input_field = Field::from(&input_schema.fields[0]);
 
-        let plan =
-            BlobV2FieldRewritePlan::try_new(&logical_schema.fields[0], &input_field, false, false)
-                .unwrap();
+        let plan = BlobV2FieldRewritePlan::try_new(
+            &logical_schema.fields[0],
+            &input_field,
+            false,
+            false,
+            RewriteTarget::Same,
+        )
+        .unwrap();
         let BlobV2FieldRewritePlan::Struct { children, .. } = &plan else {
             panic!("nested blob field should produce a struct rewrite plan");
         };

@@ -8245,7 +8245,8 @@ def write_dataset(
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
         - LanceDataset or LanceScanner. Blobs are copied, except that an external
-          Blob v2 value stays a link to the same object.
+          Blob v2 value stays a link to the same object. The write fails if
+          the object's URI alone does not tell which store holds it.
         - An object exposing the Arrow PyCapsule stream protocol (requires
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
