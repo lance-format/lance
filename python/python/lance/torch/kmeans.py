@@ -251,10 +251,10 @@ class KMeans:
         stats_dtype = torch.promote_types(torch.get_default_dtype(), torch.float32)
         total_dist = torch.zeros((), device=self.device, dtype=stats_dtype)
 
-        # Use float32 to accumulate centroids, esp. if the vectors are
-        # float16 / bfloat16 types.
+        # Accumulate half-precision vectors in float32 and keep double precision.
+        centroid_dtype = torch.promote_types(self.centroids.dtype, torch.float32)
         new_centroids = torch.zeros_like(
-            self.centroids, device=self.device, dtype=torch.float32
+            self.centroids, device=self.device, dtype=centroid_dtype
         )
         counts_per_part = torch.zeros(
             self.centroids.shape[0], device=self.device, dtype=stats_dtype
@@ -283,7 +283,7 @@ class KMeans:
             if ones.shape[0] < ids.shape[0]:
                 ones = torch.ones(len(ids), out=ones, device=self.device)
 
-            chunk = chunk.type(torch.float32)
+            chunk = chunk.to(centroid_dtype)
             if self.metric == "cosine":
                 # Average unit rows, or long rows pull the centroid towards them.
                 chunk = torch.nn.functional.normalize(chunk)
