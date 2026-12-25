@@ -2148,3 +2148,184 @@ def test_samplers_explicit_with_row_id_false_wins(tmp_path, kind):
     opts = {"columns": ["id"], "with_row_id": True}
     actual, expected = _scanner_sampler_case(tmp_path, kind, opts, with_row_id=False)
     assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("kind", ["unfiltered", "saved-filter", "materialized"])
+def test_batch_sampler_saved_columns_and_metadata(tmp_path, kind):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "v": range(100, 112)}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.delete("id IN (1, 7)")
+    base_opts = {"filter": "id >= 2"} if kind == "saved-filter" else {}
+    filt = "id >= 2" if kind == "materialized" else None
+    materialize = kind == "materialized"
+
+    def collect(view, *, randomize=False, **call_kwargs):
+        batches = []
+        for rank in range(2):
+            sampler = ShardedBatchSampler(
+                rank,
+                2,
+                randomize=randomize,
+                seed=7,
+                materialize_row_ids=materialize,
+            )
+            sampler.set_epoch(2)
+            batches.extend(sampler(view, filter=filt, batch_size=3, **call_kwargs))
+        return batches
+
+    def read_sorted(view, **call_kwargs):
+        actual = pa.Table.from_batches(collect(view, **call_kwargs))
+        expected = view.to_table(filter=filt, **call_kwargs)
+        if actual.num_columns:
+            col = "id" if "id" in actual.column_names else actual.column_names[0]
+            actual = actual.sort_by(col)
+            expected = expected.sort_by(col)
+        return actual, expected
+
+    opts = {
+        **base_opts,
+        "columns": ["id"],
+        "with_row_id": True,
+        "with_row_address": True,
+    }
+    view = lance.dataset(tmp_path, default_scan_options=opts)
+
+    for call_kwargs in (
+        {},
+        {"with_row_id": False},
+        {"columns": ["v"]},
+        {"columns": []},
+    ):
+        actual, expected = read_sorted(view, **call_kwargs)
+        assert actual.equals(expected)
+
+    expr_actual = pa.Table.from_batches(collect(view, columns={"x": "id * 2"})).sort_by(
+        "x"
+    )
+    expr_expected = (
+        lance.dataset(
+            tmp_path,
+            default_scan_options={k: v for k, v in opts.items() if k != "columns"},
+        )
+        .to_table(filter=filt, columns={"x": "id * 2"})
+        .sort_by("x")
+    )
+    assert expr_actual.equals(expr_expected)
+    assert view._default_scan_options["columns"] == ["id"]
+
+    # Explicit with_row_id=False must not leak _rowid when saved columns is unset.
+    all_cols_view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            **base_opts,
+            "with_row_id": True,
+            "with_row_address": True,
+        },
+    )
+    actual, expected = read_sorted(all_cols_view, with_row_id=False)
+    assert actual.equals(expected)
+
+    # Saved options keep the same order, seeded random choices, and batch sizes.
+    plain = lance.dataset(tmp_path, default_scan_options=base_opts) if base_opts else ds
+    saved = lance.dataset(
+        tmp_path,
+        default_scan_options={**base_opts, "columns": ["id"], "with_row_id": True},
+    )
+    for randomize in (False, True):
+        got = collect(saved, randomize=randomize)
+        ref = collect(plain, randomize=randomize, columns=["id"], with_row_id=True)
+        assert [b.num_rows for b in got] == [b.num_rows for b in ref]
+        assert [b.to_pydict() for b in got] == [b.to_pydict() for b in ref]
+
+
+def test_batch_sampler_materialized_filter_ignores_deleted_rows(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "v": range(10, 18)}), tmp_path, max_rows_per_file=4
+    )
+    ds.delete("id IN (1, 5)")
+
+    for opts in (
+        {"include_deleted_rows": True},
+        {"include_deleted_rows": True, "with_row_id": True, "columns": ["id"]},
+    ):
+        view = lance.dataset(tmp_path, default_scan_options=opts)
+        unfiltered = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(view, batch_size=3)
+        ).sort_by("id")
+        materialized = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2, materialize_row_ids=True)(
+                view, filter="id >= 0", batch_size=3
+            )
+        ).sort_by("id")
+        assert materialized.equals(unfiltered)
+        assert materialized["id"].to_pylist() == [0, 2, 3, 4, 6, 7]
+
+    saved = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "include_deleted_rows": True,
+            "with_row_id": True,
+            "columns": ["id"],
+            "filter": "id >= 2",
+        },
+    )
+    table = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(saved, batch_size=3)
+    ).sort_by("id")
+    assert table.column_names == ["id", "_rowid"]
+    assert table["id"].to_pylist() == [2, 3, 4, 6, 7]
+
+
+@pytest.mark.parametrize("max_takes", [2, 20], ids=["stratified", "uniform"])
+def test_maybe_sample_take_paths_keep_saved_options(
+    tmp_path, max_takes, preserve_numpy_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(16), "v": range(100, 116)}),
+        tmp_path,
+        max_rows_per_file=5,
+        enable_stable_row_ids=True,
+    )
+    ds.delete("id = 1")
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "columns": ["id"],
+            "with_row_id": True,
+            "with_row_address": True,
+        },
+    )
+    ref_by_id = {row["id"]: row for row in view.to_table().to_pylist()}
+
+    np.random.seed(42)
+    baseline = list(
+        maybe_sample(ds, 6, ["id"], batch_size=3, max_takes=max_takes, with_row_id=True)
+    )
+    np.random.seed(42)
+    sampled = list(maybe_sample(view, 6, ["id"], batch_size=3, max_takes=max_takes))
+    assert [b.num_rows for b in sampled] == [b.num_rows for b in baseline]
+    assert [b["id"].to_pylist() for b in sampled] == [
+        b["id"].to_pylist() for b in baseline
+    ]
+    tbl = pa.Table.from_batches(sampled)
+    assert tbl.column_names == ["id", "_rowid", "_rowaddr"]
+    assert tbl.to_pylist() == [ref_by_id[i] for i in tbl["id"].to_pylist()]
+
+    override = pa.Table.from_batches(
+        list(maybe_sample(view, 6, ["v"], batch_size=3, max_takes=max_takes))
+    )
+    assert override.column_names == ["v", "_rowid", "_rowaddr"]
+    computed = pa.Table.from_batches(
+        list(maybe_sample(view, 6, {"x": "id * 2"}, batch_size=3, max_takes=max_takes))
+    )
+    assert computed.column_names == ["x", "_rowid", "_rowaddr"]

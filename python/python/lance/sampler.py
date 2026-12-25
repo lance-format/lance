@@ -410,6 +410,36 @@ def _sample_saved_scan(
     return selected
 
 
+def _take_columns(
+    dataset: lance.LanceDataset,
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    with_row_id: Optional[bool],
+) -> Optional[Union[List[str], Dict[str, str]]]:
+    """Resolve saved columns, ``with_row_id`` and ``with_row_address`` for take."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if columns is None:
+        columns = defaults.get("columns")
+    add_row_id = (
+        bool(defaults.get("with_row_id")) if with_row_id is None else bool(with_row_id)
+    )
+    add_row_addr = bool(defaults.get("with_row_address"))
+    if not add_row_id and not add_row_addr:
+        return columns
+
+    if columns is None:
+        columns = dataset._ds.schema.names
+    extras = [
+        name
+        for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+        if enabled and name not in columns
+    ]
+    if not extras:
+        return columns
+    if isinstance(columns, dict):
+        return {**columns, **{name: name for name in extras}}
+    return [*columns, *extras]
+
+
 def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     """Whether the default scan options select a subset of the dataset's rows."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}
@@ -529,11 +559,7 @@ def maybe_sample(
         )
         return
 
-    if with_row_id and "_rowid" not in columns:
-        if isinstance(columns, dict):
-            columns = {**columns, "_rowid": "_rowid"}
-        else:
-            columns = [*columns, "_rowid"]
+    columns = _take_columns(dataset, columns, True if with_row_id else None)
     if n > max_takes:
         yield from _efficient_sample(dataset, n, columns, batch_size, max_takes)
     else:
@@ -1098,6 +1124,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             with_row_id=True,
             scan_in_order=True,
             batch_readahead=batch_readahead,
+            include_deleted_rows=False,
         )["_rowid"].to_numpy()
         if self._randomize:
             # NumPy requires a non-negative seed, including for negative epochs.
@@ -1196,15 +1223,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
-        if with_row_id:
-            if columns is None:
-                columns = dataset.schema.names
-            if "_rowid" not in columns:
-                if isinstance(columns, dict):
-                    columns = {**columns, "_rowid": "_rowid"}
-                else:
-                    columns = [*columns, "_rowid"]
-
+        columns = _take_columns(dataset, columns, with_row_id)
         if filter is not None:
             return self._sample_by_row_id(
                 dataset, batch_size, columns, batch_readahead, filter
