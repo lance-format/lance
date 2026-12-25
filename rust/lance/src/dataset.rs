@@ -4262,7 +4262,8 @@ impl Dataset {
     /// [cleanup::cleanup_old_versions()] on the dataset.
     ///
     /// A field under a column with an Arrow extension type cannot be renamed,
-    /// because the extension type fixes the column's storage layout.
+    /// because the extension type fixes the column's storage layout. A map
+    /// column's `entries` and `key` fields must stay non-nullable.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
         self.alter_columns_with_transaction_properties(alterations, None)
             .await
@@ -4291,7 +4292,9 @@ impl Dataset {
     ///
     /// A field under a column with an Arrow extension type cannot be dropped
     /// while the column stays, because the extension type fixes the column's
-    /// storage layout. Drop the whole column instead.
+    /// storage layout. Drop the whole column instead. Likewise, dropping a map
+    /// column's `key`, `value`, or the only field of a key or value struct is
+    /// rejected while the map stays; drop the whole map or `entries` instead.
     ///
     /// [`Self::drop_columns`] also checks the MemWAL index before committing.
     /// It refuses to drop primary keys or columns used for sharding.

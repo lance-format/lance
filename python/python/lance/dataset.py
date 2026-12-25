@@ -3484,10 +3484,12 @@ class LanceDataset(pa.dataset.Dataset):
                 (for example a coordinate of a GeoArrow point) cannot be renamed.
             - "nullable": bool, optional
                 Whether the column should be nullable. If not specified, the column
-                nullability is not changed. A non-nullable column can always be made
-                nullable. A nullable column can be made non-nullable only if it
-                contains no NULL values; otherwise an error is raised. A NULL
-                enclosing struct does not count as a NULL in a nested field.
+                nullability is not changed. A non-nullable column can be made
+                nullable, except for primary-key columns and a map column's
+                entries and key fields (which raise ``OSError``). A nullable column
+                can be made non-nullable only if it contains no NULL values;
+                otherwise an error is raised. A NULL enclosing struct does not
+                count as a NULL in a nested field.
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
@@ -3765,7 +3767,9 @@ class LanceDataset(pa.dataset.Dataset):
         A field under a column with an Arrow extension type (for example a
         coordinate of a GeoArrow point) cannot be dropped while the column
         stays, and the call raises ``ValueError``. Drop the whole column
-        instead.
+        instead. Dropping a map column's key, value, or the only field of a
+        key or value struct also raises ``ValueError`` while the map stays;
+        drop the whole map or its entries field instead.
 
         Parameters
         ----------

@@ -12,7 +12,7 @@ use crate::dataset::{
 use crate::session::Session;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, Decimal32Array, Decimal64Array, FixedSizeBinaryArray,
-    FixedSizeListArray, Int32Array, Int64Array, ListArray, NullArray, RecordBatch,
+    FixedSizeListArray, Int32Array, Int64Array, ListArray, MapArray, NullArray, RecordBatch,
     RecordBatchIterator, StringArray, StructArray,
 };
 use arrow_array::{cast::AsArray, types::Int32Type};
@@ -125,6 +125,116 @@ async fn test_drop_columns_from_packed_struct(
         reopened.scan().try_into_batch().await?,
         original.project(&[0])?
     );
+    Ok(())
+}
+
+fn map_schema_evolution_test_batch() -> RecordBatch {
+    let f = |n, dt, nu| ArrowField::new(n, dt, nu);
+    let i32a = |v: Vec<i32>| Arc::new(Int32Array::from(v)) as ArrayRef;
+    let s_arr = |v: Vec<&str>| Arc::new(StringArray::from(v)) as ArrayRef;
+    let make_map = |name, val_field, values: ArrayRef| {
+        let ef = Fields::from(vec![f("key", DataType::Utf8, false), val_field]);
+        let entries = Arc::new(f("entries", DataType::Struct(ef.clone()), false));
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([1, 0, 0]);
+        let nulls = Some(arrow_buffer::NullBuffer::from(vec![true, false, true]));
+        let body = StructArray::new(ef, vec![s_arr(vec!["a"]), values], None);
+        let arr = MapArray::new(entries.clone(), offsets, body, nulls, false);
+        let field = f(name, DataType::Map(entries, false), true);
+        (field, Arc::new(arr) as ArrayRef)
+    };
+    let ms_f = Fields::from(vec![
+        f("k", DataType::Int32, true),
+        f("v", DataType::Utf8, true),
+    ]);
+    let ms_val = Arc::new(StructArray::new(
+        ms_f.clone(),
+        vec![i32a(vec![10]), s_arr(vec!["x"])],
+        None,
+    )) as ArrayRef;
+    let (m_fld, m_arr) = make_map("m", f("value", DataType::Int32, false), i32a(vec![1]));
+    let (ms_fld, ms_arr) = make_map("ms", f("value", DataType::Struct(ms_f), true), ms_val);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        f("id", DataType::Int32, false),
+        f("other", DataType::Int32, true),
+        m_fld,
+        ms_fld,
+    ]));
+    let cols = vec![i32a(vec![0, 1, 2]), i32a(vec![10, 20, 30]), m_arr, ms_arr];
+    RecordBatch::try_new(schema, cols).unwrap()
+}
+
+#[tokio::test]
+async fn test_map_drop_and_alter_invariants() -> crate::Result<()> {
+    let alt = |p: &str| ColumnAlteration::new(p.into());
+    let bad = |err: crate::Error, needle: &str| {
+        assert!(matches!(err, crate::Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains(needle), "{err}");
+    };
+    let dir = TempStrDir::default();
+    let batch = map_schema_evolution_test_batch();
+    let schema = batch.schema();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        max_rows_per_file: 2,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(params),
+    )
+    .await?;
+    assert_eq!(dataset.fragments().len(), 2);
+    dataset.delete("id = 1").await?;
+    let version_before = dataset.version().version;
+
+    for cols in [
+        &["m.entries.value"][..],
+        &["m.entries.key"],
+        &["ms.entries.value.k", "ms.entries.value.v"],
+    ] {
+        let err = dataset.plan_drop_columns(cols).unwrap_err();
+        bad(err, "both key and value");
+        let err = dataset.drop_columns(cols).await.unwrap_err();
+        bad(err, "both key and value");
+    }
+    for path in ["m.entries.key", "m.entries"] {
+        let alts = [alt(path).set_nullable(true)];
+        let err = dataset.alter_columns(&alts).await.unwrap_err();
+        bad(err, "must be non-nullable");
+    }
+    // Mixed cast + nullable exercises the rewrite branch of `alter_columns`.
+    let mixed = [
+        alt("other").cast_to(DataType::Int64),
+        alt("m.entries.key").set_nullable(true),
+    ];
+    let err = dataset.alter_columns(&mixed).await.unwrap_err();
+    bad(err, "must be non-nullable");
+    assert_eq!(Dataset::open(&dir).await?.version().version, version_before);
+
+    let ok_alts = [
+        alt("m.entries.key").rename("k".into()),
+        alt("m.entries.value").set_nullable(true),
+    ];
+    dataset.alter_columns(&ok_alts).await?;
+    dataset.drop_columns(&["ms.entries.value.k"]).await?;
+    let err = dataset
+        .drop_columns(&["ms.entries.value.v"])
+        .await
+        .unwrap_err();
+    bad(err, "both key and value");
+    dataset.drop_columns(&["m.entries"]).await?;
+    crate::dataset::optimize::compact_files(&mut dataset, Default::default(), None).await?;
+
+    let reopened = Dataset::open(&dir).await?;
+    reopened.validate().await?;
+    let all = reopened.scan().try_into_batch().await?;
+    assert_eq!((all.num_rows(), all.num_columns()), (2, 3));
+    let s = reopened.schema();
+    assert!(s.field("m").is_none() && s.field("ms.entries.value.k").is_none());
+    assert!(s.field("ms.entries.value.v").is_some());
+    let one = reopened.scan().filter("id = 0")?.try_into_batch().await?;
+    assert_eq!(one.num_rows(), 1);
     Ok(())
 }
 
