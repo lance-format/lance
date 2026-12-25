@@ -23,6 +23,7 @@
 //! prepare            what a commit attempt settles about the index list first
 //! logical            shared parent header and logical fragment changes
 //! append             pure logical preparation for Operation::Append
+//! rewrite            pure logical preparation for Operation::Rewrite
 //! manifest_build     applying an operation to produce the next manifest
 //! index_maintenance  how that narrows or drops index metadata
 //! row_version        how it assigns row ids and per-row version metadata
@@ -41,6 +42,7 @@ mod manifest_seal;
 mod operation;
 mod prepare;
 mod proto;
+mod rewrite;
 mod row_version;
 pub mod staged;
 mod update_map;

@@ -228,3 +228,57 @@ async fn test_unsorted_unique_fragment_ids_still_commit() {
             .collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn test_rewrite_prereserved_collides_with_untouched_live_fragment_without_data_loss() {
+    let dir = TempStrDir::default();
+    let (ds, _) = create_dataset_with_fragment_ids(dir.as_str(), &[0, 1, 5]).await;
+    let before_version = ds.manifest.version;
+    let expected_ids = sorted_ids(&ds).await;
+
+    let Operation::Append {
+        fragments: mut new_fragments,
+    } = InsertBuilder::new(Arc::new(ds.clone()))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![id_batch(0..5)])
+        .await
+        .unwrap()
+        .operation
+    else {
+        unreachable!();
+    };
+    // Pre-reserve id 5, colliding with the untouched live fragment 5.
+    new_fragments[0].id = 5;
+
+    let rewrite_tx = Transaction::new(
+        before_version,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![
+                    ds.manifest.fragments[0].clone(),
+                    ds.manifest.fragments[1].clone(),
+                ],
+                new_fragments,
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let err = CommitBuilder::new(Arc::new(ds))
+        .execute(rewrite_tx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("would produce two fragments with id 5"),
+        "{err}"
+    );
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(reopened.manifest.version, before_version);
+    assert_eq!(sorted_ids(&reopened).await, expected_ids);
+}
