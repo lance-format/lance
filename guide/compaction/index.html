@@ -348,6 +348,18 @@
 <li>For example, if fragments <code>0..=2</code> are covered by an index <code>idx_a</code> and fragment <code>3</code> is unindexed, the planner splits the run into <code>[0, 1, 2]</code> and <code>[3]</code> rather than mixing indexed and unindexed fragments in one rewrite task.</li>
 <li><strong>Atomic vector segment replacement</strong>: When <code>defer_index_remap</code> is <code>false</code>, the table does not use stable row IDs, and the commit remapper supports atomic vector segment replacement, compatible vector segments across a shared candidate window can be grouped so they no longer force a split.</li>
 </ul>
+<p>To diagnose an empty or unexpectedly small whole-dataset rewrite plan, enable debug logging for
+<code>lance_table_runtime::optimize::planning</code> (for example, set
+<code>RUST_LOG=lance_table_runtime::optimize::planning=debug</code> with a Rust logger that reads <code>RUST_LOG</code>).
+The <code>Compaction index coverage</code> message compares <code>candidate_runs</code> with <code>constrained_bins</code>
+before size and budget checks. Each entry in <code>boundaries_preview</code> gives the adjacent fragment IDs
+and the coverage positions that changed. Look up those positions in <code>segments_preview</code>
+to find the index names and segment UUIDs. Compatible vector segments can share a position.
+Each preview lists at most 100 items, including up to 100 changed positions per boundary.</p>
+<p>For example, if eight small fragments are split before fragments <code>2</code>, <code>4</code>, <code>6</code>, and <code>7</code>,
+one run becomes five bins. Only <code>6</code> and <code>7</code> count toward <code>isolated_singletons</code> because the
+index splits leave them without a neighbor. A fragment that was already alone or needs a
+rewrite on its own does not count.</p>
 <h3 id="4-no-op-pruning-and-task-splitting">4. No-op pruning and task splitting<a class="headerlink" href="#4-no-op-pruning-and-task-splitting" title="Permanent link">&para;</a></h3>
 <p>After boundary splitting:</p>
 <ul>
