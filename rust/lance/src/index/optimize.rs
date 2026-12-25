@@ -321,6 +321,15 @@ pub(super) fn covered_scalar_without_merge(
     segments: &[&IndexMetadata],
     options: &OptimizeOptions,
 ) -> bool {
+    needs_no_rewrite_if_covered(dataset, segments, options)
+        && index_group_has_no_unindexed(dataset, segments)
+}
+
+fn needs_no_rewrite_if_covered(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    options: &OptimizeOptions,
+) -> bool {
     !options.retrain
         && options.max_rows_to_upgrade.is_none()
         && options.num_indices_to_merge.is_none_or(|count| count == 0)
@@ -331,7 +340,32 @@ pub(super) fn covered_scalar_without_merge(
                 || (dataset.manifest.uses_stable_row_ids()
                     && plain_fts_coverage_requires_verification(s))
         })
-        && index_group_has_no_unindexed(dataset, segments)
+}
+
+/// The fragments that the index files of a zone index cover, from the verified
+/// query listing. `None` for an index whose manifest coverage needs no such check,
+/// so that a zone index does not change how its siblings are optimized, and for one
+/// with a segment that has no fragment bitmap, which the listing can leave out.
+fn verified_zone_coverage(
+    name: &str,
+    segments: &[&IndexMetadata],
+    verified: Option<&[IndexMetadata]>,
+) -> Option<RoaringBitmap> {
+    let verified = verified?;
+    if !segments
+        .iter()
+        .any(|segment| segment.zone_coverage_requires_verification())
+        || segments
+            .iter()
+            .any(|segment| segment.fragment_bitmap.is_none())
+    {
+        return None;
+    }
+    let mut covered = RoaringBitmap::new();
+    for segment in verified.iter().filter(|segment| segment.name == name) {
+        covered |= segment.fragment_bitmap.as_ref()?;
+    }
+    Some(covered)
 }
 
 fn index_group_has_no_unindexed(dataset: &Dataset, deltas: &[&IndexMetadata]) -> bool {
@@ -817,7 +851,7 @@ async fn optimization_unavailable_reason(
 /// table is to be left alone.
 pub(crate) async fn plan_optimize_indices_or_skip(
     dataset: &Dataset,
-    indices: &[IndexMetadata],
+    indices: &Arc<Vec<IndexMetadata>>,
     options: &OptimizeOptions,
     execution: OptimizeExecution,
 ) -> Result<Option<OptimizeIndicesPlan>> {
@@ -848,6 +882,19 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         Some(_) => Some(rows_by_fragment(dataset).await?),
         None => None,
     };
+    let verified = if dataset.manifest.uses_stable_row_ids()
+        && indices.iter().any(|idx| {
+            idx.zone_coverage_requires_verification()
+                && options
+                    .index_names
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&idx.name))
+        }) {
+        Some(dataset.load_verified_index_listing(indices).await?)
+    } else {
+        None
+    };
+    let v_slice = verified.as_ref().map(|(v, _)| v.as_slice());
     let has_overlays = scalar::merge::has_overlay_files(dataset);
     let can_refresh = has_overlays
         && !tagged
@@ -856,10 +903,23 @@ pub(crate) async fn plan_optimize_indices_or_skip(
     let overlays = std::cell::LazyCell::new(|| {
         crate::dataset::overlay::overlaid_fragments(dataset.fragments())
     });
-    for (name, segments) in optimizable_indices(indices, options)? {
+    for (name, segments) in optimizable_indices(indices.as_slice(), options)? {
         let last = *segments.last().expect("an index has at least one segment");
-        let covered =
-            std::cell::LazyCell::new(|| covered_scalar_without_merge(dataset, &segments, options));
+        let verified_coverage = verified_zone_coverage(&name, &segments, v_slice);
+        let zone_unverifiable = segments
+            .iter()
+            .any(|segment| segment.zone_coverage_requires_verification())
+            && verified
+                .as_ref()
+                .is_some_and(|(_, unverifiable)| unverifiable.contains(&name));
+        let covered = std::cell::LazyCell::new(|| {
+            !zone_unverifiable
+                && needs_no_rewrite_if_covered(dataset, &segments, options)
+                && match &verified_coverage {
+                    Some(verified) => dataset.fragment_bitmap().is_subset(verified),
+                    None => index_group_has_no_unindexed(dataset, &segments),
+                }
+        });
         // A vector-shaped field can have both a ZoneMap and a vector index.
         // Only the group with declared scalar segments can claim overlay owners.
         let refresh =
@@ -909,14 +969,18 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // can dispatch tasks. Tagged histories are refused before that open.
         let requires_local_tokenizer =
             matches!(execution, OptimizeExecution::Local) || (split && !tagged);
-        if let Some(reason) = optimization_unavailable_reason(
-            dataset,
-            &segments,
-            tagged_history,
-            requires_local_tokenizer,
-        )
-        .await?
-        {
+        let reason = if zone_unverifiable {
+            Some("could not verify segment coverage".to_string())
+        } else {
+            optimization_unavailable_reason(
+                dataset,
+                &segments,
+                tagged_history,
+                requires_local_tokenizer,
+            )
+            .await?
+        };
+        if let Some(reason) = reason {
             if named {
                 return Err(Error::not_supported(format!(
                     "Cannot optimize index '{name}': {reason}"
@@ -946,6 +1010,12 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 &coverage.copyable,
                 coverage.missing,
             )?
+        } else if let Some(covered) = &verified_coverage {
+            // Reading the index files again could fail this time, and would then
+            // make a healthy index look stale.
+            let mut fragments = dataset.fragments().as_ref().clone();
+            fragments.retain(|fragment| !covered.contains(fragment.id as u32));
+            fragments
         } else {
             dataset.unindexed_fragments(&name).await?
         };
@@ -957,6 +1027,14 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             None => Cow::Borrowed(options),
         };
         let options = options.as_ref();
+        let has_stale_zone_claim = dataset.manifest.uses_stable_row_ids()
+            && segments.iter().any(|s| {
+                s.zone_coverage_requires_verification()
+                    && s.fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|b| unindexed.iter().any(|f| b.contains(f.id as u32)))
+            });
+        let split = split && !has_stale_zone_claim;
         let selected = if split && !segment_has_vector_details(last) {
             select_scalar_segments_to_optimize(dataset, &segments, &unindexed, options, &refresh)
         } else {

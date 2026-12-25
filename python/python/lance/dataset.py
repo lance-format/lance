@@ -724,8 +724,9 @@ class LanceDataset(pa.dataset.Dataset):
         The default reads only the pinned manifest. Unknown measurements are
         returned as ``None``. An empty ``covered_fragment_ids`` bitmap means
         the segment covers zero fragments. Set ``include_segment_stats=True``
-        to resolve fragment-reuse coverage, verify legacy JSON and legacy
-        vector address coverage, and inspect IVF models. This may read index
+        to resolve fragment-reuse coverage, verify legacy JSON, v0 ZoneMap and
+        BloomFilter coverage on stable-row-ID tables, and legacy vector address
+        coverage, and inspect IVF models. This may read index
         files, including partitions when verifying legacy vector coverage.
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics

@@ -252,6 +252,10 @@ impl ZoneMapMaintenance {
             Trigger::Explicit => (1, 2),
         };
         for (name, segments) in groups {
+            if listing.unverifiable.contains(&name) {
+                log::warn!("Skipping ZoneMap '{name}': could not verify segment coverage");
+                continue;
+            }
             // The query listing translates remapped fragment addresses.
             // Missing coverage is not proof that a fragment is unindexed.
             if !segments
@@ -326,14 +330,29 @@ impl ZoneMapMaintenance {
             if fragments.is_empty() && count == 0 {
                 continue;
             }
-            // A delta needs only the latest reference. Pass the exact
-            // suffix reserved for a merge to the existing unsplit planner.
-            let inputs = &segments[segments.len() - count.max(1)..];
+            // Pass the merge suffix plus any earlier v0 segment whose raw
+            // bitmap overlaps the scheduled fragments so rebuild replaces it.
+            let tail_start = segments.len() - count.max(1);
+            let mut inputs: Vec<_> = if dataset.manifest.uses_stable_row_ids() {
+                segments[..tail_start]
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        s.zone_coverage_requires_verification()
+                            && s.fragment_bitmap
+                                .as_ref()
+                                .is_some_and(|b| fragments.iter().any(|f| b.contains(f.id as u32)))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            inputs.extend_from_slice(&segments[tail_start..]);
             plan_unsplit_index(
                 &mut plan,
                 dataset,
                 &name,
-                inputs,
+                &inputs,
                 fragments,
                 &OptimizeOptions::merge(count),
                 false,
