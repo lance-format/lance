@@ -3692,6 +3692,26 @@ public class Dataset implements Closeable {
     }
 
     /**
+     * Delete only the generation returned by {@link #list()}, rechecking tags and descendants.
+     * Commits and metadata changes preserve the generation. Coordinate writers separately. Inspect
+     * the current state before retrying if cleanup fails after ref removal.
+     *
+     * <pre>{@code
+     * dataset.branches().deleteIfMatches(inspectedBranch);
+     * }</pre>
+     *
+     * @throws UnsupportedOperationException if the target has only a synthetic legacy identifier
+     * @throws RuntimeException if the branch is missing, replaced or blocked
+     */
+    public void deleteIfMatches(Branch expected) {
+      Preconditions.checkNotNull(expected, "expected cannot be null");
+      try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+        Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        nativeDeleteBranchIfMatches(expected.getName(), expected.getBranchIdentifier());
+      }
+    }
+
+    /**
      * List all branches in this dataset.
      *
      * @return a list of Branch objects
@@ -3951,6 +3971,9 @@ public class Dataset implements Closeable {
       String branch, Ref ref, Optional<Map<String, String>> storageOptions);
 
   private native void nativeDeleteBranch(String branch);
+
+  private native void nativeDeleteBranchIfMatches(
+      String branch, List<Branch.BranchVersionMapping> branchIdentifier);
 
   private native List<Branch> nativeListBranches();
 
