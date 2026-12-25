@@ -2735,6 +2735,99 @@ async fn test_v2_0_legacy_blob_descriptor_projection_and_reads() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_legacy_blob_null_filters(
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1)] version: LanceFileVersion,
+) {
+    let test_dir = TempStrDir::default();
+    let blob_meta = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("blob", DataType::LargeBinary, true).with_metadata(blob_meta),
+    ]));
+    let payloads = [None, Some(b"".as_slice()), Some(b"abc".as_slice()), None];
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            Arc::new(LargeBinaryArray::from(payloads.to_vec())) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &test_dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let ids = |batch: RecordBatch| batch["id"].as_primitive::<Int32Type>().values().to_vec();
+
+    // A null blob is null in its description, as it is in the written data.
+    let descriptions = dataset
+        .scan()
+        .project(&["blob"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let nulls = (0..payloads.len())
+        .map(|row| descriptions["blob"].is_null(row))
+        .collect::<Vec<_>>();
+    assert_eq!(nulls, vec![true, false, false, true]);
+
+    assert_eq!(
+        dataset
+            .count_rows(Some("blob IS NULL".to_string()))
+            .await
+            .unwrap(),
+        2
+    );
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .filter("blob IS NOT NULL")
+        .unwrap();
+    assert_eq!(ids(scanner.try_into_batch().await.unwrap()), vec![1, 2]);
+
+    // Reads of null and empty blobs are unchanged.
+    let blob_files = Arc::new(dataset.clone())
+        .take_blobs_by_indices(&[0, 1, 2, 3], "blob")
+        .await
+        .unwrap();
+    let mut read = Vec::new();
+    for blob_file in &blob_files {
+        read.push(match blob_file {
+            Some(blob_file) => Some(blob_file.read().await.unwrap().to_vec()),
+            None => None,
+        });
+    }
+    assert_eq!(
+        read,
+        payloads
+            .iter()
+            .map(|payload| payload.map(<[u8]>::to_vec))
+            .collect::<Vec<_>>()
+    );
+
+    // Deleting the rows that hold a blob keeps the rows whose blob is null.
+    dataset.delete("blob IS NOT NULL").await.unwrap();
+    let remaining = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(ids(remaining), vec![0, 3]);
+}
+
+#[rstest]
 #[case::v20("v8.0.0/blobs/v2.0.lance", 1)]
 #[case::v21("v8.0.0/blobs/v2.1.lance", 1)]
 #[case::multiple_fragments("v12.0.0/blobs/legacy_fragment.lance", 2)]

@@ -1075,10 +1075,7 @@ def test_blob_compaction_preserves_null_empty_and_read_parity(
             descriptor_table.column("blob").to_pylist(),
         )
     )
-    if storage_version == "2.0":
-        assert descriptions[4] == {"position": 1, "size": 0}
-    else:
-        assert descriptions[4] is None
+    assert descriptions[4] is None
     assert descriptions[5] is not None
     assert descriptions[5]["size"] == 0
 

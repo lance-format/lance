@@ -3637,7 +3637,7 @@ def test_blob_v1_lazy_preserves_empty_and_null_sentinels(tmp_path):
 
     descriptions = dataset.to_table(columns=["blob"]).column("blob").to_pylist()
     assert descriptions[0] == {"position": 0, "size": 0}
-    assert descriptions[1] == {"position": 1, "size": 0}
+    assert descriptions[1] is None
     assert _lazy_blob_values(dataset) == values
 
 

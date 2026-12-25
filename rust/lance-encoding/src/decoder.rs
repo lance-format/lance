@@ -245,7 +245,9 @@ use tracing::instrument;
 use crate::array_encoding::logical::list::OffsetPageInfo;
 use crate::array_encoding::logical::r#struct::{SimpleStructDecoder, SimpleStructScheduler};
 use crate::array_encoding::logical::{
-    binary::BinaryFieldScheduler, blob::BlobFieldScheduler, list::ListFieldScheduler,
+    binary::BinaryFieldScheduler,
+    blob::{BlobDescriptionsFieldScheduler, BlobFieldScheduler},
+    list::ListFieldScheduler,
     primitive::PrimitiveFieldScheduler,
 };
 use crate::array_encoding::v20_budget::{
@@ -1470,7 +1472,11 @@ impl CoreFieldDecoderStrategy {
                 // Column is blob and user is asking for descriptions
                 if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref())? {
                     // Can use primitive scheduler here since descriptions are always packed struct
-                    return self.create_primitive_scheduler(field, &blob_col, buffers, v20_ctx);
+                    let desc_scheduler =
+                        self.create_primitive_scheduler(field, &blob_col, buffers, v20_ctx)?;
+                    return Ok(Box::new(BlobDescriptionsFieldScheduler::new(
+                        desc_scheduler.into(),
+                    )));
                 }
 
                 if Self::check_packed_struct(column_info)? {
