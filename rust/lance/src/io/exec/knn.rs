@@ -4304,9 +4304,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
     ) -> DataFusionResult<Arc<Statistics>> {
         Ok(Arc::new(Statistics {
             num_rows: Precision::Exact(
-                self.query.k
-                    * self.query.refine_factor.unwrap_or(1) as usize
-                    * input_stats[0].num_rows.get_value().unwrap_or(&1),
+                self.query
+                    .k
+                    .saturating_mul(self.query.refine_factor.unwrap_or(1) as usize)
+                    .saturating_mul(*input_stats[0].num_rows.get_value().unwrap_or(&1)),
             ),
             ..Statistics::new_unknown(self.schema().as_ref())
         }))
@@ -4493,14 +4494,12 @@ impl ExecutionPlan for MultivectorScoringExec {
             })
             .collect::<Vec<_>>();
 
-        let k = self.query.k;
-        let refactor = self.query.refine_factor.unwrap_or(1) as usize;
         let num_queries = self.inputs.len() as f32;
         let lower_bound = self.query.lower_bound;
         let upper_bound = self.query.upper_bound;
         let stream = stream::once(async move {
-            // at most, we will have k * refine_factor results for each query
-            let mut results = HashMap::with_capacity(k * refactor);
+            // Grows on demand: k can be far larger than the candidates.
+            let mut results = HashMap::new();
             let mut missed_sim_sum = 0.0;
             let reduced_inputs = futures::future::try_join_all(reduced_futures).await?;
             for (min_sim, query_results) in reduced_inputs {

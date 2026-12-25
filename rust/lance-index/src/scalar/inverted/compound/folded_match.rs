@@ -777,7 +777,8 @@ async fn search_folded_segments_documents(
         stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus().clamp(1, 32));
 
     if let Some(limit) = bounded_limit {
-        let mut heap = BinaryHeap::with_capacity(limit);
+        // Grows on demand: the limit can be far larger than the matches.
+        let mut heap = BinaryHeap::new();
         let mut all_exhaustive = true;
         while let Some(raw_rows) = searches.try_next().await? {
             if raw_rows.len() >= limit {
@@ -867,7 +868,8 @@ async fn search_folded_segments_after(
     });
     let mut searches =
         stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus().clamp(1, 32));
-    let mut heap = BinaryHeap::with_capacity(limit);
+    // Grows on demand: the limit can be far larger than the matches.
+    let mut heap = BinaryHeap::new();
     while let Some(segment_rows) = searches.try_next().await? {
         for (row_id, score) in segment_rows {
             let score = normalize_fts_score(checked_score(score, "MatchQuery boost")?);

@@ -619,6 +619,46 @@ def indexed_multivec_dataset(multivec_dataset):
     )
 
 
+@pytest.mark.parametrize(
+    ("column", "index_type", "refine_factor"),
+    [
+        ("vector", "IVF_HNSW_SQ", None),
+        ("vector", "IVF_HNSW_SQ", 2),
+        ("tokens", "IVF_FLAT", None),
+        ("tokens", "IVF_HNSW_SQ", None),
+    ],
+)
+def test_k_beyond_row_count(tmp_path, column, index_type, refine_factor):
+    # Asking for "everything" must return every row, not reserve memory for k.
+    vectors = np.random.default_rng(7).normal(size=(300, 16)).astype(np.float32)
+    dimension = pa.list_(pa.float32(), 16)
+    table = pa.table(
+        {
+            "id": pa.array(range(300)),
+            "vector": pa.array(vectors.tolist(), dimension),
+            "tokens": pa.array([[v] for v in vectors.tolist()], pa.list_(dimension)),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path / "ds.lance")
+    dataset.create_index(column, index_type, metric="cosine", num_partitions=2)
+    query = vectors[0] if column == "vector" else vectors[:2]
+
+    def search(k):
+        nearest = {
+            "column": column,
+            "q": query,
+            "k": k,
+            "nprobes": 2,
+            "refine_factor": refine_factor,
+        }
+        rows = dataset.to_table(columns=["id", "_distance"], nearest=nearest)
+        return sorted(rows.to_pylist(), key=lambda row: row["id"])
+
+    expected = search(len(table))
+    assert len(expected) == len(table)
+    assert search(1 << 60) == expected
+
+
 def run(ds, q=None, assert_func=None):
     if q is None:
         q = np.random.randn(128)

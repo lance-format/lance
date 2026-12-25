@@ -5545,7 +5545,8 @@ impl TopK {
         Self {
             k,
             max_visible,
-            heap: BinaryHeap::with_capacity(k + 1),
+            // Grows on demand: k can be far larger than the matches.
+            heap: BinaryHeap::new(),
         }
     }
 
@@ -8317,6 +8318,10 @@ mod tests {
         full.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
         assert_eq!(results[0].row_position, full[0].row_position);
         assert_eq!(results[1].row_position, full[1].row_position);
+
+        let options = SearchOptions::new().with_limit(usize::MAX);
+        let unbounded = index.search_with_options(&query, options);
+        assert_eq!(unbounded.len(), full.len());
     }
 
     /// Boost makes negative scores reachable, and the factor threshold has to

@@ -3895,6 +3895,28 @@ def test_code_analyzer_full_text_search_with_identifier_splitting(tmp_path):
     assert params["remove_stop_words"] is False
 
 
+def test_fts_limit_beyond_row_count(tmp_path):
+    # Asking for "everything" must return every match, not reserve memory for limit.
+    words = pa.table({"text": ["red", "blue", "green", "red blue"] * 10})
+    ds = lance.write_dataset(words, tmp_path)
+    ds.create_scalar_index("text", "INVERTED")
+    ds = lance.write_dataset(words, tmp_path, mode="append")
+    # A second segment makes the search merge one result list per segment.
+    ds.optimize.optimize_indices(num_indices_to_merge=0)
+    query = BooleanQuery(
+        [
+            (Occur.SHOULD, MatchQuery("red", "text")),
+            (Occur.SHOULD, MatchQuery("blue", "text")),
+        ]
+    )
+
+    result = ds.to_table(full_text_query=query, limit=1 << 60)
+    assert (
+        sorted(result["text"].to_pylist())
+        == ["blue"] * 20 + ["red"] * 20 + ["red blue"] * 20
+    )
+
+
 @pytest.mark.parametrize("fully_indexed", [True, False], ids=["full", "partial"])
 def test_minimum_should_match(tmp_path, fully_indexed):
     table = pa.table(

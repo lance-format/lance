@@ -447,11 +447,13 @@ pub fn beam_search(
     visited: &mut Visited,
 ) -> (Vec<OrderedNode>, usize) {
     let k = params.ef;
-    let mut candidates = BinaryHeap::with_capacity(k);
+    // `ef` follows the requested k, which can be far larger than the graph.
+    let capacity = k.min(graph.len());
+    let mut candidates = BinaryHeap::with_capacity(capacity);
     visited.insert(ep.id);
     candidates.push(Reverse(ep.clone()));
 
-    let mut results = BinaryHeap::with_capacity(k);
+    let mut results = BinaryHeap::with_capacity(capacity);
     let mut comparisons = 0;
     let no_filter =
         bitset.is_none() && params.lower_bound.is_none() && params.upper_bound.is_none();
@@ -548,11 +550,13 @@ pub fn beam_search_borrowed(
     visited: &mut Visited,
 ) -> (Vec<OrderedNode>, usize) {
     let k = params.ef;
-    let mut candidates = BinaryHeap::with_capacity(k);
+    // `ef` follows the requested k, which can be far larger than the graph.
+    let capacity = k.min(graph.len());
+    let mut candidates = BinaryHeap::with_capacity(capacity);
     visited.insert(ep.id);
     candidates.push(Reverse(ep.clone()));
 
-    let mut results = BinaryHeap::with_capacity(k);
+    let mut results = BinaryHeap::with_capacity(capacity);
     let mut comparisons = 0;
     let no_filter =
         bitset.is_none() && params.lower_bound.is_none() && params.upper_bound.is_none();
@@ -644,8 +648,9 @@ pub fn beam_search_acorn(
     let ef = params.ef;
     let in_range = range_filter(params, dist_calc);
     let passing_total = bitset.count_ones();
-    let mut candidates = BinaryHeap::with_capacity(ef);
-    let mut results = BinaryHeap::with_capacity(ef);
+    let capacity = ef.min(passing_total);
+    let mut candidates = BinaryHeap::with_capacity(capacity);
+    let mut results = BinaryHeap::with_capacity(capacity);
     // collected per node before scoring so prefetch targets are the ids
     // that actually get distances
     let mut passing: Vec<u32> = Vec::with_capacity(64);
@@ -1013,5 +1018,88 @@ mod tests {
         assert_eq!(basic_results.len(), PASSING_COUNT);
         assert_eq!(acorn_results.len(), PASSING_COUNT);
         assert!(acorn_results.iter().all(|node| mask.contains(node.id)));
+    }
+
+    struct SharedChainGraph<'a>(&'a ChainGraph);
+
+    impl Graph for SharedChainGraph<'_> {
+        fn len(&self) -> usize {
+            self.0.neighbors.len()
+        }
+
+        fn neighbors(&self, key: u32) -> Arc<Vec<u32>> {
+            Arc::new(self.0.neighbors[key as usize].clone())
+        }
+    }
+
+    /// `ef` follows the requested k, so it can be far larger than the graph.
+    #[test]
+    fn test_beam_searches_accept_ef_beyond_graph() {
+        let graph = ChainGraph {
+            neighbors: vec![vec![1], vec![0, 2], vec![1, 3], vec![2]],
+        };
+        let num_nodes = graph.neighbors.len();
+        let distances = [3.0, 1.0, 2.0, 0.0];
+        let dist_calc = CountingDistCalculator {
+            distances: &distances,
+            computations: Cell::new(0),
+            prefetched: Cell::new(None),
+        };
+        let params = HnswQueryParams {
+            ef: usize::MAX,
+            lower_bound: None,
+            upper_bound: None,
+            dist_q_c: 0.0,
+            use_acorn: false,
+            rq_graph_scoring: Default::default(),
+        };
+        let entry = OrderedNode::new(0, distances[0].into());
+        let ids = |(results, _): (Vec<OrderedNode>, usize)| {
+            let mut ids = results.iter().map(|node| node.id).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+
+        let mut visited = VisitedGenerator::new(num_nodes);
+        let shared = beam_search(
+            &SharedChainGraph(&graph),
+            &entry,
+            &params,
+            &dist_calc,
+            None,
+            None,
+            &mut visited.generate(num_nodes),
+        );
+        assert_eq!(ids(shared), vec![0, 1, 2, 3]);
+
+        let mut visited = VisitedGenerator::new(num_nodes);
+        let borrowed = beam_search_borrowed(
+            &graph,
+            &entry,
+            &params,
+            &dist_calc,
+            None,
+            None,
+            &mut visited.generate(num_nodes),
+        );
+        assert_eq!(ids(borrowed), vec![0, 1, 2, 3]);
+
+        let mut mask_generator = VisitedGenerator::new(num_nodes);
+        let mut mask = mask_generator.generate(num_nodes);
+        mask.insert(1);
+        mask.insert(3);
+        let mut visited = VisitedGenerator::new(num_nodes);
+        let mut expanded = VisitedGenerator::new(num_nodes);
+        let filtered = beam_search_acorn(
+            &graph,
+            &entry,
+            &params,
+            &dist_calc,
+            &mask,
+            None,
+            &mut visited.generate(num_nodes),
+            &mut expanded.generate(num_nodes),
+        );
+        assert_eq!(ids(filtered), vec![1, 3]);
     }
 }
