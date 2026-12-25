@@ -3892,6 +3892,7 @@ mod tests {
     use lance_core::utils::tempfile::TempDir;
     use lance_core::utils::tokio::{limit_compute_concurrency, with_compute_concurrency};
     use lance_derive::async_trait;
+    use lance_io::utils::tempfile::TempDirExt;
     use std::any::Any;
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

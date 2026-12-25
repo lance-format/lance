@@ -77,7 +77,6 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt};
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::Schema as LanceSchema;
-    use lance_core::utils::tempfile::TempObjFile;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_encoding::compression_config::{CompressionFieldParams, CompressionParams};
     use lance_encoding::constants::{
@@ -97,6 +96,7 @@ mod tests {
     use lance_io::storage::Storage;
     use lance_io::traits::Writer;
     use lance_io::utils::CachedFileSize;
+    use lance_io::utils::tempfile::TempObjFile;
     use rstest::rstest;
 
     fn create_writer(

@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::storage::Path;
-
 use crate::{Error, Result};
 
 /// Validate a Managed descriptor's object-relative path and known byte range.
-pub fn validate_managed_reference(uri: &str, position: u64, size: u64) -> Result<Path> {
+pub fn validate_managed_reference(uri: &str, position: u64, size: u64) -> Result<()> {
     if uri.is_empty()
         || uri.starts_with('/')
         || uri.ends_with('/')
         || uri.contains("://")
         || uri.contains('\\')
+        || uri.bytes().any(|byte| byte.is_ascii_control())
         || uri
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
@@ -25,8 +24,7 @@ pub fn validate_managed_reference(uri: &str, position: u64, size: u64) -> Result
             "Managed blob range overflows u64: position={position}, size={size}"
         ))
     })?;
-    Path::parse(uri)
-        .map_err(|error| Error::invalid_input(format!("Invalid Managed blob_uri {uri:?}: {error}")))
+    Ok(())
 }
 
 /// Validate the payload namespace after checking the canonical relative path.
@@ -67,17 +65,6 @@ pub fn validate_managed_payload_path(uri: &str, is_dataset_root: Option<bool>) -
     Ok(())
 }
 
-/// Format a blob sidecar path for a data file.
-///
-/// Layout: `<base>/<data_file_key>/<obfuscated_blob_id>.blob`
-/// - `base` is typically the dataset's data directory.
-/// - `data_file_key` is the stem of the data file (without extension).
-/// - `blob_id` is transformed via `reverse_bits()` before binary formatting.
-pub fn blob_path(base: &Path, data_file_key: &str, blob_id: u32) -> Path {
-    let file_name = format!("{:032b}.blob", blob_id.reverse_bits());
-    base.clone().join(data_file_key).join(file_name.as_str())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +76,8 @@ mod tests {
     #[case("data/../a.blob")]
     #[case("data/./a.blob")]
     #[case("data//a.blob")]
+    #[case("data/a\0.blob")]
+    #[case("data/a\x7f.blob")]
     #[case("data/a.blob/")]
     #[case("s3://bucket/a.blob")]
     #[case("data\\a.blob")]
@@ -122,32 +111,6 @@ mod tests {
             error
                 .to_string()
                 .contains("outside the allowed payload namespace")
-        );
-    }
-
-    #[test]
-    fn test_blob_path_formatting() {
-        let base = Path::from("base");
-        let path = blob_path(&base, "deadbeef", 2);
-        assert_eq!(
-            path.to_string(),
-            "base/deadbeef/01000000000000000000000000000000.blob"
-        );
-    }
-
-    #[test]
-    fn test_blob_path_scattered_prefixes_for_sequential_ids() {
-        let base = Path::from("base");
-        let p1 = blob_path(&base, "deadbeef", 1);
-        let p2 = blob_path(&base, "deadbeef", 2);
-        assert_ne!(p1.to_string(), p2.to_string());
-        assert_eq!(
-            p1.to_string(),
-            "base/deadbeef/10000000000000000000000000000000.blob"
-        );
-        assert_eq!(
-            p2.to_string(),
-            "base/deadbeef/01000000000000000000000000000000.blob"
         );
     }
 }

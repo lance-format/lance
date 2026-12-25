@@ -3401,9 +3401,9 @@ mod tests {
     use arrow_array::{ArrayRef, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::cache::{LanceCache, QuickCacheBackend};
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
     use lance_select::RowAddrTreeMap;
     use roaring::RoaringTreemap;
     use tokio::sync::Notify;

@@ -41,13 +41,10 @@ use lance_arrow::{
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
     BLOB_V2_EXT_NAME, DataTypeExt,
 };
+use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind};
 use lance_core::{
     Error, ROW_ID, Result,
     utils::tempfile::{TempDir, TempStrDir},
-};
-use lance_core::{
-    datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind},
-    utils::blob::blob_path,
 };
 use lance_datagen::{BatchCount, RowCount, array};
 use lance_encoding::constants::PACKED_STRUCT_META_KEY;
@@ -58,6 +55,7 @@ use lance_file::{
     versions,
     writer::FileWriterOptions,
 };
+use lance_io::utils::blob::blob_path;
 use lance_io::{
     ReadBatchParams,
     scheduler::{ScanScheduler, SchedulerConfig},

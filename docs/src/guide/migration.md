@@ -194,8 +194,8 @@ Custom providers implement `StorageProvider::new_backend` and return a
 `BackendWrapper` or adapt an existing Arrow store as described in the
 [Rust storage API](object_store.md#rust-storage-api).
 
-The backend contract uses Lance types from `lance_core::storage`, also
-exported by `lance_io::storage`. Migrate custom implementations as follows.
+Import the backend traits, paths, request and response types, and errors from
+`lance_io::storage`. Migrate custom implementations as follows.
 
 | Previous operation | New contract |
 | --- | --- |
@@ -211,6 +211,10 @@ Report capabilities on the wrapped backend. A wrapper that changes an operation
 must advertise only the guarantees it preserves. Use a single client implementing
 both Arrow traits with `from_object_store_with_pagination`. The C provider ABI
 remains at v1.
+
+In Rust, `lance_core::Error::CorruptFile` now carries a `String` in its `path`
+field. `Error::corrupt_file` accepts both strings and `lance_io::storage::Path`.
+Use `Error::corrupt_file_named` for a logical section name.
 
 ### Refreshing AWS credentials
 

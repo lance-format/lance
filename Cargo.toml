@@ -232,6 +232,7 @@ rand_distr = { version = "0.5.1" }
 rand_xoshiro = "0.7.0"
 rangemap = { version = "1.0" }
 rayon = "1.10"
+ref-cast = "1"
 regex-syntax = "0.8.10"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 roaring = "0.11.4"

@@ -161,8 +161,8 @@ mod tests {
 
     use arrow_array::RecordBatch;
     use lance_core::cache::LanceCache;
-    use lance_core::utils::tempfile::TempObjDir;
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempObjDir;
 
     use super::*;
     use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};

@@ -39,14 +39,12 @@ use lance_arrow::{
     ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_V2_EXT_NAME, FieldExt,
 };
-use lance_core::{
-    datatypes::{
-        BLOB_V2_DESC_TYPE, BLOB_V2_LOGICAL_MINIMAL_FIELDS, BLOB_V2_PREPARED_TYPE, BlobKind,
-        BlobV2Layout, Field as LanceField, Schema as LanceSchema, stamp_field_id,
-    },
-    utils::blob::blob_path,
+use lance_core::datatypes::{
+    BLOB_V2_DESC_TYPE, BLOB_V2_LOGICAL_MINIMAL_FIELDS, BLOB_V2_PREPARED_TYPE, BlobKind,
+    BlobV2Layout, Field as LanceField, Schema as LanceSchema, stamp_field_id,
 };
 use lance_io::storage::Path;
+use lance_io::utils::blob::blob_path;
 use lance_io::{
     storage::Storage,
     traits::{Reader, WriteExt, Writer},

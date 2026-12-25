@@ -48,7 +48,7 @@ pub fn with_file_context(path: &Path, error: Error) -> Error {
             source,
             location,
             backtrace,
-        } if section != *path && !source.is::<ReadFileError>() => Error::CorruptFile {
+        } if section != path.as_ref() && !source.is::<ReadFileError>() => Error::CorruptFile {
             path: section,
             source: context(source),
             location,
@@ -73,7 +73,7 @@ pub fn with_file_context(path: &Path, error: Error) -> Error {
                     path: section,
                     source,
                     ..
-                } if section != path && !source.is::<ReadFileError>() => {
+                } if section != path.as_ref() && !source.is::<ReadFileError>() => {
                     let section = section.clone();
                     CorruptFileSnafu { path: section }
                         .into_error(context(Box::new(SharedCause(shared))))

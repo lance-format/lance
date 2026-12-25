@@ -16,7 +16,7 @@ use arrow_schema::{DataType, Field, Schema};
 use itertools::Itertools;
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
-use lance_core::storage::Path;
+use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{RowCount, array};
 use lance_index::scalar::inverted::flat_full_text_search;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
@@ -28,8 +28,7 @@ async fn main() {
     const TOTAL: usize = 10_000;
     const DOC_ID: &str = "__example_doc_id";
 
-    let tempdir = tempfile::tempdir().unwrap();
-    let dataset_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
+    let dataset_dir = TempStrDir::default();
 
     let create_index = true;
     if create_index {

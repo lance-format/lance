@@ -5080,7 +5080,7 @@ mod tests {
     )]
     #[case::corrupt_file(
         || lance_core::Error::corrupt_file_named("data.lance", "bad page"),
-        |e: &lance_core::Error| matches!(e.find_root(), lance_core::Error::CorruptFile { path, .. } if path.as_ref() == "data.lance")
+        |e: &lance_core::Error| matches!(e.find_root(), lance_core::Error::CorruptFile { path, .. } if path == "data.lance")
     )]
     #[case::internal(|| lance_core::Error::internal("bug"), |_: &lance_core::Error| true)]
     #[case::timeout(|| lance_core::Error::timeout("slow"), |_: &lance_core::Error| true)]

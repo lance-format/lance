@@ -14,10 +14,10 @@ use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempObjDir;
 use roaring::RoaringBitmap;
 
 use crate::metrics::MetricsCollector;

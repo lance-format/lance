@@ -119,7 +119,7 @@ pub enum Error {
 /// segments according to [RFC 1738].
 ///
 /// ```
-/// # use lance_core::storage::path::Path;
+/// # use lance_io::storage::Path;
 /// assert_eq!(Path::from("foo/bar").as_ref(), "foo/bar");
 /// assert_eq!(Path::from("foo//bar").as_ref(), "foo/bar");
 /// assert_eq!(Path::from("foo/../bar").as_ref(), "foo/%2E%2E/bar");
@@ -130,7 +130,7 @@ pub enum Error {
 /// Note: if provided with an already percent encoded string, this will encode it again
 ///
 /// ```
-/// # use lance_core::storage::path::Path;
+/// # use lance_io::storage::Path;
 /// assert_eq!(Path::from("foo/foo%2Fbar").as_ref(), "foo/foo%252Fbar");
 /// ```
 ///
@@ -141,7 +141,7 @@ pub enum Error {
 /// arbitrary unicode, including percent encoded sequences.
 ///
 /// ```
-/// # use lance_core::storage::path::Path;
+/// # use lance_io::storage::Path;
 /// assert_eq!(Path::parse("/foo/foo%2Fbar").unwrap().as_ref(), "foo/foo%2Fbar");
 /// Path::parse("..").unwrap_err(); // Relative path segments are disallowed
 /// Path::parse("/foo//").unwrap_err(); // Empty path segments are disallowed
@@ -164,7 +164,7 @@ impl Path {
     /// # Example
     ///
     /// ```
-    /// # use lance_core::storage::path::Path;
+    /// # use lance_io::storage::Path;
     /// assert_eq!(Path::ROOT, Path::from("/"));
     /// ```
     pub const ROOT: Self = Self { raw: String::new() };
@@ -262,7 +262,7 @@ impl Path {
     /// # Example
     ///
     /// ```
-    /// # use lance_core::storage::path::Path;
+    /// # use lance_io::storage::Path;
     /// assert!(Path::from("/").is_root());
     /// assert!(Path::parse("").unwrap().is_root());
     /// ```
@@ -336,6 +336,19 @@ impl Path {
     /// Creates a new child of this [`Path`]
     pub fn child<'a>(&self, child: impl Into<PathPart<'a>>) -> Self {
         self.clone().join(child)
+    }
+
+    /// Append all segments of an already encoded path without escaping them again.
+    ///
+    /// ```
+    /// use lance_io::storage::Path;
+    /// let child = Path::parse("a/b%2Fc").unwrap();
+    /// assert_eq!(Path::from("dir").child_path(&child).as_ref(), "dir/a/b%2Fc");
+    /// ```
+    pub fn child_path(&self, path: &Self) -> Self {
+        let mut result = self.clone();
+        result.extend(path);
+        result
     }
 
     /// Appends a single path segment to this [`Path`]
@@ -415,7 +428,7 @@ impl<'a> IntoIterator for &'a Path {
 /// absolute path, making it relative to Bob's home
 ///
 /// ```rust
-/// # use lance_core::storage::path::Path;
+/// # use lance_io::storage::Path;
 /// let alice_home = Path::from("Users/alice");
 /// let bob_home = Path::from("Users/bob");
 /// let bob_file = Path::from("Users/bob/documents/file.txt");

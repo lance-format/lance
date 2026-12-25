@@ -1537,6 +1537,7 @@ mod tests {
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::{ROW_ID, utils::tempfile::TempDir};
     use lance_io::storage::Storage;
+    use lance_io::utils::tempfile::TempDirExt;
     use rstest::rstest;
 
     #[test]

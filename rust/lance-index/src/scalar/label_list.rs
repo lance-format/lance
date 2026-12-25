@@ -1744,7 +1744,7 @@ mod tests {
     use crate::progress::NoopIndexBuildProgress;
     use crate::scalar::bitmap::test_util::{self, row_addrs};
     use crate::scalar::{IndexReader, budget_test_util::budgeted};
-    use lance_core::utils::tempfile::TempObjDir;
+    use lance_io::utils::tempfile::TempObjDir;
 
     #[rstest]
     #[case::list(DataType::List(Arc::new(Field::new(

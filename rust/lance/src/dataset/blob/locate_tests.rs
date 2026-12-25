@@ -7,9 +7,9 @@ use std::sync::Arc;
 use arrow_array::{StringArray, StructArray, UInt8Array, UInt32Array, UInt64Array};
 use arrow_buffer::NullBuffer;
 use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BlobKind};
-use lance_core::utils::blob::blob_path;
 use lance_core::utils::tempfile::TempStdDir;
 use lance_core::{Error, Result};
+use lance_io::utils::blob::blob_path;
 
 use lance_io::storage::Path;
 

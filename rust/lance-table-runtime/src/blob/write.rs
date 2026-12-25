@@ -980,7 +980,7 @@ impl BlobPreprocessor {
                             .await?
                     } else {
                         let id = self.blob_id_allocator.next()?;
-                        let destination = lance_core::utils::blob::blob_path(
+                        let destination = lance_io::utils::blob::blob_path(
                             &self.data_dir,
                             &self.data_file_key,
                             id,

@@ -3,6 +3,7 @@
 
 //! Testing utilities
 
+use crate::storage::Path;
 use crate::storage::backend::{StorageBackend, StorageWriter};
 use crate::storage::{
     Error as OSError, Metadata, ReadOptions, ReadResponse, Result as OSResult, StatOptions,
@@ -11,7 +12,6 @@ use crate::storage::{
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::Result;
-use lance_core::storage::path::Path;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future;

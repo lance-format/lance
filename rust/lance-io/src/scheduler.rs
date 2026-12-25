@@ -3296,11 +3296,11 @@ mod tests {
         time::Duration,
     };
 
+    use crate::utils::tempfile::TempObjFile;
     use futures::poll;
     use lance_core::utils::request_planner::{
         RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
     };
-    use lance_core::utils::tempfile::TempObjFile;
     use rand::RngCore;
     use rstest::rstest;
 

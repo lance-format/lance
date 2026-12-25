@@ -760,10 +760,11 @@ mod tests {
     use arrow_schema::{Field, Schema};
     use futures::TryStreamExt;
     use lance_core::ROW_ID;
-    use lance_core::utils::tempfile::{TempDir, TempObjFile, TempStrDir};
+    use lance_core::utils::tempfile::{TempDir, TempStrDir};
     use lance_io::storage::Path;
     use lance_io::storage::Storage;
     use lance_io::traits::Writer;
+    use lance_io::utils::tempfile::TempObjFile;
     use lance_io::utils::{read_last_block, read_metadata_offset, read_version};
     use lance_linalg::kernels::normalize_fsl;
     use lance_table::format::IndexMetadata;

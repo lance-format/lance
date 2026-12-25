@@ -1282,9 +1282,10 @@ mod tests {
 
     use arrow_array::RecordBatch;
     use futures::future::{BoxFuture, ready};
-    use lance_core::{deepsize::DeepSizeOf, utils::tempfile::TempObjFile};
+    use lance_core::deepsize::DeepSizeOf;
     use lance_encoding::encoder::{EncodingOptions, encode_batch};
     use lance_io::storage::Path;
+    use lance_io::utils::tempfile::TempObjFile;
     use lance_io::{
         scheduler::{ScanScheduler, SchedulerConfig},
         storage::{Storage, StorageParams},

@@ -187,8 +187,9 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_schema::Schema as ArrowSchema;
-    use lance_core::{datatypes::Schema, utils::blob::blob_path};
+    use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
+    use lance_io::utils::blob::blob_path;
     use rstest::rstest;
 
     use super::*;

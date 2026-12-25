@@ -47,6 +47,7 @@ use lance_core::utils::tempfile::{TempDir, TempStrDir};
 use lance_datafusion::utils::reader_to_stream;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
+use lance_io::utils::tempfile::TempDirExt;
 
 use lance_io::utils::CachedFileSize;
 use lance_table::format::{BasePath, DataFile, Fragment};

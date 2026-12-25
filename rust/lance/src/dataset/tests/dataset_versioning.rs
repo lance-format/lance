@@ -43,6 +43,7 @@ use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_io::local::to_local_path;
 use lance_io::storage::{Storage, StorageParams, StorageProvider};
+use lance_io::utils::tempfile::TempDirExt;
 use lance_io::utils::testing::{
     ProxyBackend, ProxyBackendPolicy, TestBackendWrapper, TestStorageProvider,
 };

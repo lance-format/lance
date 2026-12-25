@@ -29,7 +29,7 @@ use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::utils::{address::RowAddress, tempfile::TempObjDir};
+use lance_core::utils::address::RowAddress;
 use lance_core::{
     ROW_ADDR,
     cache::{LanceCache, WeakLanceCache},
@@ -38,6 +38,7 @@ use lance_datafusion_exec::datagen::DatafusionDatagenExt;
 use lance_datagen::ArrayGeneratorExt;
 use lance_datagen::{BatchCount, RowCount, array};
 use lance_io::storage::Storage;
+use lance_io::utils::tempfile::TempObjDir;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use std::ops::Bound;
 
