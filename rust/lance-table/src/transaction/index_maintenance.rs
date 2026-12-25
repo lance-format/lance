@@ -11,7 +11,7 @@
 
 use crate::format::clustering::ChangedReferences;
 use crate::format::overlay::staleness::{collect_overlay_stale_frags, field_affects_index};
-use crate::format::{Fragment, IndexMetadata};
+use crate::format::{Fragment, IndexDetailsType, IndexMetadata};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::lineage::TaggedLineage;
 use crate::system_index::frag_reuse::metadata::is_tagged;
@@ -1075,13 +1075,20 @@ impl Transaction {
                 replacement.base_id = None;
                 replacement.local_fragment_aliases.clear();
             }
-            // Independent remaps preserve the source's historical metadata. Only
-            // a physical merge publishes a new segment's details and version,
-            // and a merged segment is a new object: it carries neither the
-            // first source's clustering reference nor its metadata.
-            if replacements.len() > 1 {
+            // A vector remap can rebind the routing identity to the new UUID.
+            // Keep historical details for other single-source rewrites.
+            let vector_remap = rewritten_index.old_id != rewritten_index.new_id
+                && replacement.index_details.as_ref().is_some_and(|source| {
+                    source.type_url == rewritten_index.new_index_details.type_url
+                        && IndexDetailsType::from_url(&source.type_url)
+                            == Some(IndexDetailsType::Vector)
+                });
+            if replacements.len() > 1 || vector_remap {
                 replacement.index_details =
                     Some(Arc::new(rewritten_index.new_index_details.clone()));
+            }
+            // Only a physical merge replaces the version and clears source labels.
+            if replacements.len() > 1 {
                 replacement.index_version = rewritten_index.new_index_version as i32;
                 replacement.clustering_id = None;
                 replacement.metadata = Default::default();
