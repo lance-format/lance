@@ -13,6 +13,8 @@ use arrow::ffi::FFI_ArrowSchema;
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString};
 use jni::sys::jlong;
+use lance::Error as LanceError;
+use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, ReadSnapshot};
 use lance::io::StorageParams;
@@ -21,6 +23,7 @@ use lance::table::format::ClusteringDefinition;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::LanceFileVersion;
 use lance_table::io::commit::CommitHandler;
+use lance_table::transaction::resolve_arrow_field_ids;
 use std::sync::Arc;
 
 impl BlockingDataset {
@@ -164,7 +167,7 @@ pub fn inner_commit_overwrite<'local>(
     let arrow_schema = Schema::try_from(&c_schema)?;
     let schema = LanceSchema::try_from(&arrow_schema)?;
 
-    let op = Operation::Overwrite {
+    let mut op = Operation::Overwrite {
         fragments,
         schema,
         config_upsert_values: None,
@@ -174,6 +177,23 @@ pub fn inner_commit_overwrite<'local>(
     let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let jmap = JMap::from_env(env, &storage_options_obj)?;
     let storage_options = to_rust_map(env, &jmap)?;
+    // Staged fragments may carry the table's field ids while the Arrow schema
+    // numbers its fields by position; match them by column name, as the
+    // Transaction path does.
+    let mut builder =
+        DatasetBuilder::from_uri(&path_str).with_storage_options(storage_options.clone());
+    if let Some(version) = read_version {
+        builder = builder.with_version(version);
+    }
+    let read_dataset = match block_on(builder.load()) {
+        Ok(dataset) => Some(dataset),
+        Err(LanceError::DatasetNotFound { .. } | LanceError::NotFound { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    resolve_arrow_field_ids(
+        read_dataset.as_ref().map(|dataset| dataset.manifest()),
+        &mut op,
+    )?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;
     dataset.into_java(env)
 }

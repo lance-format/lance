@@ -3483,6 +3483,75 @@ public class DatasetTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testCommitOverwriteMatchesAppendStagedColumnsByName(boolean viaOperation, @TempDir Path dir)
+      throws Exception {
+    String path = dir.resolve("table").toString();
+    ArrowType int32 = new ArrowType.Int(32, true);
+    Schema tableSchema =
+        new Schema(Arrays.asList(Field.nullable("a", int32), Field.nullable("b", int32)));
+    // After dropping a and adding c, the table's field ids are b = 1 and c = 2. The staged
+    // files take those ids, while the Arrow schema of the overwrite numbers them b = 0, c = 1.
+    Schema stagedSchema =
+        new Schema(Arrays.asList(Field.nullable("b", int32), Field.nullable("c", int32)));
+    try (BufferAllocator allocator = new RootAllocator()) {
+      long readVersion;
+      try (Dataset dataset =
+          Dataset.write().allocator(allocator).uri(path).schema(tableSchema).execute()) {
+        dataset.dropColumns(Collections.singletonList("a"));
+        dataset.addColumns(Collections.singletonList(Field.nullable("c", int32)));
+        readVersion = dataset.version();
+      }
+      List<FragmentMetadata> fragments;
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(stagedSchema, allocator)) {
+        root.allocateNew();
+        IntVector b = (IntVector) root.getVector("b");
+        IntVector c = (IntVector) root.getVector("c");
+        b.setSafe(0, 7);
+        b.setSafe(1, 8);
+        c.setSafe(0, 70);
+        c.setSafe(1, 80);
+        root.setRowCount(2);
+        fragments =
+            Fragment.create(
+                path,
+                allocator,
+                root,
+                new WriteParams.Builder().withMode(WriteParams.WriteMode.APPEND).build());
+      }
+      Dataset committed;
+      if (viaOperation) {
+        committed =
+            Dataset.commit(
+                allocator,
+                path,
+                new FragmentOperation.Overwrite(fragments, stagedSchema),
+                Optional.of(readVersion));
+      } else {
+        try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+          Data.exportSchema(allocator, stagedSchema, null, schema);
+          committed =
+              Dataset.commitOverwrite(
+                  path, schema.memoryAddress(), Optional.of(readVersion), fragments, Map.of());
+        }
+      }
+      try (Dataset dataset = committed;
+          LanceScanner scanner = dataset.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertTrue(reader.loadNextBatch());
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(2, root.getRowCount());
+        IntVector b = (IntVector) root.getVector("b");
+        IntVector c = (IntVector) root.getVector("c");
+        assertEquals(
+            Arrays.asList(7, 8, 70, 80),
+            Arrays.asList(b.getObject(0), b.getObject(1), c.getObject(0), c.getObject(1)));
+        assertFalse(reader.loadNextBatch());
+      }
+    }
+  }
+
   @Test
   void testCustomFragmentCommitAllocator(@TempDir Path dir) throws Exception {
     String path = dir.resolve("table").toString();
