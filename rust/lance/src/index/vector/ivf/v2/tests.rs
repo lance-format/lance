@@ -2631,6 +2631,29 @@ async fn write_dataset_from_batches_with_max_rows(
         .unwrap()
 }
 
+fn fixed_ivf_pq_params() -> VectorIndexParams {
+    // Fix both models so random training cannot introduce a tie at K.
+    // Each segment's heap can keep a different row at a tied cutoff.
+    let centers = generate_random_array_with_seed::<Float32Type>(
+        TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
+        [7; 32],
+    );
+    let centers = FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
+    let ivf_params =
+        IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers)).unwrap();
+    let codebook = generate_random_array_with_seed::<Float32Type>(
+        TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
+        [8; 32],
+    );
+    let residuals: Float32Array = codebook.unary(|x| x - 0.5);
+    let pq_params = PQBuildParams::with_codebook(
+        TWO_FRAG_NUM_SUBVECTORS,
+        TWO_FRAG_NUM_BITS,
+        Arc::new(residuals),
+    );
+    VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
+}
+
 async fn prepare_global_ivf_pq(
     dataset: &Dataset,
     vector_column: &str,
@@ -2759,18 +2782,11 @@ async fn build_segments_for_fragment_groups(
 async fn build_ivfpq_for_fragment_groups(
     dataset: &mut Dataset,
     fragment_groups: Vec<Vec<u32>>, // each group is a set of fragment ids
-    ivf_params: &IvfBuildParams,
-    pq_params: &PQBuildParams,
+    params: &VectorIndexParams,
     index_name: &str,
 ) {
-    let params = VectorIndexParams::with_ivf_pq_params(
-        DistanceType::L2,
-        ivf_params.clone(),
-        pq_params.clone(),
-    );
-
     let segments =
-        build_segments_for_fragment_groups(dataset, fragment_groups, &params, index_name).await;
+        build_segments_for_fragment_groups(dataset, fragment_groups, params, index_name).await;
     let committed_segments =
         build_distributed_segments(dataset, segments, params.index_type(), index_name).await;
     assert!(!committed_segments.is_empty());
@@ -2892,31 +2908,17 @@ async fn test_ivfpq_recall_performance_on_two_frags_single_vs_split() {
         fragments_split.len()
     );
 
-    let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
+    let params = fixed_ivf_pq_params();
 
     let group_single = vec![
         fragments_single[0].id() as u32,
         fragments_single[1].id() as u32,
     ];
-    build_ivfpq_for_fragment_groups(
-        &mut ds_single,
-        vec![group_single],
-        &ivf_params,
-        &pq_params,
-        INDEX_NAME,
-    )
-    .await;
+    build_ivfpq_for_fragment_groups(&mut ds_single, vec![group_single], &params, INDEX_NAME).await;
 
     let group0 = vec![fragments_split[0].id() as u32];
     let group1 = vec![fragments_split[1].id() as u32];
-    build_ivfpq_for_fragment_groups(
-        &mut ds_split,
-        vec![group0, group1],
-        &ivf_params,
-        &pq_params,
-        INDEX_NAME,
-    )
-    .await;
+    build_ivfpq_for_fragment_groups(&mut ds_split, vec![group0, group1], &params, INDEX_NAME).await;
 
     let stats_single_json = ds_single.index_statistics(INDEX_NAME).await.unwrap();
     let stats_split_json = ds_split.index_statistics(INDEX_NAME).await.unwrap();
@@ -3025,10 +3027,7 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
-        IndexType::IvfPq => {
-            let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
-            VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
-        }
+        IndexType::IvfPq => fixed_ivf_pq_params(),
         IndexType::IvfSq => {
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_sq_params(
@@ -3195,30 +3194,7 @@ async fn test_distributed_vector_grouped_build_allows_concurrent_group_execution
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
-        IndexType::IvfPq => {
-            // Fix both models so random training cannot introduce a tie at K.
-            // Each segment's heap can keep a different row at a tied cutoff.
-            let centers = generate_random_array_with_seed::<Float32Type>(
-                TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
-                [7; 32],
-            );
-            let centers =
-                FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
-            let ivf_params =
-                IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers))
-                    .unwrap();
-            let codebook = generate_random_array_with_seed::<Float32Type>(
-                TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
-                [8; 32],
-            );
-            let residuals: Float32Array = codebook.unary(|x| x - 0.5);
-            let pq_params = PQBuildParams::with_codebook(
-                TWO_FRAG_NUM_SUBVECTORS,
-                TWO_FRAG_NUM_BITS,
-                Arc::new(residuals),
-            );
-            VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
-        }
+        IndexType::IvfPq => fixed_ivf_pq_params(),
         IndexType::IvfSq => {
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_sq_params(
