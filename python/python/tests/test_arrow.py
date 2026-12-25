@@ -247,6 +247,18 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
     )
 
 
+@pytest.mark.parametrize("dtype", [bfloat16, np.float32])
+def test_bf16_pandas_to_numpy_copy(dtype):
+    array = PandasBFloat16Array.from_numpy(np.array([1.0, 2.5], dtype=bfloat16))
+    series = pd.Series(array, copy=False)
+
+    result = series.to_numpy(dtype=dtype, copy=True)
+    assert result.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(result, [1.0, 2.5])
+    result[0] = 7
+    assert float(series.iloc[0]) == 1.0
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_bf16_pandas_astype_empty(provide_pandas, dtype):
     storage = pa.Array.from_buffers(pa.binary(2), 0, [None, None])
