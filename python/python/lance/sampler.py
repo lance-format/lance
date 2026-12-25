@@ -701,7 +701,7 @@ class FragmentSampler(Sampler):
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         filter: Optional[str] = None,
         batch_readahead: int = 16,
-        with_row_id: bool = False,
+        with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
         fragments = list(self.iter_fragments(dataset, *args, **kwargs))
@@ -767,7 +767,7 @@ def _scan_rows_in_fragments(
     columns: Optional[Union[List[str], Dict[str, str]]],
     filter: Optional[str],
     batch_readahead: int,
-    with_row_id: bool,
+    with_row_id: Optional[bool],
 ) -> Generator[pa.RecordBatch, None, None]:
     """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
     # Every rank runs this scan, so all of them must pick the same rows: an
@@ -988,7 +988,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
-        with_row_id: bool,
+        with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
         accumulated_batches = []
         rows_accumulated = 0
@@ -1051,7 +1051,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
-        with_row_id: bool,
+        with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
         shard_scan = self._shard_scan(
             dataset, batch_size, columns, batch_readahead, filter, with_row_id
@@ -1193,7 +1193,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             )
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
-                dataset, batch_size, columns, batch_readahead, filter, bool(with_row_id)
+                dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
         if with_row_id:
