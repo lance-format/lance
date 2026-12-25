@@ -157,6 +157,9 @@ to Blob v2 before encoding. Older files keep their original encoding.
 | `0.1`, `2.0`, `2.1` | Supported for write/read | Not supported |
 | `2.2+` | Accepted as input; written as Blob v2 | Supported for write/read (recommended) |
 
+Version `2.1` cannot store blobs inside a list. Such a write fails, and so does
+compacting a list of blobs into `2.1`. Use `2.2` or later for lists of blobs.
+
 ### Mixing legacy Blob and Blob v2 files
 
 Append with `data_storage_version="2.2"` to start writing Blob v2 into an
