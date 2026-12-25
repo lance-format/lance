@@ -5533,6 +5533,51 @@ def test_fts_index_config_document_granularity(tmp_path, index_type):
     assert sorted(hits["id"].to_pylist()) == [0, 2]
 
 
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+def test_fts_index_config_explicit_options(tmp_path, index_type):
+    text = ["Hello world", "world hello", "hello there", "HELLO-world again"]
+    ds = lance.write_dataset(pa.table({"id": range(4), "text": text}), tmp_path)
+    options = dict(with_position=True, lower_case=False, base_tokenizer="whitespace")
+
+    def build(config):
+        ds.create_scalar_index("text", config, name="text_idx", **options)
+        (params,) = [s["params"] for s in ds.stats.index_stats("text_idx")["segments"]]
+        phrase = ds.to_table(full_text_query=PhraseQuery("Hello world", "text"))
+        match = ds.to_table(full_text_query=MatchQuery("hello", "text"))
+        return params, sorted(phrase["id"].to_pylist()), sorted(match["id"].to_pylist())
+
+    # The same options with a string index type are the reference.
+    expected = build("INVERTED")
+    assert expected[1:] == ([0], [1, 2])
+
+    # Explicit options override the config, and its other parameters still apply.
+    config = IndexConfig(index_type, {"with_position": False, "stem": False})
+    params, phrase, match = build(config)
+    assert params == {**expected[0], "stem": False}
+    assert (phrase, match) == expected[1:]
+
+
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+@pytest.mark.parametrize(("config_version", "explicit_version"), [(1, 2), (2, 1)])
+def test_fts_index_config_explicit_format_version(
+    tmp_path, index_type, config_version, explicit_version
+):
+    ds = lance.write_dataset(pa.table({"text": ["hello world"]}), tmp_path)
+
+    def build(config):
+        ds.create_scalar_index(
+            "text", config, name="text_idx", format_version=explicit_version
+        )
+        (index,) = ds.describe_indices()
+        return index.segments[0].index_version
+
+    # The same call with a string index type is the reference.
+    assert build("INVERTED") == explicit_version
+    # An explicit format_version overrides the one in the config.
+    config = IndexConfig(index_type, {"format_version": config_version})
+    assert build(config) == explicit_version
+
+
 @pytest.mark.parametrize(
     "list_type",
     [
@@ -10806,6 +10851,111 @@ def test_nested_field_bitmap_index(tmp_path):
     # Verify query still works after optimization
     results = ds.to_table(filter="attributes.color = 'red'", prefilter=True)
     assert results.num_rows == 51  # 34 + 17 from new data
+
+
+@pytest.mark.parametrize(
+    ("index_type", "values", "predicate", "expected"),
+    [
+        pytest.param("BLOOMFILTER", [1, 2, None, 2], "{} = 2", [1, 3], id="bloom_eq"),
+        pytest.param(
+            "BLOOMFILTER", [1, 2, None, 2], "{} IS NULL", [2, 4], id="bloom_is_null"
+        ),
+        pytest.param(
+            "LABEL_LIST",
+            [["a", "b"], [], None, ["b", None]],
+            "array_has({}, 'b')",
+            [0, 3],
+            id="label_list",
+        ),
+        pytest.param(
+            "NGRAM",
+            ["lance table", "", None, "a lance"],
+            "contains({}, 'lance')",
+            [0, 3],
+            id="ngram",
+        ),
+        pytest.param(
+            "FM",
+            ["lance table", "", None, "a lance"],
+            "contains({}, 'b')",
+            [0],
+            id="fm",
+        ),
+        pytest.param(
+            IndexConfig(index_type="listelement", parameters={"keys": ["label"]}),
+            [[{"label": "a"}, {"label": "b"}], [], None, [{"label": "b"}, None]],
+            "any_element({}, 'label = ''b''')",
+            [0, 3],
+            id="list_element",
+        ),
+    ],
+)
+def test_nested_field_index_types(tmp_path, index_type, values, predicate, expected):
+    """Filters on a nested field use its index and return the rows of a scan."""
+    predicate = predicate.format("meta.info.value")
+    # The last row of every fragment has a null struct above the field.
+    info = pa.array([{"value": value} for value in values] + [None])
+    num_rows = len(info)
+
+    def table(start):
+        meta = pa.StructArray.from_arrays([info], names=["info"])
+        return pa.table({"id": range(start, start + num_rows), "meta": meta})
+
+    ds = lance.write_dataset(table(0), tmp_path)
+    ds = lance.write_dataset(table(num_rows), tmp_path, mode="append")
+    ds.create_scalar_index("meta.info.value", index_type=index_type)
+
+    def check(num_fragments):
+        plan = ds.scanner(filter=predicate).explain_plan()
+        assert "ScalarIndexQuery" in plan
+        rows = [row + num_rows * i for i in range(num_fragments) for row in expected]
+        for use_scalar_index in [True, False]:
+            result = ds.to_table(
+                columns=["id"], filter=predicate, use_scalar_index=use_scalar_index
+            )
+            assert sorted(result["id"].to_pylist()) == rows
+
+    check(2)
+    ds = lance.write_dataset(table(2 * num_rows), tmp_path, mode="append")
+    check(3)
+    ds.optimize.optimize_indices()
+    check(3)
+
+
+@pytest.mark.parametrize("column", ["text", "doc.text"])
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_contains_tokens_without_indexed_fragments(
+    tmp_path, column, enable_stable_row_ids
+):
+    """An FTS index whose fragments were all rewritten leaves the filter to a scan."""
+    text = pa.array(["lance table", None, "a table"])
+    table = pa.table(
+        {
+            "id": range(3),
+            "text": text,
+            "doc": pa.StructArray.from_arrays([text], names=["text"]),
+        }
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, enable_stable_row_ids=enable_stable_row_ids
+    )
+    # contains_tokens only uses an index with these tokenizer settings.
+    ds.create_scalar_index(
+        column,
+        index_type="INVERTED",
+        base_tokenizer="simple",
+        max_token_length=None,
+        stem=False,
+        remove_stop_words=False,
+    )
+    predicate = f"contains_tokens({column}, 'table')"
+    assert "ScalarIndexQuery" in ds.scanner(filter=predicate).explain_plan()
+
+    ds.merge_insert("id").when_matched_update_all().execute(table)
+
+    assert "ScalarIndexQuery" not in ds.scanner(filter=predicate).explain_plan()
+    result = ds.to_table(columns=["id"], filter=predicate)
+    assert sorted(result["id"].to_pylist()) == [0, 2]
 
 
 @pytest.mark.parametrize("base_tokenizer", ["simple", "code"])

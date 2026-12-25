@@ -1378,7 +1378,7 @@ pub(crate) async fn build_distributed_vector_index(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1408,7 +1408,7 @@ pub(crate) async fn build_distributed_vector_index(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1465,7 +1465,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(pq_params),
+                                Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
                             )
@@ -1502,7 +1502,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1542,7 +1542,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1572,7 +1572,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1620,7 +1620,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(pq_params),
+                        Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1661,7 +1661,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1702,7 +1702,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1741,7 +1741,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1907,7 +1907,7 @@ async fn build_vector_index_impl(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1942,7 +1942,7 @@ async fn build_vector_index_impl(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -2025,7 +2025,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(pq_params),
+                                Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
                             )
@@ -2069,7 +2069,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -2112,7 +2112,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -2155,7 +2155,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -2190,7 +2190,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -2239,7 +2239,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(pq_params),
+                        Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -2286,7 +2286,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -2331,7 +2331,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )

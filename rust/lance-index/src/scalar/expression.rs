@@ -195,8 +195,8 @@ pub trait ScalarQueryParser: std::fmt::Debug + Send + Sync {
     /// then we apply the index to the projection of the "json" column.
     ///
     /// This function is used to test if a potential column reference is a reference the index handles.
-    /// The default implementation matches column references but this can be overridden by indexes that
-    /// handle projections.
+    /// The default implementation matches references to the indexed column, including a `get_field` path
+    /// to an indexed nested field, but this can be overridden by indexes that handle projections.
     ///
     /// The function is also passed in the data type of the column and should return the data type of the
     /// reference.  Normally this is the same as the input for a direct column reference and possibly something
@@ -208,6 +208,8 @@ pub trait ScalarQueryParser: std::fmt::Debug + Send + Sync {
     fn is_valid_reference(&self, func: &Expr, data_type: &DataType) -> Option<DataType> {
         match func {
             Expr::Column(_) => Some(data_type.clone()),
+            // Also accept get_field expressions for nested field access
+            Expr::ScalarFunction(udf) if udf.name() == "get_field" => Some(data_type.clone()),
             _ => None,
         }
     }
@@ -761,15 +763,6 @@ fn in_list_array(values: &[ScalarValue]) -> Option<ArrayRef> {
 }
 
 impl ScalarQueryParser for SargableQueryParser {
-    fn is_valid_reference(&self, func: &Expr, data_type: &DataType) -> Option<DataType> {
-        match func {
-            Expr::Column(_) => Some(data_type.clone()),
-            // Also accept get_field expressions for nested field access
-            Expr::ScalarFunction(udf) if udf.name() == "get_field" => Some(data_type.clone()),
-            _ => None,
-        }
-    }
-
     fn visit_between(
         &self,
         column: &str,
@@ -2591,10 +2584,12 @@ fn maybe_column(expr: &Expr) -> Option<&str> {
     }
 }
 
-// Extract the full nested column path from chained or variadic get_field expressions.
-// For example, both get_field(get_field(metadata, "status"), "code") and
-// get_field(metadata, "status", "code") produce "metadata.status.code".
-fn extract_nested_column_path(expr: &Expr) -> Option<String> {
+/// Extract the full column path from a column or from chained or variadic `get_field` expressions.
+///
+/// For example, both `get_field(get_field(metadata, "status"), "code")` and
+/// `get_field(metadata, "status", "code")` produce `metadata.status.code`. Returns `None` for any
+/// other expression.
+pub fn extract_nested_column_path(expr: &Expr) -> Option<String> {
     let mut current_expr = expr;
     let mut parts = Vec::new();
 
@@ -4312,47 +4307,83 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_nested_column_index() {
-        let column = "user_profile.basic.age";
-        let index_info = MockIndexInfoProvider::new(vec![(
-            column,
-            ColInfo::new(
-                DataType::Int32,
-                Box::new(SargableQueryParser::new(
-                    format!("{column}_idx"),
-                    "BTree".to_string(),
-                    false,
-                )),
-            ),
-        )]);
+    /// A filter on a nested column uses the index on that column, whatever the
+    /// index type. The rows are right without the index, so only the plan shows
+    /// that it is left out.
+    #[rstest]
+    #[case::btree(
+        DataType::Int32,
+        Box::new(SargableQueryParser::new("idx".to_string(), "BTree".to_string(), false)),
+        "user_profile.basic.value > 900",
+        Arc::new(SargableQuery::Range(
+            Bound::Excluded(ScalarValue::Int32(Some(900))),
+            Bound::Unbounded,
+        ))
+    )]
+    #[case::bloom_filter(
+        DataType::Int32,
+        Box::new(BloomFilterQueryParser::new("idx".to_string(), "BloomFilter".to_string(), true)),
+        "user_profile.basic.value = 900",
+        Arc::new(BloomFilterQuery::Equals(ScalarValue::Int32(Some(900))))
+    )]
+    #[case::bloom_filter_is_null(
+        DataType::Int32,
+        Box::new(BloomFilterQueryParser::new("idx".to_string(), "BloomFilter".to_string(), true)),
+        "user_profile.basic.value IS NULL",
+        Arc::new(BloomFilterQuery::IsNull())
+    )]
+    #[case::label_list(
+        DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+        Box::new(LabelListQueryParser::new("idx".to_string(), "LabelList".to_string())),
+        "array_has_any(user_profile.basic.value, ['a'])",
+        Arc::new(LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".to_string()))]))
+    )]
+    #[case::text(
+        DataType::Utf8,
+        Box::new(TextQueryParser::new("idx".to_string(), "NGram".to_string(), true, true, 3)),
+        "contains(user_profile.basic.value, 'lance')",
+        Arc::new(TextQuery::StringContains("lance".to_string()))
+    )]
+    #[case::fts(
+        DataType::Utf8,
+        Box::new(FtsQueryParser::new("idx".to_string(), "Inverted".to_string())),
+        "contains_tokens(user_profile.basic.value, 'lance')",
+        Arc::new(TokenQuery::TokensContains("lance".to_string()))
+    )]
+    fn test_nested_column_index(
+        #[case] data_type: DataType,
+        #[case] parser: Box<dyn ScalarQueryParser>,
+        #[case] filter: &str,
+        #[case] expected: Arc<dyn AnyQuery>,
+    ) {
+        let column = "user_profile.basic.value";
+        let index_info =
+            MockIndexInfoProvider::new(vec![(column, ColInfo::new(data_type.clone(), parser))]);
         let schema = Schema::new(vec![Field::new(
             "user_profile",
             DataType::Struct(Fields::from(vec![Field::new(
                 "basic",
-                DataType::Struct(Fields::from(vec![Field::new("age", DataType::Int32, true)])),
+                DataType::Struct(Fields::from(vec![Field::new("value", data_type, true)])),
                 true,
             )])),
             true,
         )]);
 
         let planner = Planner::new(Arc::new(schema));
-        let filter = planner
-            .parse_filter("user_profile.basic.age > 900")
-            .unwrap();
+        let filter = planner.parse_filter(filter).unwrap();
         let plan =
             create_filter_plan(planner.optimize_expr(filter).unwrap(), &index_info, true).unwrap();
-        let expected = IndexedExpression::index_query(
-            column.to_string(),
-            format!("{column}_idx"),
-            "BTree".to_string(),
-            Arc::new(SargableQuery::Range(
-                Bound::Excluded(ScalarValue::Int32(Some(900))),
-                Bound::Unbounded,
-            )),
-        );
 
-        assert_eq!(plan.index_query, expected.scalar_query);
+        let Some(ScalarIndexExpr::Query(search)) = plan.index_query else {
+            panic!("expected a single index query, got {:?}", plan.index_query);
+        };
+        assert_eq!(search.column, column);
+        assert_eq!(search.index_name, "idx");
+        assert!(
+            search.query.dyn_eq(expected.as_ref()),
+            "{:?} != {expected:?}",
+            search.query
+        );
         assert!(plan.refine_expr.is_none());
     }
 

@@ -252,6 +252,9 @@ fn append_nested_field_names(
         )
     })?;
     match kind {
+        // The Python bindings bind a column that a filter may only check for nulls as
+        // an empty struct. It has no nested names, whatever the stored type is.
+        Kind::Struct(substrait_struct) if substrait_struct.types.is_empty() => {}
         Kind::Struct(substrait_struct) => {
             let DataType::Struct(arrow_fields) = arrow_type else {
                 return Err(Error::invalid_input_source(
@@ -3311,6 +3314,46 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(decoded, expr);
+    }
+
+    /// The Python bindings bind a column that a filter may only check for nulls, such as a vector,
+    /// as an empty struct with the name of the column.
+    #[rstest]
+    #[case::null_check(col("vector").is_null())]
+    #[case::nested_null_check(col("meta").field("vector").is_not_null())]
+    #[case::column_after(col("checkpoint").eq(lit(0i64)))]
+    #[tokio::test]
+    async fn test_pyarrow_shallow_names_with_empty_struct_columns(#[case] expr: Expr) {
+        let schema = |vector_type: DataType| {
+            let meta = Fields::from(vec![
+                Field::new("vector", vector_type.clone(), true),
+                Field::new("n", DataType::Int64, true),
+            ]);
+            Arc::new(Schema::new(vec![
+                Field::new("vector", vector_type, true),
+                Field::new("meta", DataType::Struct(meta), true),
+                list_of_struct("items", vec![Field::new("value", DataType::Float32, true)]),
+                Field::new("checkpoint", DataType::Int64, true),
+            ]))
+        };
+        let bound_schema = schema(DataType::Struct(Fields::empty()));
+        let stored_schema = schema(DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            4,
+        ));
+
+        let bytes = encode_substrait(expr.clone(), bound_schema, &session_state()).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        // PyArrow omits "value", the name nested beneath the list.
+        envelope.base_schema.as_mut().unwrap().names =
+            ["vector", "meta", "vector", "n", "items", "checkpoint"]
+                .map(ToString::to_string)
+                .to_vec();
+
+        let decoded = parse_substrait(&envelope.encode_to_vec(), stored_schema, &session_state())
+            .await
+            .unwrap();
         assert_eq!(decoded, expr);
     }
 
