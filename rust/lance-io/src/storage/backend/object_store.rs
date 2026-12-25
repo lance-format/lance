@@ -4,7 +4,7 @@
 //! Adapter for object_store SDK clients.
 mod conversions;
 mod deletion;
-pub(in crate::storage) mod listing;
+mod listing;
 #[cfg(test)]
 mod tests;
 mod writer;
@@ -223,12 +223,7 @@ impl StorageBackend for ObjectStoreBackend {
         let range = response.range.clone();
         let meta = metadata(response.meta.clone())?;
         verify_read(&meta, &opts)?;
-        let expected = match &opts.span {
-            ReadSpan::Full => 0..meta.size,
-            ReadSpan::Range(r) if r.start >= meta.size => return Err(invalid()),
-            ReadSpan::Range(r) => r.start..r.end.min(meta.size),
-            ReadSpan::Suffix(n) => meta.size.saturating_sub(*n)..meta.size,
-        };
+        let expected = opts.span.resolve(meta.size).ok_or_else(invalid)?;
         if range != expected || (opts.snapshot && meta.location != *path) {
             return Err(Error::Io {
                 status: None,

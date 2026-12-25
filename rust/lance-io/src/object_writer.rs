@@ -320,38 +320,16 @@ pub struct WriteResult {
 #[derive(Debug)]
 struct UploadFailure {
     context: String,
-    /// The kind `into_io_error` restores. Without it every contextualized
-    /// failure would collapse to `ErrorKind::Other`, changing what callers
-    /// matching on the kind observe.
-    kind: io::ErrorKind,
-    source: Box<dyn std::error::Error + Send + Sync>,
+    source: StorageError,
 }
 
 impl UploadFailure {
-    /// Wraps an object store error.
-    ///
-    /// The `io::ErrorKind` is taken from the storage error conversion rather
-    /// than a local copy of its mapping, and the error itself is kept as the
-    /// source, so both callers matching on the kind and `Error::is_not_found`
-    /// (which downcasts along the source chain) keep working.
     fn new(context: String, source: StorageError) -> Self {
-        let mapped = io::Error::from(source);
-        let kind = mapped.kind();
-        let source: Box<dyn std::error::Error + Send + Sync> =
-            match mapped.downcast::<StorageError>() {
-                Ok(source) => Box::new(source),
-                Err(mapped) => Box::new(mapped),
-            };
-        Self {
-            context,
-            kind,
-            source,
-        }
+        Self { context, source }
     }
 
     fn into_io_error(self) -> io::Error {
-        let kind = self.kind;
-        io::Error::new(kind, self)
+        io::Error::new(self.source.io_kind(), self)
     }
 }
 
@@ -363,7 +341,7 @@ impl std::fmt::Display for UploadFailure {
 
 impl std::error::Error for UploadFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
+        Some(&self.source)
     }
 }
 

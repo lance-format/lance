@@ -11,11 +11,12 @@ use crate::local::read_exact_at;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
+use crate::storage::backend::collect_sized_body;
 use crate::storage::{
     Error as StorageError, Path, ReadOptions, ReadResponse, Result as OSResult, StatOptions,
     StorageBackend,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -332,39 +333,19 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
             }
             .into());
         }
-        let resume = get_result.resume.clone();
-        let (mut body, body_bytes) = match &expected_body {
-            Some(expected_body) => {
-                // Check before allocating or consuming the response body.
-                let size = expected_body.size(&get_result, get_request.path())?;
-                let body = read_sized_body(get_result, size).await;
-                let body_bytes = if stats.is_some() {
-                    body.as_ref().map_or(0, |bytes| bytes.len() as u64)
-                } else {
-                    0
-                };
-                (body, body_bytes)
-            }
-            None => {
-                buffer_length(&get_result.range).map_err(E::from)?;
-                if stats.is_some() {
-                    read_body_observed(get_result).await
-                } else {
-                    (get_result.bytes().await, 0)
-                }
-            }
+        let size = match &expected_body {
+            Some(expected) => expected.size(&get_result, get_request.path())?,
+            None => buffer_length(&get_result.range).map_err(E::from)?,
         };
-        if let Some((_, range)) = &expected_range
-            && body
-                .as_ref()
-                .is_ok_and(|bytes| bytes.len() as u64 != range.end - range.start)
-        {
-            body = Err(Error::io(format!(
-                "short read of object '{}' at range {range:?}",
-                get_request.path()
-            ))
-            .into());
-        }
+        let resume = get_result.resume;
+        let mut body_bytes = 0;
+        let body = collect_sized_body(
+            size,
+            get_result.body,
+            &mut body_bytes,
+            expected_body.is_some(),
+        )
+        .await;
         if let Some(stats) = &stats {
             stats.record_cloud_reader_attempt(body_bytes, body.is_err());
         }
@@ -399,42 +380,6 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
             }
         }
     }
-}
-
-async fn read_body_observed(result: ReadResponse) -> (OSResult<Bytes>, u64) {
-    let mut observed = 0;
-    let result =
-        crate::storage::backend::collect_body(result.range, result.body, &mut observed).await;
-    (result, observed)
-}
-
-async fn read_sized_body(result: ReadResponse, size: usize) -> OSResult<Bytes> {
-    let path = result.meta.location.clone();
-    let mut stream = result.into_stream();
-    let mut bytes = BytesMut::with_capacity(size);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if chunk.len() > size - bytes.len() {
-            return Err(StorageError::Io {
-                status: None,
-                retryable: true,
-                source: format!("object body at '{path}' exceeds expected {size} bytes").into(),
-            });
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.len() != size {
-        return Err(StorageError::Io {
-            status: None,
-            retryable: true,
-            source: format!(
-                "object body at '{path}' has {} bytes, expected {size}",
-                bytes.len()
-            )
-            .into(),
-        });
-    }
-    Ok(bytes.freeze())
 }
 
 impl Reader for CloudObjectReader {
@@ -1011,6 +956,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+    use bytes::BytesMut;
     use rstest::rstest;
 
     use super::*;
@@ -2001,7 +1947,8 @@ mod tests {
             .read(&Path::from("multi"), ReadOptions::default())
             .await
             .unwrap();
-        let (body, observed) = read_body_observed(result).await;
+        let mut observed = 0;
+        let body = collect_sized_body(96, result.body, &mut observed, false).await;
         assert_eq!(body.unwrap().len(), 96);
         assert_eq!(observed, 96);
 
@@ -2015,7 +1962,8 @@ mod tests {
             .read(&Path::from("empty"), ReadOptions::default())
             .await
             .unwrap();
-        let (body, observed) = read_body_observed(result).await;
+        let mut observed = 0;
+        let body = collect_sized_body(0, result.body, &mut observed, false).await;
         assert!(body.unwrap().is_empty());
         assert_eq!(observed, 0);
         assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
@@ -2285,13 +2233,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::truncated(1023, "has 1023 bytes")]
-    #[case::overlong(1025, "exceeds expected")]
+    #[case::truncated(1023)]
+    #[case::overlong(1025)]
     #[tokio::test]
-    async fn small_reader_rejects_body_length_with_existing_retry_budget(
-        #[case] size: usize,
-        #[case] message: &str,
-    ) {
+    async fn small_reader_rejects_body_length_with_existing_retry_budget(#[case] size: usize) {
         let store = Arc::new(PartialBodyStore {
             body: vec![Bytes::from(vec![0; size])],
             failed_downloads: 0,
@@ -2302,7 +2247,12 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(matches!(error.find_root(), Error::IO { .. }), "{error}");
-        assert!(error.to_string().contains(message), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("expected 1024 bytes, got {size}")),
+            "{error}"
+        );
         assert_eq!(store.requests.load(Ordering::SeqCst), 2);
     }
 

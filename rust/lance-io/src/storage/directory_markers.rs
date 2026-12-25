@@ -159,14 +159,10 @@ impl HttpService for MarkerService {
         if let Some(request) = delete_body
             && response.status().is_success()
         {
-            let (mut parts, body) = response.into_parts();
-            let mut bytes = body.bytes().await?;
-            if let Some(expanded) = validate_delete_result(&request, &bytes)
-                .map_err(|error| HttpError::new_boxed(HttpErrorKind::Decode, error))?
-            {
-                parts.headers.remove(http::header::CONTENT_LENGTH);
-                bytes = expanded.into();
-            }
+            let (parts, body) = response.into_parts();
+            let bytes = body.bytes().await?;
+            validate_delete_result(&request, &bytes)
+                .map_err(|error| HttpError::new_boxed(HttpErrorKind::Decode, error))?;
             return Ok(HttpResponse::from_parts(parts, bytes.into()));
         }
         if !is_listing || !response.status().is_success() {
@@ -181,13 +177,13 @@ impl HttpService for MarkerService {
     }
 }
 
-// The SDK infers success for keys omitted from a quiet response. Validate
-// the entire document and its keys before letting it take that complement.
+// The SDK assumes any key without an error succeeded. Require an explicit
+// outcome for every key before passing the unmodified response to it.
 fn validate_delete_result(
     request: &[u8],
     body: &[u8],
-) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-    #[derive(serde::Deserialize, serde::Serialize)]
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[derive(serde::Deserialize)]
     struct Key {
         #[serde(rename = "Key")]
         key: String,
@@ -196,100 +192,36 @@ fn validate_delete_result(
     struct Delete {
         #[serde(rename = "Object")]
         objects: Vec<Key>,
-        #[serde(rename = "Quiet", default)]
-        quiet: bool,
     }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct Failed {
-        #[serde(rename = "Key")]
-        key: String,
-        #[serde(rename = "Code")]
-        code: String,
-        #[serde(rename = "Message", default)]
-        message: String,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
+    #[derive(serde::Deserialize)]
     enum Outcome {
         Deleted(Key),
-        Error(Failed),
+        Error(Key),
     }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    #[serde(rename = "DeleteResult")]
-    struct Response {
+    #[derive(serde::Deserialize)]
+    struct DeleteResult {
         #[serde(rename = "$value", default)]
         outcomes: Vec<Outcome>,
     }
+
     let request: Delete = quick_xml::de::from_reader(request)?;
-    let mut remaining = std::collections::HashMap::new();
-    for object in request.objects {
-        *remaining.entry(object.key).or_insert(0usize) += 1;
-    }
-    let mut reader = Reader::from_reader(body);
-    reader.config_mut().expand_empty_elements = true;
-    let mut root = false;
-    let mut depth = 0usize;
-    loop {
-        match reader.read_event()? {
-            Event::Start(tag) => {
-                if depth == 0 {
-                    if root || tag.local_name().as_ref() != b"DeleteResult" {
-                        return Err("invalid DeleteObjects response root".into());
-                    }
-                    root = true;
-                }
-                depth += 1;
-            }
-            Event::End(_) => depth = depth.checked_sub(1).ok_or("unexpected closing tag")?,
-            Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {}
-            Event::Decl(_) if !root => {}
-            Event::Comment(_) => {}
-            Event::Eof if root && depth == 0 => break,
-            Event::Eof => return Err("incomplete DeleteObjects response".into()),
-            _ if depth <= 1 => return Err("unexpected DeleteObjects response content".into()),
-            _ => {}
+    let response: DeleteResult = quick_xml::de::from_reader(body)?;
+    // Repeated keys are submitted in separate batches.
+    let mut remaining: std::collections::HashSet<_> = request
+        .objects
+        .into_iter()
+        .map(|object| object.key)
+        .collect();
+    for outcome in response.outcomes {
+        let (Outcome::Deleted(object) | Outcome::Error(object)) = outcome;
+        if !remaining.remove(&object.key) {
+            return Err(format!("unexpected DeleteObjects outcome for {}", object.key).into());
         }
     }
-    let mut response: Response = quick_xml::de::from_reader(body)?;
-    // Arrow requires at least one child in DeleteResult. A validated empty
-    // quiet response acknowledges every requested key.
-    if request.quiet && response.outcomes.is_empty() {
-        let mut xml = String::from("<DeleteResult>");
-        for key in remaining.keys() {
-            xml.push_str("<Deleted><Key>");
-            xml.push_str(&quick_xml::escape::escape(key.as_str()));
-            xml.push_str("</Key></Deleted>");
-        }
-        xml.push_str("</DeleteResult>");
-        return Ok(Some(xml));
+    if let Some(key) = remaining.into_iter().next() {
+        return Err(format!("missing DeleteObjects outcome for {key}").into());
     }
-    for outcome in &response.outcomes {
-        let key = match outcome {
-            Outcome::Deleted(object) => &object.key,
-            Outcome::Error(error) if !error.code.is_empty() => &error.key,
-            Outcome::Error(_) => return Err("missing DeleteObjects error code".into()),
-        };
-        let count = remaining
-            .get_mut(key)
-            .ok_or("unrequested DeleteObjects key")?;
-        *count = count
-            .checked_sub(1)
-            .ok_or("duplicate DeleteObjects outcome")?;
-    }
-    // Arrow assumes omitted keys succeeded. Preserve confirmed outcomes and
-    // carry every missing acknowledgement through its per-key error channel.
-    if !request.quiet && remaining.values().any(|count| *count != 0) {
-        for (key, count) in remaining {
-            for _ in 0..count {
-                response.outcomes.push(Outcome::Error(Failed {
-                    key: key.clone(),
-                    code: "LanceMissingDeleteOutcome".into(),
-                    message: "Missing DeleteObjects acknowledgement".into(),
-                }));
-            }
-        }
-        return Ok(Some(quick_xml::se::to_string(&response)?));
-    }
-    Ok(None)
+    Ok(())
 }
 
 /// Remove marker entries before the upstream parser erases their trailing slash.
@@ -567,28 +499,6 @@ mod tests {
             );
         }
         store.remove_dir_all("dataset").await.unwrap();
-    }
-
-    #[rstest]
-    #[case::quiet("<DeleteResult/>", true)]
-    #[case::failure(
-        "<DeleteResult><Error><Key>a&amp;b</Key><Code>AccessDenied</Code></Error></DeleteResult>",
-        true
-    )]
-    #[case::unexpected(
-        "<DeleteResult><Deleted><Key>other</Key></Deleted></DeleteResult>",
-        false
-    )]
-    #[case::unknown("<DeleteResult><Other/></DeleteResult>", false)]
-    #[case::partial("<DeleteResult><Deleted><Key>a&amp;b</Key></Deleted>", false)]
-    #[case::extra("<DeleteResult/><DeleteResult/>", false)]
-    #[case::wrong_root("<Error/>", false)]
-    fn quiet_delete_requires_a_complete_response(#[case] response: &str, #[case] valid: bool) {
-        let request = b"<Delete><Object><Key>a&amp;b</Key></Object><Quiet>true</Quiet></Delete>";
-        assert_eq!(
-            validate_delete_result(request, response.as_bytes()).is_ok(),
-            valid
-        );
     }
 
     #[rstest]

@@ -2413,20 +2413,8 @@ impl Storage {
         let mut report = if targets.is_empty() {
             DeleteReport::default()
         } else {
-            self.inner.delete(&targets).await?
+            operations::delete_batch(self.inner.as_ref(), &targets).await?
         };
-        if report.outcomes.len() != targets.len() {
-            return Err(Error::Io {
-                status: None,
-                retryable: false,
-                source: format!(
-                    "expected {} delete outcomes, got {}",
-                    targets.len(),
-                    report.outcomes.len()
-                )
-                .into(),
-            });
-        }
         if !hidden.is_empty() {
             let mut hidden = hidden.into_iter().peekable();
             let mut objects = report.outcomes.into_iter();
@@ -6119,6 +6107,35 @@ mod tests {
             observations.delete_max_in_flight.load(Ordering::SeqCst) > 1,
             "deletions ran one at a time; remove_stream must overlap them"
         );
+    }
+
+    #[tokio::test]
+    async fn missing_delete_results_are_backend_errors() {
+        let mut backend = crate::testing::MockStorageBackend::new();
+        backend
+            .expect_capabilities()
+            .returning(Capabilities::default);
+        backend
+            .expect_delete()
+            .returning(|_| Ok(DeleteReport::default()));
+        let store = Storage::memory().with_test_backend(Arc::new(backend));
+        let path = Path::from("item");
+        let single = store.delete(&path).await.unwrap_err();
+        let mut stream = store.delete_stream(futures::stream::iter([Ok(path)]).boxed());
+        let batch = stream.try_next().await.unwrap_err();
+        for error in [single, batch] {
+            assert!(
+                matches!(
+                    error,
+                    StorageError::Io {
+                        retryable: false,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("expected 1, got 0"), "{error}");
+        }
     }
 
     #[tokio::test]

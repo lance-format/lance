@@ -32,6 +32,7 @@
 //! [`Storage::memory`](crate::storage::Storage::memory) do — is in
 //! the "none of it" case.
 //!
+//! [`StorageBackend`]: crate::storage::StorageBackend
 //! [`LocalObjectReader`]: crate::local::LocalObjectReader
 //! [`LocalWriter`]: crate::object_writer::LocalWriter
 //!
@@ -379,20 +380,18 @@ impl crate::storage::StorageBackend for MeteredBackend {
         let operation = "get";
         let in_flight = InFlightGuard::new(&self.base, operation);
         let start = Instant::now();
-        let result = self.target.read(location, options).await;
-
-        if result.is_err() {
-            record_outcome(&self.base, operation, start, 0, result.is_err());
-            return result;
+        match self.target.read(location, options).await {
+            Ok(result) => Ok(meter_backend_get_result(
+                result,
+                self.base.clone(),
+                start,
+                in_flight,
+            )),
+            Err(error) => {
+                record_outcome(&self.base, operation, start, 0, true);
+                Err(error)
+            }
         }
-
-        let result = result.expect("checked to be Ok above");
-        Ok(meter_backend_get_result(
-            result,
-            self.base.clone(),
-            start,
-            in_flight,
-        ))
     }
     async fn delete(
         &self,

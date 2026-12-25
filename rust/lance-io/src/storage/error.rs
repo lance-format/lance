@@ -184,15 +184,18 @@ impl Error {
             }
         )
     }
+
+    pub(crate) fn io_kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::NotFound { .. } => std::io::ErrorKind::NotFound,
+            _ => std::io::ErrorKind::Other,
+        }
+    }
 }
 
 impl From<Error> for std::io::Error {
     fn from(e: Error) -> Self {
-        let kind = match &e {
-            Error::NotFound { .. } => std::io::ErrorKind::NotFound,
-            _ => std::io::ErrorKind::Other,
-        };
-        Self::new(kind, e)
+        Self::new(e.io_kind(), e)
     }
 }
 

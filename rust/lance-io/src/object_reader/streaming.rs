@@ -85,7 +85,7 @@ pub async fn read_with_meta(
     retries: usize,
 ) -> StorageResult<(Bytes, Metadata)> {
     let (meta, range, body) = read_stream_with_meta(storage, path, options, retries).await?;
-    let bytes = collect_body(range, body, &mut 0)
+    let bytes = collect_body(range, body)
         .await
         .map_err(|error| match error {
             StorageError::NotFound { path, source } => StorageError::Precondition { path, source },
@@ -132,20 +132,16 @@ async fn open_download(
             source: "cannot resume snapshot with weak ETag".into(),
         });
     }
-    let expected_range = match &request.options.span {
-        ReadSpan::Range(range) => {
-            if range.start >= range.end || range.start >= result.meta.size {
-                return Err(Error::invalid_input(format!(
-                    "invalid range {range:?} for '{}' with {} bytes",
-                    request.path, result.meta.size
-                ))
-                .into());
-            }
-            range.start..range.end.min(result.meta.size)
-        }
-        ReadSpan::Suffix(suffix) => result.meta.size.saturating_sub(*suffix)..result.meta.size,
-        ReadSpan::Full => 0..result.meta.size,
-    };
+    let expected_range = request
+        .options
+        .span
+        .resolve(result.meta.size)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "invalid read span {:?} for '{}' with {} bytes",
+                request.options.span, request.path, result.meta.size
+            ))
+        })?;
     if result.range != expected_range {
         return Err(StorageError::Io {
             status: None,
@@ -676,7 +672,7 @@ mod tests {
             .await;
         if retryable {
             let (_, _, body) = result.unwrap();
-            assert_eq!(collect_body(0..16, body, &mut 0).await.unwrap(), DATA);
+            assert_eq!(collect_body(0..16, body).await.unwrap(), DATA);
         } else {
             let error = result.err().unwrap();
             assert!(error.to_string().contains("exceeds"), "{error}");

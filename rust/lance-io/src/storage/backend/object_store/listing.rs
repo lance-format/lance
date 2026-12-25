@@ -5,10 +5,7 @@ use super::*;
 use crate::storage::{ListEntry, ListMode};
 use futures::stream;
 
-pub(in crate::storage) fn page(
-    result: sdk::ListResult,
-    next_token: Option<String>,
-) -> Result<ListPage> {
+fn page(result: sdk::ListResult, next_token: Option<String>) -> Result<ListPage> {
     let mut entries = Vec::with_capacity(result.objects.len() + result.common_prefixes.len());
     for object in result.objects {
         entries.push(ListEntry::Object {

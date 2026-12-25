@@ -1293,9 +1293,7 @@ mod tests {
         }
         async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
             let _permit = self.permits.acquire().await.unwrap();
-            let is_lookup = location.filename() == Some("page_lookup.lance");
-            let is_page = location.filename() == Some(BTREE_PAGES_NAME);
-            if is_lookup {
+            if location.filename() == Some("page_lookup.lance") {
                 self.lookup_head_seen.fetch_add(1, Ordering::SeqCst);
                 if self.delay_lookup_head_until_page_get
                     && self.stall_page_gets.load(Ordering::SeqCst)
@@ -1305,16 +1303,6 @@ mod tests {
                     // grabbed its permit before returning lookup HEAD.
                     let notified = self.page_get_started.notified();
                     if self.page_get_started_count.load(Ordering::SeqCst) == 0 {
-                        notified.await;
-                    }
-                }
-            }
-            if is_page && false {
-                self.page_get_started_count.fetch_add(1, Ordering::SeqCst);
-                self.page_get_started.notify_waiters();
-                if self.stall_page_gets.load(Ordering::SeqCst) {
-                    let notified = self.page_get_release.notified();
-                    if self.stall_page_gets.load(Ordering::SeqCst) {
                         notified.await;
                     }
                 }
@@ -1323,23 +1311,7 @@ mod tests {
         }
         async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {
             let _permit = self.permits.acquire().await.unwrap();
-            let is_lookup = location.filename() == Some("page_lookup.lance");
-            let is_page = location.filename() == Some(BTREE_PAGES_NAME);
-            if is_lookup && false {
-                self.lookup_head_seen.fetch_add(1, Ordering::SeqCst);
-                if self.delay_lookup_head_until_page_get
-                    && self.stall_page_gets.load(Ordering::SeqCst)
-                    && self.page_get_started_count.load(Ordering::SeqCst) == 0
-                {
-                    // Wait until the speculative `page_data.lance` GET has started and
-                    // grabbed its permit before returning lookup HEAD.
-                    let notified = self.page_get_started.notified();
-                    if self.page_get_started_count.load(Ordering::SeqCst) == 0 {
-                        notified.await;
-                    }
-                }
-            }
-            if is_page {
+            if location.filename() == Some(BTREE_PAGES_NAME) {
                 self.page_get_started_count.fetch_add(1, Ordering::SeqCst);
                 self.page_get_started.notify_waiters();
                 if self.stall_page_gets.load(Ordering::SeqCst) {
@@ -1453,9 +1425,6 @@ mod tests {
             self.inner.writer(location, opts).await
         }
         async fn stat(&self, location: &Path, options: StatOptions) -> StorageResult<Metadata> {
-            if location.filename() == Some(BTREE_PAGES_NAME) && false {
-                self.page_gets.fetch_add(1, Ordering::SeqCst);
-            }
             self.inner.stat(location, options).await
         }
         async fn read(&self, location: &Path, options: ReadOptions) -> StorageResult<ReadResponse> {

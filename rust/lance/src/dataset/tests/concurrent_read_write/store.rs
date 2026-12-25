@@ -77,14 +77,13 @@ impl StorageBackend for GatedStore {
     }
     async fn stat(&self, path: &Path, opts: StatOptions) -> StorageResult<Metadata> {
         // File gates wait on content. Discovery may legitimately use a HEAD request.
-        if self.gate.matches(path) && (matches!(self.gate.request, Request::Versions)) {
+        if self.gate.matches(path) && matches!(self.gate.request, Request::Versions) {
             self.gate.wait().await;
         }
         self.inner.stat(path, opts).await
     }
     async fn read(&self, path: &Path, opts: ReadOptions) -> StorageResult<ReadResponse> {
-        // File gates wait on content. Discovery may legitimately use a HEAD request.
-        if self.gate.matches(path) && (true || matches!(self.gate.request, Request::Versions)) {
+        if self.gate.matches(path) {
             self.gate.wait().await;
         }
         self.inner.read(path, opts).await

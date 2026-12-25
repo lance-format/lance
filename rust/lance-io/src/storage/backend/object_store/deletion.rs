@@ -20,7 +20,7 @@ impl ObjectStoreBackend {
                     outcomes.push(result.map_err(|e| publication(e, path)));
                 }
                 DeleteTarget::Object(path) => {
-                    objects.push((index, to_path(path)?));
+                    objects.push((index, path));
                     outcomes.push(Err(Error::OutcomeUnknown {
                         path: path.to_string(),
                         source: "no deletion result returned".into(),
@@ -32,112 +32,74 @@ impl ObjectStoreBackend {
         // Separate repeated keys so one outcome cannot mask another.
         let mut unsubmitted = objects.as_slice();
         while !unsubmitted.is_empty() {
-            let mut pending = std::collections::HashMap::new();
-            for (index, key) in unsubmitted {
-                let std::collections::hash_map::Entry::Vacant(slot) = pending.entry(key.as_ref())
-                else {
+            let mut seen = std::collections::HashSet::new();
+            let mut keys = Vec::new();
+            for &(_, path) in unsubmitted {
+                if !seen.insert(path) {
                     break;
-                };
-                slot.insert(*index);
+                }
+                keys.push(Ok(to_path(path)?));
             }
-            let (objects, rest) = unsubmitted.split_at(pending.len());
+            let (objects, rest) = unsubmitted.split_at(keys.len());
             unsubmitted = rest;
-            let keys = objects
-                .iter()
-                .map(|(_, p)| Ok(p.clone()))
-                .collect::<Vec<_>>();
             let mut results = self.store().delete_stream(stream::iter(keys).boxed());
-            // Some providers reorder results and some return just one error
-            // for an entire request. Never infer success from a missing item.
-            let mut position = 0;
+            // Results are ordered, but one error may cover an entire SDK batch.
+            // After such an error the remaining positions are unknown.
+            let mut expected = objects.iter();
             while let Some(result) = results.next().await {
-                let expected = objects.get(position).map(|(_, key)| key.as_ref());
-                position += 1;
-                let (key, outcome) = match result {
-                    Ok(key) => (key.to_string(), Ok(())),
-                    Err(e) => {
-                        // LocalFileSystem returns one result per input, in order.
-                        // Its errors contain absolute OS paths, not object keys.
-                        if matches!(self.client, Client::Local(_))
-                            && let Some(key) = expected
-                            && let Some(index) = pending.remove(key)
-                        {
-                            let mut error = at_path(e, key);
-                            if let Error::NotFound { path, .. } = &mut error {
-                                *path = key.to_owned();
-                            }
-                            outcomes[index] = Err(error);
-                            continue;
-                        }
-                        // The SDK keeps batch order, but its private per-key
-                        // error types only expose the key and code via Display.
-                        if let Some(key) = expected
-                            && let sdk::Error::Generic { source, .. } = &e
-                            && let Some(code) = delete_code(&source.to_string(), key)
-                            && let Some(index) = pending.remove(key)
-                        {
-                            let path = key.to_owned();
-                            let source = Box::new(e);
-                            let error = match code.as_str() {
-                                "LanceMissingDeleteOutcome" => {
-                                    Error::OutcomeUnknown { path, source }
-                                }
-                                "AccessDenied" | "403" => Error::PermissionDenied {
-                                    path: path.clone(),
-                                    source,
-                                },
-                                "NoSuchKey" | "404" => Error::NotFound {
-                                    path: path.clone(),
-                                    source,
-                                },
-                                "429" | "SlowDown" | "slowdown" => Error::RateLimited {
-                                    retryable: true,
-                                    retry_after: None,
-                                    source,
-                                },
-                                _ => Error::Io {
-                                    retryable: code == "503",
-                                    status: code.parse().ok(),
-                                    source,
-                                },
-                            };
-                            outcomes[index] = Err(error);
-                            continue;
-                        }
-                        // A failed DeleteObjects request carries the joined keys
-                        // as its path, even for a one-key batch. Only a decoded
-                        // per-key outcome can confirm that an object is absent.
-                        let request_failed = conversions::response(&e).is_some();
-                        let err = at_path(
-                            e,
-                            if objects.len() == 1 {
-                                objects[0].1.as_ref()
-                            } else {
-                                ""
-                            },
-                        );
-                        match &err {
-                            Error::NotFound { path, .. } | Error::PermissionDenied { path, .. }
-                                if !request_failed && pending.contains_key(path.as_str()) =>
-                            {
-                                (path.clone(), Err(err))
-                            }
-                            _ => {
-                                request_error.get_or_insert(err);
-                                continue;
-                            }
-                        }
-                    }
-                };
-                if let Some(index) = pending.remove(key.as_str()) {
-                    outcomes[index] = outcome;
-                } else {
+                let Some(&(index, key)) = expected.next() else {
                     request_error.get_or_insert(Error::Io {
                         status: None,
                         retryable: false,
-                        source: format!("unexpected deletion result for {key}").into(),
+                        source: "unexpected extra deletion result".into(),
                     });
-                }
+                    break;
+                };
+                let key = key.as_ref();
+                outcomes[index] = match result {
+                    Ok(path) if path.as_ref() == key => Ok(()),
+                    Ok(path) => {
+                        request_error.get_or_insert(Error::Io {
+                            status: None,
+                            retryable: false,
+                            source: format!("expected deletion result for {key}, got {path}")
+                                .into(),
+                        });
+                        break;
+                    }
+                    // LocalFileSystem reports absolute paths for missing files.
+                    Err(error) if matches!(self.client, Client::Local(_)) => {
+                        let mut error = at_path(error, key);
+                        if let Error::NotFound { path, .. } = &mut error {
+                            *path = key.to_owned();
+                        }
+                        Err(error)
+                    }
+                    Err(error) => {
+                        if let sdk::Error::Generic { source, .. } = &error
+                            && let Some(code) = delete_code(&source.to_string(), key)
+                        {
+                            outcomes[index] = Err(per_key_error(key, code, error));
+                            continue;
+                        }
+
+                        // HTTP errors can name the joined keys, even for a single key.
+                        let response = conversions::response(&error);
+                        let request_failed = response.is_some();
+                        let path = if objects.len() == 1 { key } else { "" };
+                        let error = conversions::with_response(error, path, response);
+                        if !request_failed
+                            && let Error::NotFound { path, .. }
+                            | Error::PermissionDenied { path, .. } = &error
+                            && path == key
+                        {
+                            Err(error)
+                        } else {
+                            request_error.get_or_insert(error);
+                            break;
+                        }
+                    }
+                };
             }
         }
         Ok(DeleteReport {
@@ -147,9 +109,33 @@ impl ObjectStoreBackend {
     }
 }
 
+fn per_key_error(key: &str, code: &str, error: sdk::Error) -> Error {
+    let source = Box::new(error);
+    match code {
+        "AccessDenied" | "403" => Error::PermissionDenied {
+            path: key.into(),
+            source,
+        },
+        "NoSuchKey" | "404" => Error::NotFound {
+            path: key.into(),
+            source,
+        },
+        "429" | "SlowDown" | "slowdown" => Error::RateLimited {
+            retryable: true,
+            retry_after: None,
+            source,
+        },
+        _ => Error::Io {
+            retryable: code == "503",
+            status: code.parse().ok(),
+            source,
+        },
+    }
+}
+
 // Arrow 0.14 keeps the S3 and Azure per-key error types private. Only
 // accept their complete display format for the expected input position.
-fn delete_code(message: &str, key: &str) -> Option<String> {
+fn delete_code<'a>(message: &'a str, key: &str) -> Option<&'a str> {
     let detail = message
         .strip_prefix("DeleteObjects request failed for key ")
         .or_else(|| message.strip_prefix("Bulk delete request failed for key "))?;
@@ -157,5 +143,5 @@ fn delete_code(message: &str, key: &str) -> Option<String> {
         .strip_prefix(key)?
         .strip_prefix(": ")?
         .rsplit_once(" (code: ")?;
-    Some(code.strip_suffix(')')?.to_owned())
+    code.strip_suffix(')')
 }
