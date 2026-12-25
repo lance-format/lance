@@ -41,6 +41,7 @@ impl TencentStoreProvider {
             }
         }
         options.extend(storage_options.0.clone());
+        crate::storage::dynamic_opendal::remove_protected_keys(&mut options, &["bucket", "root"]);
         options.insert("bucket".to_string(), bucket.to_string());
         // The URI supplies the object path, not a second OpenDAL root.
         options.insert("root".to_string(), "/".to_string());

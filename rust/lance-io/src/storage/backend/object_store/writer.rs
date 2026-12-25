@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::conversions::{at_path, publication};
-use crate::object_writer::{
-    INITIAL_UPLOAD_STEP, MAX_UPLOAD_PART_SIZE, initial_upload_size, max_upload_parallelism,
-};
+use crate::object_writer::{initial_upload_size, max_upload_parallelism, streaming_part_size};
 use crate::storage::{Error, Path, Result, StorageWriter};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -84,9 +82,7 @@ impl ObjectStoreWriter {
         if self.constant {
             initial_upload_size()
         } else {
-            (self.parts / 100 + 1)
-                .saturating_mul(INITIAL_UPLOAD_STEP)
-                .clamp(initial_upload_size(), MAX_UPLOAD_PART_SIZE)
+            streaming_part_size(self.parts / 100)
         }
     }
 

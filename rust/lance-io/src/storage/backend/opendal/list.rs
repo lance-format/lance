@@ -12,7 +12,7 @@ use super::{
     errors::{from_error, unsupported},
     key,
 };
-use crate::storage::{ListEntry, ListMode, ListPage, ListRequest, Path, Result};
+use crate::storage::{Error, ListEntry, ListMode, ListPage, ListRequest, Path, Result};
 
 struct Listing {
     backend: OpendalBackend,
@@ -98,6 +98,18 @@ impl Listing {
             };
             let mut location = self.requested.clone();
             location.extend(suffix.parts());
+            // Reopening a listed location must target the same physical key,
+            // even after OpenDAL trims whitespace and collapses repeated '/'.
+            let mut encoded = key(&location)?;
+            if entry.metadata().is_dir() {
+                encoded.push('/');
+            }
+            if opendal::raw::normalize_path(&encoded) != raw {
+                return Err(Error::InvalidPath {
+                    source: format!("OpenDAL cannot represent listed key {raw:?} losslessly")
+                        .into(),
+                });
+            }
             // ListRetryStream requires an explicit physical cursor even
             // when the logical and physical key happen to match.
             let raw_key = (self.recursive || raw != location.as_ref()).then(|| raw.to_owned());

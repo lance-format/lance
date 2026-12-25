@@ -7,7 +7,7 @@ use opendal::{BytesRange, options};
 
 use super::errors::{from_error, unsupported};
 use super::{OpendalBackend, key};
-use crate::storage::backend::{resume_guard, unquote, verify_guard};
+use crate::storage::backend::{resume_guard, unquote, verify_guard, verify_read};
 use crate::storage::{
     Error, Metadata, Path, ReadGuard, ReadOptions, ReadResponse, ReadSpan, Result, StatOptions,
 };
@@ -72,6 +72,8 @@ impl OpendalBackend {
     pub(super) async fn read_object(&self, path: &Path, opts: ReadOptions) -> Result<ReadResponse> {
         let operator = if opts.snapshot {
             &self.snapshot
+        } else if opts.cacheable {
+            self.cached_reader.as_ref().unwrap_or(&self.reader)
         } else {
             &self.reader
         };
@@ -88,6 +90,14 @@ impl OpendalBackend {
             ReadSpan::Range(r) if r.end == u64::MAX => BytesRange::from(r.start..),
             ReadSpan::Range(r) => BytesRange::from(r.clone()),
             ReadSpan::Suffix(0) => return Err(invalid()),
+            // SimulateLayer uses a separate stat to select the range. A
+            // concurrent overwrite can make those offsets stale before GET.
+            ReadSpan::Suffix(_) if !operator.base_service().capability_dyn().read_with_suffix => {
+                return Err(unsupported(format!(
+                    "{} does not support native suffix reads",
+                    operator.info().scheme()
+                )));
+            }
             ReadSpan::Suffix(n) => BytesRange::suffix(*n),
         };
         let map_error = |e| from_error(e, path);
@@ -114,7 +124,7 @@ impl OpendalBackend {
         let mut stream = reader.into_stream(request).await.map_err(map_error)?;
         let metadata = stream.metadata().await.map_err(map_error)?;
         let meta = self.metadata(path.clone(), &metadata);
-        verify_guard(&meta, &opts.guard)?;
+        verify_read(&meta, &opts)?;
         let range = match &opts.span {
             ReadSpan::Full => 0..meta.size,
             ReadSpan::Range(r) if r.start >= meta.size => return Err(invalid()),

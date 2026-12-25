@@ -9,7 +9,7 @@ pub(in crate::storage) mod listing;
 mod tests;
 mod writer;
 
-use super::{ReadResponse, StorageBackend, StorageWriter, resume_guard, verify_guard};
+use super::{ReadResponse, StorageBackend, StorageWriter, resume_guard, verify_guard, verify_read};
 use crate::storage::{
     Capabilities, Cas, DeleteReport, DeleteTarget, Error, ListPage, ListRequest, Metadata,
     Pagination, Path, ReadGuard, ReadOptions, ReadSpan, Result, StatOptions, WriteCondition,
@@ -222,19 +222,7 @@ impl StorageBackend for ObjectStoreBackend {
             .map_err(|e| at_path(e, path.as_ref()))?;
         let range = response.range.clone();
         let meta = metadata(response.meta.clone())?;
-        verify_guard(&meta, &opts.guard)?;
-        // object_store can retry the body internally on ETag equality, even
-        // when Lance never reopens it. Only a version on the original request
-        // pins those retries; a version discovered in the response cannot.
-        if opts.snapshot
-            && meta.e_tag.as_deref().is_some_and(|tag| !strong_etag(tag))
-            && !matches!(&opts.guard, Some(ReadGuard::Version(id)) if version && !id.is_empty())
-        {
-            return Err(Error::Precondition {
-                path: path.to_string(),
-                source: "cannot verify a snapshot download with a weak ETag".into(),
-            });
-        }
+        verify_read(&meta, &opts)?;
         let expected = match &opts.span {
             ReadSpan::Full => 0..meta.size,
             ReadSpan::Range(r) if r.start >= meta.size => return Err(invalid()),

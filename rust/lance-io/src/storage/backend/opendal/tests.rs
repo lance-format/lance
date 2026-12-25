@@ -10,7 +10,7 @@ use rstest::rstest;
 #[cfg(feature = "aws")]
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path},
+    matchers::{header, method, path, query_param},
 };
 
 use super::*;
@@ -137,6 +137,31 @@ async fn guarded_snapshot_validates_the_returned_etag(
 
 #[cfg(feature = "aws")]
 #[tokio::test]
+async fn snapshot_rejects_weak_etag_before_streaming() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "W/\"same\"")
+                .set_body_string("data"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let options = ReadOptions {
+        snapshot: true,
+        ..Default::default()
+    };
+    let error = s3(&server, 1)
+        .read(&Path::from("file"), options)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Precondition { .. }), "{error}");
+    assert!(error.to_string().contains("weak ETag"));
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
 async fn mixed_delete_keeps_marker_and_duplicate_indices() {
     let server = MockServer::start().await;
     Mock::given(method("DELETE"))
@@ -171,6 +196,171 @@ async fn mixed_delete_keeps_marker_and_duplicate_indices() {
         "{:?}",
         report.outcomes
     );
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn streaming_s3_grows_parts_before_the_service_limit() {
+    use crate::object_writer::{INITIAL_UPLOAD_STEP, streaming_part_size};
+    use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Debug, Default)]
+    struct CountParts(Arc<Mutex<Vec<usize>>>);
+
+    impl HttpTransport for CountParts {
+        async fn fetch(
+            &self,
+            req: http::Request<Buffer>,
+        ) -> opendal::Result<http::Response<HttpBody>> {
+            let body = match *req.method() {
+                http::Method::POST if req.uri().query().unwrap().contains("uploads") => {
+                    "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"
+                }
+                http::Method::PUT => {
+                    self.0.lock().unwrap().push(req.body().len());
+                    ""
+                }
+                http::Method::POST => {
+                    "<CompleteMultipartUploadResult><ETag>final</ETag></CompleteMultipartUploadResult>"
+                }
+                _ => panic!("unexpected request: {}", req.uri()),
+            };
+            Ok(http::Response::builder()
+                .header("etag", "\"part\"")
+                .body(HttpBody::new(
+                    futures::stream::iter([Ok(Buffer::from(body))]),
+                    Some(body.len() as u64),
+                ))
+                .unwrap())
+        }
+    }
+
+    let counter = CountParts::default();
+    let service = opendal::services::S3::default()
+        .bucket("test-bucket")
+        .region("us-east-1")
+        .skip_signature()
+        .disable_config_load()
+        .disable_ec2_metadata();
+    let op = Operator::new(service).unwrap();
+    let ctx = op
+        .base_context()
+        .with_http_transport(HttpTransporter::new(counter.clone()));
+    let backend = OpendalBackend::new(op.with_context(ctx));
+    let mut writer = backend
+        .writer(&Path::from("file"), WriteCondition::Create)
+        .await
+        .unwrap();
+    // Reuse one allocation. The transport only counts bytes, including
+    // the final partial part, without serializing a 49 GiB request stream.
+    let chunk = Bytes::from(vec![0; INITIAL_UPLOAD_STEP]);
+    for _ in 0..10_001 {
+        writer.write(chunk.clone()).await.unwrap();
+    }
+    writer.write(Bytes::from_static(b"tail")).await.unwrap();
+    writer.finish().await.unwrap();
+    let sizes = counter.0.lock().unwrap();
+    assert!(sizes.len() < 10_000);
+    assert_eq!(
+        sizes.iter().map(|&n| n as u64).sum::<u64>(),
+        10_001 * INITIAL_UPLOAD_STEP as u64 + 4
+    );
+    assert!(
+        (0..100)
+            .map(|tier| 100 * streaming_part_size(tier) as u64)
+            .sum::<u64>()
+            > 5 << 40
+    );
+}
+
+#[cfg(feature = "aws")]
+#[rstest]
+#[case::part_failed(true)]
+#[case::completion_unknown(false)]
+#[tokio::test]
+async fn multipart_copy_aborts_only_before_completion(#[case] fail_part: bool) {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-length", "5368709121")
+                .insert_header("etag", "\"src\""),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"))
+        .expect(1)
+        .mount(&server).await;
+    Mock::given(method("PUT"))
+        .and(query_param("uploadId", "id"))
+        .respond_with(if fail_part {
+            ResponseTemplate::new(503)
+        } else {
+            ResponseTemplate::new(200)
+                .set_body_string("<CopyPartResult><ETag>&quot;part&quot;</ETag></CopyPartResult>")
+        })
+        .expect(if fail_part { 1 } else { 2 })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(query_param("uploadId", "id"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("<Error><Code>ServiceUnavailable</Code></Error>"),
+        )
+        .expect(u64::from(!fail_part))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(u64::from(fail_part))
+        .mount(&server)
+        .await;
+
+    let error = s3(&server, 0)
+        .copy(
+            &Path::from("src"),
+            &Path::from("dst"),
+            WriteCondition::Create,
+        )
+        .await
+        .unwrap_err();
+    if fail_part {
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    } else {
+        assert!(matches!(error, Error::OutcomeUnknown { .. }), "{error:?}");
+    }
+}
+
+#[cfg(feature = "aws")]
+#[rstest]
+#[case::empty_segment("db/a//b")]
+#[case::trailing_space("db/a/b ")]
+#[tokio::test]
+async fn listing_rejects_keys_that_alias_another_object(#[case] raw: &str) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>{raw}</Key><LastModified>2026-07-01T00:00:00Z</LastModified><Size>1</Size></Contents>\
+             <Contents><Key>db/a/b</Key><LastModified>2026-07-01T00:00:00Z</LastModified><Size>2</Size></Contents>\
+             </ListBucketResult>"
+        )))
+        .expect(1)
+        .mount(&server).await;
+    let mut pages = s3(&server, 0).list(ListRequest {
+        prefix: Some("db".into()),
+        ..Default::default()
+    });
+    let error = pages.try_next().await.unwrap_err();
+    assert!(matches!(error, Error::InvalidPath { .. }), "{error:?}");
+    assert!(error.to_string().contains(raw), "{error}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[cfg(feature = "aws")]
@@ -255,9 +445,10 @@ async fn bounded_snapshot_crossing_eof_uses_one_response() {
 #[rstest]
 #[case::persistent(403, "AccessDenied", 3)]
 #[case::permanent(403, "AccessDenied", 0)]
+#[case::missing(404, "NoSuchKey", 0)]
 #[case::temporary(503, "ServiceUnavailable", 0)]
 #[tokio::test]
-async fn opendal_delete_preserves_denied_key(
+async fn opendal_delete_preserves_service_errors(
     #[case] status: u16,
     #[case] code: &str,
     #[case] max_retries: usize,
@@ -276,7 +467,10 @@ async fn opendal_delete_preserves_denied_key(
     let key = Path::parse("data/a%20b.blob").unwrap();
     let report = store.delete(&[DeleteTarget::Object(key)]).await.unwrap();
     let error = report.outcomes.into_iter().next().unwrap().unwrap_err();
-    if status == 403 {
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    if status == 404 {
+        assert!(matches!(error, Error::NotFound { .. }), "{error:?}");
+    } else if status == 403 {
         assert!(
             matches!(&error, crate::storage::Error::PermissionDenied { .. }),
             "{error:?}"

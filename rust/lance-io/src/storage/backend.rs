@@ -46,6 +46,23 @@ fn verify_guard(meta: &Metadata, guard: &Option<ReadGuard>) -> Result<()> {
     }
 }
 
+fn verify_read(meta: &Metadata, opts: &ReadOptions) -> Result<()> {
+    verify_guard(meta, &opts.guard)?;
+    // A weak ETag can match different byte representations on a body retry,
+    // including retries internal to the SDK. A version discovered on the
+    // response cannot pin the original request.
+    if opts.snapshot
+        && meta.e_tag.as_deref().is_some_and(|tag| !strong_etag(tag))
+        && !matches!(&opts.guard, Some(ReadGuard::Version(id)) if !id.is_empty())
+    {
+        return Err(Error::Precondition {
+            path: meta.location.to_string(),
+            source: "cannot verify a snapshot download with a weak ETag".into(),
+        });
+    }
+    Ok(())
+}
+
 fn unquote(tag: &str) -> &str {
     tag.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))

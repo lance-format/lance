@@ -185,19 +185,30 @@ pub fn max_upload_parallelism() -> usize {
     })
 }
 
+const MAX_AUTO_PART_SIZE: usize = 1024 * 1024 * 1024;
+
+// Each tier spans 100 parts. After the first 20 increases, grow by 25 MiB
+// per tier so 5 TiB fits in fewer than 10,000 S3 parts.
+pub(crate) fn streaming_part_size(tier: usize) -> usize {
+    let steps = 1 + tier.min(20) + 5 * tier.min(100).saturating_sub(20);
+    (steps * INITIAL_UPLOAD_STEP)
+        .min(MAX_AUTO_PART_SIZE)
+        .max(initial_upload_size())
+}
+
 /// Upper bound on the bytes one multipart upload of `total_bytes` holds at
-/// once: the parts in flight plus the buffer being filled, each at the part
-/// size the growth rule in the object store adapter has reached by the
-/// end of the upload.
+/// once, including in-flight parts and the buffer being filled.
 pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -> u64 {
     let initial = initial_upload_size() as u64;
-    let step = INITIAL_UPLOAD_STEP as u64;
     let mut part_size = initial;
     if !constant_upload_size {
         let mut covered = 0u64;
-        let mut tier = 0u64;
+        let mut tier = 0;
         while covered < total_bytes {
-            part_size = initial.max((tier + 1) * step);
+            part_size = streaming_part_size(tier) as u64;
+            if part_size >= MAX_AUTO_PART_SIZE as u64 {
+                break;
+            }
             covered = covered.saturating_add(part_size.saturating_mul(100));
             tier += 1;
         }

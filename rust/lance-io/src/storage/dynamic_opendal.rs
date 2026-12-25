@@ -45,6 +45,15 @@ impl fmt::Debug for DynamicOpendalBackend {
     }
 }
 
+// OpenDAL deserializes configuration keys case-insensitively. Remove all
+// spellings before installing the URI's identity or merging refreshed options.
+pub(in crate::storage) fn remove_protected_keys(
+    options: &mut HashMap<String, String>,
+    protected: &[&str],
+) {
+    options.retain(|key, _| !protected.iter().any(|name| key.eq_ignore_ascii_case(name)));
+}
+
 impl DynamicOpendalBackend {
     pub(in crate::storage) fn new(
         name: impl Into<Arc<str>>,
@@ -96,9 +105,7 @@ impl DynamicOpendalBackend {
         &self,
         mut dynamic_options: HashMap<String, String>,
     ) -> HashMap<String, String> {
-        for key in &self.protected_keys {
-            dynamic_options.remove(*key);
-        }
+        remove_protected_keys(&mut dynamic_options, &self.protected_keys);
         let mut merged = self.base_options.as_ref().clone();
         merged.extend(dynamic_options);
         if let Some((spellings, value)) = &self.fallback_option
@@ -349,20 +356,26 @@ mod tests {
             HashMap::from([
                 ("bucket".to_string(), "url-bucket".to_string()),
                 ("root".to_string(), "/".to_string()),
+                ("revision".to_string(), "pinned".to_string()),
                 ("token".to_string(), "base-token".to_string()),
             ]),
             accessor,
             |options| Ok(options.clone()),
             build_memory_store,
         )
-        .with_protected_keys(["bucket", "root"]);
+        .with_protected_keys(["bucket", "root", "revision"]);
 
         let merged = store.merge_options(HashMap::from([
             ("bucket".to_string(), "provider-bucket".to_string()),
             ("root".to_string(), "/provider-root".to_string()),
+            ("ROOT".to_string(), "/other".to_string()),
+            ("BUCKET".to_string(), "other".to_string()),
+            ("REVISION".to_string(), "other".to_string()),
             ("token".to_string(), "provider-token".to_string()),
         ]));
 
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged.get("revision").unwrap(), "pinned");
         assert_eq!(merged.get("bucket").unwrap(), "url-bucket");
         assert_eq!(merged.get("root").unwrap(), "/");
         assert_eq!(merged.get("token").unwrap(), "provider-token");

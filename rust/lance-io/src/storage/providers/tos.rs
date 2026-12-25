@@ -59,10 +59,12 @@ impl TosStoreProvider {
 
         config_map.extend(storage_options.0.clone());
 
+        crate::storage::dynamic_opendal::remove_protected_keys(
+            &mut config_map,
+            &["bucket", "root"],
+        );
         config_map.insert("bucket".to_string(), bucket);
-        if prefix.is_empty() {
-            config_map.remove("root");
-        } else {
+        if !prefix.is_empty() {
             config_map.insert("root".to_string(), "/".to_string());
         }
 
@@ -680,6 +682,8 @@ mod tests {
                 "https://tos-cn-beijing.volces.com".to_string(),
             ),
             ("bucket".to_string(), "storage-options-bucket".to_string()),
+            ("BUCKET".to_string(), "other".to_string()),
+            ("ROOT".to_string(), "/other".to_string()),
             ("root".to_string(), "/storage-options-root".to_string()),
         ]));
         let base_options = TosStoreProvider::base_tos_options(
@@ -691,6 +695,7 @@ mod tests {
 
         assert_eq!(config.get("bucket").unwrap(), "url-bucket");
         assert_eq!(config.get("root").unwrap(), "/");
+        assert!(!config.contains_key("ROOT") && !config.contains_key("BUCKET"));
 
         let base_options = TosStoreProvider::base_tos_options(
             &Url::parse("tos://url-bucket").unwrap(),

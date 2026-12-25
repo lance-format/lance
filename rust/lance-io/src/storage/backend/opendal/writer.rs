@@ -18,7 +18,7 @@ use super::{
     errors::{from_error, publication, unsupported, write_error},
     key,
 };
-use crate::object_writer::{initial_upload_size, max_upload_parallelism};
+use crate::object_writer::{initial_upload_size, max_upload_parallelism, streaming_part_size};
 use crate::storage::{Error, Path, Result, StorageWriter, WriteCondition, WritePayload};
 
 impl OpendalBackend {
@@ -92,8 +92,14 @@ impl OpendalBackend {
                 source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
             });
         }
-        // Known-size S3 uploads must fit in the service's 10,000 part limit.
-        options.chunk = Some(initial_upload_size().max(size.unwrap_or_default().div_ceil(10_000)));
+        // An explicit OpenDAL chunk splits every write into exact-size
+        // parts. Leave it unset when Lance controls the growing part size.
+        let growing =
+            size.is_none() && self.publisher.info().scheme() == "s3" && !self.constant_parts;
+        if !growing {
+            options.chunk =
+                Some(initial_upload_size().max(size.unwrap_or_default().div_ceil(10_000)));
+        }
         let operator = &self.publisher;
         #[cfg(feature = "aws")]
         let publishing =
@@ -109,6 +115,8 @@ impl OpendalBackend {
             .map_err(|e| write_error(e, path, condition == WriteCondition::Create))?;
         Ok(OpendalWriter {
             writer: Some(writer),
+            parts: growing.then(GrowingParts::default),
+            interrupted: false,
             path: path.clone(),
             create: condition == WriteCondition::Create,
             runtime: Handle::try_current().ok(),
@@ -119,8 +127,32 @@ impl OpendalBackend {
     }
 }
 
+#[derive(Default)]
+struct GrowingParts {
+    pending: Vec<Bytes>,
+    buffered: usize,
+    submitted: usize,
+}
+
+impl GrowingParts {
+    fn push(&mut self, data: &mut Bytes) -> Option<Buffer> {
+        let size = streaming_part_size(self.submitted / 100);
+        let n = (size - self.buffered).min(data.len());
+        self.pending.push(data.split_to(n));
+        self.buffered += n;
+        if self.buffered < size {
+            return None;
+        }
+        self.buffered = 0;
+        self.submitted += 1;
+        Some(Buffer::from_iter(std::mem::take(&mut self.pending)))
+    }
+}
+
 pub(super) struct OpendalWriter {
     writer: Option<Writer>,
+    parts: Option<GrowingParts>,
+    interrupted: bool,
     path: Path,
     create: bool,
     runtime: Option<Handle>,
@@ -181,14 +213,46 @@ impl Drop for OpendalWriter {
 
 #[async_trait]
 impl StorageWriter for OpendalWriter {
-    async fn write(&mut self, data: Bytes) -> Result<()> {
-        self.active()?
-            .write(data)
-            .await
-            .map_err(|e| write_error(e, &self.path, self.create))
+    async fn write(&mut self, mut data: Bytes) -> Result<()> {
+        if self.interrupted {
+            return Err(Error::InvalidInput {
+                source: "upload was interrupted".into(),
+            });
+        }
+        // Cancellation can leave a prefix staged. Never publish that prefix.
+        self.interrupted = true;
+        while !data.is_empty() {
+            let chunk = if let Some(parts) = &mut self.parts {
+                let Some(chunk) = parts.push(&mut data) else {
+                    break;
+                };
+                chunk
+            } else {
+                Buffer::from(std::mem::take(&mut data))
+            };
+            self.active()?
+                .write(chunk)
+                .await
+                .map_err(|e| write_error(e, &self.path, self.create))?;
+        }
+        self.interrupted = false;
+        Ok(())
     }
 
     async fn finish(mut self: Box<Self>) -> Result<Option<String>> {
+        if self.interrupted {
+            self.cancel().await;
+            return Err(Error::InvalidInput {
+                source: "upload was interrupted".into(),
+            });
+        }
+        if let Some(parts) = self.parts.take()
+            && parts.buffered > 0
+            && let Err(error) = self.active()?.write(Buffer::from_iter(parts.pending)).await
+        {
+            self.cancel().await;
+            return Err(write_error(error, &self.path, self.create));
+        }
         self.closing = true;
         match self.active()?.close().await {
             Ok(meta) => {

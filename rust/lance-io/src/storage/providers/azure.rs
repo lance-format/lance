@@ -822,6 +822,15 @@ mod tests {
         assert_eq!(path.as_ref(), "path/dataset.lance");
         assert!(!store.is_local());
         assert!(store.is_cloud());
+        let suffix = crate::storage::ReadOptions {
+            span: crate::storage::ReadSpan::Suffix(8),
+            snapshot: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.inner.read(&path, suffix).await,
+            Err(crate::storage::Error::NotSupported { .. })
+        ));
         if expected_backend == "azdls" {
             use crate::storage::{Error, WriteCondition};
             assert!(matches!(

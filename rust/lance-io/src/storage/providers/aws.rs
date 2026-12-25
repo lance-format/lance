@@ -350,7 +350,7 @@ impl StorageProvider for AwsStoreProvider {
                 .await?;
             Arc::new(
                 store
-                    .with_s3(update_conditions)
+                    .with_s3(update_conditions, use_constant_size_upload_parts)
                     .with_ordered_list(!is_s3_express),
             ) as Arc<dyn crate::storage::StorageBackend>
         } else {

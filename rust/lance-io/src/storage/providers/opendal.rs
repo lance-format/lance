@@ -9,7 +9,9 @@ use http::header::{
 use http::{Method, Request, Response, StatusCode};
 use opendal::BytesRange;
 use opendal::layers::RetryLayer;
-use opendal::raw::{SystemTime, Timestamp, parse_content_range, with_error_response_context};
+use opendal::raw::{
+    Operation, SystemTime, Timestamp, parse_content_range, with_error_response_context,
+};
 use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
 
 use crate::storage::backend::opendal::OpendalBackend;
@@ -101,7 +103,17 @@ impl HttpTransport for IdentityEncodingTransport {
         let if_match = validate_resp
             .then(|| req.headers().get(IF_MATCH).cloned())
             .flatten();
+        let deleting = req.method() == Method::DELETE
+            && req.extensions().get::<Operation>() == Some(&Operation::Delete);
         let response = self.inner.fetch(req).await?;
+        // Some services collapse a real 404 into a successful idempotent
+        // delete. Preserve the distinction when the transport observes it.
+        if deleting && response.status() == StatusCode::NOT_FOUND {
+            return Err(with_error_response_context(
+                Error::new(ErrorKind::NotFound, "delete returned 404"),
+                response.into_parts().0,
+            ));
+        }
         if validate_resp && response.status().is_success() {
             if let Some(tag) = if_match.as_ref()
                 && tag != "*"
@@ -230,9 +242,16 @@ pub(in crate::storage) fn finish_opendal_store(
 #[cfg(feature = "huggingface")]
 pub(in crate::storage) fn finish_huggingface_store(
     operator: Operator,
+    cached: Option<Operator>,
     max_retries: usize,
 ) -> OpendalBackend {
-    finish_opendal_store_inner(operator, max_retries, true)
+    let backend = finish_opendal_store_inner(operator, max_retries, true);
+    if let Some(cached) = cached {
+        let cached = configure_opendal_transport(cached, max_retries > 0);
+        backend.with_cached_reader(with_retry_layer(cached, max_retries))
+    } else {
+        backend
+    }
 }
 
 fn finish_opendal_store_inner(
@@ -242,11 +261,7 @@ fn finish_opendal_store_inner(
 ) -> OpendalBackend {
     let snapshot = configure_transport(operator.clone(), honor_retry_after, true);
     let publisher = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
-    let reader = if max_retries == 0 {
-        publisher.clone()
-    } else {
-        with_retry_layer(publisher.clone(), max_retries)
-    };
+    let reader = with_retry_layer(publisher.clone(), max_retries);
     #[cfg(feature = "aws")]
     let publisher = if publisher.info().scheme() == "s3" {
         super::aws::publication_operator(&publisher, max_retries)
@@ -281,6 +296,9 @@ fn configure_transport(
 }
 
 fn with_retry_layer(operator: Operator, max_retries: usize) -> Operator {
+    if max_retries == 0 {
+        return operator;
+    }
     let retry_layer = RetryLayer::new()
         .with_max_times(max_retries)
         .with_min_delay(Duration::from_millis(100))
@@ -364,6 +382,8 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct RetryTestService {
+        info: ServiceInfo,
+        capability: Capability,
         stat_attempts: Arc<AtomicUsize>,
         stat_failures: usize,
         is_stat_error_temporary: bool,
@@ -377,6 +397,13 @@ mod tests {
     impl RetryTestService {
         fn new(stat_failures: usize, is_stat_error_temporary: bool) -> Self {
             Self {
+                info: ServiceInfo::with_scheme("retry_test"),
+                capability: Capability {
+                    stat: true,
+                    write: true,
+                    write_can_multi: true,
+                    ..Default::default()
+                },
                 stat_attempts: Arc::new(AtomicUsize::new(0)),
                 stat_failures,
                 is_stat_error_temporary,
@@ -424,16 +451,11 @@ mod tests {
         type Composer = ();
 
         fn info(&self) -> ServiceInfo {
-            ServiceInfo::with_scheme("retry_test")
+            self.info.clone()
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                stat: true,
-                write: true,
-                write_can_multi: true,
-                ..Default::default()
-            }
+            self.capability
         }
 
         async fn create_dir(
@@ -469,7 +491,10 @@ mod tests {
             ))
         }
 
-        fn write(&self, _: &OperationContext, _: &str, _: OpWrite) -> Result<Self::Writer> {
+        fn write(&self, _: &OperationContext, _: &str, args: OpWrite) -> Result<Self::Writer> {
+            if self.info.scheme() == "goosefs" {
+                assert!(args.if_not_exists(), "GooseFS must use no-replace rename");
+            }
             Ok(RetryTestWriter {
                 write_attempts: self.write_attempts.clone(),
                 write_failures: self.write_failures,
@@ -597,6 +622,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "goosefs")]
+    #[tokio::test]
+    async fn goosefs_requires_create_for_atomic_writes() {
+        let operator =
+            Operator::new(opendal::services::GooseFs::default().master_addr("127.0.0.1:1"))
+                .unwrap();
+        // Keep the native identity and capabilities, replacing master RPCs
+        // with the recording writer.
+        let service = RetryTestService {
+            info: operator.base_service().info(),
+            capability: operator.base_service().capability(),
+            ..RetryTestService::new(0, false)
+        };
+        let backend = test_backend(service.clone(), 0);
+        let path = Path::from("file");
+        assert!(matches!(
+            backend
+                .write(&path, "data".into(), WriteCondition::Overwrite)
+                .await,
+            Err(StorageError::NotSupported { .. })
+        ));
+        assert!(matches!(
+            backend.writer(&path, WriteCondition::Overwrite).await,
+            Err(StorageError::NotSupported { .. })
+        ));
+        backend
+            .write(&path, "one".into(), WriteCondition::Create)
+            .await
+            .unwrap();
+        let mut writer = backend.writer(&path, WriteCondition::Create).await.unwrap();
+        writer.write(Bytes::from_static(b"two")).await.unwrap();
+        writer.finish().await.unwrap();
+        assert_eq!(service.write_payloads(), ["one", "two"]);
+        assert_eq!(service.close_attempts(), 2);
     }
 
     #[rstest]

@@ -98,11 +98,16 @@ async fn test_lance_storage_put_get() {
 
     // Write
     store
-        .put_payload(&path, "lance-goosefs-test".into())
+        .put_if_absent(&path, "lance-goosefs-test".into())
         .await
         .unwrap();
 
-    // Read
+    assert!(matches!(
+        store.put_payload(&path, "overwrite".into()).await,
+        Err(StorageError::NotSupported { .. })
+    ));
+
+    // The rejected overwrite must leave the existing object readable.
     let result = store.read_object(&path).await.unwrap();
     let bytes = result.bytes().await.unwrap();
     assert_eq!(&bytes[..], b"lance-goosefs-test");
@@ -123,8 +128,8 @@ async fn test_lance_storage_list() {
     let _ = store.delete(&file_a).await;
     let _ = store.delete(&file_b).await;
 
-    store.put_payload(&file_a, "aaa".into()).await.unwrap();
-    store.put_payload(&file_b, "bbb".into()).await.unwrap();
+    store.put_if_absent(&file_a, "aaa".into()).await.unwrap();
+    store.put_if_absent(&file_b, "bbb".into()).await.unwrap();
 
     let entries: Vec<_> = store.list(None).try_collect().await.unwrap();
     eprintln!("Listed {} entries", entries.len());
@@ -147,7 +152,7 @@ async fn test_lance_storage_large_file() {
 
     // Write 5MB file
     let data = vec![42u8; 5 * 1024 * 1024];
-    store.put_payload(&path, data.into()).await.unwrap();
+    store.put_if_absent(&path, data.into()).await.unwrap();
 
     let result = store.read_object(&path).await.unwrap();
     let bytes = result.bytes().await.unwrap();
@@ -185,12 +190,18 @@ async fn test_diag_lance_io_write_modes() {
     // concurrent exactly-one-winner race now lives in its own
     // `test_diag_concurrent_put_create_exactly_one_winner` test, which
     // uses a per-run filename so it does not share state with this test.
-    for name in ["test_file.txt", "test_create.txt"].iter() {
+    for name in [
+        "test_file.txt",
+        "test_create.txt",
+        "_tmp_rename.txt",
+        "renamed.txt",
+    ] {
         let p = Path::parse(name).unwrap();
         let _ = storage.delete(&p).await;
     }
 
-    // Test 1: Basic put + get
+    // GooseFS can publish a new file atomically, but overwrite removes
+    // the existing destination before renaming the staged file.
     let test_path = Path::parse("test_file.txt").unwrap();
     let test_data = bytes::Bytes::from("Hello from lance-io Storage!");
 
@@ -199,7 +210,7 @@ async fn test_diag_lance_io_write_modes() {
         test_data.len()
     );
     match storage
-        .put_payload(&test_path, test_data.clone().into())
+        .put_if_absent(&test_path, test_data.clone().into())
         .await
     {
         Ok(_) => eprintln!("[DIAG] Write succeeded! ✅"),
@@ -248,7 +259,7 @@ async fn test_diag_lance_io_write_modes() {
     eprintln!("[DIAG] Testing rename_if_not_exists...");
     let tmp_path = Path::parse("_tmp_rename.txt").unwrap();
     let dest_path = Path::parse("renamed.txt").unwrap();
-    match storage.put_payload(&tmp_path, "rename me!".into()).await {
+    match storage.put_if_absent(&tmp_path, "rename me!".into()).await {
         Ok(_) => {
             eprintln!("[DIAG] Tmp file written ✅");
             match storage.rename_if_not_exists(&tmp_path, &dest_path).await {

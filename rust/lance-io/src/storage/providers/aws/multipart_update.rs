@@ -36,8 +36,9 @@ impl ConditionalTransport {
         &self,
         req: http::Request<opendal::Buffer>,
     ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        let copy_part = req.headers().contains_key("x-amz-copy-source");
         let response = self.inner.fetch(req).await?;
-        if response.status().is_success() {
+        if response.status().is_success() && !copy_part {
             return Ok(response);
         }
         let (parts, mut body) = response.into_parts();
@@ -110,6 +111,11 @@ impl opendal::HttpTransport for ConditionalTransport {
                     }
                     result => return result,
                 }
+            }
+            if req.headers().contains_key("x-amz-copy-source") {
+                // MultipartCopier reschedules temporary part errors indefinitely.
+                // Enforce our retry budget even for embedded HTTP 200 errors.
+                return self.part_attempt(req).await.map_err(Error::set_permanent);
             }
             return self.inner.fetch(req).await;
         }

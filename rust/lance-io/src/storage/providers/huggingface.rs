@@ -198,37 +198,45 @@ fn build_hf_store_inner(
         .get("repo_id")
         .ok_or_else(|| Error::invalid_input("Huggingface repo_id is required"))?;
 
-    let mut builder = Huggingface::default().repo_type(repo_type).repo_id(repo_id);
-    if let Some(revision) = config_map.get("revision") {
-        builder = builder.revision(revision);
-    }
-    if let Some(root) = config_map.get("root") {
-        builder = builder.root(root);
-    }
-    if let Some(token) = config_map.get("token") {
-        builder = builder.token(token);
-    }
-    #[cfg(any(test, feature = "test-util"))]
-    let endpoint = endpoint.or_else(|| config_map.get(TEST_ENDPOINT_OPTION).map(String::as_str));
-    if let Some(endpoint) = endpoint {
-        builder = builder.endpoint(endpoint);
-    }
-    if let Some(download_mode) = config_map.get("download_mode") {
-        builder = builder.download_mode(download_mode);
-    }
-    if let Some(enabled) = config_map.get("enable_resolve_cache") {
-        let enabled = enabled.parse::<bool>().map_err(|_| {
-            Error::invalid_input(format!(
-                "Invalid Huggingface enable_resolve_cache: {enabled:?}. Expected true or false"
-            ))
-        })?;
-        builder = builder.enable_resolve_cache(enabled);
-    }
-
-    let operator = Operator::new(builder).map_err(|e| {
-        Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
-    })?;
-    Ok(finish_huggingface_store(operator, max_retries))
+    let enable_cache = config_map
+        .get("enable_resolve_cache")
+        .map(|enabled| {
+            enabled.parse::<bool>().map_err(|_| {
+                Error::invalid_input(format!(
+                    "Invalid Huggingface enable_resolve_cache: {enabled:?}. Expected true or false"
+                ))
+            })
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let build = |cache| {
+        let mut builder = Huggingface::default().repo_type(repo_type).repo_id(repo_id);
+        if let Some(revision) = config_map.get("revision") {
+            builder = builder.revision(revision);
+        }
+        if let Some(root) = config_map.get("root") {
+            builder = builder.root(root);
+        }
+        if let Some(token) = config_map.get("token") {
+            builder = builder.token(token);
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        let endpoint =
+            endpoint.or_else(|| config_map.get(TEST_ENDPOINT_OPTION).map(String::as_str));
+        if let Some(endpoint) = endpoint {
+            builder = builder.endpoint(endpoint);
+        }
+        if let Some(download_mode) = config_map.get("download_mode") {
+            builder = builder.download_mode(download_mode);
+        }
+        Operator::new(builder.enable_resolve_cache(cache)).map_err(|e| {
+            Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
+        })
+    };
+    // The resolve cache belongs to the service and is shared by operator
+    // clones. Only opt-in immutable reads may use the caching service.
+    let cached = enable_cache.then(|| build(true)).transpose()?;
+    Ok(finish_huggingface_store(build(false)?, cached, max_retries))
 }
 
 /// Repository label used by the legacy store prefix.
@@ -1175,6 +1183,55 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn simulated_suffix_is_rejected_before_stat() {
+        let server = MockServer::start().await;
+        let store = hf_store(&server, &[]).await;
+        let options = crate::storage::ReadOptions {
+            span: crate::storage::ReadSpan::Suffix(10),
+            ..Default::default()
+        };
+        assert!(matches!(
+            store.inner.read(&Path::from("file"), options).await,
+            Err(crate::storage::Error::NotSupported { .. })
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_reads_bypass_cached_hf_resolution() {
+        let server = MockServer::start().await;
+        // A plain HTTP response to an Xet probe caches the decision to skip
+        // Xet negotiation on subsequent reads of this path.
+        Mock::given(method("GET"))
+            .and(header("accept", "application/vnd.xet-fileinfo+json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("fresh"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("cached"))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let store = hf_store(
+            &server,
+            &[
+                ("hf_download_mode", "xet"),
+                ("hf_enable_resolve_cache", "true"),
+            ],
+        )
+        .await;
+        let path = Path::from("file");
+        for _ in 0..2 {
+            let reader = store.open(&path).await.unwrap();
+            assert_eq!(reader.get_range_u64(0..6).await.unwrap(), "cached");
+        }
+        let external = store.open_external(&path).await.unwrap();
+        assert_eq!(external.get_range_u64(0..5).await.unwrap(), "fresh");
     }
 
     #[rstest]

@@ -11,8 +11,10 @@ mod writer;
 
 use std::fmt;
 use std::num::NonZeroUsize;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(test, feature = "test-util", feature = "aws"))]
 use std::sync::Arc;
+#[cfg(feature = "aws")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -28,9 +30,11 @@ use errors::{publication, unsupported};
 #[derive(Clone)]
 pub(in crate::storage) struct OpendalBackend {
     reader: Operator,
+    cached_reader: Option<Operator>,
     snapshot: Operator,
     publisher: Operator,
     caps: Capabilities,
+    constant_parts: bool,
 }
 
 pub(in crate::storage) fn capabilities(ordered_list: bool) -> Capabilities {
@@ -46,9 +50,11 @@ impl OpendalBackend {
     pub(in crate::storage) fn new(operator: Operator) -> Self {
         Self {
             reader: operator.clone(),
+            cached_reader: None,
             snapshot: operator.clone(),
             publisher: operator,
             caps: capabilities(true),
+            constant_parts: false,
         }
     }
 
@@ -58,8 +64,19 @@ impl OpendalBackend {
         self
     }
 
+    #[cfg(feature = "huggingface")]
+    pub(in crate::storage) fn with_cached_reader(mut self, reader: Operator) -> Self {
+        self.cached_reader = Some(reader);
+        self
+    }
+
     #[cfg(feature = "aws")]
-    pub(in crate::storage) fn with_s3(mut self, conditional_updates: bool) -> Self {
+    pub(in crate::storage) fn with_s3(
+        mut self,
+        conditional_updates: bool,
+        constant_parts: bool,
+    ) -> Self {
+        self.constant_parts = constant_parts;
         if conditional_updates && self.publisher.info().capability().write_with_if_match {
             self.caps.cas = crate::storage::Cas::ContentETag;
         }
@@ -81,6 +98,9 @@ impl OpendalBackend {
 
     fn check_publication(&self, condition: &WriteCondition) -> Result<()> {
         match self.publisher.info().scheme() {
+            "goosefs" if *condition == WriteCondition::Overwrite => Err(unsupported(
+                "GooseFS deletes the destination before renaming the staged file",
+            )),
             "azdls" => Err(unsupported(
                 "AzDLS cannot stage writes privately before publication",
             )),
@@ -99,6 +119,9 @@ impl OpendalBackend {
         if matches!(target, DeleteTarget::DirectoryMarker(_)) {
             key.push('/');
         }
+        // Preserve an explicit NotFound from the service. A successful
+        // idempotent delete (e.g. S3 204) says nothing about prior existence,
+        // and a separate HEAD would race the delete and double request cost.
         self.publisher
             .delete(&key)
             .await
@@ -171,6 +194,33 @@ impl StorageBackend for OpendalBackend {
             WriteCondition::Create if cap.copy && cap.copy_with_if_not_exists => true,
             _ => return Err(unsupported(format!("OpenDAL copy with {condition:?}"))),
         };
+        #[cfg(feature = "aws")]
+        if self.publisher.info().scheme() == "s3" {
+            // Operator::copy_with aborts on every close error. OpenDAL drives
+            // both UploadPartCopy and CompleteMultipartUpload inside close,
+            // so only the transport can tell whether publication has started.
+            let publishing = Arc::new(AtomicBool::new(false));
+            let operator = crate::storage::providers::aws::track_completion(
+                &self.publisher,
+                publishing.clone(),
+            );
+            let mut copier = operator
+                .copier_with(&key(from)?, &key(to)?)
+                .if_not_exists(create)
+                .await
+                .map_err(|e| errors::from_error(e, to))?;
+            return match copier.close().await {
+                Ok(_) => Ok(()),
+                Err(error) if !publishing.load(Ordering::Acquire) => {
+                    if let Err(abort) = copier.abort().await {
+                        log::warn!("Failed to abort staged S3 copy: {abort}");
+                    }
+                    // A precondition during staging belongs to the source.
+                    Err(errors::from_error(error, from))
+                }
+                Err(error) => Err(publication(error, to, create)),
+            };
+        }
         self.publisher
             .copy_with(&key(from)?, &key(to)?)
             .if_not_exists(create)
