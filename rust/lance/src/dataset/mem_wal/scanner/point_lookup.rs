@@ -768,7 +768,7 @@ impl LsmPointLookupPlanner {
         keys: Vec<ScalarValue>,
         projection: Option<&[String]>,
     ) -> Result<Vec<RecordBatch>> {
-        use datafusion::prelude::{col, lit};
+        use datafusion::prelude::{ident, lit};
 
         let pk = &self.pk_columns[0];
         let mut sources: Vec<LsmDataSource> = self
@@ -856,7 +856,7 @@ impl LsmPointLookupPlanner {
                             async move {
                                 let candidates: Vec<Expr> =
                                     candidate_keys.iter().cloned().map(lit).collect();
-                                let filter = col(pk.as_str()).in_list(candidates, false);
+                                let filter = ident(pk.as_str()).in_list(candidates, false);
                                 let (scan, budgeted) = self
                                     .build_source_scan(
                                         source,
@@ -975,12 +975,13 @@ impl LsmPointLookupPlanner {
 
     /// Build the filter expression for primary key equality.
     fn build_pk_filter_expr(&self, pk_values: &[ScalarValue]) -> Result<Expr> {
-        use datafusion::prelude::{col, lit};
+        use datafusion::prelude::{ident, lit};
 
         let mut expr: Option<Expr> = None;
 
         for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
-            let eq_expr = col(col_name.as_str()).eq(lit(value.clone()));
+            // `ident` keeps the name as it is: `col` would lowercase it.
+            let eq_expr = ident(col_name.as_str()).eq(lit(value.clone()));
 
             expr = Some(match expr {
                 Some(e) => e.and(eq_expr),

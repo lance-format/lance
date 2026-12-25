@@ -523,6 +523,8 @@ impl LsmScanner {
 
     /// Set filter expression using SQL-like syntax.
     ///
+    /// Column names resolve as described in [`super::parse_filter_expr`].
+    ///
     /// The filter is pushed down to each data source when possible.
     pub fn filter(mut self, filter_expr: &str) -> Result<Self> {
         let expr = super::parse_filter_expr(self.schema.as_ref(), filter_expr)?;

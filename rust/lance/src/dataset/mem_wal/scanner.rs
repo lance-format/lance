@@ -31,16 +31,23 @@
 //! let stream = scanner.try_into_stream().await?;
 //! ```
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
+use datafusion::execution::context::SessionState;
 use datafusion::prelude::{Expr, SessionContext};
+use datafusion::sql::sqlparser::ast::{
+    AccessExpr, Expr as SqlExpr, FunctionArguments, Ident, ObjectNamePart, Query, VisitMut,
+    VisitorMut,
+};
 use lance_arrow::FieldExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, LANCE_FIELD_ID_KEY};
 use lance_core::{Error, Result};
+use lance_datafusion::planner::resolve_column;
 
 mod block_list;
 mod builder;
@@ -103,13 +110,125 @@ pub(super) fn unload_blob_v2_schema(schema: &ArrowSchema) -> ArrowSchema {
     ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
 }
 
+/// Quotes the unquoted column names in a parsed filter as the columns they
+/// refer to. DataFusion would lowercase them, and so miss a mixed-case column.
+struct QuoteColumnNames<'a> {
+    columns: &'a Fields,
+    state: &'a SessionState,
+    /// How many subqueries the visit is inside. Their names are left alone, as
+    /// they may refer to what the subquery itself defines.
+    subquery_depth: usize,
+}
+
+impl QuoteColumnNames<'_> {
+    fn quote(&self, ident: &mut Ident) {
+        if ident.quote_style.is_none()
+            && let Some(column) = resolve_column(self.columns, &ident.value)
+        {
+            ident.value.clone_from(column.name());
+            ident.quote_style = Some('"');
+        }
+    }
+}
+
+impl VisitorMut for QuoteColumnNames<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.subquery_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.subquery_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<()> {
+        if self.subquery_depth > 0 {
+            return ControlFlow::Continue(());
+        }
+        match expr {
+            SqlExpr::Identifier(ident) => self.quote(ident),
+            // Only the first part is a column. The rest are struct children.
+            SqlExpr::CompoundIdentifier(idents) => {
+                if let Some(ident) = idents.first_mut() {
+                    self.quote(ident);
+                }
+            }
+            // `User` and a few other SQL keywords parse as calls without
+            // parentheses. DataFusion reads one as a column unless it names a
+            // function, as `current_date` does.
+            SqlExpr::Function(function) if matches!(function.args, FunctionArguments::None) => {
+                if let [ObjectNamePart::Identifier(ident)] = function.name.0.as_mut_slice()
+                    && !self
+                        .state
+                        .scalar_functions()
+                        .contains_key(&ident.value.to_ascii_lowercase())
+                {
+                    self.quote(ident);
+                }
+            }
+            // In `a.b[1]`, `b` is visited next as an identifier of its own.
+            // Quote it as DataFusion reads it, so it is not taken for a column.
+            SqlExpr::CompoundFieldAccess { access_chain, .. } => {
+                for access in access_chain {
+                    if let AccessExpr::Dot(SqlExpr::Identifier(ident)) = access
+                        && ident.quote_style.is_none()
+                    {
+                        ident.value.make_ascii_lowercase();
+                        ident.quote_style = Some('"');
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn quote_column_names(expr: &mut SqlExpr, columns: &Fields, state: &SessionState) {
+    let mut names = QuoteColumnNames {
+        columns,
+        state,
+        subquery_depth: 0,
+    };
+    // Walk operators with a stack, as DataFusion does: `a = 1 OR a = 2 OR ..`
+    // nests one level per operator, and visiting it would recurse as deep.
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            SqlExpr::BinaryOp { left, right, .. } => {
+                pending.push(left);
+                pending.push(right);
+            }
+            SqlExpr::Nested(inner) | SqlExpr::UnaryOp { expr: inner, .. } => pending.push(inner),
+            _ => {
+                let _ = expr.visit(&mut names);
+            }
+        }
+    }
+}
+
 /// Parse a SQL filter expression against a MemWAL source schema.
+///
+/// An unquoted column name refers to the column [`resolve_column`] finds: the
+/// exact match, or else the first one in schema order ignoring case. A dataset
+/// scan does the same, except that it only matches SQL keywords such as `USER`
+/// exactly. Here, a name in double quotes or backticks matches exactly.
+/// Unquoted struct children are lowercased: `info.Score` reads `score`.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
-    let ctx = SessionContext::new();
     let df_schema = unload_blob_v2_schema(schema)
         .to_dfschema()
         .map_err(|e| Error::invalid_input(format!("Failed to create DFSchema: {}", e)))?;
-    ctx.parse_sql_expr(filter_expr, &df_schema)
+    let state = SessionContext::new().state();
+    let dialect = state.config_options().sql_parser.dialect;
+    state
+        .sql_to_expr_with_alias(filter_expr, &dialect)
+        .and_then(|mut sql_expr| {
+            quote_column_names(&mut sql_expr.expr, df_schema.as_arrow().fields(), &state);
+            state.create_logical_expr_from_sql_expr(sql_expr, &df_schema)
+        })
         .map_err(|e| Error::invalid_input(format!("Failed to parse filter expression: {}", e)))
 }
 

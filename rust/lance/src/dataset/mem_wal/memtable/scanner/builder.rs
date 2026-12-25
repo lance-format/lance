@@ -695,6 +695,8 @@ impl MemTableScanner {
     }
 
     /// Set a filter expression using SQL-like syntax.
+    ///
+    /// Column names resolve as described in [`parse_filter_expr`].
     pub fn filter(&mut self, filter_expr: &str) -> Result<&mut Self> {
         let expr = parse_filter_expr(self.schema.as_ref(), filter_expr)?;
         self.filter = Some(expr);
