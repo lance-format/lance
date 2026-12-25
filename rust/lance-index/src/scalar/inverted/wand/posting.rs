@@ -1544,6 +1544,20 @@ impl PostingIterator {
         self.index >= self.list.len()
     }
 
+    /// Current document frequency without copying the 24-byte `DocInfo` enum
+    /// onto the stack on the common non-grouped, non-zero path.
+    #[inline(always)]
+    pub(super) fn doc_frequency(&self) -> Option<u32> {
+        let current_doc = self.current_doc.as_ref()?;
+        if self.members.is_none() {
+            let freq = current_doc.frequency();
+            if freq != 0 || matches!(self.list, PostingList::Plain(_)) {
+                return Some(freq);
+            }
+        }
+        self.doc().map(|doc| doc.frequency())
+    }
+
     // Read for every scored document in the search loops; with its group test
     // it is no longer small enough for `#[inline]` to inline it there.
     #[inline(always)]
