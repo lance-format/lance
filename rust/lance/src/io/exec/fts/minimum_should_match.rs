@@ -171,6 +171,10 @@ impl ExecutionPlan for MinimumShouldMatchExec {
             // Preserve the ordinary Boolean score's required-first, then
             // optional-clause order. Membership is independent of score.
             for (clause, plan) in should.iter().enumerate() {
+                // However many of the clauses after this one go on to match, a
+                // document can gain at most one vote from each: this is a sound
+                // upper bound on its final count, not an estimate.
+                let remaining_after_this_clause = should.len() - clause - 1;
                 let mut input = plan.execute(partition, context.clone())?;
                 while let Some(batch) = input.try_next().await? {
                     let _timer = elapsed_time.timer();
@@ -184,7 +188,14 @@ impl ExecutionPlan for MinimumShouldMatchExec {
                                     doc.last_clause = Some(clause);
                                 }
                             }
-                            Entry::Vacant(entry) if must.is_none() => {
+                            // Skip documents seen for the first time here whose
+                            // upper bound already falls short of `minimum`: every
+                            // remaining clause would have to match and it still
+                            // wouldn't be enough, so there's no point paying for
+                            // the insert only to prune it right back out below.
+                            Entry::Vacant(entry)
+                                if must.is_none() && 1 + remaining_after_this_clause >= minimum =>
+                            {
                                 entry.insert(MatchedDocument {
                                     score,
                                     count: 1,
@@ -194,6 +205,16 @@ impl ExecutionPlan for MinimumShouldMatchExec {
                             Entry::Vacant(_) => {}
                         }
                     }
+                }
+                // Bound the map to documents that can still reach `minimum`.
+                // Once a document's upper bound (its current count plus every
+                // clause it hasn't been checked against yet) falls short, no
+                // later clause can save it -- removing it now is exact, not an
+                // approximation, and keeps the map's peak size governed by what
+                // is still reachable instead of by every document that has ever
+                // matched any one of potentially many SHOULD clauses.
+                if remaining_after_this_clause > 0 {
+                    documents.retain(|_, doc| doc.count + remaining_after_this_clause >= minimum);
                 }
             }
 
