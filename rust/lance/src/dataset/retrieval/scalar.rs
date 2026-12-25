@@ -136,11 +136,12 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// LabelList indices are supported when the complete predicate has an exact
 /// native index plan. LabelList requires format version 1 or newer (with
 /// list-null metadata) and supports exact list-membership predicates rather
-/// than whole-list equality. ZoneMap indices are also supported with
-/// conservative bounds: range, equality, `IN`, and mixed-conjunct predicates
-/// return `AtMost` live candidates with `evaluated_fragments == scope`
-/// (requiring residual evaluation), while `IS NULL` / `IS NOT NULL` without
-/// residual conjuncts stay exact when the index stores a null bitmap.
+/// than whole-list equality. ZoneMap and BloomFilter indices are also
+/// supported with conservative bounds: supported pruning predicates and mixed
+/// conjuncts return `AtMost` live candidates with `evaluated_fragments == scope`
+/// (requiring residual evaluation), while standalone `IS NULL` (and ZoneMap
+/// `IS NOT NULL`) without residual conjuncts stay exact when the index stores
+/// a null bitmap.
 /// Floating-point key and list-item predicates use the shared planner's
 /// normalization before index planning, including comparisons involving signed
 /// zeros and NaNs.
@@ -302,12 +303,13 @@ pub async fn evaluate_assigned_scalar_filter(
             BuiltinIndexType::Bitmap,
             BuiltinIndexType::LabelList,
             BuiltinIndexType::ZoneMap,
+            BuiltinIndexType::BloomFilter,
         ]
         .iter()
         .any(|family| plugin.name().eq_ignore_ascii_case(family.as_str()))
         {
             return Err(Error::not_supported(format!(
-                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, and ZoneMap",
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
                 plugin.name()
             )));
         }
@@ -322,7 +324,9 @@ pub async fn evaluate_assigned_scalar_filter(
         } else {
             index_family = Some(plugin_name.to_string());
         }
-        if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::ZoneMap.as_str()) {
+        if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::ZoneMap.as_str())
+            || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::BloomFilter.as_str())
+        {
             allow_conservative = true;
         }
         let min_version = if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::LabelList.as_str())
