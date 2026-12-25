@@ -3955,6 +3955,13 @@ def test_index_cast_centroids(tmp_path):
         accelerator=torch.device("cpu"),
         ivf_centroids=centroids,
     )
+    stored = np.array(
+        dataset.stats.index_stats(index_name)["indices"][0]["centroids"],
+        dtype=np.float16,
+    )
+    np.testing.assert_array_equal(
+        stored, np.array(centroids.to_pylist(), dtype=np.float16)
+    )
 
 
 @pytest.fixture
