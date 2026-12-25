@@ -330,11 +330,15 @@ async fn take_matching_row(
     if key.is_null() {
         return empty();
     }
-    let read_config = shared_frag_read_config(
-        dataset.table_state.storage.clone(),
-        io_parallelism,
-        io_buffer_size,
-    );
+    let read_config = if use_shared_index_scheduler {
+        shared_frag_read_config(
+            dataset.table_state.storage.clone(),
+            io_parallelism,
+            io_buffer_size,
+        )
+    } else {
+        FragReadConfig::default()
+    };
     let index_scheduler = use_shared_index_scheduler
         .then(|| read_config.scan_scheduler.clone())
         .flatten();
@@ -682,6 +686,24 @@ impl SsTablePointLookupExec {
             peak_requests,
         )
     }
+
+    pub(in crate::dataset::mem_wal::scanner) fn concurrency_total_requests_probe(
+        match_substr: &'static str,
+        io_parallelism: usize,
+    ) -> (
+        lance_io::storage::StorageParams,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let probe = tests::ConcurrencyProbe::new(match_substr, 0);
+        let peak_requests = probe.peak_requests_counter();
+        let total_requests = probe.total_requests_counter();
+        (
+            probe.store_params(io_parallelism),
+            peak_requests,
+            total_requests,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -723,6 +745,7 @@ mod tests {
         in_flight: Mutex<HashMap<String, usize>>,
         seen_distinct: Mutex<HashSet<String>>,
         active_requests: AtomicUsize,
+        total_requests: Arc<AtomicUsize>,
         peak_files: Arc<AtomicUsize>,
         peak_requests: Arc<AtomicUsize>,
         notify: Notify,
@@ -738,6 +761,7 @@ mod tests {
                 in_flight: Mutex::new(HashMap::new()),
                 seen_distinct: Mutex::new(HashSet::new()),
                 active_requests: AtomicUsize::new(0),
+                total_requests: Arc::new(AtomicUsize::new(0)),
                 peak_files: Arc::new(AtomicUsize::new(0)),
                 peak_requests: Arc::new(AtomicUsize::new(0)),
                 notify: Notify::new(),
@@ -762,12 +786,20 @@ mod tests {
             self.peak_requests.load(Ordering::SeqCst)
         }
 
+        pub fn total_requests(&self) -> usize {
+            self.total_requests.load(Ordering::SeqCst)
+        }
+
         pub fn peak_counter(&self) -> Arc<AtomicUsize> {
             self.peak_files.clone()
         }
 
         pub fn peak_requests_counter(&self) -> Arc<AtomicUsize> {
             self.peak_requests.clone()
+        }
+
+        pub fn total_requests_counter(&self) -> Arc<AtomicUsize> {
+            self.total_requests.clone()
         }
 
         pub fn store_params(self: &Arc<Self>, io_parallelism: usize) -> StorageParams {
@@ -790,6 +822,7 @@ mod tests {
                     .to_string(),
                 None => loc.to_string(),
             };
+            self.total_requests.fetch_add(1, Ordering::SeqCst);
             let reqs = self.active_requests.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak_requests.fetch_max(reqs, Ordering::SeqCst);
             {
@@ -1256,6 +1289,73 @@ mod tests {
             assert!(
                 peak_reqs >= 1,
                 "cap={cap}: expected at least 1 data read request"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sstable_lookup_reuses_warm_pk_index_state_cache() {
+        let (_temp, uri) = write_four_frag_sstable_with_dvs().await;
+        let keys: Vec<ScalarValue> = [1, 2, 3, 4]
+            .into_iter()
+            .map(|i| ScalarValue::Int32(Some(i)))
+            .collect();
+        let ctx = Arc::new(TaskContext::default());
+
+        let run_lookup = |session: Arc<crate::session::Session>,
+                          probe: Arc<ConcurrencyProbe>,
+                          capped: bool| {
+            let uri = uri.clone();
+            let keys = keys.clone();
+            let ctx = ctx.clone();
+            async move {
+                let ds = Arc::new(
+                    DatasetBuilder::from_uri(&uri)
+                        .with_session(session)
+                        .with_store_params(probe.store_params(2))
+                        .load()
+                        .await
+                        .unwrap(),
+                );
+                let mut exec =
+                    SsTablePointLookupExec::try_new_many(ds.clone(), &keys, ds.schema().clone())
+                        .unwrap();
+                if capped {
+                    exec = exec.with_io_parallelism_cap(1);
+                }
+                let batches: Vec<RecordBatch> =
+                    exec.execute(0, ctx).unwrap().try_collect().await.unwrap();
+                let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(total_rows, 4);
+            }
+        };
+
+        for capped in [false, true] {
+            let session = Arc::new(crate::session::Session::default());
+            // Reuse one probe across cold and warm runs so reads issued through
+            // any cached reader holding the cold store remain observable.
+            let probe = ConcurrencyProbe::new("_pk_index", 0);
+
+            run_lookup(session.clone(), probe.clone(), capped).await;
+            let after_cold = probe.total_requests();
+            assert!(
+                after_cold >= 1,
+                "capped={capped}: expected cold _pk_index read"
+            );
+
+            run_lookup(session.clone(), probe.clone(), capped).await;
+            assert_eq!(
+                probe.total_requests() - after_cold,
+                0,
+                "capped={capped}: warm lookup must reuse cached BTreeIndexState with 0 _pk_index reads"
+            );
+
+            run_lookup(session, probe.clone(), !capped).await;
+            assert_eq!(
+                probe.total_requests() - after_cold,
+                0,
+                "capped={capped} -> {}: cross-arm warm lookup must reuse cached BTreeIndexState",
+                !capped
             );
         }
     }

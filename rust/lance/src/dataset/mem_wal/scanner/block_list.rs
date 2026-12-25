@@ -571,9 +571,10 @@ pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn Sc
 /// caller-supplied [`lance_io::scheduler::ScanScheduler`] so callers can enforce
 /// request concurrency and read-ahead budgets across sidecar and payload reads.
 ///
-/// When a custom `scheduler` is supplied, the handle cache is bypassed so a
-/// wave-capped arm never inherits an uncapped handle (and vice versa), while
-/// the shared session `index_cache` continues to serve cached BTree pages.
+/// The cached `BTreeIndexState` is scheduler-independent (`get_from_cache`
+/// reconstructs the index with the supplied `store`), while
+/// [`LanceIndexStore::with_scheduler`] sets `has_custom_io_budget` so reader
+/// handles are never shared across custom-budgeted and uncapped stores.
 pub(super) async fn load_pk_index_with_scheduler(
     dataset: &crate::Dataset,
     scheduler: Option<Arc<lance_io::scheduler::ScanScheduler>>,
@@ -585,7 +586,6 @@ pub(super) async fn load_pk_index_with_scheduler(
         .index_cache
         .for_index(&path_cache_uuid(dataset.uri()), None);
     let index_dir = dataset.table_state.base.clone().join(PK_INDEX_DIR);
-    let use_handle_cache = scheduler.is_none();
     let mut index_store = LanceIndexStore::new(
         dataset.table_state.storage.clone(),
         index_dir,
@@ -597,11 +597,10 @@ pub(super) async fn load_pk_index_with_scheduler(
     let store: Arc<dyn ScalarIndexStore> = Arc::new(index_store);
 
     let plugin = PK_BTREE_REGISTRY.get_plugin_by_name("BTree")?;
-    // Cache the opened index in the session cache (mirrors `open_scalar_index`).
-    if use_handle_cache
-        && let Some(index) = plugin
-            .get_from_cache(store.clone(), None, &index_cache)
-            .await?
+    // Cache the opened index state in the session cache (mirrors `open_scalar_index`).
+    if let Some(index) = plugin
+        .get_from_cache(store.clone(), None, &index_cache)
+        .await?
     {
         return Ok(index);
     }
@@ -616,11 +615,9 @@ pub(super) async fn load_pk_index_with_scheduler(
             &index_cache,
         )
         .await?;
-    if use_handle_cache {
-        plugin
-            .put_in_cache(store, &index_cache, index.clone())
-            .await?;
-    }
+    plugin
+        .put_in_cache(store, &index_cache, index.clone())
+        .await?;
     Ok(index)
 }
 

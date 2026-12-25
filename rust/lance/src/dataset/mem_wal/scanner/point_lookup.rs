@@ -4380,6 +4380,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_lookup_many_bloom_wave_reuses_warm_pk_index_state_cache() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", file_base_uri(&temp));
+        let schema = create_pk_schema();
+        let base = Arc::new(
+            create_dataset(&base_uri, vec![create_test_batch(&schema, &[100], "base")]).await,
+        );
+        let shard_id = Uuid::new_v4();
+        let mut shard = ShardSnapshot::new(shard_id).with_current_generation(3);
+        for g in 1..=2i32 {
+            let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_{g}");
+            create_dataset(
+                &uri,
+                vec![create_test_batch(&schema, &[g], &format!("g{g}"))],
+            )
+            .await;
+            shard = shard.with_sstable(g as u64, format!("gen_{g}"));
+        }
+
+        let session = Arc::new(Session::default());
+        let keys = vec![ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))];
+        let make_planner = |store_params| {
+            let collector = LsmDataSourceCollector::new(base.clone(), vec![shard.clone()]);
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone())
+                .unwrap()
+                .with_session(session.clone())
+                .with_store_params(store_params)
+                .with_bloom_filters((1..=2i32).map(|g| (g as u64, bloom_for(&[g]))))
+        };
+
+        // Multi-source wave supplies a cap even when io_parallelism = 1.
+        // Reuse one probe across cold and warm runs so reads issued through
+        // any cached reader holding the cold store remain observable.
+        let (store_params, peak, total) =
+            SsTablePointLookupExec::concurrency_total_requests_probe("_pk_index", 1);
+        let cold_batch = make_planner(store_params.clone())
+            .lookup_many(&keys, None)
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&cold_batch), vec![1, 2]);
+        let after_cold = total.load(Ordering::SeqCst);
+        assert!(
+            after_cold >= 2,
+            "expected cold _pk_index reads across both generations"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) <= 1,
+            "expected cold _pk_index concurrency <= 1"
+        );
+
+        let warm_batch = make_planner(store_params)
+            .lookup_many(&keys, None)
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&warm_batch), vec![1, 2]);
+        assert_eq!(
+            total.load(Ordering::SeqCst) - after_cold,
+            0,
+            "warm Bloom wave lookup must issue 0 _pk_index reads"
+        );
+    }
+
+    #[tokio::test]
     async fn test_lookup_many_wide_wave_respects_store_request_budget() {
         use arrow_schema::{DataType, Field};
         use std::sync::atomic::Ordering;
