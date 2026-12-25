@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, BooleanArray, FixedSizeListArray, RecordBatchReader};
+use arrow_array::{Array, BooleanArray, FixedSizeListArray, RecordBatch, RecordBatchReader};
 use arrow_schema::DataType;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
@@ -471,6 +471,19 @@ pub async fn get_ivf_partition_info_segments(
     get_ivf_partition_info_impl(dataset, index_name, Some(segment_ids)).await
 }
 
+/// Drops rows whose hash is null, as an IVF_FLAT index does. Such a row has
+/// no hash to compare, but the bytes left in its slot (usually zeros) would
+/// match every other null hash and be reported as a duplicate.
+fn drop_null_hashes(batch: RecordBatch, column: &str) -> Result<RecordBatch> {
+    match batch.column_by_name(column) {
+        Some(hashes) if hashes.null_count() > 0 => {
+            let keep = arrow::compute::is_not_null(hashes)?;
+            Ok(arrow::compute::filter_record_batch(&batch, &keep)?)
+        }
+        _ => Ok(batch),
+    }
+}
+
 /// Information about an IVF partition.
 #[derive(Debug, Clone)]
 pub struct PartitionInfo {
@@ -538,6 +551,7 @@ pub async fn hamming_clustering_for_sample(
             )
             .await?;
 
+        let batch = drop_null_hashes(batch, column)?;
         let rowid_col = batch.column_by_name("_rowid").ok_or_else(|| {
             Error::invalid_input("_rowid column not found in take result".to_string())
         })?;
@@ -560,6 +574,7 @@ pub async fn hamming_clustering_for_sample(
             .try_into_batch()
             .await?;
 
+        let batch = drop_null_hashes(batch, column)?;
         let rowid_col = batch.column_by_name("_rowid").ok_or_else(|| {
             Error::invalid_input("_rowid column not found in scan result".to_string())
         })?;
@@ -676,6 +691,7 @@ pub async fn hamming_clustering_for_range(
         .try_into_batch()
         .await?;
 
+    let batch = drop_null_hashes(batch, column)?;
     // Extract row IDs
     let rowid_col = batch.column_by_name("_rowid").ok_or_else(|| {
         Error::invalid_input("_rowid column not found in scan result".to_string())
@@ -1383,6 +1399,94 @@ mod tests {
         for (_, dups) in &clusters {
             assert_eq!(dups.len(), 4);
         }
+    }
+
+    #[tokio::test]
+    async fn test_hamming_clustering_skips_null_hashes() {
+        use arrow_array::{RecordBatchIterator, UInt8Array};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{Field, Schema};
+        use tempfile::tempdir;
+
+        // Distinct hashes, except rows 20 and 21 which share one. Rows 3, 7
+        // and 11 have no hash; their slots hold zeros.
+        let num_rows = 40u64;
+        let null_rows = [3, 7, 11];
+        let item = Arc::new(Field::new("item", DataType::UInt8, true));
+        let hash_bytes = (0..num_rows)
+            .flat_map(|row| {
+                match row {
+                    _ if null_rows.contains(&row) => 0u64,
+                    21 => 20u64.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    _ => row.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                }
+                .to_le_bytes()
+            })
+            .collect::<Vec<u8>>();
+        let validity = (0..num_rows)
+            .map(|row| !null_rows.contains(&row))
+            .collect::<Vec<_>>();
+        let hashes = FixedSizeListArray::try_new(
+            item.clone(),
+            8,
+            Arc::new(UInt8Array::from(hash_bytes)),
+            Some(NullBuffer::from(validity)),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "hash",
+            DataType::FixedSizeList(item, 8),
+            true,
+        )]));
+        let batch =
+            arrow_array::RecordBatch::try_new(schema.clone(), vec![Arc::new(hashes)]).unwrap();
+        let temp_dir = tempdir().unwrap();
+        let uri = temp_dir.path().to_str().unwrap();
+        let mut dataset =
+            crate::Dataset::write(RecordBatchIterator::new(vec![Ok(batch)], schema), uri, None)
+                .await
+                .unwrap();
+        let params = crate::index::vector::VectorIndexParams::ivf_flat(
+            1,
+            lance_linalg::distance::MetricType::Hamming,
+        );
+        dataset
+            .create_index(
+                &["hash"],
+                crate::index::IndexType::Vector,
+                Some("hash_idx".to_owned()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+
+        // The index leaves null hashes out, so only rows 20 and 21 match.
+        let expected = vec![vec![20, 21]];
+        let groups = |reader| {
+            collect_clusters(reader)
+                .into_iter()
+                .map(|(rep, mut dups)| {
+                    dups.push(rep);
+                    dups.sort_unstable();
+                    dups
+                })
+                .collect::<Vec<_>>()
+        };
+        let reader = hamming_clustering_for_ivf_partition(&dataset, "hash_idx", 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(groups(reader), expected);
+        let reader = hamming_clustering_for_sample(&dataset, "hash", None, 0)
+            .await
+            .unwrap();
+        assert_eq!(groups(reader), expected);
+        let fragment_id = dataset.get_fragments()[0].id() as usize;
+        let reader =
+            hamming_clustering_for_range(&dataset, "hash", fragment_id, 0, num_rows as usize, 0)
+                .await
+                .unwrap();
+        assert_eq!(groups(reader), expected);
     }
 
     #[tokio::test]
