@@ -2335,7 +2335,9 @@ ZoneMap uses the same API and returns pruned `AtMost` candidate bounds with
 `evaluated_fragments == scope_fragments` and `requires_residual == True` when
 contributor coverage and overlays are valid. When an index stores a null bitmap,
 standalone `IS NULL` and `IS NOT NULL` predicates return exact bounds; mixed
-conjuncts with unindexed filters clamp to `AtMost` so no false positives occur.
+conjuncts with unindexed filters clamp to `AtMost` so unverified rows are never
+returned as exact matches; external engines must recheck the full predicate
+against the candidate rows to filter out false positives.
 Unsupported disjunctions and `NOT` over non-exact ZoneMap predicates return
 conservative unknown bounds (`evaluated_fragments` empty). Other conservative
 scalar families remain unsupported by this operation.
