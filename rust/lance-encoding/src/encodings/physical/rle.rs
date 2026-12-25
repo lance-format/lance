@@ -213,7 +213,7 @@ pub(crate) fn select_miniblock_run_length_width(
         let mut full = [0; 3];
         let mut composite = [0; 3];
         let fast_limit = full_limit.min(composite_limit).max(1).min(u8::MAX as u64);
-        let mut add_run = |length| {
+        let short_runs = scan_run_lengths_chunked(values, fast_limit, |length| {
             if length <= fast_limit {
                 full[0] += 1;
                 full[1] += 1;
@@ -235,20 +235,12 @@ pub(crate) fn select_miniblock_run_length_width(
             } else {
                 accumulate_run_length_entries(length, Some(composite_limit), &mut composite);
             }
-        };
-        if let Some((&first, rest)) = values.split_first() {
-            let mut previous = first;
-            let mut length = 1;
-            for &value in rest {
-                if value == previous {
-                    length += 1;
-                } else {
-                    add_run(length);
-                    previous = value;
-                    length = 1;
-                }
-            }
-            add_run(length);
+        });
+        for total in &mut full {
+            *total += short_runs;
+        }
+        for total in &mut composite {
+            *total += short_runs;
         }
         (full, composite)
     }
@@ -369,29 +361,96 @@ fn collect_run_length_entries(
     }
 }
 
-fn collect_run_length_entries_from_slice<T: PartialEq + Copy>(
-    values: &[T],
-    max_segment_values: Option<u64>,
-) -> [u64; 3] {
-    if values.is_empty() {
-        return [0; 3];
-    }
+const RUN_SCAN_CHUNK: usize = 64;
 
-    let mut entries = [0u64; 3];
-    let mut prev = values[0];
+/// Scan consecutive runs in fixed-size chunks using branchless transition
+/// counting so short and high-cardinality runs avoid per-element branch
+/// mispredictions while keeping long-run scanning fast.
+///
+/// Any run fully contained within a chunk of `RUN_SCAN_CHUNK` elements has
+/// length strictly less than `RUN_SCAN_CHUNK <= fast_limit` and is accumulated
+/// into the returned short-run count. Runs that may exceed `fast_limit` (or
+/// appear in the scalar tail / when `fast_limit < RUN_SCAN_CHUNK`) are passed
+/// to `on_run`.
+fn scan_run_lengths_chunked<T: PartialEq + Copy>(
+    values: &[T],
+    fast_limit: u64,
+    mut on_run: impl FnMut(u64),
+) -> u64 {
+    let Some((&first, mut rest)) = values.split_first() else {
+        return 0;
+    };
+
+    let mut short_runs = 0u64;
+    let mut prev = first;
     let mut current_length = 1u64;
 
-    for &value in &values[1..] {
+    if fast_limit >= RUN_SCAN_CHUNK as u64 {
+        let safe_prefix_len = fast_limit - RUN_SCAN_CHUNK as u64;
+        while rest.len() >= RUN_SCAN_CHUNK {
+            let chunk = &rest[..RUN_SCAN_CHUNK];
+            rest = &rest[RUN_SCAN_CHUNK..];
+
+            let mut transitions = (chunk[0] != prev) as u64;
+            for i in 1..RUN_SCAN_CHUNK {
+                transitions += (chunk[i] != chunk[i - 1]) as u64;
+            }
+            if transitions == 0 {
+                current_length += RUN_SCAN_CHUNK as u64;
+                continue;
+            }
+
+            let last = chunk[RUN_SCAN_CHUNK - 1];
+            let mut tail = 1usize;
+            while tail < RUN_SCAN_CHUNK && chunk[RUN_SCAN_CHUNK - 1 - tail] == last {
+                tail += 1;
+            }
+
+            if current_length <= safe_prefix_len {
+                short_runs += transitions;
+            } else {
+                let mut prefix = 0usize;
+                while prefix < RUN_SCAN_CHUNK && chunk[prefix] == prev {
+                    prefix += 1;
+                }
+                on_run(current_length + prefix as u64);
+                short_runs += transitions - 1;
+            }
+
+            prev = last;
+            current_length = tail as u64;
+        }
+    }
+
+    for &value in rest {
         if value != prev {
-            accumulate_run_length_entries(current_length, max_segment_values, &mut entries);
+            on_run(current_length);
             prev = value;
             current_length = 1;
         } else {
             current_length += 1;
         }
     }
-    accumulate_run_length_entries(current_length, max_segment_values, &mut entries);
+    on_run(current_length);
 
+    short_runs
+}
+
+fn collect_run_length_entries_from_slice<T: PartialEq + Copy>(
+    values: &[T],
+    max_segment_values: Option<u64>,
+) -> [u64; 3] {
+    let mut entries = [0u64; 3];
+    let fast_limit = max_segment_values
+        .unwrap_or(u64::MAX)
+        .max(1)
+        .min(u8::MAX as u64);
+    let short_runs = scan_run_lengths_chunked(values, fast_limit, |run_length| {
+        accumulate_run_length_entries(run_length, max_segment_values, &mut entries);
+    });
+    for total in &mut entries {
+        *total = total.saturating_add(short_runs);
+    }
     entries
 }
 
@@ -3915,6 +3974,181 @@ mod tests {
         accumulate_run_length_entries(300, Some(*MAX_MINIBLOCK_VALUES), &mut entries);
         let (width, _) = select_run_length_width_from_entries(&entries, 32).unwrap();
         assert_eq!(width, RunLengthWidth::U16);
+    }
+
+    #[test]
+    fn test_collect_run_length_entries_chunked_matches_reference() {
+        fn reference<T: PartialEq + Copy>(
+            values: &[T],
+            max_segment_values: Option<u64>,
+        ) -> [u64; 3] {
+            let Some((&first, rest)) = values.split_first() else {
+                return [0; 3];
+            };
+            let mut entries = [0u64; 3];
+            let mut prev = first;
+            let mut len = 1u64;
+            for &value in rest {
+                if value != prev {
+                    accumulate_run_length_entries(len, max_segment_values, &mut entries);
+                    prev = value;
+                    len = 1;
+                } else {
+                    len += 1;
+                }
+            }
+            accumulate_run_length_entries(len, max_segment_values, &mut entries);
+            entries
+        }
+
+        fn check_all_limits<T: PartialEq + Copy + std::fmt::Debug>(values: &[T], label: &str) {
+            let limits = [
+                None,
+                Some(0),
+                Some(1),
+                Some(63),
+                Some(64),
+                Some(65),
+                Some(254),
+                Some(255),
+                Some(256),
+                Some(1024),
+            ];
+            for limit in limits {
+                assert_eq!(
+                    collect_run_length_entries_from_slice(values, limit),
+                    reference(values, limit),
+                    "mismatch for {label} with max_segment_values={limit:?}"
+                );
+            }
+        }
+
+        // Empty and tiny inputs
+        check_all_limits::<u32>(&[], "empty");
+        check_all_limits(&[7u32], "single");
+        check_all_limits(&[7u32, 7], "pair_eq");
+        check_all_limits(&[7u32, 8], "pair_ne");
+
+        // Chunk and u8::MAX boundary lengths
+        for len in [63, 64, 65, 127, 128, 129, 254, 255, 256, 257, 513] {
+            let all_eq = vec![42u16; len];
+            check_all_limits(&all_eq, &format!("all_eq_{len}"));
+            let all_unique: Vec<u32> = (0..len as u32).collect();
+            check_all_limits(&all_unique, &format!("all_unique_{len}"));
+            let alternating: Vec<u8> = (0..len).map(|i| (i & 1) as u8).collect();
+            check_all_limits(&alternating, &format!("alternating_{len}"));
+        }
+
+        // Chunk starts with a transition followed by an all-equal chunk
+        let mut head_flip = vec![1u32; 1];
+        head_flip.extend(std::iter::repeat_n(2u32, 64));
+        check_all_limits(&head_flip, "head_flip_then_equal_64");
+
+        // Long run crossing multiple chunks, then short runs, then another long run
+        let mut mixed = vec![10u64; 300];
+        mixed.extend(0u64..150);
+        mixed.extend(std::iter::repeat_n(999u64, 200));
+        check_all_limits(&mixed, "mixed_long_short_long");
+
+        // Pseudo-random multi-width sequences across chunk boundaries
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for avg_run in [1usize, 4, 16, 80, 300] {
+            let mut vals = Vec::with_capacity(1000);
+            let mut v = 0u64;
+            while vals.len() < 1000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let run_len = if avg_run == 1 {
+                    1
+                } else {
+                    1 + (state as usize % (avg_run * 2 - 1))
+                };
+                v = v.wrapping_add(1);
+                let take = run_len.min(1000 - vals.len());
+                vals.extend(std::iter::repeat_n(v, take));
+            }
+            check_all_limits(&vals, &format!("random_u64_avg_{avg_run}"));
+            let vals_u8: Vec<u8> = vals.iter().map(|&x| x as u8).collect();
+            check_all_limits(&vals_u8, &format!("random_u8_avg_{avg_run}"));
+            let vals_u16: Vec<u16> = vals.iter().map(|&x| x as u16).collect();
+            check_all_limits(&vals_u16, &format!("random_u16_avg_{avg_run}"));
+            let vals_u32: Vec<u32> = vals.iter().map(|&x| x as u32).collect();
+            check_all_limits(&vals_u32, &format!("random_u32_avg_{avg_run}"));
+        }
+    }
+
+    #[test]
+    fn test_select_miniblock_run_length_width_chunked_matches_reference() {
+        fn make_block(values: &[u32]) -> FixedWidthDataBlock {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            FixedWidthDataBlock {
+                bits_per_value: 32,
+                data: LanceBuffer::from(bytes),
+                num_values: values.len() as u64,
+                block_info: BlockInfo::default(),
+            }
+        }
+
+        fn ref_select(
+            values: &[u32],
+            full_limit: u64,
+            composite_limit: u64,
+        ) -> (RunLengthWidth, u128, u64) {
+            let mut full = [0u64; 3];
+            let mut composite = [0u64; 3];
+            if let Some((&first, rest)) = values.split_first() {
+                let mut prev = first;
+                let mut len = 1u64;
+                let mut add = |run_len| {
+                    accumulate_run_length_entries(run_len, Some(full_limit), &mut full);
+                    accumulate_run_length_entries(run_len, Some(composite_limit), &mut composite);
+                };
+                for &v in rest {
+                    if v == prev {
+                        len += 1;
+                    } else {
+                        add(len);
+                        prev = v;
+                        len = 1;
+                    }
+                }
+                add(len);
+            }
+            let (width, bytes) = select_run_length_width_from_entries(&full, 32).unwrap();
+            if width == RunLengthWidth::U8 || full_limit == composite_limit {
+                (width, bytes, full_limit)
+            } else {
+                let (width, bytes) = select_run_length_width_from_entries(&composite, 32).unwrap();
+                (width, bytes, composite_limit)
+            }
+        }
+
+        let cases = vec![
+            vec![],
+            vec![1],
+            (0..500u32).collect::<Vec<_>>(),
+            vec![9u32; 4096],
+            {
+                let mut v = vec![5u32; 300];
+                v.extend(0..200u32);
+                v.extend(std::iter::repeat_n(99u32, 300));
+                v
+            },
+        ];
+        for values in &cases {
+            let block = make_block(values);
+            for (full_limit, composite_limit) in
+                [(4096, 2048), (2048, 2048), (255, 64), (255, 63), (50, 50)]
+            {
+                assert_eq!(
+                    select_miniblock_run_length_width(&block, full_limit, composite_limit).unwrap(),
+                    ref_select(values, full_limit, composite_limit),
+                    "mismatch for len={} limits=({full_limit}, {composite_limit})",
+                    values.len()
+                );
+            }
+        }
     }
 
     // ========== Round-trip Tests for Different Types ==========
