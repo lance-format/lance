@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod fragment_lookup;
 mod offset_deletions;
 
 use std::num::NonZeroU32;

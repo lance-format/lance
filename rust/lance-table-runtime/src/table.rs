@@ -898,7 +898,10 @@ impl<'a> TableView<'a> {
 
     /// Look up the fragment with `id` in the manifest.
     pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
-        if !u32::try_from(id).is_ok_and(|id| self.state.fragment_bitmap.contains(id)) {
+        let id_u32 = u32::try_from(id).ok()?;
+        if self.state.is_same_manifest(self.manifest)
+            && !self.state.fragment_bitmap.contains(id_u32)
+        {
             return None;
         }
         self.manifest.find_present_fragment(id)
@@ -911,16 +914,27 @@ impl<'a> TableView<'a> {
         &'b self,
         ids: &'b [u32],
     ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        ids.iter().map(|&id| {
-            if !self.state.fragment_bitmap.contains(id) {
-                return None;
+        let use_fragment_bitmap = self.state.is_same_manifest(self.manifest);
+        let allow_rank_shortcut = use_fragment_bitmap
+            && self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize;
+        ids.iter().map(move |&id| {
+            if use_fragment_bitmap {
+                if !self.state.fragment_bitmap.contains(id) {
+                    return None;
+                }
+                if allow_rank_shortcut {
+                    let index = self.state.fragment_bitmap.rank(id) as usize - 1;
+                    if let Some(fragment) = self
+                        .manifest
+                        .fragments
+                        .get(index)
+                        .filter(|fragment| fragment.id == u64::from(id))
+                    {
+                        return Some(fragment);
+                    }
+                }
             }
-            let index = self.state.fragment_bitmap.rank(id) as usize - 1;
-            self.manifest
-                .fragments
-                .get(index)
-                .filter(|fragment| fragment.id == u64::from(id))
-                .or_else(|| self.manifest.find_present_fragment(u64::from(id)))
+            self.manifest.find_present_fragment(u64::from(id))
         })
     }
 
