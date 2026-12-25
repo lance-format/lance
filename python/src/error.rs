@@ -23,12 +23,16 @@ use lance::Error as LanceError;
 
 /// Return the `retryable` flag for a commit-conflict error.
 ///
-/// Mirrors the Rust conflict contract: `RetryableCommitConflict` and
-/// `CommitConflict` (commit-step retries exhausted, safe to retry) are
-/// retryable; `IncompatibleTransaction` (a conflict retrying cannot fix) is not.
+/// Mirrors the Rust conflict contract: `RetryableCommitConflict`,
+/// `CommitConflict` (commit-step retries exhausted, safe to retry) and
+/// `TooMuchWriteContention` (conflict retries or `retry_timeout` exhausted)
+/// are retryable; `IncompatibleTransaction` (a conflict retrying cannot fix)
+/// is not.
 fn commit_conflict_retryable(err: &LanceError) -> bool {
     match err {
-        LanceError::RetryableCommitConflict { .. } | LanceError::CommitConflict { .. } => true,
+        LanceError::RetryableCommitConflict { .. }
+        | LanceError::CommitConflict { .. }
+        | LanceError::TooMuchWriteContention { .. } => true,
         LanceError::IncompatibleTransaction { .. } => false,
         _ => false,
     }
@@ -56,6 +60,7 @@ pub(crate) fn io_or_commit_conflict(err: LanceError) -> PyErr {
     match err.find_root() {
         root @ (LanceError::RetryableCommitConflict { .. }
         | LanceError::CommitConflict { .. }
+        | LanceError::TooMuchWriteContention { .. }
         | LanceError::IncompatibleTransaction { .. }) => {
             Python::attach(|py| commit_conflict_error(py, root, commit_conflict_retryable(root)))
         }
@@ -137,6 +142,7 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
             LanceError::Timeout { .. } => Err(PyTimeoutError::new_err(err.to_string())),
             root @ (LanceError::RetryableCommitConflict { .. }
             | LanceError::CommitConflict { .. }
+            | LanceError::TooMuchWriteContention { .. }
             | LanceError::IncompatibleTransaction { .. }) => {
                 let retryable = commit_conflict_retryable(root);
                 Python::attach(|py| Err(commit_conflict_error(py, root, retryable)))
@@ -174,6 +180,7 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
             LanceError::Timeout { .. } => Err(PyTimeoutError::new_err(err.to_string())),
             root @ (LanceError::RetryableCommitConflict { .. }
             | LanceError::CommitConflict { .. }
+            | LanceError::TooMuchWriteContention { .. }
             | LanceError::IncompatibleTransaction { .. }) => {
                 let retryable = commit_conflict_retryable(root);
                 Python::attach(|py| Err(commit_conflict_error(py, root, retryable)))
