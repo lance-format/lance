@@ -110,13 +110,17 @@ class Tags:
         self._ds = dataset
 
     def observe(self, tag: str) -> TagSnapshot:
-        """Read a tag and retain its generation while deciding whether to promote it.
+        """Read a tag and retain its generation for a later update or deletion.
 
         Inspect ``contents``, then call ``update(reference)`` to retain metadata or
         ``publish(target, metadata)`` to replace it together with the reference.
         Pass a checked-out LanceDataset from the same table and keep it unchanged
         during validation and publication. An empty dict clears the metadata.
-        An intervening write or deletion raises ValueError at update. Call ``close()``
+        On supported local Unix filesystems, ``release.delete()`` removes only
+        the observed generation. Other stores raise NotImplementedError on
+        deletion and leave the tag intact. Deletion consumes the observation
+        even on failure. Check the current tag after an I/O error.
+        An intervening write or deletion raises ValueError. Call ``close()``
         to abandon an observation and release its local file descriptor.
         Observations are process-local. Native memory, supported Unix filesystems,
         and native GCS and Azure using the default HTTP transport support them.

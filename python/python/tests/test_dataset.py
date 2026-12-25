@@ -2278,6 +2278,44 @@ def test_observed_tag_promotion():
     with pytest.raises(ValueError, match="closed"):
         fresh.update(1)
 
+    retirement = ds.tags.observe("release")
+    with pytest.raises(NotImplementedError, match="release"):
+        retirement.delete()
+    with pytest.raises(ValueError, match="closed"):
+        retirement.delete()
+    assert peer.tags.get_version("release") == 2
+
+
+def test_observed_tag_deletion_preserves_new_pin(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    ds.tags.create("release", 1)
+    try:
+        old = ds.tags.observe("release")
+    except NotImplementedError:
+        # The local mount does not support inode coordination.
+        assert ds.tags.get_version("release") == 1
+        return
+
+    peer = lance.dataset(tmp_path)
+    peer.insert(pa.table({"id": [3]}))
+    peer.tags.update("release", 2)
+    peer.insert(pa.table({"id": [4]}))
+    with pytest.raises(ValueError, match="release changed"):
+        old.delete()
+    with pytest.raises(ValueError, match="closed"):
+        old.delete()
+
+    peer.expire_versions(before_version=3, error_if_tagged_old_versions=False)
+    assert [v["version"] for v in peer.versions()] == [2, 3]
+    assert lance.dataset(tmp_path, version="release").count_rows() == 3
+    current = peer.tags.observe("release")
+    current.delete()
+    with pytest.raises(ValueError, match="closed"):
+        current.update(3)
+    current.close()
+    peer.expire_versions(before_version=3)
+    assert [v["version"] for v in peer.versions()] == [3]
+
 
 def test_observed_tag_publication():
     uri = f"shared-memory://publish-{uuid.uuid4()}/table"

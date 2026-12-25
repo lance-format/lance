@@ -193,7 +193,7 @@ pub struct Tags<'a> {
 /// A single-use observation of one canonical tag in one dataset.
 ///
 /// The snapshot holds no lock while the caller validates a release. On supported
-/// local filesystems it retains one file descriptor until updated or dropped.
+/// local filesystems it retains one file descriptor until consumed or dropped.
 pub struct TagSnapshot {
     refs: Refs,
     name: String,
@@ -205,6 +205,36 @@ impl TagSnapshot {
     /// The tag contents read alongside the storage precondition.
     pub fn contents(&self) -> &TagContents {
         &self.contents
+    }
+
+    /// Delete the tag only if it still has the observed generation.
+    ///
+    /// Only supported native Unix filesystems can delete by generation.
+    /// All writers must use Lance's inode coordination. Other stores return
+    /// [`Error::NotSupported`] without deleting the tag, even when they
+    /// support conditional updates. A changed or missing tag returns
+    /// [`Error::RefConflict`]. Inspect the tag again after an I/O error.
+    ///
+    /// ```
+    /// # async fn retire(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let release = refs.tags().observe("release").await?;
+    /// if release.contents().version == 1 {
+    ///     release.delete().await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete(self) -> Result<()> {
+        // A conditional PUT token alone cannot guard a DELETE.
+        #[cfg(unix)]
+        if let TagUpdate::Local(local) = self.update {
+            return delete_local_tag(local, &self.name).await;
+        }
+        Err(Error::not_supported(format!(
+            "configured {} store cannot delete tag {} by generation",
+            self.refs.storage.scheme(),
+            self.name
+        )))
     }
 
     /// Publish the reference if the tag still has its observed generation.
@@ -508,10 +538,7 @@ impl Tags<'_> {
             .await
             .map_err(|e| tag_io_error(e.into(), tag))?
         {
-            return local.publish(None).await.map_err(|e| match e.kind() {
-                ErrorKind::WouldBlock => tag_conflict(tag),
-                _ => e.into(),
-            });
+            return delete_local_tag(local, tag).await;
         }
         self.require_existing(tag, &path).await?;
         store.delete(&path).await.map_err(Into::into)
@@ -756,6 +783,17 @@ fn tag_conflict(tag: &str) -> Error {
     Error::RefConflict {
         message: format!("tag {tag} changed during mutation"),
     }
+}
+
+#[cfg(unix)]
+async fn delete_local_tag(local: lance_io::storage::LocalFileMutation, tag: &str) -> Result<()> {
+    local
+        .publish(None)
+        .await
+        .map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock => tag_conflict(tag),
+            _ => error.into(),
+        })
 }
 
 #[cfg(unix)]
