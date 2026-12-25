@@ -206,7 +206,8 @@ async fn full_listing_page(
     });
     let prefix = list_prefix(dir);
     let mut children = Vec::new();
-    let mut resume = options.page_token.as_deref();
+    let resume = options.page_token.as_deref();
+    let mut matches_marker = false;
     while let Some(page) = pages.try_next().await? {
         for entry in page.entries {
             // A mounted directory's own marker can be named by its physical
@@ -223,17 +224,20 @@ async fn full_listing_page(
                     .strip_suffix(token.trim_end_matches('/'))
                     .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
             {
-                resume = None;
+                matches_marker = true;
             }
             if let Some(child) = keyed_child(entry, prefix.as_deref()) {
                 children.push(child);
             }
         }
     }
-    children.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    if let Some(resume) = resume {
-        children.retain(|child| child.key.as_str() > resume);
+    // An emitted child cursor takes precedence over a marker with the same suffix.
+    if let Some(token) = resume
+        && (!matches_marker || children.iter().any(|child| child.key == token))
+    {
+        children.retain(|child| child.key.as_str() > token);
     }
+    children.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     let total = children.len();
     children.truncate(options.limit.unwrap_or(total).min(total));
     // The last key this page took, so a page that took nothing ends the listing rather than
