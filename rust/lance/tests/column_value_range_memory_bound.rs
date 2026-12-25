@@ -119,6 +119,23 @@ impl OpenProbe {
         }
     }
 
+    async fn delay_slow_segment(&self, path: &Path, is_head: bool) -> bool {
+        let slow = self
+            .slow_uuid
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|uuid| path.as_ref().contains(uuid));
+        if slow && (!is_head || self.slow_on_head) && self.slow_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.slow_ms)).await;
+            self.slow_saw_other_completed.fetch_max(
+                self.other_completed.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
+        slow
+    }
+
     fn reset(&self) {
         self.in_flight.store(0, Ordering::SeqCst);
         self.peak_gets.store(0, Ordering::SeqCst);
@@ -158,75 +175,21 @@ impl StorageBackend for ProbedStore {
         self.store.capabilities()
     }
     async fn stat(&self, path: &Path, options: StatOptions) -> StoreResult<Metadata> {
-        let is_zonemap_path = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
-        let is_zonemap = is_zonemap_path && false;
-        let is_slow_seg = is_zonemap_path
-            && self
-                .probe
-                .slow_uuid
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|uuid| path.as_ref().contains(uuid));
-        if is_slow_seg && (self.probe.slow_on_head) && self.probe.slow_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.probe.slow_ms)).await;
-            self.probe.slow_saw_other_completed.fetch_max(
-                self.probe.other_completed.load(Ordering::SeqCst),
-                Ordering::SeqCst,
-            );
+        if path.filename() != Some(ZONEMAP_INDEX_FILENAME) {
+            return self.store.stat(path, options).await;
         }
-        if !is_zonemap {
-            let res = self.store.stat(path, options).await;
-            if is_zonemap_path && !is_slow_seg {
-                self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
-            }
-            return res;
-        }
-        self.probe.total_gets.fetch_add(1, Ordering::SeqCst);
-        let cur = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.probe.peak_gets.fetch_max(cur, Ordering::SeqCst);
-        if self.probe.hold_until > 1 {
-            let _ = tokio::time::timeout(Duration::from_millis(self.probe.hold_ms), async {
-                while self.probe.peak_gets.load(Ordering::SeqCst) < self.probe.hold_until {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await;
-        } else if self.probe.hold_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.probe.hold_ms)).await;
-        }
+        let is_slow_seg = self.probe.delay_slow_segment(path, true).await;
         let res = self.store.stat(path, options).await;
-        self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
         if !is_slow_seg {
             self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
         }
         res
     }
     async fn read(&self, path: &Path, options: ReadOptions) -> StoreResult<ReadResponse> {
-        let is_zonemap_path = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
-        let is_zonemap = is_zonemap_path;
-        let is_slow_seg = is_zonemap_path
-            && self
-                .probe
-                .slow_uuid
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|uuid| path.as_ref().contains(uuid));
-        if is_slow_seg && (true || self.probe.slow_on_head) && self.probe.slow_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.probe.slow_ms)).await;
-            self.probe.slow_saw_other_completed.fetch_max(
-                self.probe.other_completed.load(Ordering::SeqCst),
-                Ordering::SeqCst,
-            );
+        if path.filename() != Some(ZONEMAP_INDEX_FILENAME) {
+            return self.store.read(path, options).await;
         }
-        if !is_zonemap {
-            let res = self.store.read(path, options).await;
-            if is_zonemap_path && !is_slow_seg {
-                self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
-            }
-            return res;
-        }
+        let is_slow_seg = self.probe.delay_slow_segment(path, false).await;
         self.probe.total_gets.fetch_add(1, Ordering::SeqCst);
         let cur = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.probe.peak_gets.fetch_max(cur, Ordering::SeqCst);

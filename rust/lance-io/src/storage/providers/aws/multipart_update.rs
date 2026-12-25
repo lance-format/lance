@@ -267,7 +267,7 @@ impl MultipartUpdate {
             writer.close().await
         }
         .await;
-        let (_, meta) = pending.staged(result).await.map_err(map_error)?;
+        let meta = pending.staged(result).await.map_err(map_error)?;
         Ok(object_store::PutResult {
             e_tag: meta.etag().map(str::to_owned),
             version: meta.version().map(str::to_owned),
@@ -310,9 +310,12 @@ impl<T: Send + 'static> PendingUpload<T> {
     }
 
     // Disarm before sending completion. A cancelled completion can have landed.
-    pub(super) async fn staged<R, E>(mut self, result: Result<R, E>) -> Result<(T, R), E> {
+    pub(super) async fn staged<R, E>(mut self, result: Result<R, E>) -> Result<R, E> {
         match result {
-            Ok(value) => Ok((self.resource.take().expect("upload is active"), value)),
+            Ok(value) => {
+                self.resource = None;
+                Ok(value)
+            }
             Err(error) => {
                 if let Some(abort) = self.abort_task() {
                     let _ = abort.await;

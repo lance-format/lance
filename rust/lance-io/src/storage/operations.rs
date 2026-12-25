@@ -86,19 +86,35 @@ pub(super) async fn children(
     Ok(result)
 }
 
+fn outcome_count_error(expected: usize, actual: usize) -> Error {
+    Error::Io {
+        status: None,
+        retryable: false,
+        source: format!("delete outcome count mismatch: expected {expected}, got {actual}").into(),
+    }
+}
+
+pub(super) async fn delete_batch(
+    store: &dyn StorageBackend,
+    targets: &[DeleteTarget],
+) -> Result<DeleteReport> {
+    let report = store.delete(targets).await?;
+    if report.outcomes.len() != targets.len() {
+        return Err(outcome_count_error(targets.len(), report.outcomes.len()));
+    }
+    Ok(report)
+}
+
 pub(super) async fn delete_one(store: &dyn StorageBackend, target: DeleteTarget) -> Result<()> {
     let report = store.delete(&[target]).await?;
     if let Some(error) = report.request_error {
         return Err(error);
     }
-    if report.outcomes.len() != 1 {
-        return Err(invalid_input("expected exactly one deletion result"));
-    }
-    report
+    let [outcome] = report
         .outcomes
-        .into_iter()
-        .next()
-        .ok_or_else(|| invalid_input("missing deletion result"))?
+        .try_into()
+        .map_err(|outcomes: Vec<_>| outcome_count_error(1, outcomes.len()))?;
+    outcome
 }
 
 pub(super) fn delete_objects(
@@ -120,20 +136,14 @@ pub(super) fn delete_objects(
                     }
                 }
                 if !targets.is_empty() {
-                    match store.delete(&targets).await {
+                    match delete_batch(store.as_ref(), &targets).await {
                         Ok(report) => {
                             if let Some(error) = report.request_error {
                                 output.push(Err(error))
                             }
-                            if report.outcomes.len() != targets.len() {
-                                output.push(Err(invalid_input(
-                                    "incorrect number of deletion results",
-                                )));
-                            } else {
-                                for (target, outcome) in targets.into_iter().zip(report.outcomes) {
-                                    if let DeleteTarget::Object(path) = target {
-                                        output.push(outcome.map(|_| path));
-                                    }
+                            for (target, outcome) in targets.into_iter().zip(report.outcomes) {
+                                if let DeleteTarget::Object(path) = target {
+                                    output.push(outcome.map(|_| path));
                                 }
                             }
                         }

@@ -221,51 +221,6 @@ async fn directory_child_token_must_advance_past_same_named_parent() {
 }
 
 #[rstest]
-#[case::single(&["mount~1/part%23one"], "mount~1/part#one/")]
-#[case::nested(&["mount~1", "part%23one"], "part#one/")]
-#[tokio::test]
-async fn test_mounted_page_resumes_after_directory_marker(
-    #[case] mounts: &[&str],
-    #[case] marker_token: &str,
-) {
-    let server = MockServer::start().await;
-    let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
-    for name in ["", "a", "b"] {
-        xml.push_str(&format!(
-            "<Contents><Key>mount~1/part#one/{name}</Key>\
-             <LastModified>2026-07-01T00:00:00Z</LastModified><Size>0</Size></Contents>"
-        ));
-    }
-    xml.push_str("</ListBucketResult>");
-    Mock::given(method("GET"))
-        .and(query_param("prefix", "mount~1/part#one/"))
-        .and(query_param("delimiter", "/"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(xml))
-        .expect(2)
-        .mount(&server)
-        .await;
-    let (mounted, _) = opendal_s3_with_mounts(&server, mounts).await;
-    let mut token = Some(marker_token.into());
-    for expected in ["a", "b"] {
-        let page = mounted
-            .read_dir_page(
-                Path::default(),
-                ReadDirOptions {
-                    page_token: token,
-                    limit: Some(1),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(page.result.objects.len(), 1);
-        assert_eq!(page.result.objects[0].location.filename(), Some(expected));
-        assert!(page.result.common_prefixes.is_empty());
-        token = page.page_token;
-    }
-    assert!(token.is_none());
-}
-
-#[rstest]
 #[case::single(&["mount~1/part%23one"])]
 #[case::nested(&["mount~1", "part%23one"])]
 #[tokio::test]

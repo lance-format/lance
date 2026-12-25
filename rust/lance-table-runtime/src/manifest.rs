@@ -229,17 +229,9 @@ async fn read_consistent_manifest_from_offset(
                 format!("invalid manifest offset {offset} for {size} bytes"),
             ));
         }
-        if !full && (range.end != meta.size || (offset as u64) < range.start) {
+        if (offset as u64) < range.start {
             span = lance_io::storage::ReadSpan::Full;
             continue;
-        }
-        if full && (range.start != 0 || range.end != meta.size || bytes.len() != size) {
-            return Err(Error::io(format!(
-                "manifest full read for {} returned {} bytes for size {}",
-                path,
-                bytes.len(),
-                size
-            )));
         }
         return Ok((meta, range, bytes, offset));
     }

@@ -197,20 +197,6 @@ impl fmt::Display for OpendalStore {
     }
 }
 
-fn normalize_delimited_location(
-    location: &Path,
-    prefix: Option<&Path>,
-) -> object_store::Result<Path> {
-    if prefix.is_none_or(|prefix| location.prefix_matches(prefix)) {
-        return Ok(location.clone());
-    }
-
-    Path::from_url_path(location.as_ref()).map_err(|source| object_store::Error::Generic {
-        store: "OpendalStore",
-        source: Box::new(source),
-    })
-}
-
 fn has_invalid_utf8_escape(path: &Path) -> bool {
     matches!(
         Path::from_url_path(path),
@@ -463,7 +449,12 @@ impl OSObjectStore for OpendalStore {
             if let Some(parent) = prefix
                 && !object.location.prefix_matches(parent)
             {
-                let restored = normalize_delimited_location(&object.location, prefix)?;
+                let restored = Path::from_url_path(object.location.as_ref()).map_err(|source| {
+                    object_store::Error::Generic {
+                        store: "OpendalStore",
+                        source: Box::new(source),
+                    }
+                })?;
                 if let Some(name) = restored.parts().next_back() {
                     object.location = if has_invalid_utf8_escape(parent) {
                         parent.clone().join(name)

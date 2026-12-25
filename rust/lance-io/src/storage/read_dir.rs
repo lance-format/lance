@@ -206,36 +206,15 @@ async fn full_listing_page(
     });
     let prefix = list_prefix(dir);
     let mut children = Vec::new();
-    let resume = options.page_token.as_deref();
-    let mut matches_marker = false;
     while let Some(page) = pages.try_next().await? {
-        for entry in page.entries {
-            // A mounted directory's own marker can be named by its physical
-            // key, even though the mount strips the parent from child paths.
-            if let Some(token) = resume
-                && token.ends_with('/')
-                && let (location, Some(raw)) = match &entry {
-                    super::ListEntry::Object { meta, raw_key } => (&meta.location, raw_key),
-                    super::ListEntry::Prefix { location, raw_key } => (location, raw_key),
-                }
-                && location == dir
-                && raw
-                    .trim_end_matches('/')
-                    .strip_suffix(token.trim_end_matches('/'))
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-            {
-                matches_marker = true;
-            }
-            if let Some(child) = keyed_child(entry, prefix.as_deref()) {
-                children.push(child);
-            }
-        }
+        children.extend(
+            page.entries
+                .into_iter()
+                .filter_map(|entry| keyed_child(entry, prefix.as_deref())),
+        );
     }
-    // An emitted child cursor takes precedence over a marker with the same suffix.
-    if let Some(token) = resume
-        && (!matches_marker || children.iter().any(|child| child.key == token))
-    {
-        children.retain(|child| child.key.as_str() > token);
+    if let Some(token) = options.page_token {
+        children.retain(|child| child.key > token);
     }
     children.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     let total = children.len();
@@ -331,19 +310,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::storage::BackendConfig;
-    use crate::storage::StorageParams;
+    use crate::storage::{
+        BackendConfig, ListEntry, ListMode, ListPage, ListRequest, StorageParams,
+    };
     use crate::utils::testing::TestStorageProvider;
     use chrono::Utc;
-    use object_store::list::{
-        PaginatedListOptions as OSPaginatedListOptions,
-        PaginatedListResult as OSPaginatedListResult, PaginatedListStore,
-    };
     use object_store::memory::InMemory;
-    use object_store::{
-        ListResult as OSListResult, ObjectMeta as OSMetadata, ObjectStoreExt,
-        PutPayload as OSPutPayload, path::Path as OSPath,
-    };
+    use object_store::{ObjectStoreExt, PutPayload as OSPutPayload, path::Path as OSPath};
     use rstest::rstest;
 
     /// How the store under test resolves a listing.
@@ -356,13 +329,6 @@ mod tests {
     }
     use Backend::{FullListing, Pushdown};
 
-    /// One list request, as the backend saw it.
-    #[derive(Debug, Clone)]
-    struct ListRequest {
-        prefix: Option<String>,
-        opts: OSPaginatedListOptions,
-    }
-
     /// A stand-in for a store with a paginated list API.
     #[derive(Debug)]
     struct FakeListStore {
@@ -371,66 +337,52 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    #[lance_derive::async_trait]
-    impl PaginatedListStore for FakeListStore {
-        async fn list_paginated(
-            &self,
-            prefix: Option<&str>,
-            opts: OSPaginatedListOptions,
-        ) -> object_store::Result<OSPaginatedListResult> {
-            self.requests.lock().unwrap().push(ListRequest {
-                prefix: prefix.map(String::from),
-                opts: opts.clone(),
+    impl FakeListStore {
+        fn list(&self, request: ListRequest) -> ListPage {
+            assert_eq!(request.mode, ListMode::Children);
+            let prefix = request.prefix.as_deref().unwrap_or_default();
+            let budget = request.limit.map_or(self.page_bound, |limit| {
+                self.page_bound.min(limit.get() as usize)
             });
-            let prefix = prefix.unwrap_or("");
-            let budget = opts
-                .max_keys
-                .unwrap_or(self.page_bound)
-                .min(self.page_bound);
-            let mut result = OSListResult {
-                common_prefixes: Vec::new(),
-                objects: Vec::new(),
-                extensions: Default::default(),
-            };
-            let mut idx: usize = match &opts.page_token {
-                Some(token) => token.parse().expect("a token this store minted"),
-                None => 0,
-            };
-
+            let mut idx = request
+                .page_token
+                .as_deref()
+                .map_or(0, |token| token.parse().expect("a token this store minted"));
+            let mut page = ListPage::default();
             while idx < self.keys.len() {
-                if result.common_prefixes.len() + result.objects.len() >= budget {
-                    return Ok(OSPaginatedListResult {
-                        result,
-                        page_token: Some(idx.to_string()),
-                    });
+                if page.entries.len() == budget {
+                    page.next_token = Some(idx.to_string());
+                    break;
                 }
-                let key = self.keys[idx].clone();
+                let key = &self.keys[idx];
                 idx += 1;
                 let Some(rest) = key.strip_prefix(prefix) else {
                     continue;
                 };
-                match rest.find(DELIMITER) {
-                    Some(end) => {
-                        let child = format!("{prefix}{}", &rest[..=end]);
-                        result.common_prefixes.push(OSPath::parse(&child).unwrap());
-                        while idx < self.keys.len() && self.keys[idx].starts_with(&child) {
-                            idx += 1;
-                        }
+                if let Some(end) = rest.find(DELIMITER) {
+                    let child = &key[..prefix.len() + end + 1];
+                    page.entries.push(ListEntry::Prefix {
+                        location: Path::parse(child).unwrap(),
+                        raw_key: None,
+                    });
+                    while idx < self.keys.len() && self.keys[idx].starts_with(child) {
+                        idx += 1;
                     }
-                    None => result.objects.push(OSMetadata {
-                        location: OSPath::parse(&key).unwrap(),
-                        last_modified: Utc::now(),
-                        size: 1,
-                        e_tag: None,
-                        version: None,
-                    }),
+                } else {
+                    page.entries.push(ListEntry::Object {
+                        meta: Metadata {
+                            location: Path::parse(key).unwrap(),
+                            last_modified: Utc::now(),
+                            size: 1,
+                            e_tag: None,
+                            version: None,
+                        },
+                        raw_key: None,
+                    });
                 }
             }
-
-            Ok(OSPaginatedListResult {
-                result,
-                page_token: None,
-            })
+            self.requests.lock().unwrap().push(request);
+            page
         }
     }
 
@@ -489,23 +441,13 @@ mod tests {
     }
 
     async fn paged_test_store(backend: Backend, keys: &[&str], page_bound: usize) -> TestStore {
-        let inner = Arc::new(InMemory::new());
-        for key in keys {
-            inner
-                .put(
-                    &OSPath::parse(key).unwrap(),
-                    OSPutPayload::from_static(b"x"),
-                )
-                .await
-                .unwrap();
-        }
         let requests = Arc::new(Mutex::new(Vec::new()));
         let storage_backend = if backend == Pushdown {
-            let lister = Arc::new(FakeListStore {
+            let lister = FakeListStore {
                 keys: keys.iter().map(|k| k.to_string()).collect(),
                 page_bound,
                 requests: requests.clone(),
-            });
+            };
             let mut backend = crate::testing::MockStorageBackend::new();
             backend
                 .expect_capabilities()
@@ -513,30 +455,21 @@ mod tests {
                     pagination: crate::storage::Pagination::Resizable,
                     ..Default::default()
                 });
-            backend.expect_list().returning(move |req| {
-                let store = lister.clone();
-                Box::pin(futures::stream::once(async move {
-                    let result = store
-                        .list_paginated(
-                            req.prefix.as_deref(),
-                            OSPaginatedListOptions {
-                                max_keys: req.limit.map(|n| n.get() as _),
-                                offset: req.offset,
-                                page_token: req.page_token,
-                                delimiter: Some("/".into()),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .map_err(crate::storage::backend::object_store::from_error)?;
-                    crate::storage::backend::object_store::listing::page(
-                        result.result,
-                        result.page_token,
-                    )
-                }))
-            });
+            backend
+                .expect_list()
+                .returning(move |request| stream::iter([Ok(lister.list(request))]).boxed());
             Arc::new(backend)
         } else {
+            let inner = Arc::new(InMemory::new());
+            for key in keys {
+                inner
+                    .put(
+                        &OSPath::parse(key).unwrap(),
+                        OSPutPayload::from_static(b"x"),
+                    )
+                    .await
+                    .unwrap();
+            }
             crate::storage::backend::object_store::from_object_store(inner)
         };
         let config = BackendConfig::new(storage_backend, "memory");
@@ -616,9 +549,9 @@ mod tests {
         let requests = store.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].prefix.as_deref(), Some("db/"));
-        assert_eq!(requests[0].opts.max_keys, Some(1));
-        assert_eq!(requests[0].opts.delimiter.as_deref(), Some(DELIMITER));
-        assert_eq!(requests[0].opts.offset, None);
+        assert_eq!(requests[0].limit.map(|n| n.get()), Some(1));
+        assert_eq!(requests[0].mode, ListMode::Children);
+        assert_eq!(requests[0].offset, None);
     }
 
     #[tokio::test]

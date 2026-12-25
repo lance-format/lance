@@ -409,7 +409,7 @@ impl ConditionalS3Store {
             Ok::<_, object_store::Error>(parts)
         }
         .await;
-        let (_, parts) = pending.staged(result).await?;
+        let parts = pending.staged(result).await?;
         completion
             .complete_multipart(to, &upload_id, parts)
             .await
@@ -464,7 +464,7 @@ impl ConditionalS3Store {
             .buffered(update.concurrency)
             .try_collect()
             .await;
-        let (_, parts) = pending.staged(parts).await?;
+        let parts = pending.staged(parts).await?;
         completion.complete_multipart(path, &upload_id, parts).await
     }
 }

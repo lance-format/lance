@@ -58,6 +58,27 @@ pub enum ReadSpan {
     Range(Range<u64>),
     Suffix(u64),
 }
+
+impl ReadSpan {
+    /// Resolve the requested bytes against an object's size, clipping at EOF.
+    /// Empty ranges, ranges starting at or past EOF and zero-length suffixes are invalid.
+    ///
+    /// ```
+    /// use lance_io::storage::ReadSpan;
+    /// assert_eq!(ReadSpan::Range(2..8).resolve(5), Some(2..5));
+    /// assert_eq!(ReadSpan::Suffix(8).resolve(5), Some(0..5));
+    /// ```
+    pub fn resolve(&self, size: u64) -> Option<Range<u64>> {
+        match self {
+            Self::Full => Some(0..size),
+            Self::Range(range) if !range.is_empty() && range.start < size => {
+                Some(range.start..range.end.min(size))
+            }
+            Self::Suffix(n) if *n > 0 => Some(size.saturating_sub(*n)..size),
+            _ => None,
+        }
+    }
+}
 /// A validator that must hold for every request, including resumed reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadGuard {

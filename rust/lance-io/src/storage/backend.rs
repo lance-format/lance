@@ -101,7 +101,7 @@ impl Debug for ReadResponse {
 impl ReadResponse {
     /// Consume the response and verify its advertised byte count.
     pub async fn bytes(self) -> Result<Bytes> {
-        collect_body(self.range, self.body, &mut 0).await
+        collect_body(self.range, self.body).await
     }
 
     /// Stream the response without collecting it in memory.
@@ -113,7 +113,6 @@ impl ReadResponse {
 pub(crate) async fn collect_body(
     range: Range<u64>,
     body: BoxStream<'static, Result<Bytes>>,
-    observed: &mut u64,
 ) -> Result<Bytes> {
     let expected = range
         .end
@@ -129,12 +128,22 @@ pub(crate) async fn collect_body(
         .ok_or_else(|| Error::InvalidInput {
             source: format!("response of {expected} bytes cannot fit in a buffer").into(),
         })?;
+    collect_sized_body(size_hint, body, &mut 0, false).await
+}
+
+pub(crate) async fn collect_sized_body(
+    size: usize,
+    body: BoxStream<'static, Result<Bytes>>,
+    observed: &mut u64,
+    retry_overflow: bool,
+) -> Result<Bytes> {
+    let expected = size as u64;
     let mut stream = body.and_then(|chunk| {
         *observed = observed.saturating_add(chunk.len() as u64);
         futures::future::ready(if *observed > expected {
             Err(Error::Io {
                 status: None,
-                retryable: false,
+                retryable: retry_overflow,
                 source: format!("expected {expected} bytes, got {observed} before end of stream")
                     .into(),
             })
@@ -146,7 +155,7 @@ pub(crate) async fn collect_body(
     let bytes = match stream.try_next().await? {
         None => first,
         Some(second) => {
-            let mut buffer = BytesMut::with_capacity(size_hint.min(8 * 1024 * 1024));
+            let mut buffer = BytesMut::with_capacity(size.min(8 * 1024 * 1024));
             buffer.extend_from_slice(&first);
             buffer.extend_from_slice(&second);
             // Release consumed chunks instead of retaining a second complete body.
@@ -158,10 +167,10 @@ pub(crate) async fn collect_body(
         }
     };
     let actual = bytes.len() as u64;
-    if actual != expected {
+    if actual < expected {
         return Err(Error::Io {
             status: None,
-            retryable: actual < expected,
+            retryable: true,
             source: format!("expected {expected} bytes, got {actual}").into(),
         });
     }

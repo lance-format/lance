@@ -52,6 +52,14 @@ pub fn from_error(error: sdk::Error) -> Error {
 
 pub(super) fn at_path(error: sdk::Error, path: &str) -> Error {
     let response = response(&error);
+    with_response(error, path, response)
+}
+
+pub(super) fn with_response(
+    error: sdk::Error,
+    path: &str,
+    response: Option<(u16, String)>,
+) -> Error {
     let status = response.as_ref().map(|(code, _)| *code);
     #[cfg(feature = "aws")]
     if let Some((409, body)) = &response

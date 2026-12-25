@@ -218,7 +218,7 @@ async fn duplicate_deletes_keep_independent_outcomes() {
 
 #[cfg(feature = "aws")]
 #[tokio::test]
-async fn non_quiet_delete_requires_each_acknowledgement() {
+async fn missing_delete_acknowledgement_fails_the_batch() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -235,7 +235,13 @@ async fn non_quiet_delete_requires_each_acknowledgement() {
         .await
         .unwrap();
     assert!(
-        matches!(report.outcomes.as_slice(), [Ok(()), Err(Error::OutcomeUnknown { path, .. })] if path == "y"),
+        matches!(report.request_error, Some(Error::Io { .. })),
+        "{report:?}"
+    );
+    assert!(
+        matches!(report.outcomes.as_slice(),
+            [Err(Error::OutcomeUnknown { path: x, .. }), Err(Error::OutcomeUnknown { path: y, .. })]
+                if x == "x" && y == "y"),
         "{report:?}"
     );
 }

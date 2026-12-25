@@ -898,23 +898,18 @@ impl ForeignBackend {
 
         let meta = result.meta;
         if !is_head {
-            let expected = match &options.span {
-                ReadSpan::Full => 0..meta.size,
-                ReadSpan::Range(range) if !range.is_empty() && range.start < meta.size => {
-                    range.start..range.end.min(meta.size)
-                }
-                ReadSpan::Suffix(size) if *size > 0 => meta.size.saturating_sub(*size)..meta.size,
-                _ => {
-                    return Err(storage::Error::InvalidRange {
+            let expected =
+                options
+                    .span
+                    .resolve(meta.size)
+                    .ok_or_else(|| storage::Error::InvalidRange {
                         path: location.to_string(),
                         source: format!(
                             "invalid read span {:?} for {} bytes",
                             options.span, meta.size
                         )
                         .into(),
-                    });
-                }
-            };
+                    })?;
             if result.range != expected {
                 return Err(storage::Error::Io {
                     status: None,
