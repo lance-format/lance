@@ -34,7 +34,7 @@ use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{AnyQuery, LabelListQuery, SargableQuery};
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::MetricType;
-use lance_select::RowSetOps;
+use lance_select::{MaskDomain, RowSetOps};
 use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataFile, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
@@ -64,7 +64,7 @@ use crate::dataset::{
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
-use crate::index::vector::VectorIndexParams;
+use crate::index::vector::{VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode,
@@ -1610,7 +1610,7 @@ fn vec_query() -> Vec<f32> {
 
 /// 64-row two-fragment vector dataset with a single-partition IVF_FLAT index and no overlay.
 /// id=35 equals the query; every other base vector is orthogonal to and far from the query.
-async fn create_vector_index_dataset(stable_row_ids: bool) -> Dataset {
+async fn create_vector_index_dataset(stable_row_ids: bool, domain: MaskDomain) -> Dataset {
     let query = vec_query();
 
     let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(64);
@@ -1653,6 +1653,12 @@ async fn create_vector_index_dataset(stable_row_ids: bool) -> Dataset {
         .await
         .unwrap();
 
+    if domain == MaskDomain::RowAddress {
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+            .await
+            .unwrap();
+    }
     // Single-partition IVF_FLAT: the ANN searches every indexed row with exact distances.
     let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
     dataset
@@ -1667,12 +1673,14 @@ async fn create_vector_index_dataset(stable_row_ids: bool) -> Dataset {
 /// overlay, the index still believes id=35 is the query and has never seen id=40 near it.
 ///
 /// Overlaying fragment 1 (ids 32..64) is deliberate: a physical address diverges from the
-/// stable row id there, so both the ANN prefilter block and the flat re-score take must operate
-/// in the row-id domain when `stable_row_ids` is enabled.
-async fn create_vector_overlay_dataset(stable_row_ids: bool) -> Dataset {
+/// stable row id there, so mixing up the two domains would leak a stale hit.
+pub(in crate::dataset) async fn create_vector_overlay_dataset(
+    stable_row_ids: bool,
+    domain: MaskDomain,
+) -> Dataset {
     let query = vec_query();
     let far = vec![0.0_f32, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let dataset = create_vector_index_dataset(stable_row_ids).await;
+    let dataset = create_vector_index_dataset(stable_row_ids, domain).await;
 
     commit_overlay(
         dataset,
@@ -1719,7 +1727,7 @@ async fn test_vector_merge_preserves_indexed_overlays(
     #[values(false, true)] stable_row_ids: bool,
     #[values(false, true)] refresh_old: bool,
 ) {
-    let mut dataset = create_vector_index_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_index_dataset(stable_row_ids, MaskDomain::RowId).await;
     dataset.drop_index("vec_idx").await.unwrap();
     // Both sources must use the same trained model for a physical merge.
     let mut ivf = lance_index::vector::ivf::IvfBuildParams::new(1);
@@ -1831,7 +1839,7 @@ async fn test_vector_overlay_optimize_preserves_append_and_rebalancing(
     #[values(false, true)] stable_row_ids: bool,
     #[values(false, true)] overlay_on_new_fragment: bool,
 ) {
-    let mut dataset = create_vector_index_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_index_dataset(stable_row_ids, MaskDomain::RowId).await;
     dataset.drop_index("vec_idx").await.unwrap();
     let params = VectorIndexParams::with_ivf_flat_params(
         MetricType::L2,
@@ -1962,16 +1970,18 @@ async fn test_vector_overlay_optimize_preserves_append_and_rebalancing(
 
 /// A vector index masks overlays: a row whose vector was moved (by a newer overlay) away
 /// from the query is dropped from results, and a row moved *onto* the query is found by
-/// re-scoring its current vector on the flat path — even though the index never saw it.
-///
-/// Parametrized over `stable_row_ids` to cover the row-id domain for both block and re-score.
+/// re-scoring its current vector on the flat path, even though the index never saw it.
 #[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_ids(true, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
 async fn test_vector_index_rescore_on_overlay(
-    #[values(false, true)] stable_row_ids: bool,
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
     #[values(false, true)] has_deletion_hole: bool,
 ) {
-    let mut dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     if has_deletion_hole {
         dataset.delete("id = 34").await.unwrap();
     }
@@ -1998,12 +2008,16 @@ async fn test_vector_index_rescore_on_overlay(
 }
 
 #[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_ids(true, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
 async fn test_vector_refine_with_overlaid_scalar_prefilter(
-    #[values(false, true)] stable_row_ids: bool,
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
     #[values(false, true)] has_external_mask: bool,
 ) {
-    let mut dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     dataset
         .create_index(
             &["id"],
@@ -2027,12 +2041,14 @@ async fn test_vector_refine_with_overlaid_scalar_prefilter(
     for use_index in [false, true] {
         let mut scan = dataset.scan();
         if has_external_mask {
-            let row_id = if stable_row_ids {
-                40
+            // Block one live ANN candidate and one row that would re-enter
+            // through the flat re-score of the overlay.
+            let blocked = if stable_row_ids {
+                [32, 40]
             } else {
-                u64::from(RowAddress::new_from_parts(1, 8))
+                [0, 8].map(|offset| u64::from(RowAddress::new_from_parts(1, offset)))
             };
-            scan.with_row_id_prefilter(RowAddrMask::from_block([row_id].into_iter().collect()));
+            scan.with_row_id_prefilter(RowAddrMask::from_block(blocked.into_iter().collect()));
         }
         scan.nearest("vec", &arrow_array::Float32Array::from(vec_query()), 3)
             .unwrap()
@@ -2052,6 +2068,7 @@ async fn test_vector_refine_with_overlaid_scalar_prefilter(
         let ids = ids_from_batches(std::slice::from_ref(&batch));
         assert!(!ids.contains(&400));
         assert!(!ids.contains(&35));
+        assert_eq!(ids.contains(&32), !has_external_mask);
         answers.push((
             ids,
             batch["_distance"]
@@ -2073,7 +2090,7 @@ async fn test_vector_refine_with_overlaid_scalar_prefilter(
 #[rstest]
 #[tokio::test]
 async fn test_ranked_visibility_snapshots(#[values(false, true)] stable_row_ids: bool) {
-    let original = create_vector_index_dataset(stable_row_ids).await;
+    let original = create_vector_index_dataset(stable_row_ids, MaskDomain::RowId).await;
     let updated = commit_overlay(
         original.clone(),
         "snapshot_vector",
@@ -2117,20 +2134,97 @@ async fn test_ranked_visibility_snapshots(#[values(false, true)] stable_row_ids:
 /// be dropped, while id=40 (moved onto the query) is intentionally not re-scored — the same
 /// recall tradeoff `fast_search` already makes for unindexed data. A regression that moved the
 /// `overlay_block` computation inside the `!fast_search` guard would leak id=35's stale vector.
+#[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
-async fn test_vector_overlay_stale_dropped_under_fast_search() {
-    let dataset = create_vector_overlay_dataset(false).await;
+async fn test_vector_overlay_stale_dropped_under_fast_search(
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
+) {
+    let dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     let ids = vector_query_ids(&dataset, 3, true).await;
 
-    // Correctness: the stale index hit is dropped even though the re-score is skipped.
-    assert!(
-        !ids.contains(&35),
-        "stale vector for id=35 must be dropped under fast_search, got {ids:?}"
-    );
-    // Recall tradeoff: fast_search skips the flat re-score, so the moved-on match is not surfaced.
-    assert!(
-        !ids.contains(&40),
-        "fast_search skips re-score, so id=40 should be absent, got {ids:?}"
+    // The stale hit and its replacement are both absent. All three
+    // nearest unaffected rows still have to make it through the mask.
+    assert_eq!(ids, [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn test_warp_overlay_and_external_mask_domains() {
+    // One token per document. The closest two to [1, 0, ...] are in fragment 1.
+    let documents = |slopes: &[f32]| -> ArrayRef {
+        let tokens = fsl(
+            slopes
+                .iter()
+                .map(|&slope| {
+                    let mut token = vec_query();
+                    token[1] = slope;
+                    token
+                })
+                .collect(),
+            VEC_DIM,
+        );
+        Arc::new(arrow_array::ListArray::new(
+            Arc::new(ArrowField::new("item", tokens.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(1, slopes.len())),
+            tokens,
+            None,
+        ))
+    };
+    let batch = RecordBatch::try_from_iter([
+        ("id", i32_array((0..8).map(Some))),
+        ("vec", documents(&[1., 2., 3., 4., 0.5, 0., 5., 6.])),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, MetricType::Cosine),
+            true,
+        )
+        .await
+        .unwrap();
+    // The overlay masks physical offset 1, the caller blocks stable ID 4.
+    let dataset = commit_overlay(
+        dataset,
+        "warp_overlay",
+        1,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![documents(&[7.])],
+    )
+    .await;
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &arrow_array::Float32Array::from(vec_query()), 3)
+        .unwrap()
+        .nprobes(1)
+        .fast_search()
+        .with_row_id_prefilter(RowAddrMask::from_block([4].into_iter().collect()))
+        .project(&["id"])
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("Warp:"), "{plan}");
+    assert_eq!(
+        ids_from_batches(&[scan.try_into_batch().await.unwrap()]),
+        [0, 1, 2]
     );
 }
 
@@ -2146,9 +2240,11 @@ async fn test_vector_overlay_stale_dropped_under_fast_search() {
 #[tokio::test]
 async fn test_vector_overlay_fragment_search(
     #[case] mode: &str,
-    #[values(false, true)] stable_row_ids: bool,
+    #[values((false, MaskDomain::RowId), (true, MaskDomain::RowId), (true, MaskDomain::RowAddress))]
+    index: (bool, MaskDomain),
 ) {
-    let mut dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let (stable_row_ids, domain) = index;
+    let mut dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     let mut near = vec_query();
     near[1] = 1.0;
     let mut far = vec_query();
@@ -2382,13 +2478,19 @@ async fn test_vector_overlay_fragment_search(
 /// The no-overlay control confirms the shared-scan node *is* chosen otherwise (nprobes is
 /// pinned so no other gate fires), so the fallback is attributable to the overlay alone.
 #[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_ids(true, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
-async fn test_vector_batch_falls_back_on_overlay(#[values(false, true)] stable_row_ids: bool) {
+async fn test_vector_batch_falls_back_on_overlay(
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
+) {
     // Two copies of the standard query, packed as a batch (multi-vector) nearest input.
     let queries = fsl(vec![vec_query(), vec_query()], VEC_DIM);
 
     // Control: without an overlay the shared-scan batch node handles the batch query.
-    let base = create_vector_index_dataset(stable_row_ids).await;
+    let base = create_vector_index_dataset(stable_row_ids, domain).await;
     let mut scanner = base.scan();
     scanner
         .nearest("vec", queries.as_ref(), 3)
@@ -2404,7 +2506,7 @@ async fn test_vector_batch_falls_back_on_overlay(#[values(false, true)] stable_r
     );
 
     // With an overlay on indexed vector rows the gate must fall back to the per-query loop.
-    let dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     let mut scanner = dataset.scan();
     scanner
         .nearest("vec", queries.as_ref(), 3)
@@ -7330,7 +7432,7 @@ async fn test_optimize_preserves_vector_overlay_masking() {
     use lance_index::optimize::OptimizeOptions;
 
     // Overlay on fragment 1 moves id=35 away from the query and id=40 onto it.
-    let mut dataset = create_vector_overlay_dataset(false).await;
+    let mut dataset = create_vector_overlay_dataset(false, MaskDomain::RowId).await;
 
     // Masking works before optimize.
     let before = vector_query_ids(&dataset, 3, false).await;

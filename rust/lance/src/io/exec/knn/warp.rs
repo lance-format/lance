@@ -42,7 +42,6 @@ use lance_index::vector::warp::{
 };
 use lance_index::vector::{ApproxMode, PreparedPartitionRows, Query, VectorIndex};
 use lance_linalg::distance::{DistanceType, dot_f32};
-use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
@@ -964,25 +963,20 @@ pub struct WarpExec {
     dim: usize,
     params: WarpParams,
     prefilter_source: PreFilterSource,
-    /// Rows whose index entries are stale due to a newer data overlay.
-    overlay_block: Option<RowAddrMask>,
-    /// External row-address mask, combined with the prefilter by logical AND.
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl WarpExec {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         dataset: Arc<Dataset>,
         indices: Vec<IndexMetadata>,
         query: Query,
         dim: usize,
         params: WarpParams,
         prefilter_source: PreFilterSource,
-        overlay_block: Option<RowAddrMask>,
-        external_mask: Option<Arc<RowAddrMask>>,
+        masks: PreFilterMasks,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(KNN_INDEX_SCHEMA.clone()),
@@ -997,8 +991,7 @@ impl WarpExec {
             dim,
             params,
             prefilter_source,
-            overlay_block,
-            external_mask,
+            masks,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -1092,8 +1085,7 @@ impl ExecutionPlan for WarpExec {
             self.dim,
             self.params,
             prefilter_source,
-            self.overlay_block.clone(),
-            self.external_mask.clone(),
+            self.masks.clone(),
         )))
     }
 
@@ -1109,7 +1101,7 @@ impl ExecutionPlan for WarpExec {
             &self.prefilter_source,
             self.dataset.clone(),
             &self.indices,
-            PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone()),
+            self.masks.clone(),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them

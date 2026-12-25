@@ -80,7 +80,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::RowAddrToRowId;
+use crate::dataset::rowids::{DomainMask, RowAddrToRowId};
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
@@ -446,43 +446,15 @@ pub static KNN_PARTITION_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-/// Create a new ANN execution node. `overlay_block`, when `Some`, excludes rows whose index
-/// entries may be stale due to a newer data overlay (see [`ANNIvfSubIndexExec::with_overlay_block`]).
-/// `external_mask`, when `Some`, additionally restricts the scan to a caller-supplied
-/// allow/block set (see [`ANNIvfSubIndexExec::with_external_mask`]).
+type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
+
+/// Build the ANN partition and search nodes with the planner's mask domains.
 pub fn new_knn_exec(
     dataset: Arc<Dataset>,
     indices: &[IndexMetadata],
     query: &Query,
     prefilter_source: PreFilterSource,
-    overlay_block: Option<RowAddrMask>,
-    external_mask: Option<Arc<RowAddrMask>>,
-    quantized_refine_factor: Option<u32>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    new_knn_exec_with_refinement_cache(
-        dataset,
-        indices,
-        query,
-        prefilter_source,
-        overlay_block,
-        external_mask,
-        quantized_refine_factor,
-        None,
-    )
-}
-
-type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
-
-// Keep the public constructor's signature and conservative behavior for callers
-// that cannot prove the scanner-level eligibility conditions.
-#[allow(clippy::too_many_arguments)]
-pub fn new_knn_exec_with_refinement_cache(
-    dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
-    query: &Query,
-    prefilter_source: PreFilterSource,
-    overlay_block: Option<RowAddrMask>,
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -503,12 +475,7 @@ pub fn new_knn_exec_with_refinement_cache(
         prefilter_source,
     )?;
     sub_index.opened_indices = Some(opened_indices);
-    if let Some(overlay_block) = overlay_block {
-        sub_index = sub_index.with_overlay_block(overlay_block);
-    }
-    if external_mask.is_some() {
-        sub_index = sub_index.with_external_mask(external_mask);
-    }
+    sub_index.masks = masks;
     if let Some(factor) = quantized_refine_factor {
         sub_index = sub_index.with_quantized_refine_factor(factor)?;
     }
@@ -818,13 +785,7 @@ pub struct ANNIvfSubIndexExec {
     /// Prefiltering input
     prefilter_source: PreFilterSource,
 
-    /// Row addresses whose index entries are stale due to a newer data overlay. Blocked from
-    /// index results at execution time via [`DatasetPreFilter::with_overlay_block`].
-    overlay_block: Option<RowAddrMask>,
-
-    /// Optional external row-address allow/block mask, combined with the
-    /// prefilter using logical AND.
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
 
     /// Datafusion Plan Properties
     properties: Arc<PlanProperties>,
@@ -845,7 +806,8 @@ pub struct ANNIvfSubIndexExec {
 impl ANNIvfSubIndexExec {
     /// Whether this ANN node applies a filter and reads only IVF_RQ segments.
     pub(crate) fn is_filtered_ivf_rq(&self) -> bool {
-        (!matches!(self.prefilter_source, PreFilterSource::None) || self.external_mask.is_some())
+        (!matches!(self.prefilter_source, PreFilterSource::None)
+            || self.masks.external_mask.is_some())
             && self.indices.iter().all(|index| {
                 index.index_details.as_ref().is_some_and(|details| {
                     crate::index::vector::details::derive_vector_index_type(details) == "IVF_RQ"
@@ -878,8 +840,7 @@ impl ANNIvfSubIndexExec {
             indices,
             query,
             prefilter_source,
-            overlay_block: None,
-            external_mask: None,
+            masks: PreFilterMasks::default(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             quantized_refine_factor: None,
@@ -888,17 +849,17 @@ impl ANNIvfSubIndexExec {
         })
     }
 
-    /// Block stale row addresses (see the `overlay_block` field) from index results.
+    /// Block stale row IDs from index results.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
-        self.overlay_block = Some(overlay_block);
+        self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
         self
     }
 
-    /// Restrict the ANN search to a caller-supplied row-address allow/block set.
+    /// Restrict the ANN search to a caller-supplied row-ID allow/block set.
     /// Intersected with the prefilter, so top-k is computed over surviving rows
     /// rather than filtered afterwards. No-op when `mask` is `None`.
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
-        self.external_mask = mask;
+        self.masks.external_mask = mask.map(DomainMask::row_ids);
         self
     }
 
@@ -938,14 +899,18 @@ impl ANNIvfSubIndexExec {
         self.quantized_refine_factor
     }
 
-    /// Returns the stale-overlay row-address block mask, if configured.
+    /// Returns the row-ID block mask for reconstructing an exported plan.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
-        self.overlay_block.as_ref()
+        self.masks.row_id_overlay_block()
     }
 
-    /// Returns the external row-address restriction mask, if configured.
+    /// Returns the external row-ID restriction mask, if configured.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
-        self.external_mask.as_ref()
+        self.masks.external_mask.as_ref().map(|mask| &mask.mask)
+    }
+
+    pub(crate) fn has_masks(&self) -> bool {
+        self.masks.overlay_block.is_some() || self.masks.external_mask.is_some()
     }
 }
 
@@ -3442,8 +3407,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 indices: self.indices.clone(),
                 query: self.query.clone(),
                 prefilter_source,
-                overlay_block: self.overlay_block.clone(),
-                external_mask: self.external_mask.clone(),
+                masks: self.masks.clone(),
                 properties: self.properties.clone(),
                 metrics: ExecutionPlanMetricsSet::new(),
                 quantized_refine_factor: self.quantized_refine_factor,
@@ -3482,8 +3446,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let cache_eligible = cache_options.is_some()
             && quantized_refine_factor.is_some()
             && matches!(self.prefilter_source, PreFilterSource::None)
-            && self.overlay_block.is_none()
-            && self.external_mask.is_none();
+            && !self.has_masks();
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
         let indices = Arc::new(self.indices.clone());
@@ -3545,7 +3508,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &prefilter_source,
             ds.clone(),
             &indices,
-            PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone()),
+            self.masks.clone(),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them
@@ -3557,7 +3520,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &indices,
             &query,
             quantized_refine_factor,
-            self.external_mask.as_ref(),
+            self.external_mask(),
             pre_filter.as_ref(),
         );
         let indices_by_uuid = Arc::new(
@@ -4755,7 +4718,7 @@ mod tests {
             &indices,
             &query,
             PreFilterSource::None,
-            None,
+            PreFilterMasks::default(),
             None,
             None,
         )
