@@ -892,6 +892,21 @@ def scan_partial_state(
     )
 
 
+def _cast_list_query_values(
+    query: pa.ListArray | pa.LargeListArray, target: pa.DataType
+) -> pa.Array:
+    # A list slice still references child values before and after its visible rows.
+    offsets = query.offsets
+    start = offsets[0].as_py()
+    values = query.values.slice(start, offsets[-1].as_py() - start)
+    return type(query).from_arrays(
+        pc.subtract(offsets, offsets[0]),
+        _cast_query_array(values, target.value_type),
+        type=target,
+        mask=query.is_null() if query.null_count else None,
+    )
+
+
 def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
     try:
         return query.cast(target)
@@ -904,15 +919,7 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
                 or target.value_type != pa.float32()
             ):
                 raise
-            offsets = query.offsets
-            start = offsets[0].as_py()
-            values = query.values.slice(start, offsets[-1].as_py() - start)
-            return type(query).from_arrays(
-                pc.subtract(offsets, offsets[0]),
-                _cast_query_array(values, target.value_type),
-                type=target,
-                mask=query.is_null() if query.null_count else None,
-            )
+            return _cast_list_query_values(query, target)
         if query.type != pa.float16() or target not in (pa.float32(), pa.float64()):
             raise
 
@@ -923,6 +930,40 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
         dtype = np.float64 if target == pa.float64() else np.float32
         values = query.to_numpy(zero_copy_only=False).astype(dtype)
     return pa.array(values, mask=mask)
+
+
+def _cast_query_batch(
+    query: pa.ListArray | pa.LargeListArray | pa.FixedSizeListArray,
+    value_field: pa.Field,
+) -> tuple[pa.Array, int]:
+    if isinstance(query, pa.FixedSizeListArray):
+        dim = query.type.list_size
+        if query.type.value_type == value_field.type:
+            return query, dim
+        # The child array includes values outside the query slice.
+        values = query.values.slice(query.offset * dim, len(query) * dim)
+        values = _cast_query_array(values, value_field.type)
+        null_count = query.null_count
+        validity = query.is_valid().buffers()[1] if null_count else None
+        result = pa.Array.from_buffers(
+            pa.list_(value_field, dim),
+            len(query),
+            [validity],
+            null_count=null_count,
+            children=[values],
+        )
+        return result, dim
+    dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
+    query_type = (
+        pa.large_list(value_field)
+        if isinstance(query, pa.LargeListArray)
+        else pa.list_(value_field)
+    )
+    if pa.types.is_float64(value_field.type) and pa.types.is_integer(
+        query.type.value_type
+    ):
+        return _cast_list_query_values(query, query_type), dim
+    return _cast_query_array(query, query_type), dim
 
 
 def _coerce_query_vector(
@@ -960,30 +1001,14 @@ def _coerce_query_vector(
             value_field = value_field.with_type(
                 target_element_type if is_int8_target else pa.float32()
             )
-        if isinstance(query, pa.FixedSizeListArray):
-            dim = query.type.list_size
-            if value_type == value_field.type:
-                return query, dim
-            # The child array includes values outside the query slice.
-            values = query.values.slice(query.offset * dim, len(query) * dim)
-            values = _cast_query_array(values, value_field.type)
-            null_count = query.null_count
-            validity = query.is_valid().buffers()[1] if null_count else None
-            result = pa.Array.from_buffers(
-                pa.list_(value_field, dim),
-                len(query),
-                [validity],
-                null_count=null_count,
-                children=[values],
-            )
-            return result, dim
-        dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
-        query_type = (
-            pa.large_list(value_field)
-            if isinstance(query, pa.LargeListArray)
-            else pa.list_(value_field)
-        )
-        return _cast_query_array(query, query_type), dim
+        try:
+            return _cast_query_batch(query, value_field)
+        except pa.ArrowInvalid:
+            if not (is_float64_target and pa.types.is_integer(value_type)):
+                raise
+        # Keep compact query snapshots when Float32 can represent every integer.
+        # Larger integers may still fit in the Float64 search column.
+        return _cast_query_batch(query, value_field.with_type(pa.float64()))
 
     # Convert nested Python inputs to a ListArray.
     first = None
@@ -1147,8 +1172,10 @@ def _build_vector_search_query(
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
         vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
-        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
-        element type when it matches the search column and use Float32 otherwise.
+        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep a
+        matching element type. Mismatched types are cast to Int8 for Int8 columns
+        and normally to Float32 for other columns. On Float64 columns, integer
+        batches outside Float32's exact range use a checked Float64 cast.
         Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a
         non-null Int32 ``query_index`` as the first output column.
