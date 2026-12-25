@@ -5875,9 +5875,8 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
-    let original_fingerprint =
-        CoarseQuantizerFingerprint::from_metadata(&dataset.load_indices().await.unwrap()[0])
-            .unwrap();
+    let original = dataset.load_indices().await.unwrap();
+    let original_fingerprint = CoarseQuantizerFingerprint::from_metadata(&original[0]).unwrap();
     let indexed_version = dataset.version().version;
 
     let query = vectors.value(0);
@@ -11215,6 +11214,7 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
     );
 }
 
+mod coarse_routing_tests;
 mod empty_prefilter_tests;
 mod multivector_filter_tests;
 mod native_fast_cache_tests;
