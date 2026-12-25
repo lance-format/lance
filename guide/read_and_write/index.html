@@ -974,7 +974,7 @@ resolving stable row IDs to physical addresses when needed.</p>
 <p>Searches, limits, offsets, pagination, ordering, aggregates, existing
 physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
-manifests from Lance 0.16 and earlier can contain. A plan holds at most
+manifests written before 11.0.0 can contain. A plan holds at most
 100,000 splits.</p>
 <h3 id="size-splits-by-scalar-index-coverage">Size splits by scalar index coverage<a class="headerlink" href="#size-splits-by-scalar-index-coverage" title="Permanent link">&para;</a></h3>
 <p>A recently appended fragment may need a full scan while older fragments
