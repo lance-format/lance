@@ -16,7 +16,6 @@ from .dependencies import (
     _check_for_pandas,
 )
 from .dependencies import pandas as pd
-from .lance import LanceSchema
 from .types import _coerce_reader, _rebase_nested_structs
 from .util import _whole_dataset
 
@@ -291,21 +290,30 @@ class BatchUDFCheckpoint:
             conn.commit()
 
 
-def _blob_options(schema: pa.Schema) -> Dict[str, str]:
-    """Scan options that read blobs as a transform gets them.
+def _with_blob_bytes(
+    column: pa.Array, field: pa.Field, path: List[str], read: Callable[[str], Any]
+) -> pa.Array:
+    """Replace the descriptions of legacy blobs in a sampled row by their bytes.
 
-    A transform gets the bytes of legacy blobs, but the descriptions of Blob v2
-    columns, which is the default of a scan.
+    ``field`` is the field of the dataset for ``column``. It tells a legacy blob
+    from a struct with the same fields.
     """
-    legacy = False
-    fields = LanceSchema.from_pyarrow(schema).fields()
-    while fields:
-        field = fields.pop()
-        if field.metadata.get("ARROW:extension:name") == "lance.blob.v2":
-            return {}
-        legacy = legacy or "lance-encoding:blob" in field.metadata
-        fields.extend(field.children())
-    return {"blob_handling": "all_binary"} if legacy else {}
+    if b"lance-encoding:blob" in (field.metadata or {}) and (
+        pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)
+    ):
+        quoted = ".".join(f"`{name.replace('`', '``')}`" for name in path)
+        return pa.array([read(quoted)], field.type)
+    if not pa.types.is_struct(field.type):
+        return column
+    children, fields = [], []
+    for i in range(field.type.num_fields):
+        child = field.type.field(i)
+        array = _with_blob_bytes(column.field(i), child, [*path, child.name], read)
+        children.append(array)
+        fields.append(column.type.field(i).with_type(array.type))
+    if pa.struct(fields) == column.type:
+        return column
+    return pa.StructArray.from_arrays(children, fields=fields, mask=column.is_null())
 
 
 def normalize_transform(
@@ -331,15 +339,37 @@ def normalize_transform(
             else:
                 filtered_read_columns.append(col)
 
+    def read_blob(path: str) -> Optional[bytes]:
+        """Read a blob of the sampled row."""
+        batches = data_source.to_batches(limit=1, columns=[], with_row_address=True)
+        address = next(iter(batches)).column(0)
+        dataset = data_source if hasattr(data_source, "read_blobs") else data_source._ds
+        return dataset.read_blobs(path, addresses=address)[0][1]
+
     def first_batch() -> pa.RecordBatch:
         batches = data_source.to_batches(
             limit=1,
             columns=filtered_read_columns,
             with_row_id=with_row_id,
             with_row_address=with_row_address,
-            **_blob_options(data_source.schema),
         )
-        return next(iter(batches))
+        batch = next(iter(batches))
+        # A transform gets the bytes of legacy blobs, but the descriptions of
+        # Blob v2 columns. A scan describes both, and a table can have both.
+        columns, fields = batch.columns, list(batch.schema)
+        for i, field in enumerate(fields):
+            source = data_source.schema.get_field_index(field.name)
+            if source >= 0:
+                source = data_source.schema.field(source)
+                columns[i] = _with_blob_bytes(
+                    columns[i], source, [source.name], read_blob
+                )
+                fields[i] = field.with_type(columns[i].type)
+        schema = pa.schema(fields, metadata=batch.schema.metadata)
+        if schema == batch.schema:
+            # A batch without columns still has a row, which a new one would lose.
+            return batch
+        return pa.RecordBatch.from_arrays(columns, schema=schema)
 
     if isinstance(udf_like, BatchUDF):
         if udf_like.output_schema is None:

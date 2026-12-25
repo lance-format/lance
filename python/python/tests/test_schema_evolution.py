@@ -213,6 +213,104 @@ def test_add_columns_udf_infers_schema_from_blobs(
     assert (seen[0] == pa.large_binary()) == (version == "2.1")
 
 
+@pytest.mark.parametrize("read_columns", [None, ["old"], ["s"]])
+@pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
+def test_add_columns_udf_infers_schema_from_mixed_blobs(
+    tmp_path, options, read_columns
+):
+    def legacy_blob(name):
+        metadata = {"lance-encoding:blob": "true"}
+        return pa.field(name, pa.large_binary(), metadata=metadata)
+
+    nested = pa.struct([legacy_blob("old"), legacy_blob("new")])
+    schema = pa.schema([legacy_blob("old"), pa.field("s", nested)])
+    rows = [{"old": b"abc", "s": {"old": b"defg", "new": b"hi"}}]
+    lance.write_dataset(
+        pa.Table.from_pylist(rows, schema), tmp_path, data_storage_version="2.1"
+    )
+    # Appending only "s.new" with 2.2 turns that column into Blob v2.
+    schema = pa.schema([pa.field("s", pa.struct([legacy_blob("new")]))])
+    lance.write_dataset(
+        pa.Table.from_pylist([{"s": {"new": b"j"}}], schema),
+        tmp_path,
+        mode="append",
+        data_storage_version="2.2",
+    )
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one, read_columns=read_columns)
+
+    sample, first, _ = seen
+    assert sample.equals(first)
+    row = sample.to_pylist()[0]
+    if "old" in row:
+        assert row["old"] == b"abc"
+    if "s" in row:
+        assert row["s"]["old"] == b"defg"
+        assert row["s"]["new"]["size"] == 2
+
+
+def test_add_columns_udf_infers_schema_without_read_columns(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path)
+
+    def rows(batch):
+        return pa.record_batch([pa.array([batch.num_rows] * batch.num_rows)], ["rows"])
+
+    dataset.add_columns(rows, read_columns=[])
+    assert dataset.to_table()["rows"].to_pylist() == [2, 2]
+
+
+def test_add_columns_udf_schema_reads_only_legacy_blobs(tmp_path):
+    """The sample must not open the file of a Blob v2 next to a legacy blob."""
+
+    def legacy_blob(name):
+        metadata = {"lance-encoding:blob": "true"}
+        return pa.field(name, pa.large_binary(), metadata=metadata)
+
+    file = tmp_path / "files" / "external.bin"
+    file.parent.mkdir()
+    file.write_bytes(b"external")
+    bases = [lance.DatasetBasePath(path=str(file.parent), name="files")]
+
+    # Not a blob, but with the fields of a blob description.
+    span = pa.struct([("position", pa.int64()), ("size", pa.int64())])
+    nested = pa.struct([legacy_blob("old"), legacy_blob("new"), ("span", span)])
+    schema = pa.schema([("id", pa.int64()), ("*", nested)])
+    row = {"old": b"abc", "new": b"de", "span": {"position": 1, "size": 2}}
+    lance.write_dataset(
+        pa.Table.from_pylist([{"id": 0, "*": row}], schema),
+        tmp_path / "table",
+        data_storage_version="2.1",
+        initial_bases=bases,
+    )
+    external = lance.blob_array([lance.Blob.from_uri(file.as_uri())])
+    column = pa.StructArray.from_arrays([external], names=["new"])
+    dataset = lance.write_dataset(
+        pa.table({"id": [1], "*": column}),
+        tmp_path / "table",
+        mode="append",
+        data_storage_version="2.2",
+    )
+    file.unlink()
+    seen = []
+
+    def one(batch):
+        seen.append(batch)
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one)
+
+    sample, first, _ = seen
+    assert sample.equals(first)
+    value = sample.column("*").to_pylist()[0]
+    assert (value["old"], value["span"]) == (row["old"], row["span"])
+
+
 def test_add_columns_from_rbr(tmp_path):
     tab = pa.table({"a": range(100), "b": range(100)})
     dataset = lance.write_dataset(tab, tmp_path / "dataset", max_rows_per_file=25)
