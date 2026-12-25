@@ -894,7 +894,7 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
     try:
         return query.cast(target)
     except pa.ArrowNotImplementedError:
-        # Older Arrow versions lack the Float16 -> Float32 kernel. Keep all
+        # Older Arrow versions lack Float16 widening kernels. Keep all
         # other casts in Arrow, including its checks for integer queries.
         if isinstance(query, (pa.ListArray, pa.LargeListArray)):
             if (
@@ -911,14 +911,15 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
                 type=target,
                 mask=query.is_null() if query.null_count else None,
             )
-        if query.type != pa.float16() or target != pa.float32():
+        if query.type != pa.float16() or target not in (pa.float32(), pa.float64()):
             raise
 
     # NumPy represents null Float16 values as NaNs. Restore the Arrow mask
     # rather than treating a valid NaN as a missing coordinate.
     mask = query.is_null().to_numpy(zero_copy_only=False) if query.null_count else None
     with np.errstate(invalid="ignore"):
-        values = query.to_numpy(zero_copy_only=False).astype(np.float32)
+        dtype = np.float64 if target == pa.float64() else np.float32
+        values = query.to_numpy(zero_copy_only=False).astype(dtype)
     return pa.array(values, mask=mask)
 
 
@@ -1106,7 +1107,7 @@ def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> p
         # ``nearest`` drops the fraction of a query on a UInt8 column.
         return pc.trunc(query).cast(element_type)
     if pa.types.is_floating(element_type):
-        return query.cast(element_type)
+        return _cast_query_array(query, element_type)
     return query
 
 
