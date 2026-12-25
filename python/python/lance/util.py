@@ -22,7 +22,7 @@ import pyarrow as pa
 from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .lance import _Hnsw, _KMeans
+from .lance import _Hnsw, _KMeans, _parse_field_path
 
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
@@ -302,7 +302,7 @@ def validate_vector_index(
         if sample_size is None
         else dataset.sample(sample_size, columns=[column])
     )
-    vecs = data[column].to_numpy(zero_copy_only=False)
+    vecs = _extract_column(data, column).to_numpy(zero_copy_only=False)
     passes = 0
     total = len(vecs)
     metric = _index_metric(dataset, column)
@@ -345,10 +345,26 @@ def validate_vector_index(
         )
 
 
+def _extract_column(data: pa.Table, column: str):
+    """Extract a top-level or nested struct column from ``data``."""
+    if column in data.column_names:
+        return data[column]
+    segments = _parse_field_path(column)
+    col = data[segments[0]]
+    if len(segments) > 1:
+        import pyarrow.compute as pc
+
+        return pc.call_function(
+            "struct_field", [col], pc.StructFieldOptions(segments[1:])
+        )
+    return col
+
+
 def _index_metric(dataset, column: str) -> Optional[str]:
     """Return the lower-case metric of the vector index on ``column``, if known."""
+    path = _parse_field_path(column)
     for index in dataset.describe_indices():
-        if column in index.field_names:
+        if any(_parse_field_path(name) == path for name in index.field_names):
             metric = (index.details or {}).get("metric_type")
             if isinstance(metric, str):
                 return metric.lower()
