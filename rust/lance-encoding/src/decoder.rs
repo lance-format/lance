@@ -1023,7 +1023,7 @@ impl CoreFieldDecoderStrategy {
         field: &Field,
         column_infos: &mut ColumnInfoIter,
     ) -> Result<Box<dyn StructuralFieldScheduler>> {
-        self.create_structural_field_scheduler_with_mode(field, column_infos, None)
+        self.create_structural_field_scheduler_with_mode(field, column_infos, None, 0)
     }
 
     fn create_structural_field_scheduler_pooled(
@@ -1032,14 +1032,17 @@ impl CoreFieldDecoderStrategy {
         column_infos: &mut ColumnInfoIter,
         page_pool: &PageSchedulerPool,
     ) -> Result<Box<dyn ReusableFieldScheduler>> {
-        self.create_reusable_field_scheduler_with_mode(field, column_infos, None, page_pool)
+        self.create_reusable_field_scheduler_with_mode(field, column_infos, None, 0, page_pool)
     }
 
+    /// `num_layers` is the number of validity and list layers the pages of `field` store:
+    /// one for the field and one for each of its parents. It is 0 for the root.
     fn create_reusable_field_scheduler_with_mode(
         &self,
         field: &Field,
         column_infos: &mut ColumnInfoIter,
         inherited_mode: Option<ListReadMode>,
+        num_layers: usize,
         page_pool: &PageSchedulerPool,
     ) -> Result<Box<dyn ReusableFieldScheduler>> {
         let mode = self
@@ -1056,6 +1059,7 @@ impl CoreFieldDecoderStrategy {
                 self.decompressor_strategy.clone(),
                 self.cache_repetition_index,
                 field,
+                num_layers,
                 mode,
                 page_pool,
             )?) as Box<dyn ReusableFieldScheduler>;
@@ -1073,6 +1077,7 @@ impl CoreFieldDecoderStrategy {
                         self.decompressor_strategy.clone(),
                         self.cache_repetition_index,
                         field,
+                        num_layers,
                         mode,
                         page_pool,
                     )?) as Box<dyn ReusableFieldScheduler>;
@@ -1097,6 +1102,7 @@ impl CoreFieldDecoderStrategy {
                             self.decompressor_strategy.clone(),
                             self.cache_repetition_index,
                             field,
+                            num_layers,
                             mode,
                             page_pool,
                         )?)
@@ -1113,6 +1119,7 @@ impl CoreFieldDecoderStrategy {
                             child_field,
                             column_infos,
                             mode.map(|_| ListReadMode::Length),
+                            num_layers + 1,
                             page_pool,
                         )
                         .map_err(|source| wrap_scheduler_error(child_field, source))?;
@@ -1139,6 +1146,7 @@ impl CoreFieldDecoderStrategy {
                         child,
                         column_infos,
                         child_mode,
+                        num_layers + 1,
                         page_pool,
                     )
                     .map_err(|source| wrap_scheduler_error(child, source))?;
@@ -1154,6 +1162,7 @@ impl CoreFieldDecoderStrategy {
                         child,
                         column_infos,
                         mode.map(|_| ListReadMode::Length),
+                        num_layers + 1,
                         page_pool,
                     )
                     .map_err(|source| wrap_scheduler_error(child, source))?;
@@ -1178,6 +1187,7 @@ impl CoreFieldDecoderStrategy {
                         entries_child,
                         column_infos,
                         mode.map(|_| ListReadMode::Length),
+                        num_layers + 1,
                         page_pool,
                     )
                     .map_err(|source| wrap_scheduler_error(entries_child, source))?;
@@ -1193,6 +1203,7 @@ impl CoreFieldDecoderStrategy {
         field: &Field,
         column_infos: &mut ColumnInfoIter,
         inherited_mode: Option<ListReadMode>,
+        num_layers: usize,
     ) -> Result<Box<dyn StructuralFieldScheduler>> {
         let mode = self
             .list_structure
@@ -1232,6 +1243,7 @@ impl CoreFieldDecoderStrategy {
                             self.cache_repetition_index,
                             field,
                         )?
+                        .with_num_layers(num_layers)
                         .with_optional_list_read_mode(mode),
                     ) as Box<dyn StructuralFieldScheduler>;
 
@@ -1276,6 +1288,7 @@ impl CoreFieldDecoderStrategy {
                             child_field,
                             column_infos,
                             mode.map(|_| ListReadMode::Length),
+                            num_layers + 1,
                         )
                         .map_err(|source| wrap_scheduler_error(child_field, source))?;
                     child_schedulers.push(field_scheduler);
@@ -1297,7 +1310,12 @@ impl CoreFieldDecoderStrategy {
                     }
                 });
                 let child_scheduler = self
-                    .create_structural_field_scheduler_with_mode(child, column_infos, child_mode)
+                    .create_structural_field_scheduler_with_mode(
+                        child,
+                        column_infos,
+                        child_mode,
+                        num_layers + 1,
+                    )
                     .map_err(|source| wrap_scheduler_error(child, source))?;
                 Ok(Box::new(StructuralListScheduler::new(child_scheduler))
                     as Box<dyn StructuralFieldScheduler>)
@@ -1311,6 +1329,7 @@ impl CoreFieldDecoderStrategy {
                         child,
                         column_infos,
                         mode.map(|_| ListReadMode::Length),
+                        num_layers + 1,
                     )
                     .map_err(|source| wrap_scheduler_error(child, source))?;
                 Ok(Box::new(StructuralFixedSizeListScheduler::new(
@@ -1331,6 +1350,7 @@ impl CoreFieldDecoderStrategy {
                         entries_child,
                         column_infos,
                         mode.map(|_| ListReadMode::Length),
+                        num_layers + 1,
                     )
                     .map_err(|source| wrap_scheduler_error(entries_child, source))?;
                 Ok(Box::new(StructuralMapScheduler::new(child_scheduler))
