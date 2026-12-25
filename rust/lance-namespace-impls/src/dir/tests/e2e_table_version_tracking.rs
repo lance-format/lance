@@ -3099,6 +3099,50 @@ async fn test_query_table_vector_search() {
     assert!(batches[0].column_by_name("query_index").is_none());
 }
 
+/// `k` counts the rows to return after the offset, so consecutive pages of a vector
+/// search list every neighbor once, nearest first.
+#[rstest]
+#[case::no_offset(2, None, &[1, 2])]
+#[case::overlapping_page(2, Some(1), &[2, 3])]
+#[case::second_page(1, Some(1), &[2])]
+#[case::third_page(1, Some(2), &[3])]
+#[case::last_page_is_short(2, Some(2), &[3])]
+#[case::past_the_end(2, Some(3), &[])]
+#[case::default_k(0, Some(1), &[2, 3])]
+#[tokio::test]
+async fn test_query_table_vector_search_with_offset(
+    #[case] k: i32,
+    #[case] offset: Option<i32>,
+    #[case] expected: &[i32],
+) {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int32Type;
+
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    // The rows hold the first three unit vectors, so this query is nearest to id 1, then
+    // to 2 and 3.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k,
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![3.0, 2.0, 1.0, 0.0]),
+            multi_vector: None,
+        }),
+        offset,
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes.to_vec()), None).unwrap();
+    let ids = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"].as_primitive::<Int32Type>().values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
 #[tokio::test]
 async fn test_query_table_multi_vector_batch_search() {
     use arrow::array::{Array, AsArray};
