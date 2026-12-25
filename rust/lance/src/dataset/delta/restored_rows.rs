@@ -20,12 +20,20 @@ use crate::dataset::scanner::DatasetRecordBatchStream;
 use crate::dataset::transaction::Operation;
 use crate::dataset::{Dataset, ProjectionRequest};
 
+/// Limit transaction lookups before streaming; wider ranges compare endpoints
+/// so catch-up queries do not depend on the length of the retained history.
+const MAX_HISTORY_VERSIONS: u64 = 32;
+
 pub(super) async fn requires_snapshot_comparison(
     begin: &Dataset,
     end_version: u64,
 ) -> Result<bool> {
+    let begin_version = begin.version().version;
+    if end_version - begin_version > MAX_HISTORY_VERSIONS {
+        return Ok(true);
+    }
     // Read forward from the beginning: the end manifest may have local metadata edits.
-    let mut transactions = stream::iter((begin.version().version + 1)..=end_version)
+    let mut transactions = stream::iter((begin_version + 1)..=end_version)
         .map(|version| begin.read_transaction_by_version(version))
         .buffered(get_num_compute_intensive_cpus());
     while let Some(transaction) = transactions.next().await {

@@ -314,6 +314,12 @@ pub fn inclusive_end_for_microsecond(timestamp: DateTime<Utc>) -> DateTime<Utc> 
 /// APIs for exploring changes between two versions of a dataset.
 ///
 /// Accessors reject reversed version or date ranges.
+///
+/// Incremental consumers should pin an explicit end version and checkpoint it
+/// after applying all changes. Row-version columns describe the original writes;
+/// after a restore, they can precede the beginning of the range and must not be
+/// used as delta checkpoints or to filter the returned rows. Revived row IDs
+/// count as inserted rows.
 pub struct DatasetDelta {
     /// The base version number for comparison.
     pub(crate) begin_version: u64,
@@ -3213,6 +3219,7 @@ mod tests {
     #[case::before_restore(1, 3, vec![], vec![1], vec![2])]
     #[case::restored(3, 4, vec![2], vec![1], vec![])]
     #[case::after_restore(3, 6, vec![2], vec![0, 1], vec![3])]
+    #[case::long_history(3, 39, vec![2], vec![0, 1], vec![3])]
     #[case::same_snapshot(1, 4, vec![], vec![], vec![])]
     #[case::same_version(4, 4, vec![], vec![], vec![])]
     #[case::empty_begin(0, 4, vec![0, 1, 2, 3], vec![], vec![])]
@@ -3247,6 +3254,9 @@ mod tests {
         dataset.restore().await.unwrap();
         let mut dataset = update_where(dataset, "key = 0 OR key = 2", "c").await;
         dataset.delete("key = 3").await.unwrap();
+        while dataset.version().version < end_version {
+            dataset.delete("false").await.unwrap();
+        }
         if has_missing_history {
             let removed_version = if end_version > 4 { 4 } else { 2 };
             let removed = dataset.checkout_version(removed_version).await.unwrap();
@@ -3299,7 +3309,7 @@ mod tests {
                     {
                         let expected = if end_version == 3 && *key == 1 {
                             "b"
-                        } else if end_version == 6 && (*key == 0 || *key == 2) {
+                        } else if end_version >= 6 && (*key == 0 || *key == 2) {
                             "c"
                         } else {
                             "a"
@@ -3333,6 +3343,47 @@ mod tests {
                     .is_none_or(|name| !name.ends_with(".lance"))),
             "change counts must not read user data files"
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_row_changes_do_not_read_long_history(#[values(33, 65)] span: u64) {
+        let mut dataset = create_test_dataset(1, 1, "a", true).await;
+        for _ in 0..span {
+            dataset.delete("false").await.unwrap();
+        }
+        dataset.session().file_metadata_cache().clear().await;
+        dataset.table_state.storage.io_stats_incremental();
+        let delta = dataset
+            .delta()
+            .with_begin_version(1)
+            .with_end_version(span + 1)
+            .build()
+            .unwrap();
+        let batch = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
+        assert_eq!(batch.num_rows(), 0);
+        let stats = dataset.table_state.storage.io_stats_incremental();
+        let manifests: BTreeSet<_> = stats
+            .requests
+            .iter()
+            .filter(|request| {
+                request
+                    .path
+                    .filename()
+                    .is_some_and(|name| name.ends_with(".manifest"))
+            })
+            .map(|request| request.path.to_string())
+            .collect();
+        assert!(
+            manifests.len() <= 2,
+            "unchanged wide deltas should read only endpoint manifests: {manifests:?}"
+        );
+        assert!(stats.requests.iter().all(|request| {
+            request
+                .path
+                .filename()
+                .is_none_or(|name| !name.ends_with(".lance"))
+        }));
     }
 
     #[rstest]
