@@ -164,6 +164,11 @@ pub(super) struct WideState {
     seeks: Vec<Option<PackedDeltaSeek>>,
     // Per physical follower: the (block, position) where its next probe starts.
     fcur: SmallVec<[(usize, usize); 8]>,
+    // Number of logical clauses sharing each physical group (`0..num_phys`).
+    mult: SmallVec<[u32; 8]>,
+    // Per-window conservative suffix upper bounds (`0..=num_phys`), reused
+    // across windows so 8+ physical clauses do not heap-allocate per window.
+    suffix: SmallVec<[f64; 8]>,
     // Per physical group `0..(num_phys - 1)` `frequency_bound_lut` scaled by
     // group multiplicity, built once a floor exists. The last physical group
     // (`num_phys - 1`) is never queried as a prefix column `q < p`.
@@ -176,9 +181,23 @@ pub(super) struct WideState {
 }
 
 impl WideState {
-    pub(super) fn new(num_phys: usize, phrase: bool) -> Self {
+    pub(super) fn new(
+        num_lists: usize,
+        num_phys: usize,
+        phrase: bool,
+        reuse: Option<&PostingReuse>,
+    ) -> Self {
         let cap = MAX_POSTING_BLOCK_SIZE;
         let phrase_rows = if phrase { cap * num_phys } else { 0 };
+        let mut mult = SmallVec::<[u32; 8]>::new();
+        mult.resize(num_phys, 0);
+        if let Some(reuse) = reuse {
+            for c in 0..num_lists {
+                mult[reuse.physical_of(c)] += 1;
+            }
+        } else {
+            mult.fill(1);
+        }
         Self {
             docs: vec![0; cap],
             freq: vec![0; cap * num_phys],
@@ -189,6 +208,8 @@ impl WideState {
             phint: Vec::new(),
             seeks: Vec::new(),
             fcur: std::iter::repeat_n((usize::MAX, 0), num_phys).collect(),
+            mult,
+            suffix: SmallVec::new(),
             lut: Vec::new(),
             lead_lut_monotone: false,
             lens: Vec::with_capacity(cap),
@@ -225,15 +246,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let target32 = target as u32;
         let wide_end32 = u32::try_from(wide_end).unwrap_or(u32::MAX);
         let phrase = params.phrase_slop.is_some();
-        let mut mult = SmallVec::<[u32; 8]>::new();
-        mult.resize(num_phys, 0);
-        if let Some(reuse) = reuse {
-            for c in 0..num_lists {
-                mult[reuse.physical_of(c)] += 1;
-            }
-        } else {
-            mult.fill(1);
-        }
 
         // A narrow window may have moved a follower's block cursor past the wide
         // cursor; then the block cursor is the better start. Both only move
@@ -259,8 +271,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // pointer addresses this iterator's live decoded lead block.
             let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
             let docs = state.doc_ids.as_slice();
-            let lo = docs.partition_point(|&doc| doc < target32);
-            let hi = lo + docs[lo..].partition_point(|&doc| doc <= wide_end32);
+            let lo = if docs.first().is_none_or(|&doc| doc >= target32) {
+                0
+            } else {
+                docs.partition_point(|&doc| doc < target32)
+            };
+            let hi = if lo == docs.len() || docs[docs.len() - 1] <= wide_end32 {
+                docs.len()
+            } else {
+                lo + docs[lo..].partition_point(|&doc| doc <= wide_end32)
+            };
             if lo == hi {
                 if hi < docs.len() {
                     return Ok((u64::from(docs[hi]), false));
@@ -280,10 +300,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // retires before any frequency is decoded.
         let floor = self.threshold;
         let mut prunable = floor > 0.0;
-        let mut suffix = SmallVec::<[f64; 8]>::new();
         let mut prefix_bound = 0.0_f64;
         if prunable {
-            suffix.resize(num_phys + 1, 0.0);
+            st.suffix.resize(num_phys + 1, 0.0);
+            st.suffix[num_phys] = 0.0;
             for p in (0..num_phys).rev() {
                 let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
                 let posting = &self.lead[rep];
@@ -296,17 +316,18 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     prunable = false;
                     break;
                 }
-                // `mult[p] <= SHARED_AND_MAX_LOGICAL_CLAUSES (16)`, so scaling
-                // an `f32` bound in `f64` is exact (24 + 5 <= 53 mantissa bits).
-                let scaled = f64::from(bound) * f64::from(mult[p]);
+                // `st.mult[p] <= SHARED_AND_MAX_LOGICAL_CLAUSES (16)`, so
+                // scaling an `f32` bound in `f64` is exact (24 + 5 <= 53
+                // mantissa bits).
+                let scaled = f64::from(bound) * f64::from(st.mult[p]);
                 if p == 0 {
                     prefix_bound = scaled;
                 }
-                suffix[p] = next_up_f64(scaled + suffix[p + 1]);
+                st.suffix[p] = next_up_f64(scaled + st.suffix[p + 1]);
             }
         }
         if prunable {
-            if score_sum_cannot_compete(0.0, suffix[0], floor, factor, mode) {
+            if score_sum_cannot_compete(0.0, st.suffix[0], floor, factor, mode) {
                 return Ok((wide_end + 1, wide_end >= u32::MAX as u64));
             }
             if st.lut.is_empty() {
@@ -314,7 +335,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 st.lut.reserve(lut_cols * FREQ_LUT_BUCKETS);
                 for p in 0..lut_cols {
                     let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
-                    let scale = f64::from(mult[p]);
+                    let scale = f64::from(st.mult[p]);
                     st.lut.extend(
                         self.lead[rep]
                             .frequency_bound_lut(&self.scorer)
@@ -375,6 +396,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut max_next: u64 = 0;
         let mut query_done = false;
         let mut pruned = [false; MAX_POSTING_BLOCK_SIZE];
+        // Frequency one is the weakest a posting can be: maintained
+        // incrementally in ascending `0..p` order so the `f64` sum matches
+        // `(0..p).map(...).sum()` bit for bit.
+        let mut weakest = 0.0_f64;
         for p in 1..num_phys {
             let borrowed_lead = p == 1;
             let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
@@ -384,18 +409,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             };
             let num_blocks = list.blocks.len();
             let shift = list.block_shift();
+            let mult_p = st.mult[p];
+            let mult_p_f64 = f64::from(mult_p);
+            let suffix_next = if prunable { st.suffix[p + 1] } else { 0.0 };
             // Earlier late-id followers pack posting indices. The last physical
             // follower writes frequencies, matching the prune and phrase paths.
             let pack_ids = late_ids && last_late_follower != Some(p);
-            // Frequency one is the weakest a posting can be: when even that
-            // competes, no candidate can be pruned against this follower block.
-            let weakest = if prunable {
-                (0..p)
-                    .map(|q| st.lut[q * FREQ_LUT_BUCKETS + 1])
-                    .sum::<f64>()
-            } else {
-                0.0
-            };
+            if prunable {
+                weakest += st.lut[(p - 1) * FREQ_LUT_BUCKETS + 1];
+            }
             let mut cached_min_freq: Option<(u64, u32)> = None;
             let mut max_hit_block_bound = 0.0_f32;
             let (mut fb, mut fpos) = st.fcur[p];
@@ -414,16 +436,36 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &st.docs[..n]
                     };
                     let doc = cand_docs[i];
-                    if fb + 1 < num_blocks && doc >= list.block_least_doc_id(fb + 1) {
+                    let mut next_block_least = if fb + 1 < num_blocks {
+                        Some(list.block_least_doc_id(fb + 1))
+                    } else {
+                        None
+                    };
+                    if let Some(next_least) = next_block_least
+                        && doc >= next_least
+                    {
                         fb = posting.block_idx_for_doc(list, fb, doc);
                         fpos = 0;
+                        next_block_least = if fb + 1 < num_blocks {
+                            Some(list.block_least_doc_id(fb + 1))
+                        } else {
+                            None
+                        };
                     }
-                    let segment_end_doc = if fb + 1 < num_blocks {
-                        list.block_least_doc_id(fb + 1) - 1
-                    } else {
-                        u32::MAX
+                    let i_end = match next_block_least {
+                        None => n,
+                        Some(next_least) => {
+                            if i + 1 == n || cand_docs[i + 1] >= next_least {
+                                i + 1
+                            } else if cand_docs[n - 1] < next_least {
+                                n
+                            } else {
+                                i + 2
+                                    + cand_docs[i + 2..n - 1]
+                                        .partition_point(|&doc| doc < next_least)
+                            }
+                        }
                     };
-                    let i_end = i + cand_docs[i..n].partition_point(|&doc| doc <= segment_end_doc);
                     // The cursor must skip the whole block, not just its last
                     // survivor, so remember this before any compaction.
                     (i_end, cand_docs[i_end - 1])
@@ -436,8 +478,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 };
                 let mut has_pruned = false;
                 if prunable {
-                    let rem = next_up_f64(f64::from(fb_bound) * f64::from(mult[p]) + suffix[p + 1]);
-                    if (seg_len >= 4 || mult[p] > 1)
+                    let rem = next_up_f64(f64::from(fb_bound) * mult_p_f64 + suffix_next);
+                    if (seg_len >= 4 || mult_p > 1)
                         && score_sum_cannot_compete(
                             0.0,
                             next_up_f64(prefix_bound + rem),
@@ -780,7 +822,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             if prunable {
                 prefix_bound =
-                    next_up_f64(prefix_bound + f64::from(max_hit_block_bound) * f64::from(mult[p]));
+                    next_up_f64(prefix_bound + f64::from(max_hit_block_bound) * mult_p_f64);
             }
         }
 

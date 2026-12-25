@@ -2680,4 +2680,56 @@ fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
         0,
         "sum=6x but max=2x < 4x must keep Auto narrow: {max_run:?}"
     );
+
+    // Case 6: 9 physical clauses exceed `SmallVec<[_; 8]>` inline capacity for
+    // both `WideState::mult` (len 9) and `WideState::suffix` (len 10), exercise
+    // incremental `weakest` across `p = 1..9` with pruning across 2 wide
+    // windows, and hit every segment boundary fast path (1-doc, mid-slice
+    // `i + 2..n - 1`, remaining-in-block, and final follower block).
+    let nine_lead = (0..256u32)
+        .map(|i| (i * 6, 1 + (i % 4)))
+        .collect::<Vec<_>>();
+    let nine_followers: Vec<Vec<(u32, u32)>> = (1..9usize)
+        .map(|k| {
+            let step = if k == 1 {
+                1u32
+            } else if k == 2 {
+                2
+            } else {
+                3
+            };
+            (0..num_docs as u32)
+                .step_by(step as usize)
+                .map(|d| {
+                    (
+                        d,
+                        if d % 18 == 0 {
+                            5
+                        } else {
+                            1 + ((d + k as u32) % 3)
+                        },
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let build_nine = move || {
+        let mut clauses = Vec::with_capacity(9);
+        clauses.push(wide_clause(0, 1.0, &nine_lead, LEGACY_BLOCK_SIZE, num_docs));
+        for (idx, pairs) in nine_followers.iter().enumerate() {
+            clauses.push(wide_clause(
+                (idx + 1) as u32,
+                1.0,
+                pairs,
+                LEGACY_BLOCK_SIZE,
+                num_docs,
+            ));
+        }
+        clauses
+    };
+    let nine_run = assert_wide_paths_agree(&build_nine, &docs, &|| UnitScorer, &wide_params(4));
+    assert!(
+        nine_run.windows >= 2,
+        "9-clause test must execute across multiple wide windows: {nine_run:?}"
+    );
 }

@@ -931,8 +931,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.and_window_stats.wide_windows += 1;
                     }
                     self.up_to = None;
-                    let state = wide_state
-                        .get_or_insert_with(|| WideState::new(merge_lists, phrase_slop.is_some()));
+                    let state = wide_state.get_or_insert_with(|| {
+                        WideState::new(self.lead.len(), merge_lists, phrase_slop.is_some(), reuse)
+                    });
                     let (next_target, done) = self.run_wide_window(
                         state,
                         target,
