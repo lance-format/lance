@@ -251,18 +251,31 @@ def model_to_dict(obj: Any, *, use_field_names: bool = False) -> dict[str, Any]:
     return _enum_values(_dump_model(obj, use_field_names=use_field_names))
 
 
+_PLAIN_SCALAR_TYPES = frozenset((int, float, str, bytes, bool, type(None)))
+
+
 def _enum_values(value: Any, preserve_tuples: bool = False) -> Any:
     # Arrow cannot convert Enum members unless they also subclass str or int, and
     # the schema stores an Enum field as the type of its values.
     if isinstance(value, Enum):
-        return value.value
+        return _enum_values(value.value, preserve_tuples)
     if isinstance(value, dict):
-        return {key: _enum_values(item, preserve_tuples) for key, item in value.items()}
-    if preserve_tuples and isinstance(value, tuple):
-        return tuple(_enum_values(item, preserve_tuples) for item in value)
-    if isinstance(value, (list, tuple)) and value:
-        # Skip lists of plain scalars, such as vectors, without walking them.
-        if isinstance(value[0], (int, float, str, bytes)):
+        return {
+            (
+                key
+                if type(key) in _PLAIN_SCALAR_TYPES
+                else _enum_values(key, preserve_tuples=True)
+            ): _enum_values(item, preserve_tuples)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        if not value or all(type(item) in _PLAIN_SCALAR_TYPES for item in value):
+            return value
+        if preserve_tuples:
+            return tuple(_enum_values(item, preserve_tuples) for item in value)
+        return [_enum_values(item, preserve_tuples) for item in value]
+    if isinstance(value, list):
+        if not value or all(type(item) in _PLAIN_SCALAR_TYPES for item in value):
             return value
         return [_enum_values(item, preserve_tuples) for item in value]
     return value

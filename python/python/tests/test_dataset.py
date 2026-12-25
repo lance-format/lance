@@ -211,6 +211,79 @@ def test_pydantic_enum_fields_store_enum_values(tmp_path: Path, entry_point):
     ]
 
 
+def test_pydantic_enum_values_in_mixed_collections_and_dict_keys(tmp_path: Path):
+    from typing import Any, Dict, Tuple, Union
+
+    from lance.dependencies import _enum_values
+
+    class _StrColor(str, Enum):
+        RED = "red"
+
+    class _MixedListRow(BaseModel):
+        items: List[Union[str, _Color]]
+
+    class _MixedTupleRow(BaseModel):
+        items: Tuple[str, _Color]
+
+    class _MixedAnyRow(BaseModel):
+        items: List[Any]
+
+    class _EnumKeyDictRow(BaseModel):
+        counts: Dict[_Color, int]
+
+    list_schema = pa.schema([("items", pa.list_(pa.string()))])
+
+    ds_list = lance.write_dataset(
+        [_MixedListRow(items=["plain", _Color.RED])],
+        tmp_path / "mixed_list",
+        schema=list_schema,
+    )
+    assert ds_list.to_table().to_pylist() == [{"items": ["plain", "red"]}]
+
+    ds_tuple = lance.write_dataset(
+        [_MixedTupleRow(items=("plain", _Color.RED))],
+        tmp_path / "mixed_tuple",
+        schema=list_schema,
+    )
+    assert ds_tuple.to_table().to_pylist() == [{"items": ["plain", "red"]}]
+
+    ds_str_enum = lance.write_dataset(
+        [_MixedAnyRow(items=[_StrColor.RED, _Color.BLUE])],
+        tmp_path / "mixed_str_enum",
+        schema=list_schema,
+    )
+    assert ds_str_enum.to_table().to_pylist() == [{"items": ["red", "blue"]}]
+
+    ds_map = lance.write_dataset(
+        [_EnumKeyDictRow(counts={_Color.RED: 1, _Color.BLUE: 2})],
+        tmp_path / "enum_map",
+        schema=pa.schema([("counts", pa.map_(pa.string(), pa.int64()))]),
+    )
+    assert ds_map.to_table().to_pylist() == [{"counts": [("red", 1), ("blue", 2)]}]
+
+    ds_struct = lance.write_dataset(
+        [_EnumKeyDictRow(counts={_Color.RED: 1})],
+        tmp_path / "enum_struct",
+        schema=pa.schema([("counts", pa.struct([("red", pa.int64())]))]),
+    )
+    assert ds_struct.to_table().to_pylist() == [{"counts": {"red": 1}}]
+
+    # Nested containers behind plain scalars, tuple dict keys, and fast-path identity.
+    assert _enum_values([1, {"color": _Color.RED}, [2, _Color.BLUE]]) == [
+        1,
+        {"color": "red"},
+        [2, "blue"],
+    ]
+    assert _enum_values({(0, _Color.RED): _Color.BLUE}) == {(0, "red"): "blue"}
+    assert _enum_values(("plain", _Color.RED), preserve_tuples=True) == ("plain", "red")
+    assert _enum_values(("plain", _Color.RED), preserve_tuples=False) == [
+        "plain",
+        "red",
+    ]
+    plain_vec = [0.5, 1.5, 2.5]
+    assert _enum_values(plain_vec) is plain_vec
+
+
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 def test_pydantic_inferred_schema_uses_field_names(tmp_path: Path, entry_point):
     from pydantic import ConfigDict, Field
