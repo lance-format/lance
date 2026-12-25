@@ -2521,3 +2521,183 @@ fn wide_window_p2_prefix_cutoff64_non_finite_and_u32_max_edges() {
     assert_eq!(dup_on, run_dup(BulkAndMode::Off, WideWindowMode::Off).0);
     assert_eq!(dup_wins, 0);
 }
+
+/// Lazy lead-frequency decoding under a positive floor:
+/// 1) Zero survivors without any `weakest + rem` prune decodes 0 lead freq blocks.
+/// 2) Mid-`p == 1` transition resolves earlier `0..out` offsets and switches to
+///    borrowed lead frequencies cleanly.
+/// 3) Mid-`p == 2` transition resolves both `0..out` and `i..n` in one decode.
+#[test]
+fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
+    // Case 1: positive floor (via shared threshold = 5.0), follower block bound
+    // 10 so `weakest(1) + 10 = 11 > 5` never triggers `weakest + rem`, and all
+    // lead docs are odd while follower docs are even -> 0 survivors, 0 lead
+    // frequency decodes.
+    let num_docs = 1_024usize;
+    let docs = unit_length_docs(num_docs);
+    let odd_lead = (0..64u32).map(|i| (i * 16 + 1, 2)).collect::<Vec<_>>();
+    let even_foll = (0..512u32).map(|i| (i * 2, 10)).collect::<Vec<_>>();
+    let shared_floor = Arc::new(AtomicU32::new(5.0_f32.to_bits()));
+    let mut wand = Wand::new(
+        Operator::And,
+        vec![
+            wide_clause(0, 1.0, &odd_lead, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &even_foll, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+        .into_iter(),
+        &docs,
+        UnitScorer,
+    )
+    .with_bulk_and_mode(BulkAndMode::On)
+    .with_bulk_and_wide(WideOverride::Always)
+    .with_shared_threshold(shared_floor);
+    let hits = wand
+        .search(&wide_params(10), &NoOpMetricsCollector)
+        .unwrap();
+    assert!(hits.is_empty());
+    assert!(wand.and_window_stats.wide_windows > 0);
+    assert_eq!(wand.and_window_stats.wide_lead_freq_decodes, 0);
+
+    // Case 2: mid-`p == 1` transition with `lead_lo > 0` and positive floor=7.0.
+    // Block 0 of follower 1 has max_freq=10 (`1 + 10 >= 7`, no prune) and
+    // produces hits (`out > 0` holding raw offsets); block 1 has max_freq=3
+    // (`1 + 3 < 7`, triggers lazy decode + resolves `0..out`); block 2 has
+    // max_freq=8 (no prune, writes decoded frequencies directly).
+    let num_docs = 2_048usize;
+    let docs = unit_length_docs(num_docs);
+    let lead = (0..64u32)
+        .map(|i| (i * 16, if i % 4 == 0 { 6 } else { 1 }))
+        .collect::<Vec<_>>();
+    let mut f1 = (16..272u32)
+        .map(|d| (d, if d == 16 { 10 } else { 2 }))
+        .collect::<Vec<_>>();
+    f1.extend((272..528u32).map(|d| (d, if d == 272 { 3 } else { 1 })));
+    f1.extend((528..=1_008u32).map(|d| (d, if d == 528 { 8 } else { 1 })));
+    let build_p1 = move || {
+        vec![
+            wide_clause(0, 1.0, &lead, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &f1, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let run_p1_seeded = |mode, wide| {
+        let floor = Arc::new(AtomicU32::new(7.0_f32.to_bits()));
+        let mut w = Wand::new(Operator::And, build_p1().into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(10), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        rows.sort_unstable();
+        (
+            rows,
+            w.and_window_stats.wide_windows,
+            w.and_window_stats.wide_lead_freq_decodes,
+        )
+    };
+    let (classic_p1, _, _) = run_p1_seeded(BulkAndMode::Off, WideOverride::Off);
+    let (wide_p1, wins_p1, decodes_p1) = run_p1_seeded(BulkAndMode::On, WideOverride::Always);
+    assert_eq!(wide_p1, classic_p1);
+    assert!(!wide_p1.is_empty());
+    assert_eq!(wins_p1, 1);
+    assert_eq!(decodes_p1, 1);
+
+    // Case 3: mid-`p == 2` split transition (`0..out` + `i..n`) with positive
+    // shared floor=12.0 and non-zero `lead_lo` (f1 starts at doc 16 > lead's
+    // doc 0). Block 0 of f2 has max_freq=11 (`weakest(2) + 11 = 13 > 12`, no
+    // prune, producing `out > 0` raw-offset hits); block 1 has max_freq=5
+    // (`2 + 5 = 7 <= 12` triggers `resolve_lead_freqs_split` across both
+    // non-empty `0..out` and `i..n`, while `prefix_bound(16) + 5 = 21 > 12`
+    // avoids whole-block skipping).
+    let lead3 = (0..96u32)
+        .map(|i| (i * 16, 1 + (i % 7)))
+        .collect::<Vec<_>>();
+    let f1_3 = (16..1_536u32)
+        .map(|d| (d, if d % 256 == 16 { 9 } else { 2 }))
+        .collect::<Vec<_>>();
+    let mut f2_3 = (16..272u32)
+        .map(|d| (d, if d == 16 { 11 } else { 2 }))
+        .collect::<Vec<_>>();
+    f2_3.extend((272..528u32).map(|d| (d, if d == 272 { 5 } else { 4 })));
+    f2_3.extend((528..1_536u32).map(|d| (d, if d == 528 { 8 } else { 2 })));
+    let build_p2 = move || {
+        vec![
+            wide_clause(0, 1.0, &lead3, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &f1_3, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(2, 1.0, &f2_3, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let floor_seed = 12.0_f32.to_bits();
+    let run_with_seed = |mode, wide| {
+        let floor = Arc::new(AtomicU32::new(floor_seed));
+        let mut w = Wand::new(Operator::And, build_p2().into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(10), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        rows.sort_unstable();
+        (rows, w.and_window_stats.wide_lead_freq_decodes)
+    };
+    let (classic_rows, _) = run_with_seed(BulkAndMode::Off, WideOverride::Off);
+    let (wide_rows, decodes) = run_with_seed(BulkAndMode::On, WideOverride::Always);
+    assert_eq!(wide_rows, classic_rows);
+    assert!(
+        wide_rows.iter().any(|&(doc, ..)| doc < 272)
+            && wide_rows.iter().any(|&(doc, ..)| doc >= 272),
+        "Case 3 must cover surviving docs from both sides of the split: {wide_rows:?}"
+    );
+    assert_eq!(decodes, 1);
+
+    // Case 4: phrase query with `lead_lo > 0` and mid-`p == 1` borrowed-lead
+    // transition verifies lazy `st.pidx[out]` indexing matches classic.
+    let ph_lead = (0..64u32)
+        .map(|i| {
+            let pos = if i % 4 == 0 {
+                vec![0, 5, 10, 15]
+            } else {
+                vec![0]
+            };
+            (i * 16, pos)
+        })
+        .collect::<Vec<_>>();
+    let mut ph_f1 = (16..272u32)
+        .map(|d| (d, if d == 16 { vec![1, 6, 11, 16] } else { vec![1] }))
+        .collect::<Vec<_>>();
+    ph_f1.extend((272..=1_008u32).map(|d| (d, vec![1])));
+    let build_ph = move || {
+        vec![
+            wide_phrase_clause(0, 1.0, &ph_lead, num_docs),
+            wide_phrase_clause(1, 1.0, &ph_f1, num_docs),
+        ]
+    };
+    let run_ph = |mode, wide| {
+        let floor = Arc::new(AtomicU32::new(3.0_f32.to_bits()));
+        let mut w = Wand::new(Operator::And, build_ph().into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor);
+        let mut rows: Vec<_> = w
+            .search(
+                &wide_params(10).with_phrase_slop(Some(0)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let ph_classic = run_ph(BulkAndMode::Off, WideOverride::Off);
+    let ph_wide = run_ph(BulkAndMode::On, WideOverride::Always);
+    assert_eq!(ph_wide, ph_classic);
+    assert!(!ph_wide.is_empty());
+}
