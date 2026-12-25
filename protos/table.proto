@@ -924,7 +924,7 @@ message MemWalIndexDetails {
   map<string, string> writer_config_defaults = 11;
 
   /* Names this MemWAL's storage directory, `_{dir_id}_mem_wal/` under the
-   * table's base path; empty means the legacy `_mem_wal/`. Minted at
+   * MemWAL root (see base_id); empty means the legacy `_mem_wal/`. Minted at
    * initialization and kept across rewrites of this index, so a
    * re-initialized MemWAL shares no storage with an earlier one.
    *
@@ -932,6 +932,17 @@ message MemWalIndexDetails {
    * the index they build on carries another one, or none.
    */
   string dir_id = 13;
+
+  /* The base in the manifest's `base_paths` whose path is the MemWAL root,
+   * the location that holds this MemWAL's directory. The base is a dataset
+   * root that is never removed when unreferenced. Absent: the MemWAL root is
+   * the table root.
+   *
+   * On a branch, the MemWAL root is the branch's location relative to that
+   * root, `tree/{branch}`. Set at initialization and kept across rewrites of
+   * this index, like dir_id.
+   */
+  optional uint32 base_id = 14;
 }
 
 // Sharding spec definition.

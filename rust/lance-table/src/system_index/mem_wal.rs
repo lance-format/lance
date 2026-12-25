@@ -525,6 +525,9 @@ pub struct MemWalIndexDetails {
     /// the legacy `_mem_wal/`). Minted once per initialization, so unlike the
     /// index UUID, which every rewrite re-mints, it identifies one incarnation.
     pub dir_id: String,
+    /// The registered base whose path holds the MemWAL directory; `None` for
+    /// the table root. Fixed for the MemWAL's life, like [`Self::dir_id`].
+    pub base_id: Option<u32>,
 }
 
 impl MemWalIndexDetails {
@@ -551,6 +554,7 @@ impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
             index_catchup: details.index_catchup.iter().map(|icp| icp.into()).collect(),
             writer_config_defaults: details.writer_config_defaults.clone(),
             dir_id: details.dir_id.clone(),
+            base_id: details.base_id,
         }
     }
 }
@@ -582,6 +586,7 @@ impl TryFrom<pb::MemWalIndexDetails> for MemWalIndexDetails {
                 .collect::<lance_core::Result<_>>()?,
             writer_config_defaults: details.writer_config_defaults,
             dir_id: details.dir_id,
+            base_id: details.base_id,
         })
     }
 }
@@ -655,6 +660,30 @@ pub fn check_mem_wal_dir_id(indices: &[IndexMetadata], dir_id: &str) -> Result<(
     if current != dir_id {
         return Err(Error::stale_mem_wal(format!(
             "the MemWAL `{dir_id}` this commit was built for was replaced by `{current}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects a `base_id` that cannot hold a MemWAL directory: it must name a
+/// registered dataset-root base that is never removed when unreferenced, which
+/// also excludes every base registered for an adopted MemWAL generation.
+pub fn check_mem_wal_storage_base(base_paths: &HashMap<u32, BasePath>, base_id: u32) -> Result<()> {
+    let base = base_paths.get(&base_id).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "the MemWAL storage base {base_id} is not registered in the table's base paths"
+        ))
+    })?;
+    if !base.is_dataset_root {
+        return Err(Error::invalid_input(format!(
+            "the MemWAL storage base {base_id} ({}) must be a dataset root",
+            base.path
+        )));
+    }
+    if base.remove_when_unreferenced || is_mem_wal_base(base) {
+        return Err(Error::invalid_input(format!(
+            "the MemWAL storage base {base_id} ({}) belongs to an adopted MemWAL generation",
+            base.path
         )));
     }
     Ok(())
@@ -931,7 +960,7 @@ mod tests {
     /// The seal's holder and the MemWAL `dir_id` survive the round trip; a
     /// manifest without a holder decodes as unsealed by anyone.
     #[test]
-    fn the_seal_holder_and_dir_id_survive_the_round_trip() {
+    fn the_seal_holder_dir_id_and_base_id_survive_the_round_trip() {
         let sealed = ShardManifest {
             shard_id: Uuid::new_v4(),
             version: 3,
@@ -965,5 +994,13 @@ mod tests {
         };
         let decoded = MemWalIndexDetails::try_from(pb::MemWalIndexDetails::from(&details)).unwrap();
         assert_eq!(decoded.dir_id, "a1b2c3d4");
+        assert_eq!(decoded.base_id, None);
+
+        let on_base = MemWalIndexDetails {
+            base_id: Some(0),
+            ..details
+        };
+        let decoded = MemWalIndexDetails::try_from(pb::MemWalIndexDetails::from(&on_base)).unwrap();
+        assert_eq!(decoded.base_id, Some(0));
     }
 }

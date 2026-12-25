@@ -24,9 +24,11 @@ use uuid::Uuid;
 use super::*;
 use crate::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats, cleanup_old_versions};
 use crate::dataset::mem_wal::util::sstable_uri;
-use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use crate::dataset::mem_wal::{
+    DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardWriterConfig, WalTailer,
+};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched};
+use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt};
 
@@ -2322,4 +2324,307 @@ async fn test_the_index_probe_pays_by_keys_segments_and_covered_rows() {
     assert!(!index_probe_pays(&keys, 1, 165));
     assert!(index_probe_pays(&keys, 4, 10_000));
     assert!(!index_probe_pays(&keys, 64, 10_000));
+}
+
+/// A table at `{dir}/table` whose MemWAL root is the base registered at
+/// `{dir}/memwal`, so every MemWAL file must resolve through that base.
+struct StorageBaseFixture {
+    dir: tempfile::TempDir,
+    shard_id: Uuid,
+}
+
+impl StorageBaseFixture {
+    async fn new(base_ids: &[i32]) -> Self {
+        let fixture = Self {
+            dir: tempfile::tempdir().unwrap(),
+            shard_id: Uuid::new_v4(),
+        };
+        let table = Arc::new(write(&fixture.table_uri(), base_batch(base_ids, "base"), None).await);
+        let wal_base = BasePath::new(0, fixture.mem_wal_uri(), Some("wal".to_string()), true);
+        let mut table = table.add_bases(vec![wal_base], None).await.unwrap();
+        table
+            .initialize_mem_wal()
+            .storage_base("wal")
+            .execute()
+            .await
+            .unwrap();
+        fixture
+    }
+
+    fn table_uri(&self) -> String {
+        format!("{}/table", self.dir.path().display())
+    }
+
+    fn mem_wal_uri(&self) -> String {
+        format!("{}/memwal", self.dir.path().display())
+    }
+
+    async fn base(&self) -> Arc<Dataset> {
+        Arc::new(Dataset::open(&self.table_uri()).await.unwrap())
+    }
+
+    async fn location(&self) -> MemWalLocation {
+        self.base().await.mem_wal_location().await.unwrap().unwrap()
+    }
+
+    async fn sstable(&self, generation: u64, rows: &[(i32, Option<&str>)]) -> SsTable {
+        flush(&*self.base().await, self.shard_id, generation, ops(rows)).await
+    }
+
+    fn writer_config(&self) -> ShardWriterConfig {
+        ShardWriterConfig::new(self.shard_id)
+            .with_durable_write(true)
+            .with_max_wal_flush_interval(Duration::from_millis(5))
+    }
+
+    /// Every file under `{dir}/{subdir}`, relative to it.
+    fn files(&self, subdir: &str) -> Vec<String> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, files);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap();
+                    files.push(relative.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let root = self.dir.path().join(subdir);
+        let mut files = Vec::new();
+        walk(&root, &root, &mut files);
+        files.sort();
+        files
+    }
+
+    /// The newest row per key across the table and its flushed SSTables.
+    async fn lsm_rows(&self, filter: Option<&str>) -> Vec<(i32, Option<String>)> {
+        let mut scanner = LsmScanner::latest(self.base().await).await.unwrap();
+        if let Some(filter) = filter {
+            scanner = scanner.filter(filter).unwrap();
+        }
+        id_name_rows(&scanner.try_into_batch().await.unwrap())
+    }
+}
+
+fn id_name_rows(batch: &RecordBatch) -> Vec<(i32, Option<String>)> {
+    let ids = batch["id"].as_primitive::<Int32Type>();
+    let names = batch["name"].as_string::<i32>();
+    let mut rows: Vec<_> = (0..batch.num_rows())
+        .map(|i| {
+            (
+                ids.value(i),
+                names.is_valid(i).then(|| names.value(i).to_string()),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[tokio::test]
+async fn test_storage_base_holds_the_wal_and_serves_reads() {
+    let fixture = StorageBaseFixture::new(&[1, 2, 3]).await;
+    let location = fixture.location().await;
+    assert!(location.base_id().is_some());
+    assert_eq!(location.root_uri(), fixture.mem_wal_uri());
+
+    let base = fixture.base().await;
+    let writer = base
+        .mem_wal_writer(fixture.shard_id, fixture.writer_config())
+        .await
+        .unwrap();
+    writer.put(vec![base_batch(&[2, 7], "wal")]).await.unwrap();
+
+    // An independent reader given only the location finds the WAL and the
+    // shard manifest the writer keeps on the storage base.
+    let tailer = WalTailer::new(
+        location.object_store().clone(),
+        location.root_path().clone(),
+        location.dir_id(),
+        fixture.shard_id,
+    );
+    let entry = tailer.read_entry(1).await.unwrap().unwrap();
+    assert_eq!(entry.batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    let manifests = ShardManifestStore::new(
+        location.object_store().clone(),
+        location.root_path(),
+        location.dir_id(),
+        fixture.shard_id,
+        2,
+    );
+    assert!(manifests.latest().await.unwrap().is_some());
+
+    let fence = writer.force_freeze_active().await.unwrap();
+    assert_eq!(fence.frozen_generation(), Some(1));
+    fence.wait().await.unwrap();
+    writer.close().await.unwrap();
+
+    assert_eq!(
+        fixture.lsm_rows(None).await,
+        named(&[(1, "base_1"), (2, "wal_2"), (3, "base_3"), (7, "wal_7")])
+    );
+    assert_eq!(
+        fixture.lsm_rows(Some("id = 7")).await,
+        named(&[(7, "wal_7")])
+    );
+
+    let mem_wal_dir = format!("_{}_mem_wal/{}/", location.dir_id(), fixture.shard_id);
+    let mem_wal_files = fixture.files("memwal");
+    for part in ["/wal/", "/manifest/", "_gen_1/"] {
+        assert!(
+            mem_wal_files
+                .iter()
+                .any(|file| file.starts_with(&mem_wal_dir) && file.contains(part)),
+            "no {part} file in {mem_wal_files:?}"
+        );
+    }
+    let table_files = fixture.files("table");
+    assert!(
+        !table_files.iter().any(|file| file.contains("_mem_wal")),
+        "{table_files:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_merge_insert_compaction_reads_sstables_from_the_storage_base() {
+    let fixture = StorageBaseFixture::new(&[1, 2, 3]).await;
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (8, Some("gen1_8"))])
+        .await;
+    let location = fixture.location().await;
+    let mut builder = DatasetBuilder::from_uri(location.sstable_uri(&fixture.shard_id, &gen1.path));
+    if let Some(params) = location.store_params() {
+        builder = builder.with_store_params(params.clone());
+    }
+    let sstable = builder.load().await.unwrap();
+    let mut scanner = sstable.scan();
+    scanner.project(&["id", "name"]).unwrap();
+    let rows = scanner.try_into_batch().await.unwrap();
+
+    MergeInsertBuilder::try_new(fixture.base().await, vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .mark_sstables_as_compacted(
+            location.dir_id().to_string(),
+            vec![CompactedSsTable::new(fixture.shard_id, 1)],
+        )
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::try_new(
+                base_schema(),
+                rows.columns().to_vec(),
+            )
+            .unwrap())],
+            base_schema(),
+        )))
+        .await
+        .unwrap();
+
+    // The merged rows land in the table's own storage.
+    let reopened = fixture.base().await;
+    assert!(
+        reopened
+            .manifest()
+            .fragments
+            .iter()
+            .flat_map(|fragment| &fragment.files)
+            .all(|file| file.base_id.is_none())
+    );
+    let expected = named(&[(1, "base_1"), (2, "gen1_2"), (3, "base_3"), (8, "gen1_8")]);
+    let batch = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(id_name_rows(&batch), expected);
+    assert_eq!(fixture.lsm_rows(None).await, expected);
+}
+
+#[tokio::test]
+async fn test_compaction_by_reference_adopts_from_the_storage_base() {
+    let fixture = StorageBaseFixture::new(&[1, 2, 3]).await;
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (3, None), (8, Some("gen1_8"))])
+        .await;
+    let location = fixture.location().await;
+    let outcome = CompactSsTablesByReference::new(
+        fixture.base().await,
+        location.dir_id(),
+        fixture.shard_id,
+        vec![gen1],
+    )
+    .execute()
+    .await
+    .unwrap();
+    assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
+
+    let base = fixture.base().await;
+    let adopted: Vec<_> = base
+        .manifest()
+        .base_paths
+        .values()
+        .filter(|base| is_mem_wal_base(base))
+        .collect();
+    let [adopted] = adopted.as_slice() else {
+        panic!("{adopted:?}");
+    };
+    assert!(
+        adopted.path.starts_with(&format!(
+            "{}/_{}_mem_wal/",
+            fixture.mem_wal_uri(),
+            location.dir_id()
+        )),
+        "{adopted:?}"
+    );
+    let expected = named(&[(1, "base_1"), (2, "gen1_2"), (8, "gen1_8")]);
+    let batch = base.scan().try_into_batch().await.unwrap();
+    assert_eq!(id_name_rows(&batch), expected);
+
+    // Cleanup reclaims nothing on the storage base, and the adopted rows still read.
+    let mem_wal_files = fixture.files("memwal");
+    cleanup_old_versions(
+        &base,
+        CleanupPolicyBuilder::default()
+            .before_timestamp(Utc::now())
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.files("memwal"), mem_wal_files);
+    let batch = fixture.base().await.scan().try_into_batch().await.unwrap();
+    assert_eq!(id_name_rows(&batch), expected);
+}
+
+#[tokio::test]
+async fn test_takeover_replays_the_wal_from_the_storage_base() {
+    let fixture = StorageBaseFixture::new(&[1]).await;
+    let base = fixture.base().await;
+    let first = base
+        .mem_wal_writer(fixture.shard_id, fixture.writer_config())
+        .await
+        .unwrap();
+    first.put(vec![base_batch(&[4, 5], "first")]).await.unwrap();
+
+    // The successor claims the shard through the storage base, fencing the
+    // first writer, and recovers its rows from the WAL there.
+    let second = base
+        .mem_wal_writer(fixture.shard_id, fixture.writer_config())
+        .await
+        .unwrap();
+    assert!(second.epoch() > first.epoch());
+    let error = first.check_fenced().await.unwrap_err();
+    assert!(error.to_string().contains("Writer fenced"), "{error}");
+
+    second.put(vec![base_batch(&[5], "second")]).await.unwrap();
+    let fence = second.force_freeze_active().await.unwrap();
+    fence.wait().await.unwrap();
+    second.close().await.unwrap();
+
+    assert_eq!(
+        fixture.lsm_rows(None).await,
+        named(&[(1, "base_1"), (4, "first_4"), (5, "second_5")])
+    );
 }

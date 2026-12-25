@@ -100,7 +100,7 @@ pub struct InMemoryMemTables {
 pub struct LsmDataSourceCollector {
     /// Base Lance table (None when scanning only the fresh tier).
     base_table: Option<Arc<Dataset>>,
-    /// Base path for resolving relative SSTable paths.
+    /// The MemWAL root URI that relative SSTable paths resolve under.
     base_path: String,
     /// Shard snapshots from MemWAL index.
     shard_snapshots: Vec<ShardSnapshot>,
@@ -162,6 +162,14 @@ impl LsmDataSourceCollector {
     /// empty (legacy `_mem_wal`); without it a `dir_id` MemWAL's SSTables won't resolve.
     pub fn with_mem_wal_dir_id(mut self, dir_id: impl Into<String>) -> Self {
         self.dir_id = dir_id.into();
+        self
+    }
+
+    /// Set the MemWAL root URI SSTables resolve under, for a MemWAL on a
+    /// storage base. Defaults to the base table's URI (or the `base_path` of
+    /// [`Self::without_base_table`]).
+    pub fn with_mem_wal_root(mut self, root_uri: impl Into<String>) -> Self {
+        self.base_path = root_uri.into().trim_end_matches('/').to_string();
         self
     }
 
@@ -494,7 +502,7 @@ impl LsmDataSourceCollector {
 
     /// Resolve an SSTable path to an absolute path.
     ///
-    /// SSTables are stored at: `{base_path}/{mem_wal_dir}/{shard_id}/{folder_name}`
+    /// SSTables are stored at: `{mem_wal_root}/{mem_wal_dir}/{shard_id}/{folder_name}`
     /// The `folder_name` is what's stored in `SsTable.path`.
     fn resolve_sstable_path(&self, shard_id: &Uuid, folder_name: &str) -> String {
         sstable_uri(&self.base_path, &self.dir_id, shard_id, folder_name)

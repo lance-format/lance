@@ -53,6 +53,7 @@ use lance_index::mem_wal::{
     MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec,
 };
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_table::system_index::mem_wal::check_mem_wal_storage_base;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -63,6 +64,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 
+use super::MemWalLocation;
 use super::WalCompression;
 use super::index::{
     BTreeMemIndexPlugin, MemIndexRegistry, MemIndexSpec, ResolveContext, ResolvedIndex,
@@ -74,7 +76,7 @@ use super::scanner::exec::validate_pk_types;
 use super::scanner::sstable_cache::open_sstable;
 use super::scanner::{DatasetCache, ShardSnapshot};
 use super::schema_with_tombstone;
-use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
+use super::util::{generate_mem_wal_dir_id, mem_wal_path};
 use super::write::ShardWriter;
 use super::{FreezeFence, ShardWriterConfig};
 
@@ -150,7 +152,8 @@ enum Sharding {
 /// Builder for initializing MemWAL on a [`Dataset`].
 ///
 /// Created by [`DatasetMemWalExt::initialize_mem_wal`]. Choose a sharding
-/// strategy and the indexes to maintain, then call [`execute`](Self::execute).
+/// strategy, the indexes to maintain and, optionally, the storage base for the
+/// MemWAL's files, then call [`execute`](Self::execute).
 ///
 /// # Example
 ///
@@ -171,6 +174,7 @@ pub struct InitializeMemWalBuilder<'a> {
     maintained_indexes: Option<Vec<String>>,
     mem_index_registry: MemIndexRegistry,
     writer_config_defaults: HashMap<String, String>,
+    storage_base: Option<String>,
 }
 
 impl<'a> InitializeMemWalBuilder<'a> {
@@ -181,7 +185,44 @@ impl<'a> InitializeMemWalBuilder<'a> {
             maintained_indexes: None,
             mem_index_registry: MemIndexRegistry::default(),
             writer_config_defaults: HashMap::new(),
+            storage_base: None,
         }
+    }
+
+    /// Keep the MemWAL's files -- shard WALs, shard manifests and SSTables --
+    /// in a registered base rather than under the table root, for example a
+    /// single-zone storage class for lower write latency. The base stays fixed
+    /// for the MemWAL's life.
+    ///
+    /// `name_or_path` is the base's name, or its path. The base must be a
+    /// dataset root registered through [`Dataset::add_bases`] (or
+    /// `WriteParams::initial_bases`); [`execute`](Self::execute) checks this.
+    /// A base outside the table's storage authority needs a binding, such as
+    /// [`DatasetBuilder::with_base_store_params`](crate::dataset::builder::DatasetBuilder::with_base_store_params),
+    /// in every process that opens the table.
+    ///
+    /// A write with `target_all_bases` also places data files in this base.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::mem_wal::DatasetMemWalExt;
+    /// # use lance_table::format::BasePath;
+    /// # async fn attach(dataset: Arc<Dataset>, wal_uri: &str) -> Result<()> {
+    /// let base = BasePath::new(0, wal_uri.to_string(), Some("wal".to_string()), true);
+    /// let mut dataset = dataset.add_bases(vec![base], None).await?;
+    /// dataset
+    ///     .initialize_mem_wal()
+    ///     .storage_base("wal")
+    ///     .unsharded()
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn storage_base(mut self, name_or_path: impl Into<String>) -> Self {
+        self.storage_base = Some(name_or_path.into());
+        self
     }
 
     /// Route every row to a single MemWAL shard.
@@ -284,10 +325,14 @@ impl<'a> InitializeMemWalBuilder<'a> {
             maintained_indexes,
             mem_index_registry,
             writer_config_defaults,
+            storage_base,
         } = self;
 
         // Resolve (and validate) the sharding choice before any I/O.
         let (sharding_specs, num_shards) = resolve_sharding(dataset, sharding)?;
+        let base_id = storage_base
+            .map(|name_or_path| resolve_storage_base(dataset, &name_or_path))
+            .transpose()?;
 
         dataset.schema().verify_primary_key()?;
         // The primary key is immutable, and every LSM read and flush hashes it,
@@ -322,7 +367,8 @@ impl<'a> InitializeMemWalBuilder<'a> {
             maintained_indexes,
             maintain_all_indexes,
             writer_config_defaults,
-            dir_id: mint_mem_wal_dir_id(dataset).await?,
+            dir_id: mint_mem_wal_dir_id(dataset, base_id).await?,
+            base_id,
             ..Default::default()
         };
 
@@ -345,16 +391,39 @@ impl<'a> InitializeMemWalBuilder<'a> {
     }
 }
 
-/// Mint a `dir_id` whose directory holds nothing yet. The id is only 32 bits,
-/// and an earlier MemWAL's leftovers must never be shared with a new one.
-async fn mint_mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
+/// The id of the registered base `name_or_path` names, by name first, then by
+/// path, checked to be one that can hold a MemWAL directory.
+fn resolve_storage_base(dataset: &Dataset, name_or_path: &str) -> Result<u32> {
+    let base_paths = &dataset.manifest().base_paths;
+    let base = base_paths
+        .values()
+        .find(|base| base.name.as_deref() == Some(name_or_path))
+        .or_else(|| {
+            base_paths
+                .values()
+                .find(|base| base.path.trim_end_matches('/') == name_or_path.trim_end_matches('/'))
+        })
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "storage_base: no registered base is named or located at '{name_or_path}'; \
+                 register it first with Dataset::add_bases"
+            ))
+        })?;
+    check_mem_wal_storage_base(base_paths, base.id)?;
+    Ok(base.id)
+}
+
+/// Mint a `dir_id` whose directory holds nothing yet under the MemWAL root of
+/// `base_id`. The id is only 32 bits, and an earlier MemWAL's leftovers must
+/// never be shared with a new one.
+async fn mint_mem_wal_dir_id(dataset: &Dataset, base_id: Option<u32>) -> Result<String> {
     use futures::StreamExt;
 
-    let store = dataset.object_store(None).await?;
-    let base_path = dataset.branch_location().path;
+    let location = MemWalLocation::for_base(dataset, base_id, String::new()).await?;
+    let store = location.object_store();
     loop {
         let dir_id = generate_mem_wal_dir_id(dataset.uri());
-        let prefix = mem_wal_path(&base_path, &dir_id);
+        let prefix = mem_wal_path(location.root_path(), &dir_id);
         let first = store
             .list_objects(Some(&prefix))
             .next()
@@ -640,6 +709,18 @@ pub trait DatasetMemWalExt {
         ))
     }
 
+    /// Where this dataset's MemWAL keeps its files: the store, the MemWAL root
+    /// and the `dir_id`, resolved through the storage base the MemWAL was
+    /// initialized on, if any. `None` when MemWAL is not initialized.
+    ///
+    /// Readers that open a shard's WAL or manifests directly, such as a
+    /// [`WalTailer`](super::WalTailer) or a
+    /// [`ShardManifestStore`](super::ShardManifestStore), take their store and
+    /// root from here.
+    async fn mem_wal_location(&self) -> Result<Option<MemWalLocation>> {
+        Ok(None)
+    }
+
     /// List current MemWAL shard IDs from object storage directory listing.
     async fn list_mem_wal_latest_shard_ids(&self) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
@@ -811,15 +892,22 @@ impl DatasetMemWalExt for Dataset {
         Ok(())
     }
 
+    async fn mem_wal_location(&self) -> Result<Option<MemWalLocation>> {
+        let Some(details) = self.mem_wal_index_details().await? else {
+            return Ok(None);
+        };
+        MemWalLocation::resolve(self, &details).await.map(Some)
+    }
+
     async fn list_mem_wal_latest_shard_ids(&self) -> Result<Vec<Uuid>> {
         // Only the directory the index names: another MemWAL's leftovers may
         // sit beside it until GC removes them.
-        let Some(details) = self.mem_wal_index_details().await? else {
+        let Some(location) = self.mem_wal_location().await? else {
             return Ok(Vec::new());
         };
-        let prefix = mem_wal_path(&self.branch_location().path, &details.dir_id);
-        let object_store = self.object_store(None).await?;
-        let list_result = object_store
+        let prefix = location.dir_path();
+        let list_result = location
+            .object_store()
             .inner
             .list_with_delimiter(Some(&prefix))
             .await
@@ -846,15 +934,15 @@ impl DatasetMemWalExt for Dataset {
             return Ok(Vec::new());
         };
         let shard_ids = self.list_mem_wal_latest_shard_ids().await?;
-        let object_store = self.object_store(None).await?;
-        let base_path = self.branch_location().path;
+        let location = MemWalLocation::resolve(self, &details).await?;
+        let object_store = location.object_store();
         let manifest_scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
         let manifests: Vec<Option<ShardManifest>> = stream::iter(shard_ids)
             .map(|shard_id| {
                 let store = ShardManifestStore::new(
                     object_store.clone(),
-                    &base_path,
-                    &details.dir_id,
+                    location.root_path(),
+                    location.dir_id(),
                     shard_id,
                     manifest_scan_batch_size,
                 );
@@ -890,30 +978,29 @@ impl DatasetMemWalExt for Dataset {
         cache: Option<&Arc<dyn DatasetCache>>,
     ) -> Result<()> {
         let session = self.session();
-        // Every open below targets a generation URI, never the base's own.
-        let store_params = self.store_params().map(derived_store_params);
         // Resolve SSTable paths exactly as the LSM collector does, so the
         // session/cache entries we warm key-match the paths later lookups open.
-        let dir_id = self
-            .mem_wal_index_details()
-            .await?
-            .map(|details| details.dir_id)
-            .unwrap_or_default();
-        let base_path = self.uri().trim_end_matches('/').to_string();
+        let location = match self.mem_wal_location().await? {
+            Some(location) => location,
+            None => MemWalLocation::for_base(self, None, String::new()).await?,
+        };
         let opens = snapshots
             .iter()
             .flat_map(|snapshot| {
                 let shard_id = snapshot.shard_id;
-                let base_path = &base_path;
-                let dir_id = &dir_id;
+                let location = &location;
                 let session = &session;
-                let store_params = &store_params;
                 snapshot.sstables.iter().map(move |sstable| {
-                    let path = sstable_uri(base_path, dir_id, &shard_id, &sstable.path);
+                    let path = location.sstable_uri(&shard_id, &sstable.path);
                     async move {
-                        let dataset =
-                            open_sstable(&path, Some(session), store_params.as_ref(), cache, None)
-                                .await?;
+                        let dataset = open_sstable(
+                            &path,
+                            Some(session),
+                            location.store_params(),
+                            cache,
+                            None,
+                        )
+                        .await?;
                         prewarm_all_indexes(&dataset).await
                     }
                 })
@@ -934,8 +1021,9 @@ impl DatasetMemWalExt for Dataset {
 
         config.shard_id = shard_id;
         config.dir_id = details.dir_id.clone();
+        let location = MemWalLocation::resolve(self, &details).await?;
 
-        ShardWriter::open_with_dataset(self, config, index_specs).await
+        ShardWriter::open_with_dataset(self, location, config, index_specs).await
     }
 
     async fn refresh_mem_wal_index_configs(
@@ -1363,6 +1451,7 @@ async fn validate_named_indexes(
 mod tests {
     use super::super::index::HnswParams;
     use super::super::scanner::{LsmScanner, ShardSnapshot, SsTableCache};
+    use super::super::util::sstable_uri;
     use super::*;
 
     use arrow_array::cast::AsArray;

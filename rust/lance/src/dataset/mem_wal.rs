@@ -35,8 +35,10 @@
 //! ## MemWAL Directory
 //!
 //! Each initialization mints a `dir_id`, and that MemWAL's storage lives under
-//! `{base}/_{dir_id}_mem_wal/` (legacy `_mem_wal/` when empty), so a
-//! re-initialized MemWAL never shares paths or epochs with an earlier one.
+//! `{root}/_{dir_id}_mem_wal/` (legacy `_mem_wal/` when empty), so a
+//! re-initialized MemWAL never shares paths or epochs with an earlier one. The
+//! root is the table root, or a registered storage base chosen at
+//! initialization (see [`MemWalLocation`]).
 //!
 //! Commits that change MemWAL state (`UpdateMemWalState`, an `Update` with
 //! `compacted_sstables`, a `CreateIndex` rewriting the MemWAL index) name their
@@ -47,6 +49,7 @@ mod api;
 pub mod compaction;
 mod hnsw;
 pub mod index;
+mod location;
 mod manifest;
 pub mod memtable;
 mod nested_btree;
@@ -297,6 +300,7 @@ pub use compaction::{
     commit_compaction_by_reference,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
+pub use location::MemWalLocation;
 pub use manifest::ShardManifestStore;
 pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};

@@ -75,6 +75,7 @@ use lance_index::mem_wal::{CompactedSsTable, MemWalIndexDetails, SsTable};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::RowAddrTranslator;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_io::object_store::ObjectStoreParams;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::key_existence::{
     FilterType, KeyExistenceFilter, extract_key_value_from_batch,
@@ -93,9 +94,10 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::MemWalLocation;
 use super::TOMBSTONE;
 use super::api::DatasetMemWalExt;
-use super::util::{derived_store_params, sstable_uri};
+use super::util::derived_store_params;
 use crate::Dataset;
 use crate::dataset::DATA_DIR;
 use crate::dataset::builder::DatasetBuilder;
@@ -893,6 +895,7 @@ impl CompactSsTablesByReference {
         }
 
         let details = self.details(&dataset).await?;
+        let location = MemWalLocation::resolve(&dataset, &details).await?;
         let watermark = compacted_generation(&details, &self.shard_id);
         let mut sstables = self.sstables.clone();
         sstables.sort_by_key(|sstable| sstable.generation);
@@ -910,7 +913,9 @@ impl CompactSsTablesByReference {
             .map(|field| field.id)
             .collect();
         let mut timings = CompactByReferenceTimings::default();
-        let (loaded, keys) = self.choose_batch(&dataset, &sstables, &pk_ids).await?;
+        let (loaded, keys) = self
+            .choose_batch(&dataset, &location, &sstables, &pk_ids)
+            .await?;
         let remaining_sstables = sstables.len() - loaded.len();
         timings.read_keys_ms = elapsed_ms(started);
 
@@ -1011,6 +1016,7 @@ impl CompactSsTablesByReference {
     async fn choose_batch(
         &self,
         base: &Dataset,
+        location: &MemWalLocation,
         sstables: &[SsTable],
         pk_ids: &[i32],
     ) -> Result<(Vec<LoadedSsTable>, Option<BatchKeys>)> {
@@ -1027,7 +1033,7 @@ impl CompactSsTablesByReference {
             if over(rows + sstable.physical_rows.unwrap_or(0)) {
                 break;
             }
-            let next = match self.load(base, sstable.clone(), pk_ids).await {
+            let next = match self.load(base, location, sstable.clone(), pk_ids).await {
                 Ok(next) => next,
                 // The batch ends before an SSTable it cannot adopt; the pass
                 // that reaches it first reports why.
@@ -1158,11 +1164,12 @@ impl CompactSsTablesByReference {
     async fn load(
         &self,
         base: &Dataset,
+        location: &MemWalLocation,
         sstable: SsTable,
         pk_ids: &[i32],
     ) -> Result<LoadedSsTable> {
-        let uri = sstable_uri(base.uri(), &self.dir_id, &self.shard_id, &sstable.path);
-        let dataset = open_sstable(base, &uri).await?;
+        let uri = location.sstable_uri(&self.shard_id, &sstable.path);
+        let dataset = open_sstable(base, location.store_params(), &uri).await?;
         let generation = sstable.generation;
         let unsupported = |reason: String| {
             Error::not_supported(format!(
@@ -1930,11 +1937,23 @@ async fn join_fragments(
     Ok((replaced, scanned))
 }
 
-/// Open the SSTable dataset at `uri` with the base's session and storage.
-async fn open_sstable(base: &Dataset, uri: &str) -> Result<Arc<Dataset>> {
+/// Params the SSTables of `base` open with: those of its MemWAL root.
+async fn sstable_store_params(base: &Dataset) -> Result<Option<ObjectStoreParams>> {
+    Ok(match base.mem_wal_location().await? {
+        Some(location) => location.store_params().cloned(),
+        None => base.store_params().map(derived_store_params),
+    })
+}
+
+/// Open the SSTable dataset at `uri` with the base's session.
+async fn open_sstable(
+    base: &Dataset,
+    params: Option<&ObjectStoreParams>,
+    uri: &str,
+) -> Result<Arc<Dataset>> {
     let mut builder = DatasetBuilder::from_uri(uri).with_session(base.session());
-    if let Some(params) = base.store_params() {
-        builder = builder.with_store_params(derived_store_params(params));
+    if let Some(params) = params {
+        builder = builder.with_store_params(params.clone());
     }
     Ok(Arc::new(builder.load().await?))
 }
@@ -1948,9 +1967,10 @@ async fn read_batch_keys(
     with_hashes: bool,
 ) -> Result<BatchKeys> {
     let mut keys = BatchKeys::new(base, pk_ids)?;
+    let params = sstable_store_params(base).await?;
     for uri in uris {
         let step = Instant::now();
-        let sstable = open_sstable(base, uri).await?;
+        let sstable = open_sstable(base, params.as_ref(), uri).await?;
         let columns = pk_ids
             .iter()
             .map(|id| sstable.schema().field_path(*id))
@@ -2265,6 +2285,7 @@ async fn adopt_index_segments(
 ) -> Result<Option<(usize, u64)>> {
     let started = Instant::now();
     let base_indices = dataset.load_indices().await?;
+    let params = sstable_store_params(&dataset).await?;
     let mut new_indices = Vec::new();
     for index in adopted {
         let sstable = &sstables[*index];
@@ -2275,7 +2296,7 @@ async fn adopt_index_segments(
             continue;
         };
         let visible = sstable.visible();
-        let sstable_dataset = open_sstable(&dataset, &sstable.uri).await?;
+        let sstable_dataset = open_sstable(&dataset, params.as_ref(), &sstable.uri).await?;
         for segment in sstable_dataset.load_indices().await?.iter() {
             let Some(base_segment) = base_indices.iter().find(|base| {
                 base.name == segment.name

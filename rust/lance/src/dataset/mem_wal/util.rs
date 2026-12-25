@@ -205,7 +205,7 @@ pub fn sstable_path(
     shard_base_path(base_path, dir_id, shard_id).join(format!("{}_gen_{}", random_hash, generation))
 }
 
-/// URI of an SSTable directory, from the table-root URI and the folder name
+/// URI of an SSTable directory, from the MemWAL root URI and the folder name
 /// recorded in `SsTable.path`.
 ///
 /// Returns: `{base_uri}/{mem_wal_dir}/{shard_id}/{folder_name}`

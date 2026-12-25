@@ -40,12 +40,37 @@ All MemWAL index data is stored in the `MemWalIndexDetails` protobuf message in 
 The index stores:
 
 - **Configuration**: `sharding_specs`, `maintained_indexes`, `maintain_all_indexes`, and `writer_config_defaults`.
+- **Location**: `dir_id` and `base_id`, which name the MemWAL directory (see [MemWAL Directory](#memwal-directory)).
 - **Compaction progress**: `compacted_sstables`, the last SSTable compacted into the base table for each shard.
 - **Index catchup progress**: `index_catchup`, the compacted SSTable generation covered by each base-table index.
 - **Shard snapshots**: optional point-in-time snapshot fields for read optimization.
 
 Shard snapshots are not authoritative.
-Readers that need the latest shard set list `_mem_wal/` and read each shard's latest manifest.
+Readers that need the latest shard set list `{mem_wal_dir}/` and read each shard's latest manifest.
+
+### MemWAL Directory
+
+Every file of a MemWAL, its shard manifests, WAL entries, and SSTables, lives in the MemWAL directory.
+Paths in this specification that start with `{mem_wal_dir}/` are relative to it.
+
+The MemWAL directory is `{mem_wal_root}/_{dir_id}_mem_wal/`, or `{mem_wal_root}/_mem_wal/` when `dir_id` is empty.
+Each initialization of a MemWAL mints a new `dir_id`, so a MemWAL set up again never shares a directory with an earlier one.
+
+The MemWAL root is:
+
+- the table root, when the MemWAL index has no `base_id`;
+- otherwise, the `path` of the entry in the manifest's `base_paths` whose `id` is `base_id`.
+
+On a branch, the MemWAL root is the branch's location relative to that root, `{root}/tree/{branch}`, as for the branch's own dataset root (see [Branch and Tag](branch_tag.md)).
+A branch's MemWAL index carries the source's `dir_id` and `base_id`; the `tree/{branch}` suffix keeps the branch's MemWAL directory apart from the source's.
+
+The base that `base_id` names is a dataset root (`is_dataset_root` is true) whose `remove_when_unreferenced` is false, so it stays registered while the MemWAL exists.
+It is not a base registered for an adopted MemWAL generation.
+`base_id` is set when the MemWAL is initialized and does not change for the MemWAL's life: a commit that rewrites the MemWAL index with another `base_id` is rejected, as one with another `dir_id` is.
+Moving a MemWAL to another root means initializing a new MemWAL.
+
+A separate MemWAL root lets the MemWAL use storage with other properties than the table's, for example single-zone object storage, which has lower latency for WAL appends and SSTable flushes, while compaction writes merged rows into the table's own storage.
+Files under a single-zone MemWAL root become unavailable while that zone is: WAL entries and SSTables not yet compacted into the base table, and the data of SSTables adopted by [compaction by reference](#compaction-by-reference) until a rewrite moves it into the table's storage.
 
 ## Shard Architecture
 
@@ -112,11 +137,11 @@ Sentinels are used so an older writer collides on the next WAL position and disc
 
 ### WAL Storage Layout
 
-WAL entries live under `_mem_wal/{shard_id}/wal/`.
+WAL entries live under `{mem_wal_dir}/{shard_id}/wal/`.
 Filenames use bit-reversed 64-bit binary names with the `.arrow` suffix:
 
 ```text
-_mem_wal/{shard_id}/wal/{bit_reversed_position}.arrow
+{mem_wal_dir}/{shard_id}/wal/{bit_reversed_position}.arrow
 ```
 
 The bit-reversal spreads sequential positions across object-store keyspace.
@@ -140,7 +165,7 @@ Its table columns carry the base table's field ids as of the MemTable's schema, 
 An SSTable with generation `i` is written to:
 
 ```text
-_mem_wal/{shard_id}/{random8}_gen_{i}/
+{mem_wal_dir}/{shard_id}/{random8}_gen_{i}/
 ```
 
 `{random8}` is an 8-character random hex value generated for each flush attempt.
@@ -294,13 +319,13 @@ Compaction by reference adopts each SSTable's data file into the base table wher
 Before adopting an SSTable, the table registers a base path for its `data/` directory:
 
 - `name` is `__mem_wal_{dir_id}/{shard_id}/{random8}_gen_{i}`, or `__mem_wal/{shard_id}/{random8}_gen_{i}` for the legacy `_mem_wal/` directory.
-- `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}/data`.
+- `path` is `{mem_wal_dir}/{shard_id}/{random8}_gen_{i}/data`, with the MemWAL directory as an absolute path.
 - `is_dataset_root` is false.
 - `remove_when_unreferenced` is true.
 
 When the SSTable's manifest enables Managed blobs, the base binds the generation directory itself, so that a later rewrite can name the SSTable's payloads by Kind 5 references relative to it:
 
-- `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}`.
+- `path` is `{mem_wal_dir}/{shard_id}/{random8}_gen_{i}`.
 - `is_dataset_root` is true, so the data file resolves under its `data/`.
 - `remove_when_unreferenced` is true. A rewrite keeps Kind 5 descriptors that name the base after its data file is gone; the rewritten files list it in `managed_base_ids`, so it is removed only once no file does.
 
@@ -346,7 +371,7 @@ An adopted fragment's rows are new rows.
 Stable row ids are not carried over from the rows they replace, so a table with stable row ids is compacted by rewriting.
 
 The adopted files stay in the storage location of the MemWAL directory.
-For example, when MemWAL files live in a single-zone storage class, the adopted base data stays there until a separate step moves it.
+For example, when the MemWAL root is in a single-zone storage class, the adopted base data stays there until a rewrite moves it (see [MemWAL Directory](#memwal-directory)).
 
 Index segments inside an adopted SSTable may be added to the base index of the same name when they have the same index type, details, and version.
 Their row addresses are rewritten from fragment 0 of the SSTable to the adopted fragment, and the rewritten segment is written under the base table's `_indices/` with no `base_id`.
@@ -405,7 +430,7 @@ Manifest versions start at 1.
 Each update writes a new immutable protobuf file:
 
 ```text
-_mem_wal/{shard_id}/manifest/{bit_reversed_version}.binpb
+{mem_wal_dir}/{shard_id}/manifest/{bit_reversed_version}.binpb
 ```
 
 Writers use put-if-not-exists or atomic rename, depending on storage support.
@@ -420,7 +445,7 @@ After a successful version write, the writer best-effort updates:
 in:
 
 ```text
-_mem_wal/{shard_id}/manifest/version_hint.json
+{mem_wal_dir}/{shard_id}/manifest/version_hint.json
 ```
 
 Readers use `version_hint.json` as a starting point and then probe subsequent versions until a version is missing.
@@ -438,6 +463,8 @@ Important fields:
 - `maintained_indexes`: names of base-table indexes to maintain in MemTables and SSTables. Ignored when `maintain_all_indexes` is set.
 - `maintain_all_indexes`: maintain every index the table has rather than the names above. The set is resolved from the table's indexes each time a MemTable is built, so an index created after the MemWAL was installed is picked up and a dropped one falls out. An index the writer cannot mirror is skipped, so introducing one does not make the table unwritable; a name in `maintained_indexes` that it cannot mirror is an error instead, because the caller asked for that index. The field carries presence: absent and empty `maintained_indexes` mean maintain nothing, while set and empty means maintain everything.
 - `writer_config_defaults`: string map of default writer configuration values persisted for all writers.
+- `dir_id`: names the MemWAL directory, `_{dir_id}_mem_wal/`; empty names the legacy `_mem_wal/`. Fixed for the MemWAL's life.
+- `base_id`: the base in `base_paths` whose path is the MemWAL root; absent for the table root. Fixed for the MemWAL's life (see [MemWAL Directory](#memwal-directory)).
 - `compacted_sstables`: per-shard compaction progress, updated atomically with base-table compaction commits.
 - `index_catchup`: per-index coverage progress after data has been compacted into the base table.
 - `snapshot_ts_millis`, `num_shards`, and `inline_snapshots`: optional shard snapshot fields for read optimization.
@@ -465,7 +492,7 @@ Shard snapshots, when present, use the following Lance file schema:
 | `shard_field_{field_id}`   | `ShardingField.result_type`  | false    | Computed shard field value for the given sharding field |
 
 The MemWAL index data is stored inline.
-Readers discover the latest shard set by listing `_mem_wal/` shard directories and reading shard manifests.
+Readers discover the latest shard set by listing `{mem_wal_dir}/` shard directories and reading shard manifests.
 
 <details>
 <summary>MemWalIndexDetails protobuf message</summary>
@@ -515,7 +542,7 @@ The `year`, `month`, `day`, `hour`, `multi_bucket`, and `truncate` transform nam
 
 ## Storage Layout
 
-The MemWAL storage layout is:
+The MemWAL storage layout, with the table root as the MemWAL root, is:
 
 ```text
 {table_path}/
@@ -523,7 +550,7 @@ The MemWAL storage layout is:
 │   └── ...                              # Base table manifests, including __lance_mem_wal index metadata
 ├── _indices/
 │   └── ...                              # Ordinary base table index files; MemWAL index has no files
-└── _mem_wal/
+└── _{dir_id}_mem_wal/                   # The MemWAL directory
     └── {shard_id}/
         ├── manifest/
         │   ├── {bit_reversed_version}.binpb
@@ -539,6 +566,15 @@ The MemWAL storage layout is:
             │   └── {index_uuid}/
             ├── _pk_index/
             └── bloom_filter.bin
+```
+
+With a `base_id`, the MemWAL directory sits under that base's path instead, with the same contents:
+
+```text
+{base_path}/
+└── _{dir_id}_mem_wal/
+    └── {shard_id}/
+        └── ...
 ```
 
 Some SSTable subdirectories are conditional.
@@ -616,6 +652,7 @@ Once the generation is covered by `compacted_sstables` and by `index_catchup` fo
 It deletes the data file when no retained base-table version references it, and each sidecar or Managed payload when, in addition, no retained base-table version's Managed descriptor names it (see [Garbage Collection](blob.md#garbage-collection)).
 This holds after the generation's base has been removed from the current manifest: cleanup still finds the generation through the retained or expiring versions that registered its base.
 The rest of the generation directory stays with the SSTable garbage collector.
+These rules hold wherever the MemWAL directory lives, under the table root or under the base that `base_id` names.
 
 !!! warning
     Deleting WAL files can weaken writer fencing.
@@ -677,7 +714,7 @@ Reading a stale MemWAL index snapshot does not corrupt last-write-wins ordering,
 - If a garbage-collected SSTable is still listed, readers may skip it after failing to open it because its data must already be in the base table or be filtered out by `compacted_sstables`.
 - If a new SSTable is not listed, the read is consistent with the older snapshot but may miss fresher data.
 
-Readers that require latest shard membership should list `_mem_wal/` and read shard manifests instead of relying only on snapshots.
+Readers that require latest shard membership should list `{mem_wal_dir}/` and read shard manifests instead of relying only on snapshots.
 
 ### Query Planning
 

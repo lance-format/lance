@@ -51,8 +51,9 @@ use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
-    check_mem_wal_dir_id, check_schema_change, is_mem_wal_generation_root_base,
-    load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
+    check_mem_wal_dir_id, check_mem_wal_storage_base, check_schema_change,
+    is_mem_wal_generation_root_base, load_mem_wal_index_details, new_mem_wal_index_meta,
+    update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
@@ -441,11 +442,13 @@ impl Transaction {
     }
 
     /// Checks a `CreateIndex` writing the MemWAL index: a rewrite must keep the
-    /// current `dir_id`; an initialization must find no MemWAL index.
+    /// current `dir_id` and `base_id`; an initialization must find no MemWAL
+    /// index. Either way the base it names must be one that can hold it.
     fn check_mem_wal_create_index(
         indices: &[IndexMetadata],
         new_indices: &[IndexMetadata],
         removed_indices: &[IndexMetadata],
+        base_paths: &HashMap<u32, crate::format::BasePath>,
     ) -> Result<()> {
         let Some(new_mem_wal) = new_indices
             .iter()
@@ -453,12 +456,29 @@ impl Transaction {
         else {
             return Ok(());
         };
+        let details = load_mem_wal_index_details(new_mem_wal.clone())?;
+        if let Some(base_id) = details.base_id {
+            check_mem_wal_storage_base(base_paths, base_id)?;
+        }
         if removed_indices
             .iter()
             .any(|idx| idx.name == MEM_WAL_INDEX_NAME)
         {
-            let dir_id = load_mem_wal_index_details(new_mem_wal.clone())?.dir_id;
-            return check_mem_wal_dir_id(indices, &dir_id);
+            check_mem_wal_dir_id(indices, &details.dir_id)?;
+            let current = indices
+                .iter()
+                .find(|idx| idx.name == MEM_WAL_INDEX_NAME)
+                .map(|idx| load_mem_wal_index_details(idx.clone()))
+                .transpose()?
+                .and_then(|current| current.base_id);
+            if current != details.base_id {
+                return Err(Error::invalid_input(format!(
+                    "the MemWAL index's base_id cannot change from {current:?} to {:?}: its \
+                     files stay where it was initialized",
+                    details.base_id
+                )));
+            }
+            return Ok(());
         }
         if indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
             return Err(Error::invalid_input(
@@ -1615,7 +1635,12 @@ impl Transaction {
                 removed_indices,
                 ..
             } => {
-                Self::check_mem_wal_create_index(&final_indices, new_indices, removed_indices)?;
+                Self::check_mem_wal_create_index(
+                    &final_indices,
+                    new_indices,
+                    removed_indices,
+                    &reference_paths,
+                )?;
                 final_fragments.extend(maybe_existing_fragments?.clone());
                 let removed_uuids = removed_indices
                     .iter()
@@ -7996,6 +8021,76 @@ mod tests {
             apply(&mut first, &read, &[0, 1], &read).unwrap();
             apply(&mut second, &read, &[0, 1], &read).unwrap();
             assert_eq!(coverage_for(&first, "idx"), coverage_for(&second, "idx"));
+        }
+    }
+
+    mod mem_wal_storage_base {
+        use super::*;
+        use crate::format::BasePath;
+        use crate::system_index::mem_wal::{MemWalIndexDetails, new_mem_wal_index_meta};
+
+        fn mem_wal(base_id: Option<u32>) -> IndexMetadata {
+            new_mem_wal_index_meta(
+                1,
+                MemWalIndexDetails {
+                    dir_id: "d1".to_string(),
+                    base_id,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        }
+
+        fn bases() -> HashMap<u32, BasePath> {
+            HashMap::from([
+                (
+                    1,
+                    BasePath::new(1, "s3://wal/root".into(), Some("wal".into()), true),
+                ),
+                (2, BasePath::new(2, "s3://wal/files".into(), None, false)),
+                (
+                    3,
+                    BasePath::new(3, "s3://wal/gen".into(), None, true).removed_when_unreferenced(),
+                ),
+            ])
+        }
+
+        fn check(current: &[IndexMetadata], new: Option<u32>) -> Result<()> {
+            let removed = current.to_vec();
+            Transaction::check_mem_wal_create_index(current, &[mem_wal(new)], &removed, &bases())
+        }
+
+        #[rstest]
+        #[case::table_root(None)]
+        #[case::dataset_root_base(Some(1))]
+        fn test_initializes_on_a_dataset_root_base(#[case] base_id: Option<u32>) {
+            check(&[], base_id).unwrap();
+        }
+
+        #[rstest]
+        #[case::unregistered(Some(9), "not registered")]
+        #[case::not_a_dataset_root(Some(2), "must be a dataset root")]
+        #[case::removable(Some(3), "adopted MemWAL generation")]
+        fn test_rejects_a_base_that_cannot_hold_it(
+            #[case] base_id: Option<u32>,
+            #[case] message: &str,
+        ) {
+            let error = check(&[], base_id).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+
+        #[rstest]
+        #[case::kept(Some(1), Some(1), true)]
+        #[case::kept_root(None, None, true)]
+        #[case::moved(None, Some(1), false)]
+        #[case::dropped(Some(1), None, false)]
+        fn test_a_rewrite_keeps_the_base(
+            #[case] current: Option<u32>,
+            #[case] new: Option<u32>,
+            #[case] accepted: bool,
+        ) {
+            let result = check(&[mem_wal(current)], new);
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
         }
     }
 

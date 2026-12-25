@@ -193,9 +193,10 @@ the invalid reference.
 #### MemWAL Generation Bases
 
 A MemWAL flushes each generation of a shard as its own dataset under
-`T/<mem_wal_dir>/<shard>/<generation>/`. Its Packed and Dedicated payloads live
-in sidecars beside the data file, under the generation's `data/`, also when the
-table enables Managed blobs. [Compaction by reference](mem_wal.md) adopts the
+`<mem_wal_dir>/<shard>/<generation>/`, which is under `T` when the table root
+is the [MemWAL root](mem_wal.md#memwal-directory). Its Packed and Dedicated
+payloads live in sidecars beside the data file, under the generation's `data/`,
+also when the table enables Managed blobs. [Compaction by reference](mem_wal.md) adopts the
 generation's data file in place. When the generation's manifest enables Managed
 blobs, the committer registers the generation directory as a base with
 `is_dataset_root = true`, named with the `__mem_wal` prefix, and sets the
@@ -205,11 +206,12 @@ the data file, and Kind 4 descriptors would resolve under the generation's
 descriptors into Kind 5 references to the same objects, relative to that base,
 and keeps Kind 4 descriptors as Kind 5 references to it.
 
-Such a base is nested inside `T`, but its objects have a single address: none
-of them lies under `T/data/` or `T/_blobs/`. Writers, committers, and cleanup
-must accept Managed references to a base that binds a dataset root named with
-the `__mem_wal` prefix whose first path component below `T` is a MemWAL
-directory, and must reject every other nested base as above. A table with such
+With the table root as the MemWAL root, such a base is nested inside `T`, but
+its objects have a single address: none of them lies under `T/data/` or
+`T/_blobs/`. Writers, committers, and cleanup must accept Managed references to
+a base that binds a dataset root named with the `__mem_wal` prefix whose first
+path component below `T` is a MemWAL directory, and must reject every other
+nested base as above. A table with such
 a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_ROOT_BASES`.
 
 A rewrite leaves Kind 5 descriptors that name the base in files outside it, so

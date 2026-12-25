@@ -49,6 +49,7 @@ use crate::dataset::DATA_DIR;
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::MemTableScanner;
+use crate::dataset::mem_wal::MemWalLocation;
 use crate::dataset::mem_wal::arrow_schema_with_field_ids;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
@@ -1100,8 +1101,11 @@ pub struct ShardWriter {
 impl ShardWriter {
     /// Open or create a ShardWriter.
     ///
-    /// The `base_path` should come from `ObjectStore::from_uri()` to ensure
-    /// WAL files are written inside the dataset directory.
+    /// `object_store`, `base_path` and `base_uri` name the table root, which
+    /// holds the MemWAL directory. The `base_path` should come from
+    /// `ObjectStore::from_uri()`. For a MemWAL initialized on a storage base,
+    /// open the writer with
+    /// [`DatasetMemWalExt::mem_wal_writer`](crate::dataset::mem_wal::DatasetMemWalExt::mem_wal_writer).
     ///
     /// `schema` should carry each field's id under `lance:field_id` in its
     /// field metadata; without them a replayed entry is matched by name, which
@@ -1118,10 +1122,15 @@ impl ShardWriter {
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Self> {
-        Box::pin(Self::open_inner(
+        let location = MemWalLocation::from_parts(
             object_store,
             base_path,
             base_uri.into(),
+            config.dir_id.clone(),
+            config.store_params.clone(),
+        );
+        Box::pin(Self::open_inner(
+            location,
             config,
             schema,
             index_specs,
@@ -1130,19 +1139,19 @@ impl ShardWriter {
         .await
     }
 
+    /// Open a writer on `dataset`'s MemWAL, whose files are at `location`.
     pub(in crate::dataset::mem_wal) async fn open_with_dataset(
         dataset: &Dataset,
+        location: MemWalLocation,
         mut config: ShardWriterConfig,
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Self> {
-        // Derived generations use the same storage identity and store registry.
+        // The table's own params and registry; generations take the
+        // location's params.
         config.store_params = dataset.store_params().cloned();
         config.session = Some(dataset.session());
-        let store = dataset.object_store(None).await?;
         Box::pin(Self::open_inner(
-            store,
-            dataset.branch_location().path,
-            dataset.uri().to_string(),
+            location,
             config,
             Arc::new(arrow_schema_with_field_ids(dataset.schema())),
             index_specs,
@@ -1153,14 +1162,14 @@ impl ShardWriter {
 
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     async fn open_inner(
-        object_store: Arc<ObjectStore>,
-        base_path: Path,
-        base_uri: String,
+        location: MemWalLocation,
         config: ShardWriterConfig,
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
         base_dataset: Option<Dataset>,
     ) -> Result<Self> {
+        let object_store = location.object_store().clone();
+        let base_path = location.root_path().clone();
         // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
         // handler gives up on an invalid value for good; refuse the writer
         // before it claims the shard or accepts a single put instead. A
@@ -1340,9 +1349,7 @@ impl ShardWriter {
                 wal_flusher.clone(),
                 wal_flush_tx,
                 wal_flush_rx,
-                object_store.clone(),
-                base_path,
-                base_uri,
+                &location,
                 base_dataset,
                 shard_id,
                 epoch,
@@ -1385,9 +1392,7 @@ impl ShardWriter {
         wal_flusher: Arc<WalFlusher>,
         wal_flush_tx: mpsc::UnboundedSender<TriggerWalFlush>,
         wal_flush_rx: mpsc::UnboundedReceiver<TriggerWalFlush>,
-        object_store: Arc<ObjectStore>,
-        base_path: Path,
-        base_uri: String,
+        location: &MemWalLocation,
         base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
@@ -1399,6 +1404,8 @@ impl ShardWriter {
         // PK metadata and index/interval validation were resolved in `open`
         // before the epoch was claimed (a doomed open must not fence the
         // incumbent first).
+        let object_store = location.object_store().clone();
+        let base_path = location.root_path().clone();
 
         // Replay creates every memtable under the schema the writer opens with.
         // Entries written under an older schema are converted as they are read.
@@ -1423,13 +1430,14 @@ impl ShardWriter {
             MemTableFlusher::new(
                 object_store.clone(),
                 base_path.clone(),
-                base_uri,
+                location.root_uri(),
                 config.dir_id.clone(),
                 shard_id,
                 manifest_store.clone(),
             )
             .with_warmer(config.warmer.clone())
             .with_storage_context(config.store_params.clone(), config.session.clone())
+            .with_generation_store_params(location.store_params().cloned())
             .with_base_dataset(base_dataset),
         );
         let warming = flusher.clone();

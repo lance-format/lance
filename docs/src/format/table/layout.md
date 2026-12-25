@@ -108,7 +108,8 @@ Compatibility:
 
 Cleanup may delete a removed base's files once no retained version references them.
 For a base under the table root, such as a MemWAL generation's `data/` directory, cleanup applies the rules of the [MemWAL garbage collector](mem_wal.md#garbage-collector).
-Cleanup never deletes files under a base outside the table root, such as a shallow clone's source.
+Cleanup never deletes files under any other base outside the table root, such as a shallow clone's source.
+The one exception is the MemWAL directory under the base a MemWAL index names in `base_id` (see [MemWAL Directory](mem_wal.md#memwal-directory)): the MemWAL garbage collector's rules apply there as under the table root.
 
 ### File Metadata Base References
 

@@ -80,8 +80,11 @@ fn compute_dedup_deletions(batches: &[RecordBatch], pk_indices: &[usize]) -> Roa
 }
 
 pub struct MemTableFlusher {
+    /// The store and path of the MemWAL root.
     object_store: Arc<ObjectStore>,
     base_path: Path,
+    /// URI of `base_path`. Without `base_dataset` it is also the base table's
+    /// URI: a detached writer's MemWAL root is the table root.
     base_uri: String,
     /// The original base dataset, when opened through `Dataset::mem_wal_writer`.
     /// Detached writers resolve their supplied URI instead.
@@ -100,6 +103,9 @@ pub struct MemTableFlusher {
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
+    /// Params for generation URIs when the MemWAL root is not the base table's,
+    /// already adapted. `None` derives them from `store_params`.
+    generation_store_params: Option<ObjectStoreParams>,
     /// The store generations are written through, held so the session's
     /// registry, which keeps stores only weakly, reuses it across flushes.
     generation_store: Arc<OnceCell<Arc<ObjectStore>>>,
@@ -214,8 +220,16 @@ impl MemTableFlusher {
             warmer: None,
             store_params: None,
             session: None,
+            generation_store_params: None,
             generation_store: Arc::default(),
         }
+    }
+
+    /// Params generation URIs are opened and written with.
+    fn generation_params(&self) -> Option<ObjectStoreParams> {
+        self.generation_store_params
+            .clone()
+            .or_else(|| self.store_params.as_ref().map(derived_store_params))
     }
 
     /// Resolve and hold the store generations are written through.
@@ -231,11 +245,7 @@ impl MemTableFlusher {
         self.generation_store
             .get_or_try_init(|| async {
                 let shard_path = shard_base_path(&self.base_path, &self.dir_id, &self.shard_id);
-                let params = self
-                    .store_params
-                    .as_ref()
-                    .map(derived_store_params)
-                    .unwrap_or_default();
+                let params = self.generation_params().unwrap_or_default();
                 let (store, path) = ObjectStore::from_uri_and_params(
                     session.store_registry(),
                     &self.path_to_uri(&shard_path),
@@ -269,6 +279,16 @@ impl MemTableFlusher {
         self
     }
 
+    /// Set the params for generation URIs, those of the MemWAL root's store,
+    /// when it is not the base table's.
+    pub(in crate::dataset::mem_wal) fn with_generation_store_params(
+        mut self,
+        params: Option<ObjectStoreParams>,
+    ) -> Self {
+        self.generation_store_params = params;
+        self
+    }
+
     pub(in crate::dataset::mem_wal) fn with_base_dataset(
         mut self,
         dataset: Option<Dataset>,
@@ -295,12 +315,11 @@ impl MemTableFlusher {
         }
     }
 
-    /// Open an SSTable under `_mem_wal/`. The params must be adapted
+    /// Open an SSTable in the MemWAL directory. The params must be adapted
     /// first: a path-bound store binding would redirect the open at the base
     /// table (see [`derived_store_params`]).
     async fn open_generation(&self, uri: &str) -> Result<Dataset> {
-        self.open_uri(uri, self.store_params.as_ref().map(derived_store_params))
-            .await
+        self.open_uri(uri, self.generation_params()).await
     }
 
     /// Open `uri` with the injected session, or by URI alone when nothing was
@@ -729,7 +748,7 @@ impl MemTableFlusher {
             // uses the same store the base was opened with. Adapted for the
             // generation URI: a path-bound store binding would send this write at
             // the base table's own path (see [`derived_store_params`]).
-            store_params: self.store_params.as_ref().map(derived_store_params),
+            store_params: self.generation_params(),
             session: self.session.clone(),
             // Nothing reads a generation's transaction history, so keep the
             // transaction inline and save the flush one serial object write.

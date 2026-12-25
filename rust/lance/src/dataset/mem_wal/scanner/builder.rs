@@ -35,6 +35,7 @@ use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
 use crate::dataset::Dataset;
 use crate::dataset::mem_wal::DatasetMemWalExt;
+use crate::dataset::mem_wal::MemWalLocation;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
@@ -214,6 +215,8 @@ pub struct LsmScanner {
     watermarks: HashMap<Uuid, FreshTierWatermark>,
     /// The MemWAL's `dir_id`, handed to the collector.
     mem_wal_dir_id: String,
+    /// The MemWAL root URI, when it is not the base's.
+    mem_wal_root: Option<String>,
 
     // Query configuration
     projection: Option<Vec<String>>,
@@ -286,6 +289,7 @@ impl LsmScanner {
             in_memory_memtables: HashMap::new(),
             watermarks: HashMap::new(),
             mem_wal_dir_id: String::new(),
+            mem_wal_root: None,
             projection: None,
             filter: None,
             limit: None,
@@ -324,13 +328,13 @@ impl LsmScanner {
                 "LsmScanner::latest requires an unenforced primary key on the base table",
             ));
         }
-        let dir_id = base_table
-            .mem_wal_index_details()
-            .await?
-            .map(|details| details.dir_id)
-            .unwrap_or_default();
+        let location = base_table.mem_wal_location().await?;
         let snapshots = base_table.mem_wal_shard_snapshots().await?;
-        Ok(Self::new(base_table, snapshots, pk_columns).with_mem_wal_dir_id(dir_id))
+        let scanner = Self::new(base_table, snapshots, pk_columns);
+        Ok(match location {
+            Some(location) => scanner.with_mem_wal_location(&location),
+            None => scanner,
+        })
     }
 
     /// Create a scanner that reads only the fresh tier (active memtable and
@@ -364,6 +368,7 @@ impl LsmScanner {
             in_memory_memtables: HashMap::new(),
             watermarks: HashMap::new(),
             mem_wal_dir_id: String::new(),
+            mem_wal_root: None,
             projection: None,
             filter: None,
             limit: None,
@@ -441,6 +446,27 @@ impl LsmScanner {
     /// [`LsmDataSourceCollector::with_mem_wal_dir_id`].
     pub fn with_mem_wal_dir_id(mut self, dir_id: impl Into<String>) -> Self {
         self.mem_wal_dir_id = dir_id.into();
+        self
+    }
+
+    /// Read SSTables from `location`: its `dir_id`, its root and its store
+    /// params. Needed for a MemWAL on a storage base; [`Self::latest`] sets it.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::mem_wal::{DatasetMemWalExt, LsmScanner};
+    /// # async fn scan(dataset: Arc<Dataset>, pk: Vec<String>) -> Result<()> {
+    /// let location = dataset.mem_wal_location().await?.expect("MemWAL is initialized");
+    /// let snapshots = dataset.mem_wal_shard_snapshots().await?;
+    /// let scanner = LsmScanner::new(dataset, snapshots, pk).with_mem_wal_location(&location);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_mem_wal_location(mut self, location: &MemWalLocation) -> Self {
+        self.mem_wal_dir_id = location.dir_id().to_string();
+        self.mem_wal_root = Some(location.root_uri().to_string());
+        self.store_params = location.store_params().cloned();
         self
     }
 
@@ -1156,6 +1182,9 @@ impl LsmScanner {
             ),
         }
         .with_mem_wal_dir_id(self.mem_wal_dir_id.clone());
+        if let Some(root) = &self.mem_wal_root {
+            collector = collector.with_mem_wal_root(root.clone());
+        }
 
         for (shard_id, mems) in &self.in_memory_memtables {
             collector = collector.with_in_memory_memtables(*shard_id, mems.clone());

@@ -1905,7 +1905,7 @@ pub struct MemWalIndexDetails {
     pub writer_config_defaults:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     /// Names this MemWAL's storage directory, `_{dir_id}_mem_wal/` under the
-    /// table's base path; empty means the legacy `_mem_wal/`. Minted at
+    /// MemWAL root (see base_id); empty means the legacy `_mem_wal/`. Minted at
     /// initialization and kept across rewrites of this index, so a
     /// re-initialized MemWAL shares no storage with an earlier one.
     ///
@@ -1913,6 +1913,16 @@ pub struct MemWalIndexDetails {
     /// the index they build on carries another one, or none.
     #[prost(string, tag = "13")]
     pub dir_id: ::prost::alloc::string::String,
+    /// The base in the manifest's `base_paths` whose path is the MemWAL root,
+    /// the location that holds this MemWAL's directory. The base is a dataset
+    /// root that is never removed when unreferenced. Absent: the MemWAL root is
+    /// the table root.
+    ///
+    /// On a branch, the MemWAL root is the branch's location relative to that
+    /// root, `tree/{branch}`. Set at initialization and kept across rewrites of
+    /// this index, like dir_id.
+    #[prost(uint32, optional, tag = "14")]
+    pub base_id: ::core::option::Option<u32>,
 }
 impl ::prost::Name for MemWalIndexDetails {
     const NAME: &'static str = "MemWalIndexDetails";
