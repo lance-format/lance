@@ -55,5 +55,6 @@ mod seed_commit_io;
 mod seed_versions;
 mod stable_row_ids_compat;
 
+pub(super) use dataset_overlay_index_masking::create_vector_overlay_dataset;
 #[cfg(target_os = "linux")]
 pub(super) use dataset_versioning::pause_initial_deep_clone;
