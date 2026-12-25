@@ -20,7 +20,8 @@ use object_store::aws::{
     AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer, AwsCredentialProvider,
 };
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpRequestBody,
+    HttpResponse, HttpService,
 };
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
@@ -106,6 +107,9 @@ impl HttpService for CopyPart {
                 headers.insert(name, value);
             }
         }
+        // UploadPart supplies a streaming PutPayload, even for zero bytes.
+        // UploadPartCopy has no body and must not advertise SigV4 chunk signing.
+        *request.body_mut() = HttpRequestBody::empty();
         // UploadPartCopy uses IAM credentials even for S3 Express.
         if let Some(credentials) = &self.credentials {
             let credential = credentials.get_credential().await.map_err(copy_error)?;
@@ -1061,6 +1065,11 @@ mod tests {
             .find(|r| r.method == http::Method::PUT)
             .unwrap();
         assert!(part.body.is_empty());
+        assert_eq!(
+            part.headers["x-amz-content-sha256"],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "UploadPartCopy must sign an empty body without streaming chunks"
+        );
         assert!(!part.headers.contains_key("x-amz-copy-source-range"));
         let signature = part.headers[http::header::AUTHORIZATION].to_str().unwrap();
         assert!(
