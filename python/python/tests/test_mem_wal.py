@@ -1333,6 +1333,20 @@ def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
         )
 
 
+@pytest.mark.parametrize("filter", ["MyVal = 20", "MYVAL = 20", '"MyVal" = 20'])
+def test_lsm_vector_search_filter_mixed_case_column(tmp_path, filter):
+    rows = _vector_search_table([1, 2, 3]).append_column(
+        "MyVal", pa.array([10, 20, 30])
+    )
+    ds = lance.write_dataset(rows, tmp_path / "vec")
+    ds.initialize_mem_wal()
+
+    planner = LsmVectorSearchPlanner(ds, [], "vector", filter=filter)
+    query = pa.array([0.1, 0.2, 0.3, 0.4], type=pa.float32())
+    hits = planner.plan_search(query, k=3, columns=["id"]).to_table()
+    assert hits["id"].to_pylist() == [2]
+
+
 def test_lsm_vector_search_planner_inner_product_alias(tmp_path):
     ds = lance.write_dataset(
         _vector_search_table(range(64)),
