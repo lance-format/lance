@@ -8,7 +8,7 @@
 //! offsets while Blob v2 leaves are converted from stored descriptors to the
 //! payload representation accepted by writers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{LargeBinaryBuilder, PrimitiveBuilder, StringBuilder};
@@ -29,7 +29,6 @@ use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
 };
 use lance_core::{Error, Result};
-use lance_table::format::BasePath;
 
 use super::locate::collect_blob_files_v1;
 use super::managed::{TargetBaseMapping, preserve_managed_descriptors_with_reservation};
@@ -179,25 +178,6 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Refuse to copy a link to `uri`, an object or a base of `dataset`, if a dataset with
-/// other storage options could find another object there.
-fn check_link(dataset: &Table, field_name: &str, base: Option<&BasePath>, uri: &str) -> Result<()> {
-    let storage = dataset.view().table_storage();
-    let params = match base {
-        Some(_) => dataset.state.store_params_for_base(base),
-        None => storage.unregistered_blob_params(uri)?,
-    };
-    if storage.uri_names_store(uri, &params)? {
-        return Ok(());
-    }
-    Err(Error::invalid_input(format!(
-        "Cannot copy the external blobs of column '{field_name}' under '{uri}': only the \
-         storage options of the source tell which store holds them, so the copy could link \
-         to other objects. An Azure URI names its store as \
-         'az://container@account.dfs.core.windows.net/path'"
-    )))
-}
-
 /// Read the blobs that legacy descriptors in `array` select, as the binary column that
 /// a writer takes for a legacy blob.
 async fn legacy_blob_array(
@@ -244,7 +224,7 @@ async fn descriptor_to_logical_blob_array(
     classification: &RowClassification,
     row_addrs: &[u64],
     field_name: &str,
-    checks_links: bool,
+    refuse_links: bool,
     batch_reservation: Option<&ActiveBatchReservation>,
 ) -> Result<StructArray> {
     if struct_arr.len() != row_addrs.len() {
@@ -255,6 +235,15 @@ async fn descriptor_to_logical_blob_array(
             row_addrs.len()
         )));
     }
+    let mut classes = classification.row_classes.iter();
+    if refuse_links && classes.any(|class| matches!(class, RowClass::External)) {
+        return Err(Error::invalid_input(format!(
+            "Cannot copy the external blobs of column '{field_name}': the dataset that is \
+             written can have other storage options, so a link to the same URI could find \
+             another object there"
+        )));
+    }
+
     let blob_files = if classification.data_blob_indices.is_empty() {
         Vec::new()
     } else {
@@ -320,7 +309,6 @@ async fn descriptor_to_logical_blob_array(
         .try_into_stream()
         .await?;
 
-    let mut checked_bases = HashSet::new();
     let num_rows = struct_arr.len();
     let mut data_builder = LargeBinaryBuilder::with_capacity(num_rows, data_capacity);
     let mut uri_builder = StringBuilder::with_capacity(num_rows, 0);
@@ -341,9 +329,6 @@ async fn descriptor_to_logical_blob_array(
                 let base_id = descriptor.blob_id_col.value(i);
                 let uri_val = descriptor.blob_uri_col.value(i);
                 if base_id == 0 {
-                    if checks_links {
-                        check_link(dataset, field_name, None, uri_val)?;
-                    }
                     uri_builder.append_value(uri_val);
                 } else {
                     let base = dataset.manifest().base_paths.get(&base_id).ok_or_else(|| {
@@ -352,9 +337,6 @@ async fn descriptor_to_logical_blob_array(
                             field_name, base_id
                         ))
                     })?;
-                    if checks_links && checked_bases.insert(base_id) {
-                        check_link(dataset, field_name, Some(base), &base.path)?;
-                    }
                     uri_builder.append_value(external_blob_uri(&base.path, uri_val)?);
                 }
                 let position =
@@ -420,8 +402,8 @@ enum RewriteTarget {
     Same,
     /// Any dataset. Legacy blob descriptors become bytes.
     Other,
-    /// As `Other`, and [`check_link`] has to accept each External blob.
-    OtherWithCheckedLinks,
+    /// As `Other`, but refuse External blobs.
+    OtherWithoutLinks,
 }
 
 /// Whether `field` holds a blob of either kind.
@@ -445,7 +427,7 @@ enum BlobV2FieldRewritePlan {
     },
     Blob {
         rewrite: Option<PayloadRewrite>,
-        checks_links: bool,
+        refuse_links: bool,
         field_id: u32,
         field_name: String,
         output_field: Arc<ArrowField>,
@@ -569,7 +551,7 @@ impl BlobV2FieldRewritePlan {
             };
             return Ok(Self::Blob {
                 rewrite: None,
-                checks_links: reader == RewriteTarget::OtherWithCheckedLinks,
+                refuse_links: reader == RewriteTarget::OtherWithoutLinks,
                 field_id,
                 field_name: field.name.clone(),
                 output_field,
@@ -668,6 +650,8 @@ impl BlobV2FieldRewritePlan {
                     child,
                 })
             }
+            // Legacy blobs are not stored as descriptors in a Map or FixedSizeList.
+            _ if !field_contains_blob_v2(field) => Ok(Self::passthrough(input_field)),
             (logical_type, input_type) => Err(Error::invalid_input(format!(
                 "Field '{}' contains blob v2 descendants but logical type {:?} and input type {:?} do not form a supported rewrite container",
                 field.name, logical_type, input_type
@@ -744,7 +728,7 @@ impl BlobV2FieldRewritePlan {
                 }
                 Self::Blob {
                     rewrite,
-                    checks_links,
+                    refuse_links,
                     field_id,
                     field_name,
                     output_field,
@@ -803,7 +787,7 @@ impl BlobV2FieldRewritePlan {
                                 &classification,
                                 row_addrs.as_ref(),
                                 field_name,
-                                *checks_links,
+                                *refuse_links,
                                 batch_reservation,
                             )
                             .await?;
@@ -1014,16 +998,16 @@ impl BlobV2BatchRewritePlan {
     /// The input is as for [`Self::try_new`], but scan legacy blobs as descriptors as
     /// well. They become binary columns that keep their legacy blob metadata.
     ///
-    /// With `checks_links`, [`Self::transform_batch`] refuses an External blob if its URI
-    /// alone does not tell which store holds it, such as an Azure URI without an account.
+    /// With `refuse_links`, [`Self::transform_batch`] fails for the descriptor of an External
+    /// blob: another dataset could find another object under the same URI.
     pub fn try_new_for_copy(
         schema: &lance_core::datatypes::Schema,
         input_schema: &ArrowSchema,
         keep_row_addr: bool,
-        checks_links: bool,
+        refuse_links: bool,
     ) -> Result<Self> {
-        let reader = if checks_links {
-            RewriteTarget::OtherWithCheckedLinks
+        let reader = if refuse_links {
+            RewriteTarget::OtherWithoutLinks
         } else {
             RewriteTarget::Other
         };

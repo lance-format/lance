@@ -5005,31 +5005,40 @@ def test_write_external_blobs_from_a_dataset(tmp_path):
     payload = tmp_path / "payload.bin"
     payload.write_bytes(b"0123456789")
     part = Blob.from_uri(payload.as_uri(), position=2, size=3)
-    dataset = lance.write_dataset(
-        pa.table({"blob": lance.blob_array([part, b"stored"])}),
-        tmp_path / "source",
-        allow_external_blob_outside_bases=True,
-    )
-
-    with pytest.raises(
-        (ValueError, OSError), match="outside registered external bases"
-    ):
-        lance.write_dataset(dataset, tmp_path / "refused")
-    copy = lance.write_dataset(
-        dataset, tmp_path / "copy", allow_external_blob_outside_bases=True
-    )
-
-    # The external blob stays a link to the same bytes.
-    link = copy.to_table()["blob"][0].as_py()
-    assert (link["blob_uri"], link["position"], link["size"]) == (
-        payload.as_uri(),
-        2,
-        3,
-    )
     params = {"allow_external_blob_outside_bases": True}
-    copy = lance.dataset(copy.uri, read_params=params)
-    table = copy.to_table(blob_handling="all_binary")
-    assert table["blob"].to_pylist() == [b"234", b"stored"]
+    blobs = lance.blob_array([b"stored", part])
+    source = pa.table({"id": [0, 1], "blob": blobs, "new": [5, 6]})
+    source = lance.write_dataset(source, tmp_path / "source", **params)
+    target = _blob_source(tmp_path / "target", range(2))
+    expected = _blob_rows(target)
+    ids = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path / "ids")
+    scanner = source.scanner(columns=["id", "blob"])
+
+    # A link could find another object with the storage options of the target.
+    for write in (
+        lambda: lance.write_dataset(scanner, tmp_path / "copy", **params),
+        lambda: lance.write_dataset(scanner, target, mode="append", **params),
+        lambda: write_fragments(scanner, target, mode="append", **params),
+        lambda: target.merge_insert("id").when_matched_update_all().execute(scanner),
+        lambda: ids.merge(source, "id"),
+    ):
+        with pytest.raises((ValueError, OSError), match="Cannot copy the external"):
+            write()
+    assert not (tmp_path / "copy" / "_versions").exists()
+    assert lance.dataset(target.uri).version == target.version
+    assert lance.dataset(ids.uri).version == ids.version
+
+    # The blobs of an ignored column are not read.
+    target.merge(source, "id", ignore_overlapping_columns=True)
+    assert _blob_rows(target) == [
+        {**row, "new": new} for row, new in zip(expected, [5, 6])
+    ]
+
+    source = lance.dataset(source.uri, read_params=params)
+    copy = lance.write_dataset(
+        source.scanner(blob_handling="all_binary"), tmp_path / "binary"
+    )
+    assert copy.to_table()["blob"].to_pylist() == [b"stored", b"234"]
 
 
 def test_write_blob_reads_that_were_asked_for(tmp_path):

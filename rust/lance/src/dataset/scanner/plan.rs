@@ -430,9 +430,8 @@ impl Scanner {
         .boxed()
     }
 
-    /// Stream the scan with its blobs as values another dataset can be written from:
-    /// the payload bytes of every blob this dataset stores, and an External blob's
-    /// absolute URI and byte range, at any depth.
+    /// Stream the scan with its blobs as values another dataset can be written from: the
+    /// payload bytes of every blob this dataset stores, at any depth.
     ///
     /// The rows and their order are those of the scan itself: the payloads are read for
     /// the rows that it returns. Blobs that [`Self::blob_handling`] already reads as
@@ -440,9 +439,9 @@ impl Scanner {
     /// expression, such as the Blob v2 field `meta.image` of a struct, and of an aggregate
     /// keeps its descriptors, which another dataset refuses.
     ///
-    /// The stream fails if an External blob's URI alone does not tell which store holds
-    /// it, because the other dataset could then link to another object. An example is
-    /// `az://container/path`, which takes the account from the storage options.
+    /// The stream fails at an External blob. Storage options such as the endpoint or the
+    /// account also decide which object a URI finds, so the other dataset could link to
+    /// another object. [`Dataset::scan_blobs_as_logical`] returns such links.
     ///
     /// The scan starts when the stream is first polled. The payloads that are read for a
     /// batch are at most 64 MiB, unless one row holds more.
@@ -460,11 +459,11 @@ impl Scanner {
         self.logical_blob_stream(true)
     }
 
-    /// [`Self::try_into_logical_blob_stream`]. Without `checks_links`, the caller answers
+    /// [`Self::try_into_logical_blob_stream`]. Without `refuse_links`, the caller answers
     /// for the store that each External blob's URI finds.
     pub(crate) fn logical_blob_stream(
         &self,
-        checks_links: bool,
+        refuse_links: bool,
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -528,7 +527,7 @@ impl Scanner {
                 &schema,
                 scanned.as_ref(),
                 row_addr.is_some(),
-                checks_links,
+                refuse_links,
             )?);
             let output_schema = plan.output_schema().clone();
             let split = plan.clone();

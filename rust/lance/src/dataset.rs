@@ -2051,7 +2051,8 @@ impl Dataset {
     ///
     /// Give the other dataset storage options that find the same stores: this does not
     /// check that an External blob's URI means the same object there.
-    /// [`Scanner::try_into_logical_blob_stream`] does, and it can copy part of the dataset.
+    /// [`Scanner::try_into_logical_blob_stream`] refuses External blobs, and it can copy
+    /// part of the dataset.
     pub async fn scan_blobs_as_logical(self: &Arc<Self>) -> Result<DatasetRecordBatchStream> {
         self.scan().logical_blob_stream(false).await
     }

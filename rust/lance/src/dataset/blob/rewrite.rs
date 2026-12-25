@@ -40,15 +40,15 @@ impl BlobV2BatchRewritePlan {
     /// The input is as for [`Self::try_new`], but scan legacy blobs as descriptors as
     /// well. They become binary columns that keep their legacy blob metadata.
     ///
-    /// With `checks_links`, [`Self::transform_batch`] refuses an External blob if its URI
-    /// alone does not tell which store holds it, such as an Azure URI without an account.
+    /// With `refuse_links`, [`Self::transform_batch`] fails for the descriptor of an External
+    /// blob: another dataset could find another object under the same URI.
     pub fn try_new_for_copy(
         schema: &Schema,
         input_schema: &ArrowSchema,
         keep_row_addr: bool,
-        checks_links: bool,
+        refuse_links: bool,
     ) -> Result<Self> {
-        RuntimeRewritePlan::try_new_for_copy(schema, input_schema, keep_row_addr, checks_links)
+        RuntimeRewritePlan::try_new_for_copy(schema, input_schema, keep_row_addr, refuse_links)
             .map(Self)
     }
 
