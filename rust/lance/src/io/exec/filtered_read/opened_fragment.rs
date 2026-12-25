@@ -27,6 +27,23 @@ impl FragmentOpener {
             .and_then(|o| o.batch_size_bytes);
         let schemas = fragment_read_task.schemas.clone();
         let selected_offsets = fragment_read_task.selected_offsets.take();
+        let physical_windows = if let Some(selection) = fragment_read_task.physical_selection.take()
+        {
+            let deleted = if fragment_read_task.with_deleted_rows {
+                None
+            } else {
+                fragment_read_task.fragment.get_deletion_vector().await?
+            };
+            fragment_read_task.ignore_deletions = !fragment_read_task.with_deleted_rows;
+            Some(PhysicalReadWindows::new(
+                selection,
+                fragment_read_task.fragment.id() as u32,
+                fragment_read_task.fragment.physical_rows().await? as u64,
+                deleted,
+            ))
+        } else {
+            None
+        };
         let drop_row_addr =
             !fragment_read_task.read_projection.with_row_addr && !schemas.has_blob_v2_binary;
         let mut frag_read_config = fragment_read_task.frag_read_config();
@@ -50,17 +67,20 @@ impl FragmentOpener {
         // The reader expects sorted ranges and it may be possible to get non-sorted ranges if
         // the row ids are not contiguous
         fragment_read_task.ranges.sort_by_key(|r| r.start);
-        if selected_offsets.is_none() {
+        if selected_offsets.is_none() && physical_windows.is_none() {
             reader.observe_widths_for_full_read(&fragment_read_task.ranges);
         }
 
         Ok(Arc::new(OpenedFragmentRead {
             dataset: self.dataset.clone(),
             reader,
-            range_tracker: Arc::new(Mutex::new(RangeMetricsTracker::new(
-                fragment_read_task.ranges.clone(),
-            ))),
+            range_tracker: physical_windows.is_none().then(|| {
+                Arc::new(Mutex::new(RangeMetricsTracker::new(
+                    fragment_read_task.ranges.clone(),
+                )))
+            }),
             ranges: fragment_read_task.ranges,
+            physical_windows,
             batch_size: fragment_read_task.batch_size,
             batch_size_bytes,
             physical_filter: fragment_read_task.physical_filter,
@@ -97,6 +117,7 @@ pub(super) struct OpenedFragmentRead {
     reader: FragmentReader,
     /// The planned ranges, sorted.
     ranges: Vec<Range<u64>>,
+    physical_windows: Option<PhysicalReadWindows>,
     batch_size: u32,
     batch_size_bytes: Option<u64>,
     physical_filter: Option<Arc<dyn PhysicalExpr>>,
@@ -111,7 +132,7 @@ pub(super) struct OpenedFragmentRead {
     materialization_context: Arc<BlobMaterializationContext>,
     global_metrics: Arc<FilteredReadGlobalMetrics>,
     fragment_counted: Arc<AtomicBool>,
-    range_tracker: Arc<Mutex<RangeMetricsTracker>>,
+    range_tracker: Option<Arc<Mutex<RangeMetricsTracker>>>,
     /// Stop reading the fragment after this many rows.
     soft_limit: Option<u64>,
     /// Rows read so far, across all units.
@@ -126,6 +147,54 @@ impl OpenedFragmentRead {
 
     pub(super) async fn plan_units(&self, scan: &ScanBudget) -> Result<Vec<ReadUnit>> {
         read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, scan).await
+    }
+
+    pub(super) async fn window_units(
+        self: &Arc<Self>,
+        scan: ScanBudget,
+    ) -> Result<Option<budgeted::FragmentUnitStream>> {
+        let Some(mut windows) = self.physical_windows.clone() else {
+            return Ok(None);
+        };
+        let Some(first) = windows.next() else {
+            return Ok(Some(futures::stream::empty().boxed()));
+        };
+        // Plan the first bounded window during fragment readahead, just as
+        // for an ordinary fragment. Later windows are planned on demand.
+        let first = read_budget::plan_units(&self.reader, &first, self.batch_size, &scan).await?;
+        let first_fragment = self.clone();
+        let first = futures::stream::iter(
+            first
+                .into_iter()
+                .map(move |unit| Ok((first_fragment.clone(), unit))),
+        );
+        let fragment = self.clone();
+        Ok(Some(
+            first
+                .chain(
+                    futures::stream::iter(windows)
+                        .then(move |ranges| {
+                            let fragment = fragment.clone();
+                            let scan = scan.clone();
+                            async move {
+                                let units = read_budget::plan_units(
+                                    &fragment.reader,
+                                    &ranges,
+                                    fragment.batch_size,
+                                    &scan,
+                                )
+                                .await?;
+                                Ok::<_, Error>(futures::stream::iter(
+                                    units
+                                        .into_iter()
+                                        .map(move |unit| Ok((fragment.clone(), unit))),
+                                ))
+                            }
+                        })
+                        .try_flatten(),
+                )
+                .boxed(),
+        ))
     }
 
     pub(super) fn unit_splitter(&self, unit: ReadUnit) -> UnitSplitter {
@@ -149,9 +218,31 @@ impl OpenedFragmentRead {
     }
 
     pub(super) async fn read_all(
-        &self,
+        self: &Arc<Self>,
         unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
+        if let Some(mut windows) = self.physical_windows.clone() {
+            let Some(first) = windows.next() else {
+                return Ok(futures::stream::empty().boxed());
+            };
+            let first = self.read_ranges(first, unit_reservation.clone()).await?;
+            let fragment = self.clone();
+            return Ok(first
+                .chain(
+                    futures::stream::iter(windows)
+                        .take_while(move |_| futures::future::ready(!fragment.reached_soft_limit()))
+                        .then({
+                            let fragment = self.clone();
+                            move |ranges| {
+                                let fragment = fragment.clone();
+                                let reservation = unit_reservation.clone();
+                                async move { fragment.read_ranges(ranges, reservation).await }
+                            }
+                        })
+                        .try_flatten(),
+                )
+                .boxed());
+        }
         self.read_ranges(self.ranges.clone(), unit_reservation)
             .await
     }
@@ -164,7 +255,10 @@ impl OpenedFragmentRead {
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
         let fragment_counted = self.fragment_counted.clone();
-        let range_tracker = self.range_tracker.clone();
+        let range_tracker = self
+            .range_tracker
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(RangeMetricsTracker::new(ranges.clone()))));
         let materialize_blob_v2_binary = self.schemas.materialize_blob_v2_binary;
         let output_read_schema = self.schemas.output_read_schema.clone();
         let materialization_context = self.materialization_context.clone();

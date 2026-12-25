@@ -307,10 +307,11 @@ impl MergeInsertBuilder {
     /// does for an insert.
     ///
     /// Every path that writes rows applies them: file size limits, file writer
-    /// options, store parameters, progress, the Blob pack size and external
-    /// Blob handling. With `allow_external_blob_outside_bases`, an external
-    /// Blob URI the source supplies outside the dataset's registered bases is
-    /// stored as an absolute reference instead of being refused.
+    /// options, store parameters, progress, `overlap_data_manifest_write`, the
+    /// Blob pack size and external Blob handling. With
+    /// `allow_external_blob_outside_bases`, an external Blob URI the source
+    /// supplies outside the dataset's registered bases is stored as an absolute
+    /// reference instead of being refused.
     ///
     /// The file version and the bases new files go to are set on this builder
     /// ([`Self::data_storage_version`], [`Self::target_bases`] and its
@@ -476,6 +477,7 @@ impl MergeInsertBuilder {
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
+            pending_data_uploads: None,
         })
     }
 }

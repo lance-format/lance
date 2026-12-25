@@ -1,66 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use datafusion::execution::SendableRecordBatchStream;
-use futures::future::try_join_all;
-use lance_index::progress::noop_progress;
-use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::minhash_lsh::MinHashLshIndex;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter};
-use lance_table::format::IndexMetadata;
-
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_source};
+use super::merge::RowMergePlan;
+use super::segment_merge::{MergeSources, downcast_sources, open_dyn_source};
 use crate::index::frag_reuse::StagedRemappingPlans;
 use crate::{Dataset, Result};
+use futures::future::try_join_all;
+use lance_index::progress::IndexBuildProgress;
+use lance_index::scalar::CreatedIndex;
+use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::minhash_lsh::MinHashLshIndex;
+use std::sync::Arc;
 
-/// Merge one caller-defined group of MinHash LSH segments into a single segment.
-///
-/// Rows of fragments that no longer exist are dropped through per-segment
-/// filters; the merged segment is rebuilt from the stored signatures without
-/// tokenizing the column again.
-pub(in crate::index) async fn merge_segments(
+pub(super) async fn merge_segments(
     dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
+    merge: &MergeSources<'_>,
     staged: Option<&StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
-    let merge = SegmentMerge::new(dataset, "MinHash LSH", &segments)?;
-    // The merged segment is always written in the current (row-address)
-    // format with each source's identifiers copied as-is, so a pre-migration
-    // segment's row ids would be misread as addresses wherever the two differ.
-    merge.reject_legacy_segments_on_stable(dataset, "MinHash LSH")?;
-    // Current segments store addresses. A legacy segment can only reach here
-    // without stable row IDs, where its IDs are also physical addresses.
-    let (fragment_bitmap, filters) = merge.per_segment_filters(dataset, staged, true).await?;
-
-    let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = open_and_merge_segments(
-        dataset,
-        merge.field_path(),
-        merge.segments(),
-        None,
-        &new_store,
-        &filters,
-        staged,
-    )
-    .await?;
-
-    Ok(merge.build_metadata(
-        new_uuid,
-        merge.dataset_version(),
-        fragment_bitmap,
-        super::BuiltScalarIndex::from_created(created_index, &new_store),
-    ))
-}
-
-pub(in crate::index) async fn open_and_merge_segments(
-    dataset: &Dataset,
-    field_path: &str,
-    segments: &[&IndexMetadata],
-    new_data: Option<SendableRecordBatchStream>,
+    plan: &mut RowMergePlan,
     new_store: &LanceIndexStore,
-    filters: &[Option<OldIndexDataFilter>],
-    staged: Option<&StagedRemappingPlans>,
+    progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    let field_path = merge.field_path();
+    let segments = merge.segments();
     let opened = try_join_all(segments.iter().map(|&segment| {
         open_dyn_source(
             dataset,
@@ -70,14 +31,21 @@ pub(in crate::index) async fn open_and_merge_segments(
         )
     }))
     .await?;
+    let new_data = plan
+        .take_training_stream(
+            dataset,
+            field_path,
+            &opened[0].update_criteria().data_criteria,
+        )
+        .await?;
     let source_indices = downcast_sources::<MinHashLshIndex>(&opened, segments, "MinHash LSH")?;
     let sources = source_indices
         .iter()
-        .zip(filters)
+        .zip(&plan.source_filters)
         .map(|(source, filter)| (*source, filter.as_ref()))
         .collect::<Vec<_>>();
 
-    MinHashLshIndex::merge_segments(&sources, new_data, new_store, noop_progress()).await
+    MinHashLshIndex::merge_segments(&sources, new_data, new_store, progress).await
 }
 
 #[cfg(test)]
@@ -389,6 +357,97 @@ mod tests {
         scan.explain_plan(false).await.unwrap()
     }
 
+    /// A search takes its hash parameters from the index, so it needs one that
+    /// covers no live rows as much as one that covers them all.
+    #[rstest]
+    #[tokio::test]
+    async fn test_search_with_index_that_covers_no_live_rows(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch(0..0))], schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::MinHashLsh,
+                Some(INDEX_NAME.into()),
+                &params(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(search_ids(&dataset, 7, 1).await.is_empty());
+
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch(0..20))], schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_ids(&dataset, 7, 1).await, vec![7]);
+
+        // The update moves every indexed row to a fragment the index does not cover.
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set("text", "concat('updated ', text)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let text = format!("updated {}", row_text(7));
+        assert_eq!(search_text_ids(&mut updated.scan(), text, 1).await, vec![7]);
+    }
+
+    /// An index that covers no live rows answers only when no other index does.
+    /// It scores every row on the fly, and `fast_search` gets nothing from it.
+    #[tokio::test]
+    async fn test_search_prefers_index_that_covers_live_rows() {
+        let mut dataset = write("memory://", 0..0, 4).await;
+        for (name, rows) in [("unused", 0..20), (INDEX_NAME, 20..24)] {
+            dataset
+                .create_index(
+                    &["text"],
+                    IndexType::MinHashLsh,
+                    Some(name.into()),
+                    &params(),
+                    true,
+                )
+                .await
+                .unwrap();
+            dataset
+                .append(
+                    RecordBatchIterator::new(vec![Ok(batch(rows))], schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let plan = explain(&dataset).await;
+        assert!(plan.contains("MinHashSearch: column=text"), "{plan}");
+        assert_eq!(search_ids(&dataset, 7, 1).await, vec![7]);
+        assert_eq!(search_ids(&dataset, 22, 1).await, vec![22]);
+        assert_eq!(
+            search_text_ids(dataset.scan().fast_search(), row_text(7), 1).await,
+            vec![7]
+        );
+    }
+
     #[tokio::test]
     async fn test_distributed_segments_commit_merge_and_query() {
         let mut dataset = write("memory://", 0..12, 4).await;
@@ -596,7 +655,7 @@ mod tests {
         let options = OptimizeOptions::merge(2)
             .max_rows_per_task(Some(task_limit))
             .max_rows_per_segment(segment_limit);
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
         assert_eq!(plan.tasks.len(), task_count);
         assert_eq!(plan.merges.len(), segment_count);
@@ -629,7 +688,7 @@ mod tests {
             .unwrap();
         let rescan = dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .into_iter()
@@ -880,7 +939,7 @@ mod tests {
             .collect();
         // For a shallow clone the data files are read through the base store.
         let data_store = dataset
-            .object_store(dataset.fragments()[0].files[0].base_id)
+            .storage(dataset.fragments()[0].files[0].base_id)
             .await
             .unwrap();
         data_store.io_stats_incremental();

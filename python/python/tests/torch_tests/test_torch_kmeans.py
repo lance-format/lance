@@ -83,6 +83,27 @@ def test_kmeans_float16_total_distance():
     assert model.centroids.dtype == torch.float16
 
 
+@pytest.mark.parametrize(
+    "default_dtype", [torch.float16, torch.bfloat16], ids=["float16", "bfloat16"]
+)
+def test_kmeans_low_precision_default_dtype(default_dtype):
+    centers = torch.tensor([[-20.0], [20.0]], dtype=torch.float32)
+    model = KMeans(2, metric="dot", centroids=centers.sign(), max_iters=1, device="cpu")
+    # Accumulation happens outside the compiled distance kernel.
+    model.dist_func = dot_distance.__wrapped__
+    data = centers.repeat(4096, 1)
+
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default_dtype)
+        model.fit(data)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+    torch.testing.assert_close(model.centroids, centers)
+    assert model.total_distance == -19 * len(data)
+
+
 def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
     # For vectors with norm > 1 the dot distance (1 - x.y) sums to a negative
     # value, which must not be treated as converged before the first update.
@@ -199,6 +220,57 @@ def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
     assert sorted(assigned) == row_ids
 
 
+@pytest.mark.parametrize("scope", ["filter", "limit", "fragments"])
+def test_accelerated_index_of_saved_scan_covers_every_row(tmp_path, scope):
+    dim = 4
+    values = np.random.default_rng(0).standard_normal(900 * dim).astype(np.float32)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), dim), nullable=False),
+        ]
+    )
+    table = pa.table(
+        {
+            "id": np.arange(900),
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(values), dim),
+        },
+        schema=schema,
+    )
+    uri = tmp_path / "source"
+    ds = lance.write_dataset(table, uri, max_rows_per_file=300)
+    options = {
+        "filter": {"filter": "id < 300"},
+        "limit": {"limit": 300},
+        "fragments": {"fragments": ds.get_fragments()[:1]},
+    }[scope]
+    view = lance.dataset(uri, default_scan_options=options)
+    assert view.to_table().num_rows == 300
+    row_ids = sorted(ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist())
+
+    # Like the CPU build, the index covers the dataset, not the saved scan.
+    view.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=torch.device("cpu"),
+    )
+    hits = lance.dataset(uri).to_table(
+        nearest={"column": "vector", "q": values[:dim], "k": 900, "nprobes": 2},
+        columns=["id"],
+    )
+    assert sorted(hits["id"].to_pylist()) == list(range(900))
+
+    # IndicesBuilder.assign_ivf_partitions reads the dataset it was given.
+    ivf = KMeans(2, centroids=torch.tensor([[0.0] * dim, [1.0] * dim]), device="cpu")
+    partitions = compute_partitions(
+        view, "vector", ivf, dst_dataset_uri=tmp_path / "partitions"
+    )
+    assigned = lance.dataset(partitions).to_table()["row_id"].to_pylist()
+    assert sorted(assigned) == row_ids
+
+
 def test_torch_kmeans_nans(tmp_path: Path):
     kmeans = KMeans(4, centroids=torch.rand(4, 8), device="cpu")
     values = np.arange(64).astype(np.float32)
@@ -221,6 +293,18 @@ def test_cosine_kmeans_with_non_unit_centroids():
 
     model.fit(data)
     assert model.centroids[1].tolist() == [0.0, 1.0]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32], ids=str)
+def test_cosine_kmeans_ignores_row_length(dtype):
+    # Cosine only compares directions, so the center lies halfway between the rows.
+    data = torch.tensor([[100, 0], [0, 1]], dtype=dtype)
+    centroids = torch.ones((1, 2), dtype=dtype)
+    model = KMeans(1, metric="cosine", centroids=centroids, max_iters=1, device="cpu")
+
+    model.fit(data)
+    expected = torch.full((1, 2), 0.5**0.5, dtype=dtype)
+    torch.testing.assert_close(model.centroids, expected)
 
 
 def test_cosine_kmeans_with_float16_zero_centroid():

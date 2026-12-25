@@ -3,13 +3,12 @@
 
 //! MemTable flush to persistent storage.
 
-mod recovery;
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
@@ -20,11 +19,12 @@ use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::{ShardManifest, SsTable};
 use lance_index::progress::{IndexBuildProgress, noop_progress};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
-use lance_table::format::IndexMetadata;
-use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams};
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::format::{BasePath, IndexMetadata};
+use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::deletion::write_deletion_file;
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
@@ -37,8 +37,10 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
-use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types};
-use crate::dataset::mem_wal::util::{derived_store_params, generate_random_hash, sstable_path};
+use crate::dataset::mem_wal::scanner::exec::{PkHashBatch, validate_pk_types};
+use crate::dataset::mem_wal::util::{
+    MEM_WAL_BLOB_BASE_ID, base_blobs_uri, derived_store_params, generate_random_hash, sstable_path,
+};
 use crate::dataset::write::InsertBuilder;
 use crate::index::CreateIndexBuilder;
 use crate::index::memory_progress::observing_progress;
@@ -62,8 +64,13 @@ fn compute_dedup_deletions(batches: &[RecordBatch], pk_indices: &[usize]) -> Roa
     let mut latest: HashMap<u64, u32> = HashMap::new();
     let mut offset: u32 = 0;
     for batch in batches {
-        for row in 0..batch.num_rows() {
-            let pk_hash = compute_pk_hash(batch, pk_indices, row);
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            continue;
+        }
+        let pk_hasher = PkHashBatch::new(batch, pk_indices);
+        for row in 0..num_rows {
+            let pk_hash = pk_hasher.hash_row(row);
             if let Some(previous) = latest.insert(pk_hash, offset) {
                 // An earlier (older) occurrence of this PK is now superseded.
                 deleted.insert(previous);
@@ -75,7 +82,7 @@ fn compute_dedup_deletions(batches: &[RecordBatch], pk_indices: &[usize]) -> Roa
 }
 
 pub struct MemTableFlusher {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     base_uri: String,
     /// The original base dataset, when opened through `Dataset::mem_wal_writer_builder`.
@@ -88,10 +95,8 @@ pub struct MemTableFlusher {
     /// When present, each new generation is warmed before it is committed, so
     /// the first query sees zero cold reads. `None` => no warming.
     warmer: Option<Arc<dyn SsTableWarmer>>,
-    /// Store params the base dataset was opened with, reused for the flusher's
-    /// own opens + writes. Used verbatim only for the base's own URI; generation
-    /// URIs go through [`derived_store_params`]. `None` opens by URI alone.
-    store_params: Option<ObjectStoreParams>,
+    /// Base dataset storage parameters for opens and writes. `None` opens by URI alone.
+    store_params: Option<StorageParams>,
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
@@ -157,7 +162,7 @@ const TRAINING_BATCH_SIZE: usize = 8192;
 impl MemTableFlusher {
     /// Create a flusher writing `shard_id`'s generations under the MemWAL `dir_id`.
     pub fn new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         base_uri: impl Into<String>,
         dir_id: impl Into<String>,
@@ -165,7 +170,7 @@ impl MemTableFlusher {
         manifest_store: Arc<ShardManifestStore>,
     ) -> Self {
         Self {
-            object_store,
+            storage,
             base_path,
             base_uri: base_uri.into(),
             base_dataset: None,
@@ -188,7 +193,7 @@ impl MemTableFlusher {
     /// the writer builder from the base `Dataset`.
     pub fn with_storage_context(
         mut self,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
         session: Option<Arc<Session>>,
     ) -> Self {
         self.store_params = store_params;
@@ -222,21 +227,9 @@ impl MemTableFlusher {
         }
     }
 
-    /// Open an SSTable under `_mem_wal/`. The params must be adapted
-    /// first: a path-bound store binding would redirect the open at the base
-    /// table (see [`derived_store_params`]).
-    async fn open_generation(&self, uri: &str) -> Result<Dataset> {
-        self.open_uri(uri, self.store_params.as_ref().map(derived_store_params))
-            .await
-    }
-
     /// Open `uri` with the injected session, or by URI alone when nothing was
     /// injected.
-    async fn open_uri(
-        &self,
-        uri: &str,
-        store_params: Option<ObjectStoreParams>,
-    ) -> Result<Dataset> {
+    async fn open_uri(&self, uri: &str, store_params: Option<StorageParams>) -> Result<Dataset> {
         let mut builder = DatasetBuilder::from_uri(uri);
         if let Some(params) = store_params {
             builder = builder.with_store_params(params);
@@ -281,30 +274,14 @@ impl MemTableFlusher {
         }
     }
 
-    /// The generation's folder name, path, and reserved data file name (`None`
-    /// when no target was reserved). Errors if the target is for another generation.
-    fn generation_target(&self, memtable: &MemTable) -> Result<(String, Path, Option<String>)> {
-        let generation = memtable.generation();
-        if let Some(target) = memtable.target() {
-            if target.generation != generation {
-                return Err(Error::internal(format!(
-                    "memtable generation {} carries data target generation {}",
-                    generation, target.generation
-                )));
-            }
-            return Ok((
-                target.generation_dir.clone(),
-                target.generation_path(&self.base_path, &self.dir_id, &self.shard_id),
-                Some(target.data_file_name.clone()),
-            ));
-        }
-
-        // Blob-free memtables do not reserve a storage identity during puts.
-        // Preserve the existing flush-time random generation and file naming
-        // for that path.
+    /// Allocate a fresh `{random_hash}_gen_{generation}` directory for this flush attempt.
+    ///
+    /// Every flush attempt — including Blob v2 tables — writes to a fresh directory
+    /// so retries and fenced predecessors never collide on files or manifests.
+    fn generation_target(&self, generation: u64) -> (String, Path) {
         let random_hash = generate_random_hash();
-        Ok((
-            format!("{}_gen_{}", random_hash, generation),
+        (
+            format!("{random_hash}_gen_{generation}"),
             sstable_path(
                 &self.base_path,
                 &self.dir_id,
@@ -312,8 +289,7 @@ impl MemTableFlusher {
                 &random_hash,
                 generation,
             ),
-            None,
-        ))
+        )
     }
 
     /// Flush the MemTable to storage (data files, indexes, bloom filter).
@@ -354,8 +330,7 @@ impl MemTableFlusher {
 
         let generation = memtable.generation();
         let size = FlushedSize::of(memtable)?;
-        let (gen_folder_name, gen_path, preassigned_data_file_name) =
-            self.generation_target(memtable)?;
+        let (gen_folder_name, gen_path) = self.generation_target(generation);
 
         info!(
             "Flushing MemTable generation {} to {} ({} rows, {} batches)",
@@ -366,15 +341,8 @@ impl MemTableFlusher {
         );
 
         let write_stage = stages.start("write_fragments");
-        let (rows_flushed, deleted, dataset) = self
-            .write_data_file(
-                &gen_path,
-                memtable,
-                preassigned_data_file_name.as_deref(),
-                epoch,
-                false,
-            )
-            .await?;
+        let (rows_flushed, deleted, dataset) =
+            self.write_data_file(&gen_path, memtable, false).await?;
         write_stage.complete();
 
         let finalize_stage = stages.start("finalize");
@@ -390,8 +358,7 @@ impl MemTableFlusher {
         self.create_pk_index(&gen_path, memtable.indexes()).await?;
         index_stage.complete();
 
-        self.finalize_generation(&dataset, &deleted, None, epoch, memtable.target().is_some())
-            .await?;
+        self.finalize_generation(&dataset, &deleted, None).await?;
         finalize_stage.complete();
 
         // Warm before commit (zero cold window); no-op without a warmer.
@@ -435,8 +402,6 @@ impl MemTableFlusher {
         &self,
         path: &Path,
         memtable: &MemTable,
-        preassigned_data_file_name: Option<&str>,
-        epoch: u64,
         has_nested_btree: bool,
     ) -> Result<(usize, RoaringBitmap, Dataset)> {
         use arrow_array::RecordBatchIterator;
@@ -460,9 +425,6 @@ impl MemTableFlusher {
             .iter()
             .map(|f| f.name.clone())
             .collect();
-        let replay_schema = self
-            .validate_replay_schema(base.as_ref(), memtable, &pk_columns, epoch)
-            .await?;
 
         let batches = memtable.scan_batches().await?;
         if batches.is_empty() {
@@ -494,81 +456,51 @@ impl MemTableFlusher {
         };
 
         let uri = self.path_to_uri(path);
-        if let Some(preassigned_data_file_name) = preassigned_data_file_name {
-            match self.open_generation(&uri).await {
-                Ok(dataset) => {
-                    let fragments = dataset.get_fragments();
-                    let is_expected = fragments.len() == 1
-                        && fragments[0].metadata().physical_rows == Some(total_rows)
-                        && fragments[0]
-                            .metadata()
-                            .files
-                            .iter()
-                            .any(|file| file.path == preassigned_data_file_name);
-                    if is_expected {
-                        if let Some(replay_schema) = &replay_schema {
-                            self.check_existing_generation_schema(
-                                &dataset,
-                                memtable,
-                                replay_schema,
-                                &pk_columns,
-                                epoch,
-                            )
-                            .await?;
-                        }
-                        return Ok((total_rows, deleted, dataset));
-                    }
-                    let physical_rows = dataset
-                        .manifest()
-                        .fragments
-                        .iter()
-                        .try_fold(0_usize, |total, fragment| {
-                            total.checked_add(fragment.physical_rows?)
-                        });
-                    let physical_rows = physical_rows
-                        .map_or_else(|| "unknown".to_string(), |rows| rows.to_string());
-                    return Err(Error::invalid_input(format!(
-                        "reserved generation {path} has {physical_rows} physical rows in its manifest and does not match {total_rows} replayed rows in {preassigned_data_file_name}"
-                    )));
-                }
-                Err(Error::DatasetNotFound { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-
-        let reader =
-            RecordBatchIterator::new(batches.into_iter().map(Ok), memtable.schema().clone());
-        let dataset = match self
-            .write_generation(&uri, preassigned_data_file_name, storage_version, reader)
-            .await
-        {
-            Ok(dataset) => dataset,
-            Err(error) => {
-                let Some(replay_schema) = &replay_schema else {
-                    return Err(error);
-                };
-                self.recover_reserved_file(
-                    memtable,
-                    &pk_columns,
-                    epoch,
-                    storage_version,
-                    replay_schema,
-                    error,
-                )
-                .await?
-            }
+        let has_blob_v2 = memtable.has_blob_v2();
+        let (flush_schema, batches) = if has_blob_v2 {
+            let mut metadata = memtable.schema().metadata().clone();
+            metadata.insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
+            let schema = Arc::new(ArrowSchema::new_with_metadata(
+                memtable.schema().fields().clone(),
+                metadata,
+            ));
+            let rewrapped = batches
+                .into_iter()
+                .map(|batch| RecordBatch::try_new(schema.clone(), batch.columns().to_vec()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            (schema, rewrapped)
+        } else {
+            (memtable.schema().clone(), batches)
         };
+
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), flush_schema);
+        let dataset = self
+            .write_generation(&uri, has_blob_v2, storage_version, reader)
+            .await?;
         Ok((total_rows, deleted, dataset))
     }
 
     async fn write_generation(
         &self,
         uri: &str,
-        preassigned_data_file_name: Option<&str>,
+        has_blob_v2: bool,
         storage_version: ConcreteFileVersion,
         source: impl StreamingWriteSource,
     ) -> Result<Dataset> {
         use crate::dataset::WriteParams;
+
+        let derived = self.store_params.as_ref().map(derived_store_params);
+        let initial_bases = if has_blob_v2 {
+            let blobs_uri = base_blobs_uri(&self.base_uri);
+            Some(vec![BasePath::new(
+                MEM_WAL_BLOB_BASE_ID,
+                blobs_uri,
+                None,
+                false,
+            )])
+        } else {
+            None
+        };
 
         // A fragment stores its physical row count as u32, so this is the
         // largest limit that still guarantees one fragment per SSTable.
@@ -580,41 +512,35 @@ impl MemTableFlusher {
             data_storage_version: Some(storage_version.to_selector()),
             // MemWAL already validated external blob refs (including base_id=0) on WAL put.
             allow_external_blob_outside_bases: true,
-            // Write the generation through the base's store params + session so it
-            // uses the same store the base was opened with. Adapted for the
-            // generation URI: a path-bound store binding would send this write at
-            // the base table's own path (see [`derived_store_params`]).
-            store_params: self.store_params.as_ref().map(derived_store_params),
+            // Share the base dataset's providers and credentials with the generation.
+            store_params: derived,
             session: self.session.clone(),
+            initial_bases,
             ..Default::default()
         };
         // The batches carry the base table's field ids and the new table keeps
         // them, however large: reads and the merge into base find columns by id.
-        let mut builder = InsertBuilder::new(uri)
+        InsertBuilder::new(uri)
             .with_params(&write_params)
             .with_inherited_field_ids()
             .with_dictionary_split_disabled()
-            .without_memory_observation();
-        if let Some(preassigned_data_file_name) = preassigned_data_file_name {
-            builder = builder.with_preassigned_data_file_name(preassigned_data_file_name);
-        }
-        builder.execute_stream(source).await
+            .without_memory_observation()
+            .execute_stream(source)
+            .await
     }
 
-    /// Finalize the validated generation snapshot. A reserved Blob generation
-    /// can be shared by two writer epochs, so publish a new version even when
-    /// there is no index or deletion vector to record. An overwrite already
-    /// submitted by a drained legacy writer then only affects the old version.
+    /// Finalize the single-attempt generation's v1 manifest with its deletion
+    /// vector and index metadata. Because every flush attempt writes to a fresh
+    /// directory not visible until the shard manifest CAS commits, rewriting v1
+    /// in place cannot race with another writer or reader.
     async fn finalize_generation(
         &self,
         dataset: &Dataset,
         deleted: &RoaringBitmap,
         indexes: Option<Vec<IndexMetadata>>,
-        epoch: u64,
-        reserved_target: bool,
     ) -> Result<()> {
         let indexes = indexes.filter(|i| !i.is_empty());
-        if !reserved_target && deleted.is_empty() && indexes.is_none() {
+        if deleted.is_empty() && indexes.is_none() {
             return Ok(());
         }
 
@@ -628,7 +554,7 @@ impl MemTableFlusher {
                 0, // 1 fragment per SSTable
                 dataset.version().version,
                 &dv,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
                 dataset.inline_deletions_max_bytes()?,
             )
             .await?
@@ -643,43 +569,8 @@ impl MemTableFlusher {
         manifest.transaction_section = None;
         manifest.transaction_file = None;
 
-        if reserved_target {
-            let version = manifest
-                .version
-                .checked_add(1)
-                .ok_or_else(|| Error::internal("generation manifest version overflow"))?;
-            manifest.version = version;
-            // The validated input version was captured before this check. A
-            // predecessor cannot use the successor's latest snapshot after it
-            // loses ownership, or reuse the same version on a collision.
-            self.manifest_store.check_fenced(epoch).await?;
-            return match dataset
-                .commit_handler()
-                .commit(
-                    &mut manifest,
-                    indexes,
-                    &dataset.table_state.base,
-                    dataset.table_state.object_store.as_ref(),
-                    write_manifest_file_to_path,
-                    dataset.manifest_location().naming_scheme,
-                    None,
-                )
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(CommitError::CommitConflict) => {
-                    self.manifest_store.check_fenced(epoch).await?;
-                    // The next flush attempt reopens and validates the winner.
-                    Err(Error::retryable_commit_conflict_source(
-                        version,
-                        "competing generation finalization".into(),
-                    ))
-                }
-                Err(CommitError::OtherError(error)) => Err(error),
-            };
-        }
         write_manifest_file_to_path(
-            &self.object_store,
+            &self.storage,
             &mut manifest,
             indexes,
             &dataset.manifest_location().path,
@@ -696,7 +587,7 @@ impl MemTableFlusher {
         bloom: &lance_core::utils::bloomfilter::sbbf::Sbbf,
     ) -> Result<()> {
         let data = bloom.to_bytes();
-        self.object_store
+        self.storage
             .put_payload(path, Bytes::from(data).into())
             .await
             .map_err(|e| Error::io(format!("Failed to write bloom filter: {}", e)))?;
@@ -739,8 +630,7 @@ impl MemTableFlusher {
 
         let generation = memtable.generation();
         let size = FlushedSize::of(memtable)?;
-        let (gen_folder_name, gen_path, preassigned_data_file_name) =
-            self.generation_target(memtable)?;
+        let (gen_folder_name, gen_path) = self.generation_target(generation);
 
         info!(
             "Flushing MemTable generation {} with indexes to {} ({} rows, {} batches)",
@@ -754,37 +644,28 @@ impl MemTableFlusher {
             .iter()
             .any(|spec| (spec.params.as_ref() as &dyn Any).is::<NestedBTree>());
         let write_stage = stages.start("write_fragments");
-        let (total_rows, deleted, dataset) = self
-            .write_data_file(
-                &gen_path,
-                memtable,
-                preassigned_data_file_name.as_deref(),
-                epoch,
-                has_nested_btree,
-            )
+        let (total_rows, deleted, mut dataset) = self
+            .write_data_file(&gen_path, memtable, has_nested_btree)
             .await?;
         write_stage.complete();
 
         let index_stage = stages.start("build_indices");
         // Dataset::write already committed the data; the indexes join it in
         // one manifest below.
-        if memtable.target().is_some() {
-            self.manifest_store.check_fenced(epoch).await?;
-        }
         if has_nested_btree {
             NestedBTree::check_generation(&dataset, generation, total_rows)?;
         }
-        let mut index_input = recovery::index_build_view(&dataset);
+        let index_version = crate::dataset::versions::index_file_version(
+            dataset.manifest().data_storage_format.lance_file_format(),
+        );
         let all_indexes = self
             .create_indexes(
-                &mut index_input,
+                &mut dataset,
                 &gen_path,
                 index_specs,
                 memtable.indexes(),
                 total_rows,
-                crate::dataset::versions::index_file_version(
-                    dataset.manifest().data_storage_format.lance_file_format(),
-                ),
+                index_version,
                 observing_progress(&stages, noop_progress()),
             )
             .await?;
@@ -803,14 +684,8 @@ impl MemTableFlusher {
         let bloom_path = gen_path.clone().join("bloom_filter.bin");
         self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
             .await?;
-        self.finalize_generation(
-            &dataset,
-            &deleted,
-            Some(all_indexes),
-            epoch,
-            memtable.target().is_some(),
-        )
-        .await?;
+        self.finalize_generation(&dataset, &deleted, Some(all_indexes))
+            .await?;
         finalize_stage.complete();
 
         // Warm before commit (zero cold window); no-op without a warmer.
@@ -880,7 +755,7 @@ impl MemTableFlusher {
             };
             let generation = GenerationWrite {
                 path: gen_path,
-                object_store: &self.object_store,
+                storage: &self.storage,
                 dataset,
                 total_rows,
                 name: &spec.name,
@@ -959,7 +834,7 @@ impl MemTableFlusher {
 
         let schema = batches[0].schema();
         let store = LanceIndexStore::new(
-            self.object_store.clone(),
+            self.storage.clone(),
             pk_index_path(gen_path),
             Arc::new(LanceCache::no_cache()),
         );
@@ -1144,10 +1019,8 @@ async fn build_scalar_index(
 mod tests {
     use super::*;
     use crate::dataset::WriteParams;
-    use crate::dataset::mem_wal::MemTableDataTarget;
     use crate::dataset::mem_wal::index::test_plugin::{Deviation, wrapped};
     use crate::dataset::mem_wal::nested_btree_tests::rows;
-    use crate::index::DatasetIndexExt;
     use arrow_array::{
         DictionaryArray, Int8Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
         types::Int8Type,
@@ -1158,10 +1031,10 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    async fn create_local_store() -> (Arc<ObjectStore>, Path, String, TempDir) {
+    async fn create_local_store() -> (Arc<Storage>, Path, String, TempDir) {
         let temp_dir = tempfile::tempdir().unwrap();
         let uri = format!("file://{}", temp_dir.path().display());
-        let (store, path) = ObjectStore::from_uri(&uri).await.unwrap();
+        let (store, path) = Storage::from_uri(&uri).await.unwrap();
         (store, path, uri, temp_dir)
     }
 
@@ -1227,60 +1100,37 @@ mod tests {
     }
 
     #[rstest]
-    #[case::legacy_file(lance_file::version::LanceFileVersion::Legacy, 0)]
-    #[case::wrong_fragment(lance_file::version::LanceFileVersion::V2_1, 1)]
+    #[case::legacy_file(lance_file::version::LanceFileVersion::Legacy)]
+    #[case::v2_0_file(lance_file::version::LanceFileVersion::V2_0)]
     #[tokio::test]
-    async fn test_nested_btree_flush_rejects_invalid_retry_before_publication(
+    async fn test_nested_btree_flush_rejects_unsupported_base_version_before_writing(
         #[case] file_version: lance_file::version::LanceFileVersion,
-        #[case] fragment_id: u64,
     ) {
         let fixture = FlushFixture::new().await;
         let flusher = &fixture.flusher;
-        let before = fixture.manifest_store.latest().await.unwrap().unwrap();
-        let generation = before.current_generation;
-        let target = MemTableDataTarget::new(generation, fixture.epoch, 8);
-        let uri = flusher.path_to_uri(&target.generation_path(
-            &flusher.base_path,
-            &flusher.dir_id,
-            &flusher.shard_id,
-        ));
-        let batch = rows(&[(1, false, Some(7), 99)]);
-        let write_params = WriteParams {
+        let batch = rows(&[(1, true, Some(7), 99)]);
+        let base_params = WriteParams {
             data_storage_version: Some(file_version),
             ..Default::default()
         };
-        let dataset = InsertBuilder::new(uri.as_str())
-            .with_params(&write_params)
-            .with_preassigned_data_file_name(&target.data_file_name)
-            .execute_stream(RecordBatchIterator::new(
-                [Ok(batch.clone())],
-                batch.schema(),
-            ))
-            .await
-            .unwrap();
-        if fragment_id != 0 {
-            let mut manifest = dataset.manifest().clone();
-            Arc::make_mut(&mut manifest.fragments)[0].id = fragment_id;
-            manifest.transaction_section = None;
-            write_manifest_file_to_path(
-                &flusher.object_store,
-                &mut manifest,
-                None,
-                &dataset.manifest_location().path,
-                None,
-            )
-            .await
-            .unwrap();
-        }
 
-        let mut memtable = MemTable::with_capacity_at_target(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &flusher.base_uri,
+            Some(base_params),
+        )
+        .await
+        .unwrap();
+
+        let before = fixture.manifest_store.latest().await.unwrap().unwrap();
+        let generation = before.current_generation;
+        let mut memtable = MemTable::with_capacity_at(
             batch.schema(),
             generation,
             vec![0],
             Default::default(),
             8,
             0,
-            Some(target),
         )
         .unwrap();
         let position = memtable.insert(batch).await.unwrap();
@@ -1294,7 +1144,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("Struct-valid fragment 0"),
+            error
+                .to_string()
+                .contains("requires data file version 2.1 or later"),
             "{error}"
         );
         assert_eq!(
@@ -1306,8 +1158,6 @@ mod tests {
                 .unwrap(),
             before
         );
-        let generation = flusher.open_generation(&uri).await.unwrap();
-        assert!(generation.load_indices().await.unwrap().is_empty());
     }
 
     /// The shard schema these tests build their memtables against.
@@ -1594,13 +1444,16 @@ mod tests {
         let mut blobs = BlobDescriptorArrayBuilder::new("blob");
         for blob in [
             BlobDescriptor::Inline { data: "abc".into() },
-            BlobDescriptor::Packed {
-                blob_id: 1,
+            BlobDescriptor::Managed {
+                base_id: Some(MEM_WAL_BLOB_BASE_ID),
+                uri: "_blobs/pack.blob".to_string(),
                 offset: 0,
                 size: 20,
             },
-            BlobDescriptor::Dedicated {
-                blob_id: 2,
+            BlobDescriptor::Managed {
+                base_id: Some(MEM_WAL_BLOB_BASE_ID),
+                uri: "_blobs/dedicated.blob".to_string(),
+                offset: 0,
                 size: 1000,
             },
         ] {
@@ -1616,17 +1469,7 @@ mod tests {
             vec![Arc::new(Int32Array::from(vec![1, 2, 3])), blobs],
         )
         .unwrap();
-        let target = MemTableDataTarget::new(1, fixture.epoch, 8);
-        let mut memtable = MemTable::with_capacity_at_target(
-            schema,
-            1,
-            vec![],
-            crate::dataset::mem_wal::memtable::CacheConfig::default(),
-            8,
-            0,
-            Some(target),
-        )
-        .unwrap();
+        let mut memtable = MemTable::new(schema, 1, vec![]).unwrap();
         let frag_id = memtable.insert(batch).await.unwrap();
         let rows = memtable.batch_store().row_bytes() as u64;
 

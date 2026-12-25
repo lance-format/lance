@@ -14,6 +14,7 @@
 package org.lance.memwal;
 
 import org.lance.Dataset;
+import org.lance.LanceConstants;
 import org.lance.index.DistanceType;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
@@ -28,6 +29,7 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -49,6 +51,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -605,6 +608,170 @@ public class MemWalTest {
         }
         assertEquals(0, writer.stats().putCount());
         assertEquals(0, writer.memtableStats().rowCount());
+      }
+    }
+  }
+
+  /** {@code id} is an int64 primary key and {@code d} is the decimal column under test. */
+  private static Schema decimalSchema(ArrowType.Decimal decimal) {
+    return new Schema(
+        Arrays.asList(
+            new Field("id", new FieldType(false, new ArrowType.Int(64, true), null, PK_META), null),
+            Field.nullable("d", decimal)));
+  }
+
+  /** Creates an empty 2.3 dataset whose {@code d} column is stored as Decimal32(9, 2). */
+  private static Dataset createDecimal32Dataset(BufferAllocator allocator, String path) {
+    Dataset dataset =
+        Dataset.write()
+            .allocator(allocator)
+            .schema(decimalSchema(new ArrowType.Decimal(9, 2, 32)))
+            .uri(path)
+            .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
+            .execute();
+    assertEquals(new ArrowType.Decimal(9, 2, 32), dataset.getSchema().findField("d").getType());
+    return dataset;
+  }
+
+  /** Arrow Java can only build Decimal128, so this is what Java callers send. */
+  private static VectorSchemaRoot decimal128Root(
+      BufferAllocator allocator, long[] ids, String... values) {
+    VectorSchemaRoot root =
+        VectorSchemaRoot.create(decimalSchema(new ArrowType.Decimal(18, 2, 128)), allocator);
+    root.allocateNew();
+    BigIntVector idVector = (BigIntVector) root.getVector("id");
+    DecimalVector dVector = (DecimalVector) root.getVector("d");
+    for (int i = 0; i < ids.length; i++) {
+      idVector.setSafe(i, ids[i]);
+      dVector.setSafe(i, new BigDecimal(values[i]));
+    }
+    root.setRowCount(ids.length);
+    return root;
+  }
+
+  private static Map<Long, String> readDecimalsById(ArrowReader reader) throws Exception {
+    Map<Long, String> byId = new HashMap<>();
+    while (reader.loadNextBatch()) {
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      assertEquals(new ArrowType.Decimal(9, 2, 128), root.getSchema().findField("d").getType());
+      BigIntVector idVector = (BigIntVector) root.getVector("id");
+      DecimalVector dVector = (DecimalVector) root.getVector("d");
+      for (int i = 0; i < root.getRowCount(); i++) {
+        byId.put(idVector.get(i), dVector.getObject(i).toPlainString());
+      }
+    }
+    return byId;
+  }
+
+  /** Polls the writer's LSM view until it equals {@code expected} or the deadline passes. */
+  private static Map<Long, String> awaitDecimalRows(ShardWriter writer, Map<Long, String> expected)
+      throws Exception {
+    Map<Long, String> byId = Collections.emptyMap();
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (System.currentTimeMillis() < deadline) {
+      try (LsmScanner scanner = writer.lsmScanner();
+          ArrowReader reader = scanner.scanBatches()) {
+        byId = readDecimalsById(reader);
+      }
+      if (expected.equals(byId)) {
+        break;
+      }
+      Thread.sleep(50);
+    }
+    return byId;
+  }
+
+  private static ShardWriterConfig durableConfig() {
+    return new ShardWriterConfig()
+        .withDurableWrite(true)
+        .withMaxWalBufferSize(1)
+        .withMaxWalFlushIntervalMs(10);
+  }
+
+  /**
+   * Java cannot build a Decimal32 vector, so it sends Decimal128 and lance-jni narrows it to the
+   * column type by name, as it does for dataset appends.
+   */
+  @Test
+  void testShardWriterNarrowsDecimal128IntoDecimal32Column(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDecimal32Dataset(allocator, path)) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer =
+          dataset.memWalWriter(UUID.randomUUID().toString(), durableConfig())) {
+        try (VectorSchemaRoot root = decimal128Root(allocator, new long[] {1, 2}, "1.25", "-2.50");
+            ArrowReader reader = toReader(allocator, root)) {
+          writer.put(reader);
+        }
+        Map<Long, String> expected = Map.of(1L, "1.25", 2L, "-2.50");
+        assertEquals(expected, awaitDecimalRows(writer, expected));
+      }
+    }
+  }
+
+  /** A value that does not fit the column's precision fails the put instead of becoming null. */
+  @Test
+  void testShardWriterRejectsDecimal128Overflow(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDecimal32Dataset(allocator, path)) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer = dataset.memWalWriter(UUID.randomUUID().toString());
+          // Ten million at scale 2 needs 10 digits, one more than Decimal32(9, 2) holds.
+          VectorSchemaRoot root =
+              decimal128Root(allocator, new long[] {1, 2}, "1.25", "10000000.00");
+          ArrowReader reader = toReader(allocator, root)) {
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> writer.put(reader));
+        assertTrue(
+            error.getMessage().contains("Column 'd' cannot be narrowed"), error.getMessage());
+        assertTrue(error.getMessage().contains("Decimal32(9, 2)"), error.getMessage());
+        assertEquals(0, writer.stats().putCount());
+      }
+    }
+  }
+
+  /** Arrow rejects a null in a non-nullable column while reading it, which is invalid input. */
+  @Test
+  void testShardWriterReportsInvalidReaderBatchAsIllegalArgument(@TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {1}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer = dataset.memWalWriter(UUID.randomUUID().toString());
+          VectorSchemaRoot root = lookupRoot(allocator, new long[] {2}, "writer")) {
+        ((BigIntVector) root.getVector("id")).setNull(0);
+        try (ArrowReader reader = toReader(allocator, root)) {
+          IllegalArgumentException error =
+              assertThrows(IllegalArgumentException.class, () -> writer.put(reader));
+          assertTrue(error.getMessage().contains("non-nullable"), error.getMessage());
+        }
+        assertEquals(0, writer.stats().putCount());
+      }
+    }
+  }
+
+  /** Delete reads only the key, so a non-key Decimal128 value is not checked against the column. */
+  @Test
+  void testShardWriterDeleteIgnoresNonKeyDecimal128(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDecimal32Dataset(allocator, path)) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer =
+          dataset.memWalWriter(UUID.randomUUID().toString(), durableConfig())) {
+        try (VectorSchemaRoot root = decimal128Root(allocator, new long[] {1, 2}, "1.25", "2.50");
+            ArrowReader reader = toReader(allocator, root)) {
+          writer.put(reader);
+        }
+        try (VectorSchemaRoot keys = decimal128Root(allocator, new long[] {2}, "10000000.00");
+            ArrowReader reader = toReader(allocator, keys)) {
+          writer.delete(reader);
+        }
+        Map<Long, String> expected = Map.of(1L, "1.25");
+        assertEquals(expected, awaitDecimalRows(writer, expected));
       }
     }
   }

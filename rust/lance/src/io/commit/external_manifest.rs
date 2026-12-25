@@ -14,18 +14,18 @@ mod test {
     use futures::{StreamExt, TryStreamExt, future::join_all};
     use lance_core::{Error, Result};
     use lance_derive::async_trait;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
+    use lance_io::storage::{
+        CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
+    };
+    use lance_io::utils::testing::TestBackendWrapper;
     use lance_table::io::commit::external_manifest::{
         ExternalManifestCommitHandler, ExternalManifestStore,
     };
     use lance_table::io::commit::{CommitHandler, ManifestLocation, ManifestNamingScheme};
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
-    use object_store::memory::InMemory;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore as OSObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-        PutResult, RenameOptions, Result as OSResult, local::LocalFileSystem, path::Path,
-    };
     use tokio::sync::{Barrier, Mutex};
 
     use crate::dataset::builder::DatasetBuilder;
@@ -143,7 +143,7 @@ mod test {
     #[derive(Debug)]
     struct StaticExternalManifestStore {
         location: ManifestLocation,
-        verify_store: Option<Arc<dyn OSObjectStore>>,
+        verify_store: Option<Arc<Storage>>,
     }
 
     #[async_trait]
@@ -202,7 +202,7 @@ mod test {
             e_tag: Option<String>,
         ) -> Result<()> {
             if let Some(store) = &self.verify_store {
-                let final_meta = store.head(&Path::from(path)).await?;
+                let final_meta = store.stat(&Path::from(path)).await?;
                 assert_eq!(size, final_meta.size);
                 assert_eq!(
                     e_tag, None,
@@ -234,13 +234,13 @@ mod test {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
         };
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let base_path = Path::from("repro");
         let version = 7;
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
         let body = b"manifest body";
 
-        object_store
+        storage
             .put_payload(&final_path, PutPayload::from_static(body))
             .await
             .expect("seed finalized manifest");
@@ -250,7 +250,7 @@ mod test {
             .insert((base_path.to_string(), version), final_path.to_string());
 
         let location = handler
-            .resolve_latest_location(&base_path, &object_store)
+            .resolve_latest_location(&base_path, &storage)
             .await
             .expect("resolve latest finalized manifest");
 
@@ -266,13 +266,13 @@ mod test {
         let handler = ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(sleepy_store),
         };
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let base_path = Path::from("repro");
         let version = 7;
         let missing_v2_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
         let v1_path = ManifestNamingScheme::V1.manifest_path(&base_path, version);
 
-        object_store
+        storage
             .put_payload(&v1_path, PutPayload::from_static(b"v1 manifest body"))
             .await
             .expect("seed V1 manifest");
@@ -282,14 +282,14 @@ mod test {
         );
 
         let latest_location = handler
-            .resolve_latest_location(&base_path, &object_store)
+            .resolve_latest_location(&base_path, &storage)
             .await
             .expect("resolve latest should fall back to V1");
         assert_eq!(latest_location.path, v1_path);
         assert_eq!(latest_location.naming_scheme, ManifestNamingScheme::V1);
 
         let version_location = handler
-            .resolve_version_location(&base_path, version, object_store.inner.as_ref())
+            .resolve_version_location(&base_path, version, &storage)
             .await
             .expect("resolve version should fall back to V1");
         assert_eq!(version_location.path, v1_path);
@@ -298,13 +298,13 @@ mod test {
 
     #[tokio::test]
     async fn finalized_external_manifest_location_rejects_size_mismatch() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let base_path = Path::from("repro");
         let version = 7;
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
         let body = b"manifest body";
 
-        object_store
+        storage
             .put_payload(&final_path, PutPayload::from_static(body))
             .await
             .expect("seed finalized manifest");
@@ -324,7 +324,7 @@ mod test {
         };
 
         let err = handler
-            .resolve_latest_location(&base_path, &object_store)
+            .resolve_latest_location(&base_path, &storage)
             .await
             .expect_err("stale external manifest size should be rejected");
         assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
@@ -333,13 +333,13 @@ mod test {
 
     #[tokio::test]
     async fn finalized_external_manifest_location_without_stored_etag_uses_current_etag() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let base_path = Path::from("repro");
         let version = 7;
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, version);
         let body = b"manifest body";
 
-        object_store
+        storage
             .put_payload(&final_path, PutPayload::from_static(body))
             .await
             .expect("seed finalized manifest");
@@ -359,10 +359,10 @@ mod test {
         };
 
         let resolved = handler
-            .resolve_latest_location(&base_path, &object_store)
+            .resolve_latest_location(&base_path, &storage)
             .await
             .expect("the canonical manifest should resolve from object storage");
-        let current_meta = object_store
+        let current_meta = storage
             .stat(&resolved.path)
             .await
             .expect("read current object-store metadata");
@@ -371,15 +371,15 @@ mod test {
 
     #[tokio::test]
     async fn external_manifest_store_put_returns_destination_etag() {
-        let object_store: Arc<dyn OSObjectStore> = Arc::new(InMemory::new());
+        let storage = Arc::new(Storage::memory());
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
-        object_store
-            .put(&staging_path, PutPayload::from_static(b"manifest body"))
+        storage
+            .put_payload(&staging_path, PutPayload::from_static(b"manifest body"))
             .await
             .expect("seed staging manifest");
-        let staging_meta = object_store
-            .head(&staging_path)
+        let staging_meta = storage
+            .stat(&staging_path)
             .await
             .expect("read staging metadata");
 
@@ -393,7 +393,7 @@ mod test {
                 identity: None,
                 last_modified: None,
             },
-            verify_store: Some(object_store.clone()),
+            verify_store: Some(storage.clone()),
         };
         let location = external_store
             .put(
@@ -402,13 +402,13 @@ mod test {
                 &staging_path,
                 staging_meta.size,
                 staging_meta.e_tag.clone(),
-                object_store.as_ref(),
+                storage.as_ref(),
                 ManifestNamingScheme::V2,
             )
             .await
             .expect("finalize manifest");
-        let final_meta = object_store
-            .head(&location.path)
+        let final_meta = storage
+            .stat(&location.path)
             .await
             .expect("read finalized metadata");
 
@@ -425,15 +425,15 @@ mod test {
 
     #[tokio::test]
     async fn external_manifest_handler_finalize_returns_destination_etag() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let base_path = Path::from("repro");
         let version = 1;
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
-        object_store
+        storage
             .put_payload(&staging_path, PutPayload::from_static(b"manifest body"))
             .await
             .expect("seed staging manifest");
-        let staging_meta = object_store
+        let staging_meta = storage
             .stat(&staging_path)
             .await
             .expect("read staging metadata");
@@ -449,15 +449,15 @@ mod test {
                     identity: None,
                     last_modified: None,
                 },
-                verify_store: Some(object_store.inner.clone()),
+                verify_store: Some(Arc::new(storage.clone())),
             }),
         };
 
         let location = handler
-            .resolve_version_location(&base_path, version, object_store.inner.as_ref())
+            .resolve_version_location(&base_path, version, &storage)
             .await
             .expect("finalize manifest");
-        let final_meta = object_store
+        let final_meta = storage
             .stat(&location.path)
             .await
             .expect("read finalized metadata");
@@ -712,7 +712,7 @@ mod test {
         }
 
         // manually simulate last version is out of sync
-        let localfs: Box<dyn object_store::ObjectStore> = Box::new(LocalFileSystem::new());
+        let localfs = Storage::local();
         // Move version 6 to a temporary location, put that in the store.
         let base_path = Path::parse(ds_uri).unwrap();
         let version_six_staging_location = base_path
@@ -775,7 +775,7 @@ mod test {
                 .version_exists(
                     &ds.table_state.base,
                     6,
-                    ds.table_state.object_store.inner.as_ref(),
+                    ds.table_state.storage.as_ref(),
                     ds.manifest_location().naming_scheme,
                 )
                 .await
@@ -786,7 +786,7 @@ mod test {
                 .version_exists(
                     &ds.table_state.base,
                     7,
-                    ds.table_state.object_store.inner.as_ref(),
+                    ds.table_state.storage.as_ref(),
                     ds.manifest_location().naming_scheme,
                 )
                 .await
@@ -852,13 +852,13 @@ mod test {
             Path::parse(format!("{}-{}", canonical_manifest, uuid::Uuid::new_v4())).unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .copy(&canonical_manifest, &authoritative_staging_manifest)
             .await
             .unwrap();
         dataset
             .table_state
-            .object_store
+            .storage
             .copy(&canonical_manifest, &orphan_staging_manifest)
             .await
             .unwrap();
@@ -883,7 +883,7 @@ mod test {
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&authoritative_staging_manifest)
                 .await
                 .unwrap(),
@@ -892,7 +892,7 @@ mod test {
         assert!(
             !dataset
                 .table_state
-                .object_store
+                .storage
                 .exists(&orphan_staging_manifest)
                 .await
                 .unwrap(),
@@ -903,7 +903,7 @@ mod test {
     /// S3's `CopyObject` API has a hard 5 GB cap on the source object size.
     /// Above that, callers must use multipart copy (`UploadPartCopy`) instead.
     /// `lance-table::io::commit::external_manifest` calls
-    /// `object_store.copy(staging, final)` unconditionally on the manifest
+    /// `storage.copy(staging, final)` unconditionally on the manifest
     /// commit path — which fails for manifests >5 GB.
     ///
     /// This wrapper enforces that S3-side cap on top of any inner store, so
@@ -916,33 +916,31 @@ mod test {
 
     #[derive(Debug)]
     struct CopyCapStore {
-        inner: Arc<dyn OSObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         /// path → fake size returned by head(); overrides the inner store.
         head_size_overrides: Arc<Mutex<HashMap<String, u64>>>,
         /// Counts calls to `copy_opts` (the fast path). Tests use this to
         /// assert which branch of `copy_size_aware` was taken — succeeding
         /// alone is not enough, since the slow path can also succeed for
         /// small files.
-        copy_calls: AtomicUsize,
+        copy_calls: Arc<AtomicUsize>,
         /// Counts calls to `put_multipart_opts` (the slow read+rewrite path).
-        put_multipart_calls: AtomicUsize,
+        put_multipart_calls: Arc<AtomicUsize>,
     }
 
     impl CopyCapStore {
-        fn new(inner: Arc<dyn OSObjectStore>) -> Self {
+        fn new(
+            inner: Arc<dyn StorageBackend>,
+            head_size_overrides: Arc<Mutex<HashMap<String, u64>>>,
+            copy_calls: Arc<AtomicUsize>,
+            put_multipart_calls: Arc<AtomicUsize>,
+        ) -> Self {
             Self {
                 inner,
-                head_size_overrides: Arc::new(Mutex::new(HashMap::new())),
-                copy_calls: AtomicUsize::new(0),
-                put_multipart_calls: AtomicUsize::new(0),
+                head_size_overrides,
+                copy_calls,
+                put_multipart_calls,
             }
-        }
-
-        async fn override_size(&self, path: &Path, size: u64) {
-            self.head_size_overrides
-                .lock()
-                .await
-                .insert(path.to_string(), size);
         }
 
         async fn effective_size(&self, location: &Path, real: u64) -> u64 {
@@ -953,14 +951,6 @@ mod test {
                 .copied()
                 .unwrap_or(real)
         }
-
-        fn copy_calls(&self) -> usize {
-            self.copy_calls.load(Ordering::SeqCst)
-        }
-
-        fn put_multipart_calls(&self) -> usize {
-            self.put_multipart_calls.load(Ordering::SeqCst)
-        }
     }
 
     impl std::fmt::Display for CopyCapStore {
@@ -970,7 +960,7 @@ mod test {
     }
 
     #[async_trait]
-    impl OSObjectStore for CopyCapStore {
+    impl StorageBackend for CopyCapStore {
         async fn put_opts(
             &self,
             location: &Path,
@@ -990,7 +980,7 @@ mod test {
         }
 
         async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-            // `head()` is a default method on `ObjectStore` that delegates to
+            // `head()` is a default method on `Storage` that delegates to
             // `get_opts(location, GetOptions { head: true, .. })`. To make a
             // staging file *appear* to be 14 GB without holding 14 GB in
             // memory, we override the size in the returned ObjectMeta here.
@@ -1004,7 +994,7 @@ mod test {
             self.inner.get_ranges(location, ranges).await
         }
 
-        // `head` and `delete` are default methods on `ObjectStore`, derived
+        // `head` and `delete` are default methods on `Storage`, derived
         // from `get_opts`/`delete_stream`. We override `head` indirectly by
         // overriding `get_opts` below — it returns size based on the
         // overrides table for the chosen path.
@@ -1031,12 +1021,20 @@ mod test {
             self.inner.list_with_delimiter(prefix).await
         }
 
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
         async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
             // Mimic S3's CopyObject 5 GB hard cap: read the (possibly-overridden)
             // size of the source via head() and reject if it crosses the cap.
-            let meta = self.head(from).await?;
+            let meta = (self as &dyn StorageBackend).head(from).await?;
             if meta.size >= S3_COPY_OBJECT_CAP_BYTES {
-                return Err(object_store::Error::Generic {
+                return Err(StorageError::Generic {
                     store: "S3",
                     source: format!(
                         "EntityTooLarge: ProposedSize {} exceeds CopyObject 5GB cap",
@@ -1058,7 +1056,7 @@ mod test {
     ///
     /// Drives `ExternalManifestStore::put` (the default impl) against a
     /// staging file whose `head().size` is reported as 14 GB. That `put`
-    /// calls `object_store.copy(staging, final)` unconditionally — which
+    /// calls `storage.copy(staging, final)` unconditionally — which
     /// our `CopyCapStore` wrapper rejects with the same `EntityTooLarge`
     /// error S3 returns in production.
     ///
@@ -1066,32 +1064,49 @@ mod test {
     /// multipart-equivalent read+rewrite path instead of calling CopyObject.
     #[tokio::test]
     async fn manifest_commit_succeeds_when_staging_exceeds_5gb_copy_cap() {
-        let inner: Arc<dyn OSObjectStore> = Arc::new(InMemory::new());
-        let capped = Arc::new(CopyCapStore::new(inner));
+        let head_size_overrides = Arc::new(Mutex::new(HashMap::new()));
+        let copy_calls = Arc::new(AtomicUsize::new(0));
+        let put_multipart_calls = Arc::new(AtomicUsize::new(0));
+        let mut store = Storage::memory();
+        let overrides_for_wrap = head_size_overrides.clone();
+        let copy_for_wrap = copy_calls.clone();
+        let multipart_for_wrap = put_multipart_calls.clone();
+        store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+            Arc::new(CopyCapStore::new(
+                inner,
+                overrides_for_wrap.clone(),
+                copy_for_wrap.clone(),
+                multipart_for_wrap.clone(),
+            ))
+        }));
 
         // Write a small staging file, then lie about its size so the
         // CopyObject cap fires without holding 14 GB in memory.
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
         let body = b"fake manifest body";
-        capped
-            .put(&staging_path, PutPayload::from_static(body))
+        store
+            .put_payload(&staging_path, PutPayload::from_static(body))
             .await
             .expect("seed staging file");
-        capped
-            .override_size(&staging_path, 14_961_429_442) // matches the production failure
-            .await;
+        head_size_overrides
+            .lock()
+            .await
+            .insert(staging_path.to_string(), 14_961_429_442); // matches the production failure
 
         // Spin up an ExternalManifestStore and drive `put` (the same code
         // path the failing CTAS hits via ExternalManifestCommitHandler).
         let external = TestExternalManifestStore::new();
-        let head_meta = capped.head(&staging_path).await.unwrap();
+        let head_meta = store.stat(&staging_path).await.unwrap();
         let final_path = ManifestNamingScheme::V2.manifest_path(&base_path, 1);
         // The fixture stores only a tiny body, so its source-size override must
         // also apply to the destination metadata. This keeps the fake object
         // store internally consistent with the real 14 GB object it models
         // when finalization verifies that the copy preserved size.
-        capped.override_size(&final_path, head_meta.size).await;
+        head_size_overrides
+            .lock()
+            .await
+            .insert(final_path.to_string(), head_meta.size);
 
         let location = external
             .put(
@@ -1100,7 +1115,7 @@ mod test {
                 &staging_path,
                 head_meta.size,
                 head_meta.e_tag,
-                capped.as_ref(),
+                &store,
                 ManifestNamingScheme::V2,
             )
             .await
@@ -1110,29 +1125,25 @@ mod test {
 
         // Branch-taken assertions: the slow read+rewrite path was used.
         assert_eq!(
-            capped.copy_calls(),
+            copy_calls.load(Ordering::SeqCst),
             0,
             "CopyObject must not be attempted for >5 GiB sources"
         );
         assert!(
-            capped.put_multipart_calls() >= 1,
+            put_multipart_calls.load(Ordering::SeqCst) >= 1,
             "read+rewrite path must initiate a multipart upload"
         );
 
         // End-state assertions: final manifest exists with the original
         // bytes, and the staging file was deleted.
-        let final_get = capped
-            .inner
-            .get(&location.path)
+        let final_get = store
+            .read_one_all(&location.path)
             .await
-            .expect("final manifest must exist on the inner store")
-            .bytes()
-            .await
-            .unwrap();
+            .expect("final manifest must exist on the inner store");
         assert_eq!(final_get.as_ref(), body);
-        let staging_after = capped.inner.head(&staging_path).await;
+        let staging_after = store.stat(&staging_path).await;
         assert!(
-            matches!(staging_after, Err(object_store::Error::NotFound { .. })),
+            matches!(staging_after, Err(StorageError::NotFound { .. })),
             "staging file must be cleaned up after commit, got: {:?}",
             staging_after
         );
@@ -1144,13 +1155,26 @@ mod test {
     /// regressed every commit to read+rewrite.
     #[tokio::test]
     async fn manifest_commit_uses_fast_copy_for_small_staging() {
-        let inner: Arc<dyn OSObjectStore> = Arc::new(InMemory::new());
-        let capped = Arc::new(CopyCapStore::new(inner));
+        let head_size_overrides = Arc::new(Mutex::new(HashMap::new()));
+        let copy_calls = Arc::new(AtomicUsize::new(0));
+        let put_multipart_calls = Arc::new(AtomicUsize::new(0));
+        let mut store = Storage::memory();
+        let overrides_for_wrap = head_size_overrides.clone();
+        let copy_for_wrap = copy_calls.clone();
+        let multipart_for_wrap = put_multipart_calls.clone();
+        store.apply_wrapper(&TestBackendWrapper::new(move |inner| {
+            Arc::new(CopyCapStore::new(
+                inner,
+                overrides_for_wrap.clone(),
+                copy_for_wrap.clone(),
+                multipart_for_wrap.clone(),
+            ))
+        }));
 
         let base_path = Path::from("repro");
         let staging_path = Path::from("repro/_versions/1.manifest.staging-abcd");
-        capped
-            .put(
+        store
+            .put_payload(
                 &staging_path,
                 PutPayload::from_static(b"small manifest body"),
             )
@@ -1161,7 +1185,7 @@ mod test {
         // path.
 
         let external = TestExternalManifestStore::new();
-        let head_meta = capped.head(&staging_path).await.unwrap();
+        let head_meta = store.stat(&staging_path).await.unwrap();
 
         external
             .put(
@@ -1170,7 +1194,7 @@ mod test {
                 &staging_path,
                 head_meta.size,
                 head_meta.e_tag,
-                capped.as_ref(),
+                &store,
                 ManifestNamingScheme::V2,
             )
             .await
@@ -1178,11 +1202,11 @@ mod test {
 
         // The branch-taken assertion: fast path was used, slow path was not.
         assert!(
-            capped.copy_calls() >= 1,
+            copy_calls.load(Ordering::SeqCst) >= 1,
             "small-file commit must use server-side CopyObject"
         );
         assert_eq!(
-            capped.put_multipart_calls(),
+            put_multipart_calls.load(Ordering::SeqCst),
             0,
             "small-file commit must NOT initiate a multipart upload"
         );

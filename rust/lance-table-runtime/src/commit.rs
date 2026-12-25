@@ -12,6 +12,7 @@ pub(crate) mod index;
 mod lineage;
 mod migration;
 mod publish;
+mod read_snapshot;
 mod transaction;
 mod transactions;
 
@@ -46,11 +47,13 @@ pub use publish::{
     MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
     write_transaction_file,
 };
+pub use read_snapshot::ReadSnapshot;
 pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
 pub use transaction::{
-    CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss, check_versions_since_read,
-    commit_attempt_budget, commit_transaction,
+    CommitStats, CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss,
+    check_versions_since_read, commit_attempt_budget, commit_transaction,
+    commit_transaction_with_stats,
 };
 #[doc(hidden)]
 pub(crate) use transactions::same_read_snapshot;

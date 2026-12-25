@@ -13,13 +13,23 @@
  */
 package org.lance.schema;
 
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -80,5 +90,95 @@ public class LanceFieldTest {
     assertEquals(new ArrowType.FixedSizeList(4), outer.get(0).getType());
     Field leaf = outer.get(0).getChildren().get(0);
     assertEquals(new ArrowType.Decimal(precision, scale, bitWidth), leaf.getType());
+  }
+
+  private static Stream<Arguments> fixedSizeListItems() {
+    return Stream.of(
+        Arguments.of("timestamp:s:-", new ArrowType.Timestamp(TimeUnit.SECOND, null)),
+        Arguments.of("timestamp:ms:UTC", new ArrowType.Timestamp(TimeUnit.MILLISECOND, "UTC")),
+        Arguments.of(
+            "timestamp:us:+05:30", new ArrowType.Timestamp(TimeUnit.MICROSECOND, "+05:30")),
+        Arguments.of("timestamp:ns:-", new ArrowType.Timestamp(TimeUnit.NANOSECOND, null)),
+        Arguments.of("fixed_size_binary:4", new ArrowType.FixedSizeBinary(4)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("fixedSizeListItems")
+  void fixedSizeListItemTypeSurvivesTheConversion(String itemLogicalType, ArrowType itemType)
+      throws Exception {
+    LanceField field =
+        lanceField(
+            0,
+            "v",
+            "fixed_size_list:" + itemLogicalType + ":4",
+            new ArrowType.FixedSizeList(4),
+            Collections.emptyList());
+
+    assertEquals(
+        new Field(
+            "v",
+            FieldType.nullable(new ArrowType.FixedSizeList(4)),
+            Collections.singletonList(Field.nullable("item", itemType))),
+        field.asArrowField());
+    assertFieldIdRoundTrip(field);
+  }
+
+  @Test
+  void fixedSizeListOfStructKeepsItsChildren() throws Exception {
+    ArrowType int32 = new ArrowType.Int(32, true);
+    LanceField item =
+        lanceField(
+            1,
+            "item",
+            "struct",
+            ArrowType.Struct.INSTANCE,
+            Arrays.asList(
+                lanceField(2, "x", "int32", int32, Collections.emptyList()),
+                lanceField(3, "y", "string", ArrowType.Utf8.INSTANCE, Collections.emptyList())));
+    LanceField field =
+        lanceField(
+            0,
+            "v",
+            "fixed_size_list:struct:4",
+            new ArrowType.FixedSizeList(4),
+            Collections.singletonList(item));
+
+    assertEquals(
+        new Field(
+            "v",
+            FieldType.nullable(new ArrowType.FixedSizeList(4)),
+            Collections.singletonList(
+                new Field(
+                    "item",
+                    FieldType.nullable(ArrowType.Struct.INSTANCE),
+                    Arrays.asList(
+                        Field.nullable("x", int32),
+                        Field.nullable("y", ArrowType.Utf8.INSTANCE))))),
+        field.asArrowField());
+    Field withIds = assertFieldIdRoundTrip(field);
+    Field structItem = withIds.getChildren().get(0);
+    assertEquals("1", structItem.getMetadata().get("lance:field_id"));
+    assertEquals("2", structItem.getChildren().get(0).getMetadata().get("lance:field_id"));
+    assertEquals("3", structItem.getChildren().get(1).getMetadata().get("lance:field_id"));
+  }
+
+  /** Send the schema through Arrow IPC bytes and back, as a distributed writer does. */
+  private static Field assertFieldIdRoundTrip(LanceField field) throws Exception {
+    Schema expected =
+        new LanceSchema(Collections.singletonList(field), Collections.emptyMap())
+            .asArrowSchemaWithFieldIds();
+    Schema overTheWire = Schema.deserializeMessage(ByteBuffer.wrap(expected.serializeAsMessage()));
+
+    Schema actual =
+        LanceSchema.fromArrowSchemaWithFieldIds(overTheWire).asArrowSchemaWithFieldIds();
+
+    assertEquals(expected, actual);
+    return actual.getFields().get(0);
+  }
+
+  private static LanceField lanceField(
+      int id, String name, String logicalType, ArrowType type, List<LanceField> children) {
+    return new LanceField(
+        id, -1, name, true, logicalType, type, null, Map.of(), children, false, 0, false, 0);
   }
 }

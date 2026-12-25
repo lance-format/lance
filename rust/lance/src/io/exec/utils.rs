@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -44,9 +44,7 @@ use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance_arrow::DataTypeExt as _;
 use lance_core::error::{CloneableResult, Error};
 use lance_core::utils::futures::{Capacity, SharedStreamExt};
-use lance_core::{ROW_ID, Result};
-use lance_derive::async_trait;
-use lance_index::prefilter::FilterLoader;
+use lance_core::{ROW_ADDR, ROW_ID, Result};
 use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
 
@@ -56,6 +54,9 @@ use crate::Dataset;
 use crate::dataset::rowids::DomainMask;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::session::Session;
+
+mod scoped_rows;
+pub(crate) use scoped_rows::ScopedFilteredRowsExec;
 
 /// Open fragments on cancellation-safe tasks while preserving the stream's
 /// ordering and readahead bound.
@@ -81,7 +82,8 @@ where
 
 #[derive(Debug, Clone)]
 pub enum PreFilterSource {
-    /// The prefilter input is an array of row ids that match the filter condition
+    /// The prefilter input is a scan of the rows that match the filter condition, identified
+    /// by its `_rowaddr` column or, without one, its `_rowid` column
     FilteredRowIds(Arc<dyn ExecutionPlan>),
     /// The input is one serialized selection mask, including composed index and row-ID sources.
     ScalarIndexQuery(Arc<dyn ExecutionPlan>),
@@ -275,7 +277,7 @@ impl ExecutionPlan for SharedPreFilterExec {
         _context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         Err(DataFusionError::Internal(
-            "shared prefilter must be materialized by its FTS consumer".to_string(),
+            "shared prefilter must be materialized by its search consumer".to_string(),
         ))
     }
 
@@ -287,13 +289,22 @@ impl ExecutionPlan for SharedPreFilterExec {
 /// The masks a search node was planned with, beside its prefilter source.
 /// Each carries its own domain; [`build_prefilter`] brings them into the
 /// domain the index searches in.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PreFilterMasks {
     pub overlay_block: Option<DomainMask>,
     pub external_mask: Option<DomainMask>,
 }
 
 impl PreFilterMasks {
+    /// The public FTS reconstruction API only accepts row IDs. Native scans
+    /// can hold an address block that must never be reinterpreted as IDs.
+    pub(crate) fn row_id_overlay_block(&self) -> Option<&RowAddrMask> {
+        self.overlay_block
+            .as_ref()
+            .filter(|block| block.domain == MaskDomain::RowId)
+            .map(|block| block.mask.as_ref())
+    }
+
     /// Masks the planner built in the row-id domain: the overlay block from
     /// `IndexVisibility::block_mask` and the mask a caller passed to
     /// `Scanner::with_row_id_prefilter`.
@@ -306,6 +317,15 @@ impl PreFilterMasks {
             external_mask: external_mask.map(DomainMask::row_ids),
         }
     }
+}
+
+/// Share one query-local materialization even when the planner does not yet
+/// know how many indexed or flat search branches will consume the source.
+pub(crate) fn shared_prefilter_source(source: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    Arc::new(SharedPreFilterExec::new(
+        source,
+        Arc::new(SharedPreFilterMaterialization::new()),
+    ))
 }
 
 impl PreFilterSource {
@@ -478,10 +498,9 @@ fn shared_prefilter_future(
                                     ))
                                 } else {
                                     let stream = source.execute(partition, context)?;
-                                    let mask = Box::new(FilteredRowIdsToPrefilter::new(stream))
-                                        .load()
-                                        .await?;
-                                    Ok((DomainMask::row_ids(mask), true))
+                                    let mask =
+                                        FilteredRowIdsToPrefilter::new(stream).load().await?;
+                                    Ok((mask, true))
                                 }
                             }
                             .await;
@@ -559,11 +578,9 @@ fn source_mask_future(
                 let stream = src_node.execute(partition, context)?;
                 // Attribute physical materialization to this FTS node. Shared loaders
                 // need a separate owner so racing consumers do not receive arbitrary metrics.
-                let loader = Box::new(
-                    FilteredRowIdsToPrefilter::new(stream).with_metrics(metrics, partition),
-                );
-                // This loader reads the `_rowid` column.
-                Some(async move { loader.load().await.map(DomainMask::row_ids) }.boxed())
+                let loader =
+                    FilteredRowIdsToPrefilter::new(stream).with_metrics(metrics, partition);
+                Some(loader.load().boxed())
             }
         }
         PreFilterSource::ScalarIndexQuery(src_node) => {
@@ -838,7 +855,10 @@ struct RowIdPrefilterMetrics {
     build_time: Time,
 }
 
-// Utility to convert an input (containing row ids) into a prefilter.
+/// Converts a filtered scan's row identifiers into a prefilter.
+///
+/// The scan says which domain it identifies rows in by the column it
+/// projects: `_rowaddr` yields an address-domain mask, `_rowid` a row-id one.
 pub(crate) struct FilteredRowIdsToPrefilter {
     stream: SendableRecordBatchStream,
     metrics: Option<RowIdPrefilterMetrics>,
@@ -872,45 +892,70 @@ impl FilteredRowIdsToPrefilter {
     }
 }
 
-#[async_trait]
-impl FilterLoader for FilteredRowIdsToPrefilter {
-    async fn load(mut self: Box<Self>) -> Result<Arc<RowAddrMask>> {
+impl FilteredRowIdsToPrefilter {
+    /// The domain a filtered scan with `schema` identifies its rows in, and
+    /// so the domain [`Self::load`] tags its mask with.
+    pub(crate) fn domain(schema: &Schema) -> Result<MaskDomain> {
+        if schema.column_with_name(ROW_ADDR).is_some() {
+            Ok(MaskDomain::RowAddress)
+        } else if schema.column_with_name(ROW_ID).is_some() {
+            Ok(MaskDomain::RowId)
+        } else {
+            Err(Error::internal(format!(
+                "prefilter input schema has neither a {ROW_ADDR} nor a {ROW_ID} column: {schema:?}"
+            )))
+        }
+    }
+
+    pub(crate) async fn load(mut self) -> Result<DomainMask> {
         let metrics = self.metrics.as_ref();
         let _load_timer = metrics.map(|m| m.load_time.timer());
         if let Some(metrics) = metrics {
             metrics.loads.add(1);
         }
+        let domain = Self::domain(&self.stream.schema())?;
+        let column = match domain {
+            MaskDomain::RowAddress => ROW_ADDR,
+            MaskDomain::RowId => ROW_ID,
+        };
         let mut allow_list = RowAddrTreeMap::new();
         loop {
             // Input polling can include I/O, decoding and scheduling. Keep it separate
-            // from set insertion, and time batches rather than individual row IDs.
+            // from set insertion, and time batches rather than individual rows.
             let batch = {
                 let _input_timer = metrics.map(|m| m.input_time.timer());
                 self.stream.next().await
             };
             let Some(batch) = batch else { break };
             let batch = batch?;
-            let row_ids = batch.column_by_name(ROW_ID).ok_or_else(|| Error::internal("input batch missing row id column even though it is in the schema for the stream"))?;
-            let row_ids = row_ids
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| {
-                    Error::internal("row id column in prefilter input must be UInt64")
-                })?;
+            let rows = batch.column_by_name(column).ok_or_else(|| {
+                Error::internal(format!(
+                    "prefilter input batch has neither a {ROW_ADDR} nor a {ROW_ID} column"
+                ))
+            })?;
+            let rows = rows.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| {
+                Error::internal(format!(
+                    "{column} column in prefilter input must be UInt64, got {}",
+                    rows.data_type()
+                ))
+            })?;
             if let Some(metrics) = metrics {
                 metrics.input_batches.add(1);
-                metrics.input_rows.add(row_ids.len() - row_ids.null_count());
+                metrics.input_rows.add(rows.len() - rows.null_count());
             }
             let _build_timer = metrics.map(|m| m.build_time.timer());
-            allow_list.extend(row_ids.iter().flatten());
+            allow_list.extend(rows.iter().flatten());
         }
         let mask = RowAddrMask::from_allowed(allow_list);
         if let Some(metrics) = metrics
-            && let Some(row_ids) = mask.max_len()
+            && let Some(rows) = mask.max_len()
         {
-            metrics.row_ids.add(row_ids as usize);
+            metrics.row_ids.add(rows as usize);
         }
-        Ok(Arc::new(mask))
+        Ok(DomainMask {
+            mask: Arc::new(mask),
+            domain,
+        })
     }
 }
 
@@ -2002,13 +2047,12 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_index::{
         IndexType,
-        prefilter::FilterLoader,
         scalar::{
             SargableQuery, ScalarIndexParams,
             expression::{ScalarIndexExpr, ScalarIndexSearch},
         },
     };
-    use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+    use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
     use lance_select::result::IndexExprResultWireFormat;
     use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult};
     use lance_table::io::deletion::relative_deletion_file_path;
@@ -2122,8 +2166,8 @@ mod tests {
         let dataset = Arc::new(
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(io.clone()),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -2245,10 +2289,16 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::row_ids(ROW_ID, lance_select::MaskDomain::RowId)]
+    #[case::row_addrs(lance_core::ROW_ADDR, lance_select::MaskDomain::RowAddress)]
     #[tokio::test]
-    async fn test_row_id_prefilter_metrics() {
+    async fn test_row_id_prefilter_metrics(
+        #[case] column: &str,
+        #[case] domain: lance_select::MaskDomain,
+    ) {
         let batch = RecordBatch::try_from_iter(vec![(
-            "_rowid",
+            column,
             Arc::new(UInt64Array::from(vec![Some(1), None, Some(2), Some(1)])) as ArrayRef,
         )])
         .unwrap();
@@ -2258,7 +2308,12 @@ mod tests {
         ));
         let metrics = ExecutionPlanMetricsSet::new();
         let loader = FilteredRowIdsToPrefilter::new(stream).with_metrics(&metrics, 0);
-        let mask = Box::new(loader).load().await.unwrap();
+        let super::DomainMask {
+            mask,
+            domain: loaded,
+        } = loader.load().await.unwrap();
+        // The mask is in the domain of the identity column the scan projected.
+        assert_eq!(loaded, domain);
         assert_eq!(mask.max_len(), Some(2));
         assert!(mask.selected(1));
         assert!(!mask.selected(3));

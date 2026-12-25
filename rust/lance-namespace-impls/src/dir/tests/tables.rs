@@ -3,6 +3,14 @@
 
 use super::*;
 
+use std::collections::HashSet;
+
+use arrow::array::{AsArray, FixedSizeListArray, Float32Array, Int32Array};
+use arrow::buffer::NullBuffer;
+use arrow::datatypes::{DataType, Field, Int32Type, Schema as ArrowSchema};
+use arrow::record_batch::RecordBatch;
+use lance_io::storage::StorageProvider;
+
 mod table_stats;
 mod transaction_lookup;
 
@@ -41,6 +49,58 @@ async fn test_create_table_without_data() {
             .unwrap_err()
             .to_string()
             .contains("Arrow IPC stream) is required")
+    );
+}
+
+/// A stream that holds a schema and no batches creates an empty table.
+#[rstest]
+#[case::directory_only(false, vec!["t"])]
+#[case::manifest_root(true, vec!["t"])]
+#[case::manifest_child(true, vec!["n", "t"])]
+#[tokio::test]
+async fn test_create_table_from_stream_without_batches(
+    #[case] manifest_enabled: bool,
+    #[case] id: Vec<&str>,
+    #[values(false, true)] overwrite: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id: Vec<String> = id.into_iter().map(String::from).collect();
+    if id.len() > 1 {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id[..id.len() - 1].to_vec());
+        namespace.create_namespace(request).await.unwrap();
+    }
+
+    let mut request = CreateTableRequest::new();
+    request.id = Some(id);
+    if overwrite {
+        namespace
+            .create_table(
+                request.clone(),
+                Bytes::from(create_non_empty_test_ipc_data()),
+            )
+            .await
+            .unwrap();
+        request.mode = Some("overwrite".to_string());
+    }
+
+    let schema = Arc::new(convert_json_arrow_schema(&create_test_schema()).unwrap());
+    let ipc_data = create_ipc_data_from_batches(schema.clone(), vec![]);
+    let response = namespace
+        .create_table(request, Bytes::from(ipc_data))
+        .await
+        .unwrap();
+
+    let dataset = Dataset::open(&response.location.unwrap()).await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
+    assert_eq!(
+        &arrow_schema::Schema::from(dataset.schema()),
+        schema.as_ref()
     );
 }
 
@@ -263,6 +323,381 @@ async fn test_create_vector_index() {
     assert_eq!(transaction_id, expected_transaction_id);
     let indices = dataset.load_indices().await.unwrap();
     assert!(indices.iter().any(|index| index.name == "vector_idx"));
+}
+
+const TEST_VECTOR_DIM: usize = 16;
+
+fn clustered_vector(id: i32) -> Vec<f32> {
+    let cluster = (id as usize) % 4;
+    let within = (id as usize) / 4;
+    let mut values = Vec::with_capacity(TEST_VECTOR_DIM);
+    for d in 0..TEST_VECTOR_DIM {
+        let center = if d / 4 == cluster { 50.0 } else { 0.0 };
+        let coord = if d / 4 == cluster {
+            (within as f32) * 0.25 + (((within + d) % 5) as f32) * 0.02
+        } else {
+            (within as f32) * 0.05 + (((within + d) % 3) as f32) * 0.01
+        };
+        values.push(center + coord);
+    }
+    values
+}
+
+fn create_clustered_vector_ipc_batch(start_id: i32, count: i32, null_ids: &[i32]) -> Vec<u8> {
+    let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(item_field.clone(), TEST_VECTOR_DIM as i32),
+            true,
+        ),
+    ]));
+    let ids: Vec<i32> = (start_id..start_id + count).collect();
+    let mut values = Vec::with_capacity(ids.len() * TEST_VECTOR_DIM);
+    let mut valid = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        values.extend(clustered_vector(id));
+        valid.push(!null_ids.contains(&id));
+    }
+    let vectors = FixedSizeListArray::try_new(
+        item_field,
+        TEST_VECTOR_DIM as i32,
+        Arc::new(Float32Array::from(values)),
+        Some(NullBuffer::from(valid)),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(ids)), Arc::new(vectors)],
+    )
+    .unwrap();
+    create_ipc_data_from_batches(schema, vec![batch])
+}
+
+/// Creates a 2-fragment table with 320 rows, 4 null vectors, and 8 deleted rows
+/// spanning both fragments, leaving 312 live rows (309 non-null vectors).
+async fn create_multi_fragment_vector_table(
+    namespace: &DirectoryNamespace,
+    table_name: &str,
+) -> Vec<Vec<f32>> {
+    let table_id = vec![table_name.to_string()];
+    let null_ids = [0, 80, 160, 240];
+
+    let mut create_req = CreateTableRequest::new();
+    create_req.id = Some(table_id.clone());
+    namespace
+        .create_table(
+            create_req,
+            Bytes::from(create_clustered_vector_ipc_batch(0, 160, &null_ids)),
+        )
+        .await
+        .unwrap();
+
+    namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                mode: Some("append".to_string()),
+                ..Default::default()
+            },
+            Bytes::from(create_clustered_vector_ipc_batch(160, 160, &null_ids)),
+        )
+        .await
+        .unwrap();
+
+    namespace
+        .delete_from_table(DeleteFromTableRequest {
+            id: Some(table_id),
+            predicate: "id >= 156 AND id < 164".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let dataset = open_dataset(namespace, table_name).await;
+    assert_eq!(dataset.get_fragments().len(), 2);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 312);
+
+    [40, 81, 122, 203]
+        .into_iter()
+        .map(clustered_vector)
+        .collect()
+}
+
+async fn assert_vector_index_recall(dataset: &Dataset, queries: &[Vec<f32>], nprobes: usize) {
+    const K: usize = 10;
+    let excluded_ids: HashSet<i32> = [0, 80, 160, 240].into_iter().chain(156..164).collect();
+    let mut hits = 0usize;
+    let total = queries.len() * K;
+
+    for query in queries {
+        let query_array = Float32Array::from(query.clone());
+        let truth_batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &query_array, K)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let truth_ids: HashSet<i32> = truth_batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+
+        let indexed_batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &query_array, K)
+            .unwrap()
+            .nprobes(nprobes)
+            .use_index(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let indexed_ids: HashSet<i32> = indexed_batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+
+        assert!(
+            indexed_ids.is_disjoint(&excluded_ids),
+            "indexed search returned deleted or null rows: {indexed_ids:?}"
+        );
+        hits += truth_ids.intersection(&indexed_ids).count();
+    }
+
+    let recall = hits as f64 / total as f64;
+    assert!(
+        recall >= 0.5,
+        "vector index recall@{K} was {recall:.3}, expected >= 0.5"
+    );
+}
+
+#[derive(Default)]
+struct VectorIndexBuildCase {
+    index_type: &'static str,
+    num_partitions: Option<i32>,
+    target_partition_size: Option<i32>,
+    sample_rate: Option<i32>,
+    max_iterations: Option<i32>,
+    num_sub_vectors: Option<i32>,
+    num_bits: Option<i32>,
+    m: Option<i32>,
+    ef_construction: Option<i32>,
+    expected_partitions: u64,
+    expected_sub_vectors: Option<u64>,
+    expected_pq_bits: Option<u64>,
+    expected_rq_bits: Option<u64>,
+    expected_m: Option<u64>,
+    expected_ef_construction: Option<u64>,
+}
+
+#[rstest]
+#[case::ivf_flat(VectorIndexBuildCase {
+    index_type: "IVF_FLAT",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 4,
+    ..Default::default()
+})]
+#[case::ivf_flat_target_partition_size(VectorIndexBuildCase {
+    index_type: "IVF_FLAT",
+    target_partition_size: Some(70),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 4,
+    ..Default::default()
+})]
+#[case::ivf_flat_num_partitions_precedence(VectorIndexBuildCase {
+    index_type: "IVF_FLAT",
+    num_partitions: Some(3),
+    target_partition_size: Some(200),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 3,
+    ..Default::default()
+})]
+#[case::ivf_pq_4bit(VectorIndexBuildCase {
+    index_type: "IVF_PQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    num_sub_vectors: Some(4),
+    num_bits: Some(4),
+    expected_partitions: 4,
+    expected_sub_vectors: Some(4),
+    expected_pq_bits: Some(4),
+    ..Default::default()
+})]
+#[case::ivf_sq(VectorIndexBuildCase {
+    index_type: "IVF_SQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 4,
+    ..Default::default()
+})]
+#[case::ivf_rq(VectorIndexBuildCase {
+    index_type: "IVF_RQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    num_bits: Some(4),
+    expected_partitions: 4,
+    expected_rq_bits: Some(4),
+    ..Default::default()
+})]
+#[case::ivf_hnsw_flat(VectorIndexBuildCase {
+    index_type: "IVF_HNSW_FLAT",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    m: Some(8),
+    ef_construction: Some(50),
+    expected_partitions: 4,
+    expected_m: Some(8),
+    expected_ef_construction: Some(50),
+    ..Default::default()
+})]
+#[case::ivf_hnsw_pq(VectorIndexBuildCase {
+    index_type: "IVF_HNSW_PQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    num_sub_vectors: Some(4),
+    num_bits: Some(4),
+    m: Some(8),
+    ef_construction: Some(50),
+    expected_partitions: 4,
+    expected_sub_vectors: Some(4),
+    expected_pq_bits: Some(4),
+    expected_m: Some(8),
+    expected_ef_construction: Some(50),
+    ..Default::default()
+})]
+#[tokio::test]
+async fn test_create_vector_index_applies_build_params(#[case] case: VectorIndexBuildCase) {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    let queries = create_multi_fragment_vector_table(&namespace, "vectors").await;
+
+    let mut request =
+        CreateTableIndexRequest::new("vector".to_string(), case.index_type.to_string());
+    request.id = Some(vec!["vectors".to_string()]);
+    request.name = Some("vector_idx".to_string());
+    request.distance_type = Some("l2".to_string());
+    request.num_partitions = case.num_partitions;
+    request.target_partition_size = case.target_partition_size;
+    request.sample_rate = case.sample_rate;
+    request.max_iterations = case.max_iterations;
+    request.num_sub_vectors = case.num_sub_vectors;
+    request.num_bits = case.num_bits;
+    request.m = case.m;
+    request.ef_construction = case.ef_construction;
+
+    namespace.create_table_index(request).await.unwrap();
+
+    let dataset = open_dataset(&namespace, "vectors").await;
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+    let seg = &stats["indices"][0];
+
+    assert_eq!(
+        seg["num_partitions"].as_u64(),
+        Some(case.expected_partitions),
+        "unexpected num_partitions for {}: {seg}",
+        case.index_type
+    );
+    if let Some(expected_sub_vectors) = case.expected_sub_vectors {
+        assert_eq!(
+            seg["sub_index"]["num_sub_vectors"].as_u64(),
+            Some(expected_sub_vectors),
+            "unexpected num_sub_vectors for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_pq_bits) = case.expected_pq_bits {
+        assert_eq!(
+            seg["sub_index"]["nbits"].as_u64(),
+            Some(expected_pq_bits),
+            "unexpected PQ nbits for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_rq_bits) = case.expected_rq_bits {
+        assert_eq!(
+            seg["sub_index"]["num_bits"].as_u64(),
+            Some(expected_rq_bits),
+            "unexpected RQ num_bits for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_m) = case.expected_m {
+        assert_eq!(
+            seg["sub_index"]["params"]["m"].as_u64(),
+            Some(expected_m),
+            "unexpected HNSW m for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_ef_construction) = case.expected_ef_construction {
+        assert_eq!(
+            seg["sub_index"]["params"]["ef_construction"].as_u64(),
+            Some(expected_ef_construction),
+            "unexpected HNSW ef_construction for {}: {seg}",
+            case.index_type
+        );
+    }
+
+    assert_vector_index_recall(&dataset, &queries, case.expected_partitions as usize).await;
+}
+
+#[rstest]
+#[case::zero_partitions("IVF_FLAT", Some(0), None, None, None, "num_partitions")]
+#[case::invalid_pq_bits("IVF_PQ", None, None, Some(6), None, "num_bits")]
+#[case::uneven_sub_vectors("IVF_PQ", None, Some(3), None, None, "must divide")]
+#[case::uneven_hnsw_sub_vectors("IVF_HNSW_PQ", None, Some(3), None, None, "must divide")]
+#[case::small_hnsw_m("IVF_HNSW_FLAT", None, None, None, Some(2), "m must be at least 4")]
+#[tokio::test]
+async fn test_create_vector_index_rejects_invalid_params(
+    #[case] index_type: &str,
+    #[case] num_partitions: Option<i32>,
+    #[case] num_sub_vectors: Option<i32>,
+    #[case] num_bits: Option<i32>,
+    #[case] m: Option<i32>,
+    #[case] expected_fragment: &str,
+    // Index creation also finds a column whose name differs only in case.
+    #[values("vector", "VECTOR")] column: &str,
+) {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_vector_table(&namespace, "vectors").await;
+
+    let mut request = CreateTableIndexRequest::new(column.to_string(), index_type.to_string());
+    request.id = Some(vec!["vectors".to_string()]);
+    request.num_partitions = num_partitions;
+    request.num_sub_vectors = num_sub_vectors;
+    request.num_bits = num_bits;
+    request.m = m;
+
+    let error = namespace
+        .create_table_index(request)
+        .await
+        .expect_err("invalid vector index param should fail");
+    let message = error.to_string();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    assert!(
+        message.contains(expected_fragment),
+        "expected '{expected_fragment}' in error message: {message}"
+    );
 }
 
 #[tokio::test]
@@ -689,6 +1124,548 @@ async fn test_drop_table() {
 
     // Verify it no longer exists
     assert!(namespace.table_exists(exists_request).await.is_err());
+}
+
+/// Write tables without a manifest, then reopen the root with both the manifest
+/// and directory listing enabled.
+async fn reopen_with_manifest(
+    root: &str,
+    migration_enabled: bool,
+    table_names: &[&str],
+) -> DirectoryNamespace {
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    for table_name in table_names {
+        create_scalar_table(&directory_only, table_name).await;
+    }
+    DirectoryNamespaceBuilder::new(root)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest(#[values(false, true)] migration_enabled: bool) {
+    let temp_dir = TempStdDir::default();
+    let namespace = reopen_with_manifest(
+        temp_dir.to_str().unwrap(),
+        migration_enabled,
+        &["users", "orders"],
+    )
+    .await;
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    let response = namespace.drop_table(request.clone()).await.unwrap();
+    assert!(response.location.unwrap().ends_with("users.lance"));
+    assert!(!temp_dir.join("users.lance").exists());
+
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    assert_eq!(tables, ["orders"]);
+    let orders = open_dataset(&namespace, "orders").await;
+    assert_eq!(orders.count_rows(None).await.unwrap(), 3);
+
+    let error = namespace.drop_table(request).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::TableNotFound);
+}
+
+/// Dropping a table by its directory must not delete what a table registered
+/// under another ID reads, also when the root table's name contains a `$`, the
+/// separator of the child ID the directory is registered under.
+#[rstest]
+#[case::ordinary("users")]
+#[case::dollar("team$people")]
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
+    #[case] table_name: &str,
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::RegisterTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        reopen_with_manifest(temp_dir.to_str().unwrap(), migration_enabled, &[table_name]).await;
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["team".to_string()]);
+    namespace.create_namespace(request).await.unwrap();
+    let mut request = RegisterTableRequest::new(format!("{table_name}.lance"));
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    namespace.register_table(request).await.unwrap();
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec![table_name.to_string()]);
+    let result = namespace.drop_table(request).await;
+    assert!(
+        temp_dir.join(format!("{table_name}.lance")).exists(),
+        "registered table data was deleted; drop result: {result:?}"
+    );
+    assert_eq!(
+        mutation_error_code(result.unwrap_err()),
+        ErrorCode::InvalidInput
+    );
+    let mut request = DescribeTableRequest::new();
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    let location = namespace.describe_table(request).await.unwrap().location;
+    let people = Dataset::open(&location.unwrap()).await.unwrap();
+    assert_eq!(people.count_rows(None).await.unwrap(), 3);
+}
+
+/// With a relative root, a change of directory before the first write must not
+/// make the drop check a catalog under the new directory: the directory it
+/// deletes stays under the build-time root, where a table registered under
+/// another ID still uses it.
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest_checks_build_time_catalog() {
+    use lance_namespace::models::RegisterTableRequest;
+
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let first = temp_dir.join("a");
+    let second = temp_dir.join("b");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let root = first.join("db");
+    let setup = reopen_with_manifest(root.to_str().unwrap(), false, &["users"]).await;
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["team".to_string()]);
+    setup.create_namespace(request).await.unwrap();
+    let mut request = RegisterTableRequest::new("users.lance".to_string());
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    setup.register_table(request).await.unwrap();
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&first).unwrap();
+    let namespace = DirectoryNamespaceBuilder::new("db")
+        .session(Arc::new(Session::default()))
+        .build()
+        .await
+        .unwrap();
+    std::env::set_current_dir(&second).unwrap();
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    let result = namespace.drop_table(request).await;
+    let data = root.join("users.lance");
+    assert!(
+        data.exists(),
+        "registered table data was deleted after chdir; drop result: {result:?}"
+    );
+    assert_eq!(
+        mutation_error_code(result.unwrap_err()),
+        ErrorCode::InvalidInput
+    );
+    let users = Dataset::open(data.to_str().unwrap()).await.unwrap();
+    assert_eq!(users.count_rows(None).await.unwrap(), 3);
+}
+
+/// The namespace must find a table under the directory the writer created,
+/// whether the store keeps the name as written (local) or percent-encodes it
+/// (in-memory).
+#[rstest]
+#[case::non_ascii("caf\u{e9}")]
+#[case::bracket("t[1]")]
+#[case::tilde("a~b")]
+#[tokio::test]
+async fn test_table_name_with_path_escaped_characters(
+    #[case] table_name: &str,
+    #[values(false, true)] manifest_enabled: bool,
+    #[values(false, true)] in_memory: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let root = if in_memory {
+        "memory:///catalog"
+    } else {
+        temp_dir.to_str().unwrap()
+    };
+    let namespace = DirectoryNamespaceBuilder::new(root)
+        .session(Arc::new(Session::default()))
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec![table_name.to_string()]);
+
+    let mut create_request = CreateTableRequest::new();
+    create_request.id = id.clone();
+    namespace
+        .create_table(
+            create_request,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    if !in_memory {
+        assert!(temp_dir.join(format!("{table_name}.lance")).is_dir());
+    }
+
+    let mut describe_request = DescribeTableRequest::new();
+    describe_request.id = id.clone();
+    let location = namespace
+        .describe_table(describe_request)
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let dataset = namespace
+        .configured_builder(&location)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+
+    let mut exists_request = TableExistsRequest::new();
+    exists_request.id = id.clone();
+    namespace
+        .table_exists(exists_request.clone())
+        .await
+        .unwrap();
+
+    // A listing reports the directory name as the store keeps it, which is the
+    // raw name on a local store and percent-encoded in memory.
+    let table_dir = namespace.table_path(table_name);
+    let listed_name = table_dir
+        .filename()
+        .unwrap()
+        .strip_suffix(".lance")
+        .unwrap()
+        .to_string();
+    assert_eq!(listed_name == table_name, !in_memory);
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    assert_eq!(tables, vec![listed_name]);
+
+    let mut drop_request = DropTableRequest::new();
+    drop_request.id = id;
+    namespace.drop_table(drop_request).await.unwrap();
+    assert!(namespace.table_exists(exists_request).await.is_err());
+    if !in_memory {
+        assert!(!temp_dir.join(format!("{table_name}.lance")).exists());
+    }
+}
+
+/// Releases before the provider-derived table path wrote the markers of `t[1]`
+/// to `t%5B1%5D.lance`. A table declared there before an upgrade must stay
+/// declared: it exists, cannot be declared again, and is gone after a drop,
+/// which leaves other files under the legacy name alone. With only the marker
+/// there, as 15.0.0 leaves it, the drop leaves an empty directory that must not
+/// be listed as a table.
+#[rstest]
+#[case::marker_only(false)]
+#[case::with_other_files(true)]
+#[tokio::test]
+async fn test_table_declared_by_an_earlier_release_stays_declared(#[case] other_files: bool) {
+    let temp_dir = TempStdDir::default();
+    let legacy_dir = temp_dir.join("t%5B1%5D.lance");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join(".lance-reserved"), b"").unwrap();
+    if other_files {
+        std::fs::write(legacy_dir.join("sentinel"), b"keep").unwrap();
+    }
+
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .session(Arc::new(Session::default()))
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec!["t[1]".to_string()]);
+
+    let mut exists_request = TableExistsRequest::new();
+    exists_request.id = id.clone();
+    namespace
+        .table_exists(exists_request.clone())
+        .await
+        .unwrap();
+
+    let mut declare_request = DeclareTableRequest::new();
+    declare_request.id = id.clone();
+    let msg = namespace
+        .declare_table(declare_request)
+        .await
+        .expect_err("a table declared by an earlier release must not be declared again")
+        .to_string();
+    assert!(msg.contains("already exists"), "{msg}");
+    assert!(!temp_dir.join("t[1].lance").exists());
+
+    let mut drop_request = DropTableRequest::new();
+    drop_request.id = id;
+    namespace.drop_table(drop_request).await.unwrap();
+    assert!(namespace.table_exists(exists_request).await.is_err());
+    assert!(!legacy_dir.join(".lance-reserved").exists());
+
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    if other_files {
+        assert_eq!(std::fs::read(legacy_dir.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(tables, vec!["t%5B1%5D".to_string()]);
+    } else {
+        assert!(tables.is_empty(), "{tables:?}");
+    }
+}
+
+/// A relative root resolves against the current directory each time it is
+/// read. Pointing `root` at another relative path after the build stands in
+/// for a change of directory: a table's path, which drop deletes, must stay
+/// under the base path captured when the namespace was built.
+#[rstest]
+#[case::local(false, "t[1].lance")]
+#[case::in_memory(true, "t%5B1%5D.lance")]
+#[tokio::test]
+async fn test_table_path_stays_under_build_time_base_path(
+    #[case] in_memory: bool,
+    #[case] expected_dir: &str,
+) {
+    let temp_dir = TempStdDir::default();
+    let root = if in_memory {
+        "memory:///catalog"
+    } else {
+        temp_dir.to_str().unwrap()
+    };
+    let mut namespace = DirectoryNamespaceBuilder::new(root)
+        .session(Arc::new(Session::default()))
+        .build()
+        .await
+        .unwrap();
+    let base_path = namespace.base_path.clone();
+    namespace.root = if in_memory {
+        "memory:///elsewhere".to_string()
+    } else {
+        "elsewhere/catalog".to_string()
+    };
+
+    assert_eq!(
+        namespace.table_path("t[1]"),
+        Path::parse(format!("{base_path}/{expected_dir}")).unwrap()
+    );
+}
+
+/// Moves the working directory the first time a path is extracted, the way
+/// another thread's `chdir` could land between two resolutions of a relative
+/// root.
+#[derive(Debug)]
+struct ChdirOnFirstExtractProvider {
+    next_dir: std::path::PathBuf,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl StorageProvider for ChdirOnFirstExtractProvider {
+    async fn new_backend(&self, url: Url, params: &StorageParams) -> Result<BackendConfig> {
+        StorageProvider::new_backend(&FileStoreProvider, url, params).await
+    }
+
+    fn extract_path(&self, url: &Url) -> Result<Path> {
+        let path = StorageProvider::extract_path(&FileStoreProvider, url)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            std::env::set_current_dir(&self.next_dir).unwrap();
+        }
+        Ok(path)
+    }
+}
+
+/// A change of directory while a table path is derived must not mix two roots:
+/// with a relative root `db` built in `a`, resolving the table under `a/db/nested`
+/// would still match the root prefix and drop `a/db/nested/db/t.lance`.
+#[tokio::test]
+async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let first = temp_dir.join("a");
+    let second = first.join("db").join("nested");
+    for dir in [&first, &second] {
+        let sentinel = dir.join("db").join("t.lance").join("sentinel");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(sentinel, b"keep").unwrap();
+    }
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&first).unwrap();
+    let session = Arc::new(Session::default());
+    let namespace = DirectoryNamespaceBuilder::new("db")
+        .session(session.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    session.store_registry().insert(
+        "file",
+        Arc::new(ChdirOnFirstExtractProvider {
+            next_dir: second.clone(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }),
+    );
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    namespace.drop_table(request).await.unwrap();
+
+    assert!(!first.join("db").join("t.lance").exists());
+    assert!(second.join("db").join("t.lance").join("sentinel").exists());
+}
+
+/// A change of directory before the first write must not move the namespace.
+/// With a relative root, the catalog, the drops and every table the namespace
+/// opens must stay under the build-time directory, also when the new directory
+/// holds a table of the same name.
+#[tokio::test]
+async fn test_relative_root_stays_put_after_chdir_before_first_write() {
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let id = Some(vec!["t".to_string()]);
+    let create_request = || CreateTableRequest {
+        id: id.clone(),
+        ..Default::default()
+    };
+    let ipc_data = bytes::Bytes::from(create_non_empty_test_ipc_data());
+
+    let temp_dir = TempStdDir::default();
+    let second = temp_dir.join("b");
+    let other_root = second.join("db");
+    std::fs::create_dir_all(&other_root).unwrap();
+    DirectoryNamespaceBuilder::new(other_root.to_str().unwrap())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap()
+        .create_table(create_request(), ipc_data.clone())
+        .await
+        .unwrap();
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    for manifest_enabled in [true, false] {
+        let first = temp_dir.join(format!("a_{manifest_enabled}"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::env::set_current_dir(&first).unwrap();
+        let namespace = DirectoryNamespaceBuilder::new("db")
+            .session(Arc::new(Session::default()))
+            .manifest_enabled(manifest_enabled)
+            .build()
+            .await
+            .unwrap();
+        std::env::set_current_dir(&second).unwrap();
+
+        let created = namespace
+            .create_table(create_request(), ipc_data.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            first.join("db").join("__manifest").exists(),
+            manifest_enabled
+        );
+        assert!(first.join("db").join("t.lance").exists());
+
+        namespace
+            .delete_from_table(DeleteFromTableRequest {
+                id: id.clone(),
+                predicate: "id = 1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        namespace
+            .alter_table_drop_columns(AlterTableDropColumnsRequest {
+                id: id.clone(),
+                columns: vec!["name".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let table = Dataset::open(first.join("db").join("t.lance").to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(table.schema().fields.len(), 1);
+
+        // The returned locations open the table the namespace created, not the
+        // table of the same name under the current directory.
+        let described = namespace
+            .describe_table(DescribeTableRequest {
+                id: id.clone(),
+                load_detailed_metadata: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(described.version, Some(table.version().version as i64));
+        for location in [&created.location, &described.location] {
+            let reopened = Dataset::open(location.as_deref().unwrap()).await.unwrap();
+            assert_eq!(reopened.schema().fields.len(), 1);
+            assert_eq!(reopened.version().version, table.version().version);
+            assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
+        }
+
+        namespace
+            .drop_table(DropTableRequest {
+                id: id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!first.join("db").join("t.lance").exists());
+
+        // The table of the same name under the new directory is untouched.
+        assert!(!other_root.join("__manifest").exists());
+        let other = Dataset::open(other_root.join("t.lance").to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(other.version().version, 1);
+        assert_eq!(other.count_rows(None).await.unwrap(), 2);
+        assert_eq!(other.schema().fields.len(), 2);
+    }
+}
+
+/// A `~` root names the home directory, as it does for the store, so the
+/// catalog is opened there and not under a literal `~` in the current directory,
+/// and the returned locations name the home directory too.
+#[tokio::test]
+async fn test_tilde_root_opens_the_catalog_under_the_home_directory() {
+    let Some(home) = std::env::home_dir() else {
+        return;
+    };
+    let namespace = DirectoryNamespaceBuilder::new("~/lance-ns-tilde-test")
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+
+    let expected = Url::from_directory_path(home.join("lance-ns-tilde-test")).unwrap();
+    assert_eq!(
+        namespace.resolved_root,
+        expected.as_str().trim_end_matches('/')
+    );
+    assert_eq!(
+        std::path::PathBuf::from(&namespace.root),
+        home.join("lance-ns-tilde-test")
+    );
 }
 
 #[tokio::test]
@@ -1186,6 +2163,131 @@ async fn test_explain_table_query_plan() {
         ],
         "Filtered explain plan should preserve late materialization and filter pushdown",
     );
+}
+
+/// A namespace with directory listing over tables written without a manifest.
+async fn create_listed_tables_namespace(
+    root: &str,
+    migration_enabled: bool,
+    table_names: &[&str],
+) -> DirectoryNamespace {
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    for table_name in table_names {
+        create_scalar_table(&directory_only, table_name).await;
+    }
+    DirectoryNamespaceBuilder::new(root)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap()
+}
+
+fn column_names(dataset: &Dataset) -> Vec<&str> {
+    dataset
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_alter_columns_of_table_missing_from_manifest(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::{
+        AddColumnsEntry, AlterColumnsEntry, AlterTableAddColumnsRequest,
+        AlterTableAlterColumnsRequest, AlterTableDropColumnsRequest,
+    };
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        create_listed_tables_namespace(temp_dir.to_str().unwrap(), migration_enabled, &["users"])
+            .await;
+    let id = Some(vec!["users".to_string()]);
+
+    let mut column = AddColumnsEntry::new("doubled".to_string());
+    column.expression = Some(Some("id * 2".to_string()));
+    let mut request = AlterTableAddColumnsRequest::new(vec![column]);
+    request.id = id.clone();
+    let response = namespace.alter_table_add_columns(request).await.unwrap();
+    assert_eq!(response.version, 2);
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id", "name", "doubled"]);
+    let doubled = dataset
+        .count_rows(Some("doubled = id * 2".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(doubled, 3);
+
+    let mut column = AlterColumnsEntry::new("name".to_string());
+    column.rename = Some(Some("full_name".to_string()));
+    let mut request = AlterTableAlterColumnsRequest::new(vec![column]);
+    request.id = id.clone();
+    let response = namespace.alter_table_alter_columns(request).await.unwrap();
+    assert_eq!(response.version, 3);
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id", "full_name", "doubled"]);
+
+    let mut request = AlterTableDropColumnsRequest::new(vec!["doubled".to_string()]);
+    request.id = id.clone();
+    let response = namespace.alter_table_drop_columns(request).await.unwrap();
+    assert_eq!(response.version, 4);
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id", "full_name"]);
+
+    // A bad request stays a bad request on this path.
+    let mut request = AlterTableDropColumnsRequest::new(vec!["missing".to_string()]);
+    request.id = id;
+    let error = namespace
+        .alter_table_drop_columns(request)
+        .await
+        .unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+}
+
+/// The manifest can register a root name at another table's location. The change
+/// goes to the table that reads of that name return.
+#[rstest]
+#[case::directory_first(false, "users")]
+#[case::manifest_first(true, "other")]
+#[tokio::test]
+async fn test_alter_columns_changes_the_table_that_reads_resolve(
+    #[case] migration_enabled: bool,
+    #[case] read_table: &str,
+) {
+    use lance_namespace::models::{AlterTableDropColumnsRequest, RegisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let root = temp_dir.to_str().unwrap();
+    let namespace =
+        create_listed_tables_namespace(root, migration_enabled, &["users", "other"]).await;
+    let mut request = RegisterTableRequest::new("other.lance".to_string());
+    request.id = Some(vec!["users".to_string()]);
+    namespace.register_table(request).await.unwrap();
+
+    let mut request = AlterTableDropColumnsRequest::new(vec!["name".to_string()]);
+    request.id = Some(vec!["users".to_string()]);
+    namespace.alter_table_drop_columns(request).await.unwrap();
+
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id"]);
+    for table in ["users", "other"] {
+        let dataset = Dataset::open(&format!("{root}/{table}.lance"))
+            .await
+            .unwrap();
+        let expected: &[&str] = if table == read_table {
+            &["id"]
+        } else {
+            &["id", "name"]
+        };
+        assert_eq!(column_names(&dataset), expected, "{table}");
+    }
 }
 
 #[tokio::test]

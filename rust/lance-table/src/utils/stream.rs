@@ -8,8 +8,8 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, RecordBatch,
-    RecordBatchOptions, StructArray, UInt64Array, cast::AsArray, make_array,
+    Array, ArrayRef, BooleanArray, FixedSizeListArray, GenericListArray, OffsetSizeTrait,
+    RecordBatch, RecordBatchOptions, StructArray, UInt64Array, cast::AsArray, make_array,
 };
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
@@ -144,13 +144,18 @@ impl DeletedRows {
 /// Rewriting one child of a `list<struct>` stores no items for rows that were already
 /// deleted, while the file with the other children still has them. The parts of such a
 /// list cannot be merged. Lists whose parts agree keep their items.
+///
+/// `blank` is for parts that failed to merge. A required child can have no value in a
+/// deleted row that another file still holds. The lists of all deleted rows are then
+/// emptied, and a struct that is null in one part is made null in all of them.
 fn empty_mismatched_lists(
     batches: &mut [RecordBatch],
     deleted: &DeletedRows,
     batch_offset: usize,
+    blank: bool,
 ) -> Result<()> {
     let fields = batches.iter().map(|batch| batch.schema_ref().fields());
-    if split_list_names(&fields.collect::<Vec<_>>()).is_empty() {
+    if split_names(&fields.collect::<Vec<_>>(), blank).is_empty() {
         return Ok(());
     }
     let rows = deleted.in_batch(batch_offset, batches[0].num_rows())?;
@@ -161,7 +166,7 @@ fn empty_mismatched_lists(
         .iter()
         .map(|batch| StructArray::from(batch.clone()))
         .collect::<Vec<_>>();
-    empty_mismatched_children(&mut parts, &rows)?;
+    empty_mismatched_children(&mut parts, &rows, blank)?;
     for (batch, part) in batches.iter_mut().zip(parts) {
         *batch = RecordBatch::try_new_with_options(
             batch.schema(),
@@ -172,8 +177,9 @@ fn empty_mismatched_lists(
     Ok(())
 }
 
-/// The names of the fields with a list that more than one of `parts` has.
-fn split_list_names(parts: &[&Fields]) -> BTreeSet<String> {
+/// The names of the fields with a list, or with `structs` also those with a struct, that
+/// more than one of `parts` has.
+fn split_names(parts: &[&Fields], structs: bool) -> BTreeSet<String> {
     let holders = |name: &str| {
         let holds = |fields: &&&Fields| fields.find(name).is_some();
         parts.iter().filter(holds).count()
@@ -181,7 +187,10 @@ fn split_list_names(parts: &[&Fields]) -> BTreeSet<String> {
     parts
         .iter()
         .flat_map(|fields| fields.iter())
-        .filter(|field| holds_list(field.data_type()) && holders(field.name()) > 1)
+        .filter(|field| {
+            let is_struct = matches!(field.data_type(), DataType::Struct(_));
+            (holds_list(field.data_type()) || structs && is_struct) && holders(field.name()) > 1
+        })
         .map(|field| field.name().clone())
         .collect()
 }
@@ -189,15 +198,186 @@ fn split_list_names(parts: &[&Fields]) -> BTreeSet<String> {
 /// Whether `data_type` is a list or a struct with a list somewhere below it.
 fn holds_list(data_type: &DataType) -> bool {
     match data_type {
-        DataType::List(_) | DataType::LargeList(_) => true,
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => true,
         DataType::Struct(children) => children.iter().any(|child| holds_list(child.data_type())),
         _ => false,
     }
 }
 
-fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Result<()> {
+/// Mask `rows` to null on a fixed-size list or struct array.
+fn mask_null_rows(array: &ArrayRef, rows: &[usize]) -> Result<ArrayRef> {
+    let mut valid = BooleanBufferBuilder::new(array.len());
+    if let Some(existing) = array.nulls() {
+        valid.append_buffer(existing.inner());
+    } else {
+        valid.append_n(array.len(), true);
+    }
+    for &row in rows {
+        valid.set_bit(row, false);
+    }
+    let nulls = Some(NullBuffer::new(valid.finish()));
+    match array.data_type() {
+        DataType::FixedSizeList(item, size) => {
+            let list = array.as_fixed_size_list();
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                item.clone(),
+                *size,
+                list.values().clone(),
+                nulls,
+                list.len(),
+            )?))
+        }
+        DataType::Struct(fields) => {
+            let s = array.as_struct();
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                s.columns().to_vec(),
+                nulls,
+                s.len(),
+            )?))
+        }
+        _ => Ok(array.clone()),
+    }
+}
+
+/// Align validity disagreement across split `FixedSizeList` columns on deleted rows.
+///
+/// Rewriting a fragment after deleting rows can store a null placeholder in a deleted
+/// slot while the original file still holds a valid row. Masking disagreed deleted rows
+/// to null on every part avoids failing `check_hideable` before deletions are dropped,
+/// without weakening live-row checks.
+fn align_deleted_fixed_size_lists(
+    columns: &mut [ArrayRef],
+    nullable: bool,
+    rows: &[usize],
+    blank: bool,
+) -> Result<()> {
+    let Some(DataType::FixedSizeList(_, size)) = columns.first().map(|c| c.data_type()) else {
+        return Ok(());
+    };
+    let size = *size;
+    if columns
+        .iter()
+        .any(|c| !matches!(c.data_type(), DataType::FixedSizeList(_, s) if *s == size))
+    {
+        return Ok(());
+    }
+    let Ok(list_len) = usize::try_from(size) else {
+        return Ok(());
+    };
+
+    let mismatched = rows
+        .iter()
+        .copied()
+        .filter(|&row| {
+            columns.iter().any(|c| c.is_null(row)) && columns.iter().any(|c| c.is_valid(row))
+        })
+        .collect::<Vec<_>>();
+    if !mismatched.is_empty() && nullable {
+        for column in columns.iter_mut() {
+            *column = mask_null_rows(column, &mismatched)?;
+        }
+    }
+
+    if list_len == 0 || rows.is_empty() {
+        return Ok(());
+    }
+    let all_item_rows = rows
+        .iter()
+        .copied()
+        .flat_map(|row| row * list_len..(row + 1) * list_len)
+        .collect::<Vec<_>>();
+    // A part that is null in the whole batch has no items to compare. `blank` aligns
+    // those of the other parts anyway.
+    let remaining = rows
+        .iter()
+        .copied()
+        .filter(|&row| blank || columns.iter().all(|c| c.is_valid(row)))
+        .collect::<Vec<_>>();
+    let item_rows = remaining
+        .into_iter()
+        .flat_map(|row| row * list_len..(row + 1) * list_len)
+        .collect::<Vec<_>>();
+
+    if columns.iter().all(|c| {
+        matches!(
+            c.as_fixed_size_list().values().data_type(),
+            DataType::Struct(_)
+        )
+    }) {
+        let items_nullable = columns.iter().all(
+            |c| matches!(c.data_type(), DataType::FixedSizeList(item, _) if item.is_nullable()),
+        );
+        let mut child_structs = columns
+            .iter()
+            .map(|c| c.as_fixed_size_list().values().as_struct().clone())
+            .collect::<Vec<_>>();
+        if items_nullable && !item_rows.is_empty() {
+            let mismatched_items = item_rows
+                .iter()
+                .copied()
+                .filter(|&row| {
+                    child_structs.iter().any(|s| s.is_null(row))
+                        && child_structs.iter().any(|s| s.is_valid(row))
+                })
+                .collect::<Vec<_>>();
+            if !mismatched_items.is_empty() {
+                for s in &mut child_structs {
+                    let array: ArrayRef = Arc::new(s.clone());
+                    *s = mask_null_rows(&array, &mismatched_items)?
+                        .as_struct()
+                        .clone();
+                }
+            }
+        }
+        empty_mismatched_children(&mut child_structs, &all_item_rows, blank)?;
+        for (column, child) in columns.iter_mut().zip(child_structs) {
+            let list = column.as_fixed_size_list();
+            let DataType::FixedSizeList(item, _) = column.data_type() else {
+                unreachable!()
+            };
+            *column = Arc::new(FixedSizeListArray::try_new_with_length(
+                item.clone(),
+                size,
+                Arc::new(child),
+                list.nulls().cloned(),
+                list.len(),
+            )?);
+        }
+    } else if columns.iter().all(|c| {
+        matches!(
+            c.as_fixed_size_list().values().data_type(),
+            DataType::FixedSizeList(_, _)
+        )
+    }) {
+        let items_nullable = columns.iter().all(
+            |c| matches!(c.data_type(), DataType::FixedSizeList(item, _) if item.is_nullable()),
+        );
+        let mut child_values = columns
+            .iter()
+            .map(|c| c.as_fixed_size_list().values().clone())
+            .collect::<Vec<_>>();
+        align_deleted_fixed_size_lists(&mut child_values, items_nullable, &all_item_rows, blank)?;
+        for (column, child) in columns.iter_mut().zip(child_values) {
+            let list = column.as_fixed_size_list();
+            let DataType::FixedSizeList(item, _) = column.data_type() else {
+                unreachable!()
+            };
+            *column = Arc::new(FixedSizeListArray::try_new_with_length(
+                item.clone(),
+                size,
+                child,
+                list.nulls().cloned(),
+                list.len(),
+            )?);
+        }
+    }
+    Ok(())
+}
+
+fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize], blank: bool) -> Result<()> {
     let fields = parts.iter().map(|part| part.fields()).collect::<Vec<_>>();
-    for name in split_list_names(&fields) {
+    for name in split_names(&fields, blank) {
         let (holders, mut columns): (Vec<_>, Vec<_>) = parts
             .iter()
             .enumerate()
@@ -205,15 +385,45 @@ fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Resul
             .unzip();
         let is_struct = |column: &ArrayRef| matches!(column.data_type(), DataType::Struct(_));
         if columns.iter().all(is_struct) {
+            let nullable = holders.iter().all(|&part| {
+                parts[part]
+                    .fields()
+                    .find(&name)
+                    .is_some_and(|(_, f)| f.is_nullable())
+            });
+            let mismatched = rows
+                .iter()
+                .copied()
+                .filter(|&row| {
+                    columns.iter().any(|c| c.is_null(row))
+                        && columns.iter().any(|c| c.is_valid(row))
+                })
+                .collect::<Vec<_>>();
+            if !mismatched.is_empty() && nullable {
+                for column in columns.iter_mut() {
+                    *column = mask_null_rows(column, &mismatched)?;
+                }
+            }
             let mut children = columns
                 .iter()
                 .map(|column| column.as_struct().clone())
                 .collect::<Vec<_>>();
-            empty_mismatched_children(&mut children, rows)?;
+            empty_mismatched_children(&mut children, rows, blank)?;
             columns = children
                 .into_iter()
                 .map(|child| Arc::new(child) as ArrayRef)
                 .collect();
+        } else if columns
+            .iter()
+            .all(|c| matches!(c.data_type(), DataType::FixedSizeList(_, _)))
+        {
+            let nullable = holders.iter().all(|&part| {
+                parts[part]
+                    .fields()
+                    .find(&name)
+                    .is_some_and(|(_, f)| f.is_nullable())
+            });
+            align_deleted_fixed_size_lists(&mut columns, nullable, rows, blank)?;
         } else {
             // An all-null part stands in for children its fragment lacks and takes the
             // lengths of the other parts.
@@ -226,7 +436,8 @@ fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Resul
                     .windows(2)
                     .any(|pair| !same_lengths(pair[0], *row, pair[1], *row))
             };
-            let rows = rows.iter().copied().filter(differs).collect::<Vec<_>>();
+            let rows = rows.iter().copied().filter(|row| blank || differs(row));
+            let rows = rows.collect::<Vec<_>>();
             if rows.is_empty() {
                 continue;
             }
@@ -255,7 +466,9 @@ fn same_lengths(left: &ArrayRef, left_row: usize, right: &ArrayRef, right_row: u
         right_row: usize,
     ) -> bool {
         let length = left.value_length(left_row);
-        if length != right.value_length(right_row) {
+        if length != right.value_length(right_row)
+            || (length.as_usize() > 0 && left.is_null(left_row) != right.is_null(right_row))
+        {
             return false;
         }
         let left_start = left.value_offsets()[left_row].as_usize();
@@ -272,7 +485,28 @@ fn same_lengths(left: &ArrayRef, left_row: usize, right: &ArrayRef, right_row: u
         (DataType::LargeList(_), DataType::LargeList(_)) => {
             same::<i64>(left.as_list(), left_row, right.as_list(), right_row)
         }
+        (DataType::FixedSizeList(_, lsize), DataType::FixedSizeList(_, rsize)) => {
+            if lsize != rsize || left.is_null(left_row) != right.is_null(right_row) {
+                return false;
+            }
+            let Ok(size) = usize::try_from(*lsize) else {
+                return false;
+            };
+            let left_vals = left.as_fixed_size_list().values();
+            let right_vals = right.as_fixed_size_list().values();
+            (0..size).all(|item| {
+                let left_item = left_row * size + item;
+                let right_item = right_row * size + item;
+                (left.is_null(left_row)
+                    || left_vals.is_null(left_item) == right_vals.is_null(right_item))
+                    && (!holds_list(left_vals.data_type())
+                        || same_lengths(left_vals, left_item, right_vals, right_item))
+            })
+        }
         (DataType::Struct(fields), DataType::Struct(_)) => {
+            if left.is_null(left_row) != right.is_null(right_row) {
+                return false;
+            }
             let (left, right) = (left.as_struct(), right.as_struct());
             fields.iter().zip(left.columns()).all(|(field, left)| {
                 right
@@ -320,6 +554,19 @@ fn empty_lists(array: &ArrayRef, rows: &[usize]) -> Result<ArrayRef> {
     }
 }
 
+fn merge_batches(batches: &[RecordBatch]) -> Result<RecordBatch> {
+    let Some((first, rest)) = batches.split_first() else {
+        return Err(Error::internal(
+            "cannot merge an empty set of read batches".to_string(),
+        ));
+    };
+    let mut merged = first.clone();
+    for next in rest {
+        merged = merged.merge(next)?;
+    }
+    Ok(merged)
+}
+
 struct MergeStream {
     streams: Vec<ReadBatchTaskStream>,
     pending: Vec<Option<PendingReadBatch>>,
@@ -351,19 +598,18 @@ impl MergeStream {
         }
         let task = async move {
             let mut batches = batches.try_collect::<Vec<_>>().await?;
-            if let Some(deleted) = deleted {
-                empty_mismatched_lists(&mut batches, &deleted, row_offset)?;
-            }
-            let mut batches = batches.into_iter();
-            let Some(mut batch) = batches.next() else {
-                return Err(Error::internal(
-                    "cannot merge an empty set of read batches".to_string(),
-                ));
+            let Some(deleted) = deleted else {
+                return merge_batches(&batches);
             };
-            for next in batches {
-                batch = batch.merge(&next)?;
+            empty_mismatched_lists(&mut batches, &deleted, row_offset, false)?;
+            // Parts that merge keep the stored values of their deleted rows.
+            let merged = merge_batches(&batches);
+            let num_rows = batches[0].num_rows();
+            if merged.is_ok() || batches.iter().any(|batch| batch.num_rows() != num_rows) {
+                return merged;
             }
-            Ok(batch)
+            empty_mismatched_lists(&mut batches, &deleted, row_offset, true)?;
+            merge_batches(&batches)
         }
         .boxed();
         ReadBatchTask { task, num_rows }
@@ -438,7 +684,9 @@ pub fn merge_streams(streams: Vec<ReadBatchTaskStream>) -> ReadBatchTaskStream {
 /// Like [`merge_streams`], for the files of a fragment with deleted rows.
 ///
 /// `params` selects the rows the streams read. In a deleted row, a list that several
-/// files hold parts of is empty if those parts have different lengths.
+/// files hold parts of is empty if those parts have different lengths. If a batch still
+/// cannot be merged, such lists are empty in all of its deleted rows, and a struct that
+/// is null in one of the files is null.
 pub fn merge_streams_with_deletions(
     streams: Vec<ReadBatchTaskStream>,
     params: ReadBatchParams,
@@ -520,6 +768,43 @@ fn apply_deletions_as_nulls(batch: RecordBatch, mask: &BooleanArray) -> Result<R
     )?)
 }
 
+fn version_values_for_sliced_selection(
+    sequence: &crate::rowids::version::RowDatasetVersionSequence,
+    cursor: &mut crate::rowids::version::RowDatasetVersionCursor,
+    selection: &ReadBatchParams,
+    num_rows: u32,
+) -> Result<Vec<u64>> {
+    if sequence.runs.len() == 1 {
+        return Ok(vec![sequence.runs[0].version(); num_rows as usize]);
+    }
+
+    let mut versions = Vec::with_capacity(num_rows as usize);
+    match selection {
+        ReadBatchParams::Indices(indices) => {
+            for &idx in indices.values() {
+                let start = idx as usize;
+                cursor.extend_range(sequence, start..start + 1, &mut versions)?;
+            }
+        }
+        ReadBatchParams::Range(range) => {
+            cursor.extend_range(sequence, range.start..range.end, &mut versions)?;
+        }
+        ReadBatchParams::Ranges(ranges) => {
+            for r in ranges.as_ref() {
+                cursor.extend_range(sequence, r.start as usize..r.end as usize, &mut versions)?;
+            }
+        }
+        ReadBatchParams::RangeTo(range) => {
+            cursor.extend_range(sequence, 0..range.end, &mut versions)?;
+        }
+        ReadBatchParams::RangeFull | ReadBatchParams::RangeFrom(_) => {
+            // Preserve the panic behavior of `ReadBatchParams::to_ranges().unwrap()`.
+            let _ = selection.to_ranges().unwrap();
+        }
+    }
+    Ok(versions)
+}
+
 /// Extract version values for a batch selection with a reusable RLE cursor.
 /// Single-run fragments (the common case) take the O(1) fast path.
 fn version_values_for_selection_with_cursor(
@@ -531,19 +816,8 @@ fn version_values_for_selection_with_cursor(
 ) -> Result<Vec<u64>> {
     let selection = params
         .slice(batch_offset as usize, num_rows as usize)
-        .unwrap()
-        .to_ranges()
         .unwrap();
-
-    if sequence.runs.len() == 1 {
-        return Ok(vec![sequence.runs[0].version(); num_rows as usize]);
-    }
-
-    let mut versions = Vec::with_capacity(num_rows as usize);
-    for r in &selection {
-        cursor.extend_range(sequence, r.start as usize..r.end as usize, &mut versions)?;
-    }
-    Ok(versions)
+    version_values_for_sliced_selection(sequence, cursor, &selection, num_rows)
 }
 
 fn version_values_for_selection(
@@ -554,21 +828,13 @@ fn version_values_for_selection(
 ) -> Result<Vec<u64>> {
     // Preserve the common direct-call path without constructing a cursor.
     // Keep the selection validation in the same order as the general path.
-    let _selection = params
+    let selection = params
         .slice(batch_offset as usize, num_rows as usize)
-        .unwrap()
-        .to_ranges()
         .unwrap();
     if sequence.runs.len() == 1 {
         return Ok(vec![sequence.runs[0].version(); num_rows as usize]);
     }
-    version_values_for_selection_with_cursor(
-        sequence,
-        &mut sequence.cursor(),
-        params,
-        batch_offset,
-        num_rows,
-    )
+    version_values_for_sliced_selection(sequence, &mut sequence.cursor(), &selection, num_rows)
 }
 
 /// Configuration needed to apply row ids and deletions to a batch
@@ -1148,11 +1414,11 @@ mod tests {
 
     use arrow::{array::AsArray, datatypes::UInt64Type};
     use arrow_array::{
-        Array, ArrayRef, Int32Array, LargeListArray, ListArray, RecordBatch, StructArray,
-        UInt32Array, types::Int32Type,
+        Array, ArrayRef, FixedSizeListArray, Int32Array, LargeListArray, ListArray, RecordBatch,
+        StructArray, UInt32Array, types::Int32Type,
     };
-    use arrow_buffer::OffsetBuffer;
-    use arrow_schema::{ArrowError, DataType, Field};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{ArrowError, DataType, Field, Schema};
     use futures::{
         FutureExt, StreamExt, TryStreamExt,
         stream::{self, BoxStream},
@@ -1768,6 +2034,372 @@ mod tests {
         assert!(error.to_string().contains("different offsets"), "{error}");
     }
 
+    /// Six rows of `l: list<struct<name>>`, where row `i` holds `lengths[i]` items or is
+    /// null.
+    fn split_nullable_list(
+        name: &str,
+        nullable: bool,
+        lengths: [Option<usize>; 6],
+        large: bool,
+    ) -> RecordBatch {
+        let valid = NullBuffer::from_iter(lengths.iter().map(Option::is_some));
+        let lengths = lengths.map(Option::unwrap_or_default);
+        let values = Int32Array::from_iter_values(0..lengths.iter().sum::<usize>() as i32);
+        let items = StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, nullable)),
+            Arc::new(values) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        let items = Arc::new(items);
+        let list: ArrayRef = if large {
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            Arc::new(LargeListArray::new(item, offsets, items, Some(valid)))
+        } else {
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            Arc::new(ListArray::new(item, offsets, items, Some(valid)))
+        };
+        RecordBatch::try_from_iter_with_nullable([("l", list, true)]).unwrap()
+    }
+
+    // The rows are merged in batches of one, three and two rows. The lists of the
+    // rewritten part are null in the deleted rows.
+    #[rstest]
+    #[case::null_in_every_row([None, None, None, None, None, None])]
+    #[case::null_in_one_batch([Some(0), None, None, None, Some(0), Some(2)])]
+    #[tokio::test]
+    async fn test_merge_split_lists_of_deleted_rows_beside_required_child(
+        #[case] rewritten: [Option<usize>; 6],
+        #[values(false, true)] nullable: bool,
+        #[values(false, true)] rewritten_first: bool,
+        #[values(false, true)] large: bool,
+    ) {
+        let last = rewritten[5].unwrap_or(0);
+        let stored = |deleted: [usize; 2]| {
+            let lengths = [0, deleted[0], 0, deleted[1], 0, last].map(Some);
+            split_nullable_list("a", true, lengths, large)
+        };
+        let rewritten = split_nullable_list("b", nullable, rewritten, large);
+        let order = |stored: RecordBatch| {
+            if rewritten_first {
+                (rewritten.clone(), stored)
+            } else {
+                (stored, rewritten.clone())
+            }
+        };
+        let (left, right) = order(stored([3, 1]));
+        let params = ReadBatchParams::RangeFull;
+        let merged = merge_split_lists(left.clone(), right.clone(), params.clone(), &[1, 2, 3])
+            .await
+            .unwrap();
+        let lengths = arrow::compute::kernels::length::length(&merged["l"]).unwrap();
+        let lengths = arrow::compute::cast(&lengths, &DataType::Int32).unwrap();
+        // A nullable child is null in the items of a deleted row, which are kept.
+        let kept = if nullable { [3, 1] } else { [0, 0] };
+        let expected = Int32Array::from(vec![0, kept[0], 0, kept[1], 0, last as i32]);
+        assert_eq!(lengths.as_primitive::<Int32Type>(), &expected);
+
+        // The items of a live row still need a value.
+        let error = merge_split_lists(left, right, params, &[2, 3]).await.err();
+        let error = error.map(|error| error.to_string());
+        assert_eq!(error.is_none(), nullable);
+        assert!(error.is_none_or(|error| error.contains("non-nullable field 'b'")));
+    }
+
+    /// Six rows of `l: struct<name>`, where row `i` is null if `nulls[i]`.
+    fn split_struct(name: &str, nullable: bool, nulls: [bool; 6], nested: bool) -> RecordBatch {
+        let field = Arc::new(Field::new(name, DataType::Int32, nullable));
+        let values = Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef;
+        let valid = NullBuffer::from_iter(nulls.map(|null| !null));
+        let mut column: ArrayRef = Arc::new(StructArray::new(
+            vec![field].into(),
+            vec![values],
+            Some(valid),
+        ));
+        if nested {
+            let field = Arc::new(Field::new("inner", column.data_type().clone(), true));
+            column = Arc::new(StructArray::from(vec![(field, column)]));
+        }
+        RecordBatch::try_from_iter_with_nullable([("l", column, true)]).unwrap()
+    }
+
+    // The second and fifth row are deleted. The rewritten part is null in both.
+    #[rstest]
+    #[case::no_required_child(true, true)]
+    #[case::required_in_rewritten(true, false)]
+    #[case::required_in_stored(false, true)]
+    #[tokio::test]
+    async fn test_merge_split_structs_of_deleted_rows_beside_required_child(
+        #[case] stored_nullable: bool,
+        #[case] nullable: bool,
+        #[values(false, true)] rewritten_first: bool,
+        #[values(false, true)] nested: bool,
+    ) {
+        let stored = [true, false, false, true, false, false];
+        let stored = split_struct("a", stored_nullable, stored, nested);
+        let rewritten = [true, true, false, true, true, false];
+        let rewritten = split_struct("b", nullable, rewritten, nested);
+        let (left, right) = if rewritten_first {
+            (rewritten, stored)
+        } else {
+            (stored, rewritten)
+        };
+        let params = ReadBatchParams::RangeFull;
+        let merged = merge_split_lists(left.clone(), right.clone(), params.clone(), &[1, 4])
+            .await
+            .unwrap();
+        let mut column = merged["l"].clone();
+        if nested {
+            column = column.as_struct().column(0).clone();
+        }
+        // Parts that merge keep the stored values of their deleted rows.
+        let expected = [true, !nullable, false, true, !nullable, false];
+        let nulls: [bool; 6] = std::array::from_fn(|row| column.is_null(row));
+        assert_eq!(nulls, expected);
+
+        // A live row still needs a value.
+        let error = merge_split_lists(left, right, params, &[4]).await.err();
+        let error = error.map(|error| error.to_string());
+        assert_eq!(error.is_none(), nullable);
+        assert!(error.is_none_or(|error| error.contains("non-nullable field 'b'")));
+    }
+
+    // The deleted row has a null item in one file, and a third file has no list at all.
+    #[tokio::test]
+    async fn test_merge_split_items_of_deleted_rows_beside_missing_list() {
+        let part = |name: &str, nullable, items: [bool; 3], lists: Option<NullBuffer>| {
+            let child = Arc::new(Field::new(name, DataType::Int32, nullable));
+            let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..3));
+            let items = NullBuffer::from(items.to_vec());
+            let items = StructArray::new(vec![child].into(), vec![values], Some(items));
+            let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+            let missing = lists.is_some();
+            let list = FixedSizeListArray::new(item, 1, Arc::new(items), lists);
+            let field = Field::new("l", list.data_type().clone(), missing);
+            let schema = Arc::new(Schema::new(vec![field]));
+            RecordBatch::try_new(schema, vec![Arc::new(list)]).unwrap()
+        };
+        let merge = async |deleted: u32| {
+            let parts = [
+                part("a", true, [true, true, false], None),
+                part("b", false, [true, false, false], None),
+                part("c", true, [false; 3], Some(NullBuffer::new_null(3))),
+            ];
+            let streams = parts.map(|part| batch_task_stream(stream::iter([Ok(part)]).boxed()));
+            let deleted = Arc::new(DeletionVector::from_iter([deleted]));
+            super::merge_streams_with_deletions(
+                streams.into(),
+                ReadBatchParams::RangeFull,
+                Some(deleted),
+            )
+            .next()
+            .await
+            .unwrap()
+            .task
+            .await
+        };
+
+        let merged = merge(1).await.unwrap();
+        let items = merged["l"].as_fixed_size_list().values().clone();
+        let nulls: [bool; 3] = std::array::from_fn(|row| items.is_null(row));
+        assert_eq!(nulls, [false, true, true]);
+
+        // A live row still needs a value.
+        let error = merge(0).await.unwrap_err().to_string();
+        assert!(error.contains("non-nullable field 'b'"), "{error}");
+    }
+
+    fn split_fsl(name: &str, nulls: [bool; 6], in_struct: bool) -> RecordBatch {
+        let values = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, false)),
+            Arc::new(Int32Array::from_iter_values(0..12)) as ArrayRef,
+        )]));
+        let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let list: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item,
+            2,
+            values,
+            Some(NullBuffer::from(nulls.to_vec())),
+        ));
+        if !in_struct {
+            return RecordBatch::try_from_iter([("l", list)]).unwrap();
+        }
+        let parent = StructArray::from(RecordBatch::try_from_iter([("l", list)]).unwrap());
+        RecordBatch::try_from_iter([("s", Arc::new(parent) as ArrayRef)]).unwrap()
+    }
+
+    #[rstest]
+    #[case::full(ReadBatchParams::RangeFull, &[1, 3, 4])]
+    #[case::range(ReadBatchParams::Range(10..16), &[0, 11, 13, 14])]
+    #[case::ranges(ReadBatchParams::Ranges(vec![3..6, 20..23].into()), &[4, 6, 20, 21])]
+    #[tokio::test]
+    async fn test_merge_split_fixed_size_lists_of_deleted_rows(
+        #[case] params: ReadBatchParams,
+        #[case] deleted: &[u32],
+        #[values(false, true)] in_struct: bool,
+    ) {
+        // Rows 1, 3, and 4 are deleted. Rows 1 and 4 disagree on validity; row 3 agrees.
+        let left = split_fsl("a", [true, true, true, true, false, true], in_struct);
+        let right = split_fsl("b", [true, false, true, true, true, true], in_struct);
+        let merged = merge_split_lists(left, right, params, deleted)
+            .await
+            .unwrap();
+
+        let expected_nulls = [true, false, true, true, false, true];
+        let expected = split_fsl("a", expected_nulls, in_struct)
+            .merge(&split_fsl("b", expected_nulls, in_struct))
+            .unwrap();
+        assert_eq!(merged, expected);
+    }
+
+    #[tokio::test]
+    async fn test_merge_split_fixed_size_lists_of_live_rows_must_match() {
+        // Only row 1 is deleted; live row 4 still disagrees on validity and must error.
+        let left = split_fsl("a", [true, true, true, true, false, true], false);
+        let right = split_fsl("b", [true, false, true, true, true, true], false);
+        let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot merge non-nullable field"),
+            "{error}"
+        );
+    }
+
+    fn split_nullable_struct_with_required_fsl(name: &str, nulls: [bool; 6]) -> RecordBatch {
+        let values = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, false)),
+            Arc::new(Int32Array::from_iter_values(0..12)) as ArrayRef,
+        )]));
+        let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let null_buf = Some(NullBuffer::from(nulls.to_vec()));
+        let list: ArrayRef = Arc::new(FixedSizeListArray::new(item, 2, values, null_buf.clone()));
+        let parent = Arc::new(StructArray::new(
+            vec![Field::new("l", list.data_type().clone(), false)].into(),
+            vec![list],
+            null_buf,
+        ));
+        RecordBatch::try_from_iter([("s", parent as ArrayRef)]).unwrap()
+    }
+
+    #[rstest]
+    #[case::full(ReadBatchParams::RangeFull, &[1, 3, 4])]
+    #[case::range(ReadBatchParams::Range(10..16), &[0, 11, 13, 14])]
+    #[case::ranges(ReadBatchParams::Ranges(vec![3..6, 20..23].into()), &[4, 6, 20, 21])]
+    #[tokio::test]
+    async fn test_merge_split_non_nullable_fixed_size_list_under_nullable_struct(
+        #[case] params: ReadBatchParams,
+        #[case] deleted: &[u32],
+    ) {
+        // Rows 1, 3, and 4 are deleted. Rows 1 and 4 disagree on struct/list validity;
+        // row 3 agrees.
+        let left =
+            split_nullable_struct_with_required_fsl("a", [true, true, true, true, false, true]);
+        let right =
+            split_nullable_struct_with_required_fsl("b", [true, false, true, true, true, true]);
+        let merged = merge_split_lists(left, right, params, deleted)
+            .await
+            .unwrap();
+
+        let expected_nulls = [true, false, true, true, false, true];
+        let expected = split_nullable_struct_with_required_fsl("a", expected_nulls)
+            .merge(&split_nullable_struct_with_required_fsl(
+                "b",
+                expected_nulls,
+            ))
+            .unwrap();
+        assert_eq!(merged, expected);
+    }
+
+    #[tokio::test]
+    async fn test_merge_split_non_nullable_fixed_size_list_under_nullable_struct_live_rows_must_match()
+     {
+        // Only row 1 is deleted; live row 4 still disagrees on validity and must error.
+        let left =
+            split_nullable_struct_with_required_fsl("a", [true, true, true, true, false, true]);
+        let right =
+            split_nullable_struct_with_required_fsl("b", [true, false, true, true, true, true]);
+        let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot merge non-nullable field"),
+            "{error}"
+        );
+    }
+
+    fn split_list_of_fixed_size_lists(
+        name: &str,
+        lengths: [usize; 6],
+        fsl_nulls: &[bool],
+    ) -> RecordBatch {
+        let mut raw_values = Vec::new();
+        for (row, &len) in lengths.iter().enumerate() {
+            for elem in 0..len {
+                for slot in 0..2 {
+                    raw_values.push((row * 100 + elem * 10 + slot) as i32);
+                }
+            }
+        }
+        let struct_vals = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, false)),
+            Arc::new(Int32Array::from(raw_values)) as ArrayRef,
+        )]));
+        let item_field = Arc::new(Field::new("item", struct_vals.data_type().clone(), true));
+        let fsl: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item_field,
+            2,
+            struct_vals,
+            Some(NullBuffer::from(fsl_nulls.to_vec())),
+        ));
+        let fsl_field = Arc::new(Field::new("item", fsl.data_type().clone(), true));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            fsl_field,
+            OffsetBuffer::from_lengths(lengths),
+            fsl,
+            None,
+        ));
+        RecordBatch::try_from_iter([("l", list)]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_split_list_of_fixed_size_lists_validity_mismatch_on_deleted_row() {
+        let lengths = [1, 1, 0, 1, 1, 1];
+        let left = split_list_of_fixed_size_lists("a", lengths, &[true, true, true, false, true]);
+        let right = split_list_of_fixed_size_lists("b", lengths, &[true, false, true, true, true]);
+
+        let merged = merge_split_lists(
+            left.clone(),
+            right.clone(),
+            ReadBatchParams::RangeFull,
+            &[1, 4],
+        )
+        .await
+        .unwrap();
+        let expected_lengths = [1, 0, 0, 1, 0, 1];
+        let expected = split_list_of_fixed_size_lists("a", expected_lengths, &[true, true, true])
+            .merge(&split_list_of_fixed_size_lists(
+                "b",
+                expected_lengths,
+                &[true, true, true],
+            ))
+            .unwrap();
+        assert_eq!(merged, expected);
+
+        let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot merge non-nullable field"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_zip_with_different_batch_boundaries() {
         let left_batch =
@@ -1806,6 +2438,48 @@ mod tests {
             .unwrap(),
         ];
         assert_eq!(merged, expected);
+    }
+
+    /// A file's read can wait on a sibling's: their responses share one I/O
+    /// budget, which a completed read frees only once its stream is polled.
+    /// So while the first stream is pending, the merge must still poll the
+    /// second, here the only thing that lets the first make progress.
+    #[tokio::test]
+    async fn test_merge_polls_siblings_behind_a_pending_stream() {
+        let x = arrow_array::record_batch!(("x", Int32, [0, 1])).unwrap();
+        let y = arrow_array::record_batch!(("y", Int32, [2, 3])).unwrap();
+        let sibling_polled = Arc::new(tokio::sync::Notify::new());
+        let waiting = sibling_polled.clone();
+        let first = batch_task_stream(
+            stream::once(async move {
+                waiting.notified().await;
+                Ok(x)
+            })
+            .boxed(),
+        );
+        let mut y = Some(y);
+        let second = batch_task_stream(
+            stream::poll_fn(move |_| {
+                sibling_polled.notify_one();
+                std::task::Poll::Ready(y.take().map(Ok))
+            })
+            .boxed(),
+        );
+
+        let merged = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::merge_streams(vec![first, second])
+                .map(|batch_task| batch_task.task)
+                .buffered(1)
+                .try_collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the merge never polled the sibling behind a pending stream")
+        .unwrap();
+
+        let expected =
+            arrow_array::record_batch!(("x", Int32, [0, 1]), ("y", Int32, [2, 3])).unwrap();
+        assert_eq!(merged, vec![expected]);
     }
 
     async fn check_row_id(params: ReadBatchParams, expected: impl IntoIterator<Item = u32>) {
@@ -2315,6 +2989,149 @@ mod tests {
                 .as_primitive::<UInt64Type>()
                 .values(),
             &[14, 11, 13]
+        );
+    }
+
+    #[test]
+    fn test_version_values_for_selection_variants_and_cursor() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::version::{RowDatasetVersionRun, RowDatasetVersionSequence};
+
+        let single_run = RowDatasetVersionSequence {
+            runs: vec![RowDatasetVersionRun {
+                span: U64Segment::Range(0..10),
+                version: 7,
+            }],
+        };
+        let multi_run = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..3),
+                    version: 10,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(3..6),
+                    version: 20,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(6..10),
+                    version: 30,
+                },
+            ],
+        };
+
+        let cases = [
+            (
+                ReadBatchParams::RangeFull,
+                2_u32,
+                5_u32,
+                vec![10, 20, 20, 20, 30],
+            ),
+            (ReadBatchParams::Range(1..8), 1, 4, vec![10, 20, 20, 20]),
+            (ReadBatchParams::RangeTo(..6), 1, 4, vec![10, 10, 20, 20]),
+            (ReadBatchParams::RangeFrom(4..), 1, 4, vec![20, 30, 30, 30]),
+            (
+                ReadBatchParams::Ranges(vec![0..2, 1..4, 7..9].into()),
+                1,
+                5,
+                vec![10, 10, 10, 20, 30],
+            ),
+            (
+                ReadBatchParams::Indices(UInt32Array::from(vec![8, 2, 5, 2, 0])),
+                0,
+                5,
+                vec![30, 10, 20, 10, 10],
+            ),
+            (ReadBatchParams::RangeFull, 3, 0, vec![]),
+        ];
+
+        for (params, offset, num_rows, expected_multi) in cases {
+            let expected_single = vec![7; num_rows as usize];
+            assert_eq!(
+                super::version_values_for_selection(&single_run, &params, offset, num_rows)
+                    .unwrap(),
+                expected_single
+            );
+            assert_eq!(
+                super::version_values_for_selection_with_cursor(
+                    &single_run,
+                    &mut single_run.cursor(),
+                    &params,
+                    offset,
+                    num_rows,
+                )
+                .unwrap(),
+                expected_single
+            );
+            assert_eq!(
+                super::version_values_for_selection(&multi_run, &params, offset, num_rows).unwrap(),
+                expected_multi
+            );
+            assert_eq!(
+                super::version_values_for_selection_with_cursor(
+                    &multi_run,
+                    &mut multi_run.cursor(),
+                    &params,
+                    offset,
+                    num_rows,
+                )
+                .unwrap(),
+                expected_multi
+            );
+        }
+
+        // Verify reusable cursor across sequential sliced batches.
+        let params = ReadBatchParams::Ranges(vec![0..2, 4..7, 8..10].into());
+        let mut cursor = multi_run.cursor();
+        let batch0 =
+            super::version_values_for_selection_with_cursor(&multi_run, &mut cursor, &params, 0, 3)
+                .unwrap();
+        let batch1 =
+            super::version_values_for_selection_with_cursor(&multi_run, &mut cursor, &params, 3, 4)
+                .unwrap();
+        assert_eq!(batch0, vec![10, 10, 20]);
+        assert_eq!(batch1, vec![20, 30, 30, 30]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_version_values_for_selection_single_run_validates_bounds() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::version::{RowDatasetVersionRun, RowDatasetVersionSequence};
+
+        let single_run = RowDatasetVersionSequence {
+            runs: vec![RowDatasetVersionRun {
+                span: U64Segment::Range(0..4),
+                version: 1,
+            }],
+        };
+        let _ =
+            super::version_values_for_selection(&single_run, &ReadBatchParams::Range(0..2), 0, 3);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_version_values_for_sliced_selection_unbounded_panics() {
+        use crate::rowids::segment::U64Segment;
+        use crate::rowids::version::{RowDatasetVersionRun, RowDatasetVersionSequence};
+
+        let multi_run = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..2),
+                    version: 1,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(2..4),
+                    version: 2,
+                },
+            ],
+        };
+        let _ = super::version_values_for_sliced_selection(
+            &multi_run,
+            &mut multi_run.cursor(),
+            &ReadBatchParams::RangeFull,
+            4,
         );
     }
 }

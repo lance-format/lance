@@ -207,6 +207,39 @@ public class OptimizeIndicesTest {
     }
   }
 
+  /** The option crosses JNI: the two small appends share a segment, the first one stays. */
+  @Test
+  void testSegmentSizeRatio(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dataset").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      Dataset.create(allocator, path, SCHEMA, new WriteParams.Builder().build()).close();
+      appendFragments(allocator, path, 1, 0, 1, 100);
+      try (Dataset dataset = Dataset.open(path)) {
+        dataset.createIndex(
+            List.of(VECTOR_COLUMN),
+            IndexType.IVF_FLAT,
+            Optional.of(INDEX_NAME),
+            IndexParams.builder()
+                .setVectorIndexParams(VectorIndexParams.ivfFlat(1, DistanceType.L2))
+                .build(),
+            true);
+        OptimizeOptions options = OptimizeOptions.builder().segmentSizeRatio(1.5f).build();
+        for (int firstId : new int[] {100, 120}) {
+          appendFragments(allocator, path, dataset.version(), firstId, 1, 20);
+          dataset.checkoutLatest();
+          dataset.optimizeIndices(options);
+        }
+
+        assertEquals(
+            Set.of(List.of(0), List.of(1, 2)),
+            dataset.getIndexes().stream()
+                .map(segment -> segment.fragments().get())
+                .collect(Collectors.toSet()));
+        assertEquals(130, nearestId(dataset, vector(130)));
+      }
+    }
+  }
+
   /** The upgrade option crosses JNI; nothing is behind at minor version 0. */
   @Test
   void testUpgradeOption(@TempDir Path tempDir) throws Exception {

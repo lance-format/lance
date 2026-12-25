@@ -43,6 +43,8 @@ pub use floats::*;
 pub mod ipc;
 pub mod json;
 pub mod list;
+#[doc(hidden)]
+pub mod list_merge_check;
 pub mod memory;
 pub mod scalar;
 pub mod stats;
@@ -929,22 +931,13 @@ fn project(struct_array: &StructArray, fields: &Fields) -> Result<StructArray> {
     StructArray::try_new(fields.clone(), columns, struct_array.nulls().cloned())
 }
 
-/// Whether `data_type` has a struct somewhere below it, through lists.
+/// Whether `data_type` has a struct somewhere below it, through variable-size
+/// or fixed-size lists.
 fn holds_struct(data_type: &DataType) -> bool {
     match data_type {
         DataType::Struct(_) => true,
-        DataType::List(item) | DataType::LargeList(item) => holds_struct(item.data_type()),
-        _ => false,
-    }
-}
-
-/// Whether `data_type` has a struct somewhere below it, through variable-size
-/// or fixed-size lists.
-fn schema_list_holds_struct(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Struct(_) => true,
         DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
-            schema_list_holds_struct(item.data_type())
+            holds_struct(item.data_type())
         }
         _ => false,
     }
@@ -991,6 +984,7 @@ fn merge_list_values(left: &ArrayRef, right: &ArrayRef) -> Result<ArrayRef> {
         }
         (DataType::List(_), DataType::List(_))
         | (DataType::LargeList(_), DataType::LargeList(_))
+        | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _))
             if left.data_type() != right.data_type()
                 && holds_struct(left.data_type())
                 && holds_struct(right.data_type()) =>
@@ -1114,8 +1108,51 @@ fn merge_list_struct(
         (DataType::LargeList(_), DataType::LargeList(_)) => {
             merge_list_struct_helper::<i64>(left, right, null_left, null_right)
         }
+        (DataType::FixedSizeList(_, _), DataType::FixedSizeList(_, _)) => {
+            merge_fixed_size_list_struct(left.as_fixed_size_list(), right.as_fixed_size_list())
+        }
         _ => unreachable!(),
     }
+}
+
+/// Merge two fixed size lists whose items hold structs. A null row keeps its
+/// item slots, so both sides always line up and an all-null side needs no
+/// special case. Each side's items under its own null rows are hidden first, so
+/// the other side's validity cannot expose them.
+fn merge_fixed_size_list_struct(
+    left: &FixedSizeListArray,
+    right: &FixedSizeListArray,
+) -> Result<ArrayRef> {
+    let (DataType::FixedSizeList(left_item, size), DataType::FixedSizeList(right_item, right_size)) =
+        (left.data_type(), right.data_type())
+    else {
+        unreachable!()
+    };
+    if size != right_size || left.len() != right.len() {
+        return Err(ArrowError::InvalidArgumentError(format!(
+            "Cannot merge fixed size list struct arrays with different shapes \
+             (left: {} rows of {size} items; right: {} rows of {right_size} items)",
+            left.len(),
+            right.len(),
+        )));
+    }
+    let hidden_items = |list: &FixedSizeListArray| {
+        let nulls = list.nulls().map(|nulls| nulls.expand(*size as usize));
+        adjust_child_validity(list.values(), nulls.as_ref())
+    };
+    let items = merge_list_values(&hidden_items(left), &hidden_items(right))?;
+    let item_field = Arc::new(Field::new(
+        left_item.name(),
+        items.data_type().clone(),
+        left_item.is_nullable() || right_item.is_nullable(),
+    ));
+    Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+        item_field,
+        *size,
+        items,
+        merge_struct_validity(left.nulls(), right.nulls()),
+        left.len(),
+    )?))
 }
 
 /// Helper function to merge validity buffers from two struct arrays.
@@ -1581,11 +1618,14 @@ fn merge(left_struct_array: &StructArray, right_struct_array: &StructArray) -> R
                     }
                     (DataType::List(left_list), DataType::List(right_list))
                     | (DataType::LargeList(left_list), DataType::LargeList(right_list))
-                        if holds_struct(left_list.data_type())
-                            && holds_struct(right_list.data_type()) =>
+                    | (
+                        DataType::FixedSizeList(left_list, _),
+                        DataType::FixedSizeList(right_list, _),
+                    ) if holds_struct(left_list.data_type())
+                        && holds_struct(right_list.data_type()) =>
                     {
-                        // Identical inner types: nothing to merge, keep the left column.
-                        if left_list.data_type() == right_list.data_type() {
+                        // Identical list types: nothing to merge, keep the left column.
+                        if left_field.data_type() == right_field.data_type() {
                             fields.push(left_field.as_ref().clone());
                             columns.push(hide_under_parent(
                                 left_field,
@@ -1595,8 +1635,8 @@ fn merge(left_struct_array: &StructArray, right_struct_array: &StructArray) -> R
                             )?);
                         } else {
                             // The struct fields differ, so merge them structurally. merge_list_struct
-                            // only succeeds when both lists share offsets or one side is all-null;
-                            // it returns an error otherwise.
+                            // only succeeds when both lists share offsets or a fixed size, or one side
+                            // is all-null; it returns an error otherwise.
                             let merged_sub_array = merge_list_struct(
                                 left_column,
                                 right_column,
@@ -1614,7 +1654,7 @@ fn merge(left_struct_array: &StructArray, right_struct_array: &StructArray) -> R
                     }
                     // otherwise, just use the field on the left hand side
                     _ => {
-                        // TODO handle list-of-struct and other types
+                        // TODO handle other nested types, such as maps
                         fields.push(left_field.as_ref().clone());
                         columns.push(hide_under_parent(
                             left_field,
@@ -1732,9 +1772,7 @@ fn merge_with_schema(
                     );
                     columns.push(Arc::new(merged_sub_array) as ArrayRef);
                 }
-                DataType::List(child_field)
-                    if schema_list_holds_struct(child_field.data_type()) =>
-                {
+                DataType::List(child_field) if holds_struct(child_field.data_type()) => {
                     let merged_list = merge_list_with_schema::<i32>(
                         child_field,
                         &left_columns[left_idx],
@@ -1750,9 +1788,7 @@ fn merge_with_schema(
                     );
                     columns.push(merged_list);
                 }
-                DataType::LargeList(child_field)
-                    if schema_list_holds_struct(child_field.data_type()) =>
-                {
+                DataType::LargeList(child_field) if holds_struct(child_field.data_type()) => {
                     let merged_list = merge_list_with_schema::<i64>(
                         child_field,
                         &left_columns[left_idx],
@@ -1769,7 +1805,7 @@ fn merge_with_schema(
                     columns.push(merged_list);
                 }
                 DataType::FixedSizeList(child_field, list_size)
-                    if schema_list_holds_struct(child_field.data_type()) =>
+                    if holds_struct(child_field.data_type()) =>
                 {
                     let merged_list = merge_fixed_size_list_with_schema(
                         child_field,
@@ -3158,6 +3194,290 @@ mod tests {
                 "large={large}"
             );
             assert_eq!(second.len(), 0, "large={large}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::both_valid("both_valid")]
+    #[case::left_null_hidden_values("left_null_hidden_values")]
+    #[case::one_side_all_null("one_side_all_null")]
+    #[case::null_parent_struct("null_parent_struct")]
+    #[case::list_of_fixed_size_list("list_of_fixed_size_list")]
+    #[case::non_nullable_b_null_on_one_side("non_nullable_b_null_on_one_side")]
+    #[case::different_sizes("different_sizes")]
+    #[case::sliced("sliced")]
+    fn test_merge_fixed_size_list_struct(#[case] case: &str) {
+        let fsl = |child: &str,
+                   nullable: bool,
+                   size: i32,
+                   values: Vec<Option<i32>>,
+                   nulls: Option<Vec<bool>>|
+         -> ArrayRef {
+            let items: ArrayRef = Arc::new(StructArray::new(
+                vec![Field::new(child, DataType::Int32, nullable)].into(),
+                vec![Arc::new(Int32Array::from(values))],
+                None,
+            ));
+            let item_field = Arc::new(Field::new("item", items.data_type().clone(), true));
+            Arc::new(FixedSizeListArray::new(
+                item_field,
+                size,
+                items,
+                nulls.map(Into::into),
+            ))
+        };
+        let batch_of = |col: ArrayRef| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "v",
+                    col.data_type().clone(),
+                    true,
+                )])),
+                vec![col],
+            )
+            .unwrap()
+        };
+        let i32_col = |array: &dyn Array, name: &str| {
+            array
+                .as_struct()
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+
+        match case {
+            "both_valid" => {
+                let left = batch_of(fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(1), Some(2), Some(3), Some(4)],
+                    None,
+                ));
+                let right = batch_of(fsl(
+                    "b",
+                    true,
+                    2,
+                    vec![Some(10), Some(20), Some(30), Some(40)],
+                    None,
+                ));
+                let merged = left.merge(&right).unwrap();
+                let list = merged.column(0).as_fixed_size_list();
+                assert_eq!(list.null_count(), 0);
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "a"),
+                    vec![Some(1), Some(2), Some(3), Some(4)]
+                );
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "b"),
+                    vec![Some(10), Some(20), Some(30), Some(40)]
+                );
+            }
+            "left_null_hidden_values" => {
+                let left = batch_of(fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(99), Some(98), Some(3), Some(4)],
+                    Some(vec![false, true]),
+                ));
+                let right = batch_of(fsl(
+                    "b",
+                    true,
+                    2,
+                    vec![Some(10), Some(20), Some(30), Some(40)],
+                    None,
+                ));
+                let merged = left.merge(&right).unwrap();
+                let list = merged.column(0).as_fixed_size_list();
+                assert_eq!(list.null_count(), 0);
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "a"),
+                    vec![None, None, Some(3), Some(4)]
+                );
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "b"),
+                    vec![Some(10), Some(20), Some(30), Some(40)]
+                );
+            }
+            "one_side_all_null" => {
+                let left = batch_of(fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(99), Some(98), Some(97), Some(96)],
+                    Some(vec![false, false]),
+                ));
+                let right = batch_of(fsl(
+                    "b",
+                    true,
+                    2,
+                    vec![Some(10), Some(20), Some(30), Some(40)],
+                    Some(vec![true, false]),
+                ));
+                let merged = left.merge(&right).unwrap();
+                let list = merged.column(0).as_fixed_size_list();
+                assert!(!list.is_null(0));
+                assert!(list.is_null(1));
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "a"),
+                    vec![None, None, None, None]
+                );
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "b"),
+                    vec![Some(10), Some(20), None, None]
+                );
+            }
+            "null_parent_struct" => {
+                let left_fsl = fsl("a", true, 2, vec![Some(1), Some(2), Some(3), Some(4)], None);
+                let right_fsl = fsl(
+                    "b",
+                    true,
+                    2,
+                    vec![Some(10), Some(20), Some(30), Some(40)],
+                    None,
+                );
+                let left = batch_of_parent(StructArray::new(
+                    vec![Field::new("l", left_fsl.data_type().clone(), true)].into(),
+                    vec![left_fsl],
+                    Some(vec![false, true].into()),
+                ));
+                let right = batch_of_parent(StructArray::new(
+                    vec![Field::new("l", right_fsl.data_type().clone(), true)].into(),
+                    vec![right_fsl],
+                    Some(vec![true, true].into()),
+                ));
+                let merged = left.merge(&right).unwrap();
+                let list = merged.column(0).as_struct().column(0).as_fixed_size_list();
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "a"),
+                    vec![None, None, Some(3), Some(4)]
+                );
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "b"),
+                    vec![Some(10), Some(20), Some(30), Some(40)]
+                );
+            }
+            "list_of_fixed_size_list" => {
+                let wrap = |inner: ArrayRef| -> ArrayRef {
+                    Arc::new(ListArray::new(
+                        Arc::new(Field::new("item", inner.data_type().clone(), true)),
+                        OffsetBuffer::<i32>::from_lengths([1, 1]),
+                        inner,
+                        None,
+                    ))
+                };
+                let left = batch_of(wrap(fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(1), Some(2), Some(3), Some(4)],
+                    None,
+                )));
+                let right = batch_of(wrap(fsl(
+                    "b",
+                    true,
+                    2,
+                    vec![Some(10), Some(20), Some(30), Some(40)],
+                    None,
+                )));
+                let merged = left.merge(&right).unwrap();
+                let outer = merged.column(0).as_list::<i32>();
+                let inner = outer.values().as_fixed_size_list();
+                assert_eq!(
+                    i32_col(inner.values().as_ref(), "a"),
+                    vec![Some(1), Some(2), Some(3), Some(4)]
+                );
+                assert_eq!(
+                    i32_col(inner.values().as_ref(), "b"),
+                    vec![Some(10), Some(20), Some(30), Some(40)]
+                );
+            }
+            "non_nullable_b_null_on_one_side" => {
+                let left = batch_of(fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(1), Some(2), Some(3), Some(4)],
+                    None,
+                ));
+                let right = batch_of(fsl(
+                    "b",
+                    false,
+                    2,
+                    vec![Some(10), Some(20), Some(30), Some(40)],
+                    Some(vec![true, false]),
+                ));
+                let err = left.merge(&right).unwrap_err();
+                assert!(err.to_string().contains('b'), "unexpected error: {err}");
+            }
+            "different_sizes" => {
+                let left = batch_of(fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(1), Some(2), Some(3), Some(4)],
+                    None,
+                ));
+                let right = batch_of(fsl(
+                    "b",
+                    true,
+                    3,
+                    vec![Some(10), Some(20), Some(30), Some(40), Some(50), Some(60)],
+                    None,
+                ));
+                assert!(left.merge(&right).is_err());
+
+                // Same inner struct with different fixed sizes must also error.
+                let same_inner_right = batch_of(fsl(
+                    "a",
+                    true,
+                    3,
+                    vec![Some(10), Some(20), Some(30), Some(40), Some(50), Some(60)],
+                    None,
+                ));
+                let err = left.merge(&same_inner_right).unwrap_err();
+                assert!(
+                    matches!(err, ArrowError::InvalidArgumentError(_)),
+                    "unexpected error: {err:?}"
+                );
+            }
+            "sliced" => {
+                let left_full = fsl(
+                    "a",
+                    true,
+                    2,
+                    vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)],
+                    Some(vec![true, false, true]),
+                );
+                let right_full = fsl(
+                    "b",
+                    true,
+                    2,
+                    vec![Some(90), Some(91), Some(92), Some(93), Some(94), Some(95)],
+                    Some(vec![true, true, true]),
+                );
+                let expected = batch_of(left_full.clone())
+                    .merge(&batch_of(right_full.clone()))
+                    .unwrap()
+                    .slice(1, 2);
+                let merged = batch_of(left_full.slice(1, 2))
+                    .merge(&batch_of(right_full.slice(1, 2)))
+                    .unwrap();
+                let list = merged.column(0).as_fixed_size_list();
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "a"),
+                    vec![None, None, Some(4), Some(5)]
+                );
+                assert_eq!(
+                    i32_col(list.values().as_ref(), "b"),
+                    vec![Some(92), Some(93), Some(94), Some(95)]
+                );
+                assert_eq!(merged, expected);
+            }
+            _ => unreachable!(),
         }
     }
 

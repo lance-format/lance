@@ -26,6 +26,20 @@ def test_write_hf_dataset(tmp_path: Path):
     assert ds.schema == hf_ds.features.arrow_schema
 
 
+def test_selected_hf_rows_stream_large_payloads():
+    from lance.types import _coerce_reader
+
+    payloads = [b"a" * 32_768, b"b" * 32_768]
+    source = datasets.Dataset.from_dict({"payload": payloads})
+    selected = source.select([1, 0] * 300)
+
+    with _coerce_reader(selected) as reader:
+        first = reader.read_next_batch()
+        assert first.num_rows < len(selected)
+        assert first.column("payload")[0].as_py() == payloads[1]
+        assert first.num_rows + sum(batch.num_rows for batch in reader) == len(selected)
+
+
 @pytest.mark.cuda
 def test_image_hf_dataset(tmp_path: Path):
     import lance.torch.data
@@ -50,21 +64,33 @@ def test_image_hf_dataset(tmp_path: Path):
     )
 
 
-def test_image_hf_dataset_with_null_image(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("mode", "file_format"),
+    [(None, "PNG"), ("RGB", "PNG"), ("L", "PNG"), ("RGBA", "ICNS")],
+)
+def test_image_hf_dataset_with_null_image(tmp_path: Path, mode, file_format):
     pytest.importorskip("torch")
     import lance.torch.data
+    from PIL import Image
 
-    ds = datasets.Dataset.from_dict(
-        {"i": [np.zeros(shape=(4, 4, 3), dtype=np.uint8), None]},
-        features=datasets.Features({"i": datasets.Image()}),
+    gray = np.array([[0, 42]], dtype=np.uint8)
+    path = tmp_path / f"color.{file_format.lower()}"
+    Image.new("RGB", (2, 1), (100, 50, 25)).save(path, format=file_format)
+    source = datasets.Dataset.from_dict(
+        {"i": [gray, None, str(path)]},
+        features=datasets.Features({"i": datasets.Image(mode=mode)}),
     )
-    ds = lance.write_dataset(ds, tmp_path)
+    ds = lance.write_dataset(source, tmp_path / "images", max_rows_per_file=2)
+    dataset = lance.torch.data.LanceDataset(ds, columns=["i"], batch_size=2)
+    images = [image for batch in dataset for image in batch]
 
-    dataset = lance.torch.data.LanceDataset(ds, columns=["i"], batch_size=8)
-    batch = next(iter(dataset))
-    assert len(batch) == 2
-    assert isinstance(batch[0], pil.Image.Image)
-    assert batch[1] is None
+    assert len(images) == 3
+    assert images[1] is None
+    for idx in (0, 2):
+        expected = source[idx]["i"]
+        assert isinstance(images[idx], Image.Image)
+        assert images[idx].mode == expected.mode
+        np.testing.assert_array_equal(images[idx], expected)
 
 
 def test_iterable_dataset(tmp_path: Path):
@@ -115,6 +141,34 @@ def test_iterable_dataset_without_features(tmp_path: Path):
     ds = lance.write_dataset(mapped, tmp_path / "mapped.lance", schema=schema)
     assert ds.schema == schema
     assert ds.to_table()["double"].to_pylist() == [0, 2, 4]
+
+
+def test_iterable_dataset_repeated_local_hour(tmp_path: Path):
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("America/New_York")
+    times = [
+        datetime(2024, 11, 3, 0, 30, tzinfo=zone),
+        datetime(2024, 11, 3, 1, 30, tzinfo=zone),
+        datetime.fromisoformat("2024-11-03T01:30:00-05:00"),
+        datetime(2024, 11, 3, 2, 30, tzinfo=zone),
+    ]
+
+    def events():
+        for instant in times:
+            yield {"recorded_at": instant}
+
+    ds = lance.write_dataset(
+        datasets.IterableDataset.from_generator(events),
+        tmp_path,
+        max_rows_per_file=2,
+        max_rows_per_group=2,
+    )
+    result = ds.to_table()["recorded_at"]
+    assert result.type == pa.timestamp("us", tz="America/New_York")
+    assert result.cast(pa.int64()).to_pylist() == [
+        int(instant.timestamp()) * 1_000_000 for instant in times
+    ]
 
 
 def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
@@ -334,6 +388,117 @@ def test_iterable_dataset_keeps_iteration_state(tmp_path: Path):
     expected = [row["id"] for row in shuffled]
     ds = lance.write_dataset(shuffled, tmp_path / "shuffled.lance")
     assert ds.to_table()["id"].to_pylist() == expected
+
+
+FORMATS = ["arrow", "pandas", "polars", "numpy", "torch"]
+
+
+@pytest.mark.parametrize("format_type", FORMATS)
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_formatted_iterable_dataset(tmp_path: Path, format_type, arrow_backed):
+    # The output format selects what iterating the dataset yields. It must not
+    # change the rows a write stores.
+    if format_type not in ("arrow", "numpy"):
+        pytest.importorskip(format_type)
+    rows = [
+        {"id": i, "score": i + 0.1, "text": str(i), "vec": [i + 0.5, None]}
+        for i in range(5)
+    ]
+    features = datasets.Features(
+        {
+            "id": datasets.Value("int64"),
+            "score": datasets.Value("float64"),
+            "text": datasets.Value("string"),
+            "vec": datasets.List(datasets.Value("float64")),
+        }
+    )
+    if arrow_backed:
+        source = datasets.Dataset.from_list(rows, features).to_iterable_dataset()
+    else:
+        source = datasets.IterableDataset.from_generator(lambda: iter(rows), features)
+
+    ds = lance.write_dataset(source.with_format(format_type), tmp_path)
+
+    assert ds.schema == features.arrow_schema
+    assert ds.to_table().to_pylist() == rows
+
+
+@pytest.mark.parametrize("format_type", ["arrow", "numpy"])
+def test_formatted_iterable_dataset_without_features(tmp_path: Path, format_type):
+    rows = [{"id": i, "score": i + 0.1} for i in range(5)]
+    source = datasets.IterableDataset.from_generator(lambda: iter(rows))
+    ds = lance.write_dataset(source.with_format(format_type), tmp_path)
+    assert ds.to_table().to_pylist() == rows
+
+
+@pytest.mark.parametrize("format_type", FORMATS)
+def test_formatted_iterable_dataset_keeps_empty_rows(tmp_path: Path, format_type):
+    if format_type not in ("arrow", "numpy"):
+        pytest.importorskip(format_type)
+    rows = [{"id": 0}, {}, {"id": 2}]
+    source = datasets.IterableDataset.from_generator(lambda: iter(rows))
+    ds = lance.write_dataset(source.with_format(format_type), tmp_path)
+    assert ds.to_table()["id"].to_pylist() == [0, None, 2]
+
+
+@pytest.mark.parametrize("format_type", FORMATS)
+@pytest.mark.parametrize("rows_before", [0, 1000])
+def test_formatted_iterable_dataset_rejects_lossy_values(
+    tmp_path: Path, format_type, rows_before
+):
+    # Converted to Arrow one row at a time, the datetime becomes a date.
+    if format_type not in ("arrow", "numpy"):
+        pytest.importorskip(format_type)
+    day = date(2025, 1, 1)
+    rows = [{"values": [day]}] * rows_before
+    rows.append({"values": [day, datetime(2025, 1, 1, 12, 30)]})
+    source = datasets.IterableDataset.from_generator(lambda: iter(rows))
+    with pytest.raises((ValueError, OSError), match="do not fit"):
+        lance.write_dataset(source.with_format(format_type), tmp_path)
+
+
+@pytest.mark.parametrize("format_type", ["arrow", "numpy"])
+@pytest.mark.parametrize("arrow_backed", [False, True])
+def test_formatted_iterable_dataset_keeps_iteration_state(
+    tmp_path: Path, format_type, arrow_backed
+):
+    features = datasets.Features({"id": datasets.Value("int64")})
+
+    def source():
+        if arrow_backed:
+            ds = datasets.Dataset.from_dict({"id": list(range(10))}, features)
+            return ds.to_iterable_dataset(num_shards=2)
+        return datasets.IterableDataset.from_generator(
+            lambda: ({"id": i} for i in range(10)), features
+        )
+
+    resumed = _resumed(source().with_format(format_type), 4)
+    if format_type == "arrow" and not arrow_backed:
+        # Its checkpoint cannot be applied to the Python examples.
+        with pytest.raises((ValueError, OSError), match="Cannot write a resumed"):
+            lance.write_dataset(resumed, tmp_path / "resumed.lance")
+    else:
+        ds = lance.write_dataset(resumed, tmp_path / "resumed.lance")
+        assert ds.to_table()["id"].to_pylist() == list(range(4, 10))
+
+    shuffled = source().shuffle(seed=1, buffer_size=4)
+    shuffled.set_epoch(1)
+    expected = [row["id"] for row in shuffled]
+    formatted = shuffled.with_format(format_type)
+    formatted.set_epoch(1)
+    ds = lance.write_dataset(formatted, tmp_path / "shuffled.lance")
+    assert ds.to_table()["id"].to_pylist() == expected
+
+
+def test_formatted_iterable_dataset_with_images(tmp_path: Path):
+    images = [np.full((2, 2, 3), i, dtype=np.uint8) for i in range(3)]
+    hf_ds = datasets.Dataset.from_dict(
+        {"image": images}, features=datasets.Features({"image": datasets.Image()})
+    )
+    for format_type in ("arrow", "numpy"):
+        source = hf_ds.to_iterable_dataset().with_format(format_type)
+        ds = lance.write_dataset(source, tmp_path / format_type)
+        assert ds.to_table().equals(hf_ds.data.table)
 
 
 def test_write_hf_dataset_with_indices_mapping(tmp_path: Path):

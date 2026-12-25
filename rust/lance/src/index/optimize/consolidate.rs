@@ -5,9 +5,6 @@
 
 use super::*;
 use crate::dataset::fragment::FileFragment;
-use crate::index::vector::StageParams;
-use lance_index::vector::VectorIndex;
-use lance_index::vector::bq::builder::RabitQuantizer;
 
 /// Whether `options` ask for a consolidation: bounded, of selected segments,
 /// or of each segment behind the current minor version.
@@ -321,6 +318,7 @@ async fn plan_unit_rebuild(
             .map(|segment| (*segment).clone())
             .collect(),
         num_indices_to_merge: None,
+        segment_size_ratio: None,
         enable_partition_rebalancing: false,
         retrain: false,
         rebuild: true,
@@ -383,6 +381,7 @@ async fn plan_scalar_upgrade(
             reference: reference.clone(),
             old_segments: Vec::new(),
             num_indices_to_merge: Some(0),
+            segment_size_ratio: None,
             enable_partition_rebalancing: false,
             retrain: false,
             rebuild: true,
@@ -451,22 +450,21 @@ async fn plan_selection(
         if segment_rows > budget - rows {
             break;
         }
-        let index = dataset
-            .open_vector_index_from_metadata_with_plan(
-                field_path,
-                segment,
-                Some(&SegmentRemappingPlan::Identity),
-                OpenPurpose::Maintenance,
-                &NoOpMetricsCollector,
-            )
-            .await?;
+        let desc = probe_vector_segment_descriptor(
+            dataset,
+            field_path,
+            segment,
+            Some(&SegmentRemappingPlan::Identity),
+            OpenPurpose::Maintenance,
+        )
+        .await?;
         // Direct merges also read retired postings, whereas re-encoding reads
         // the raw fragments (including rows with null/unindexable vectors).
-        let segment_rows = segment_rows.max(index.num_rows());
+        let segment_rows = segment_rows.max(desc.num_rows);
         if segment_rows > budget - rows {
             break;
         }
-        legacy |= index.as_any().is::<LegacyIvfIndex>();
+        legacy |= desc.is_legacy();
         if legacy && selection != Selection::Upgrade {
             return Err(Error::not_supported(
                 "consolidation requires the current vector index format",
@@ -479,7 +477,7 @@ async fn plan_selection(
         }
         rows += segment_rows;
         coverage |= effective;
-        pairs.push(((*segment).clone(), index));
+        pairs.push(((*segment).clone(), desc));
         selected.push((*segment).clone());
     }
     if selected.len()
@@ -511,19 +509,16 @@ async fn plan_selection(
             "consolidation requires pending compaction remaps to be applied first",
         ));
     }
-    let newest_index = pairs
-        .last()
-        .expect("one index per selected segment")
-        .1
-        .clone();
     // A v1 segment's model is not reused: it is trained again on its rows.
     let shared = !legacy && {
-        let logical =
-            LogicalVectorIndex::try_new(newest.name.clone(), field_path.to_string(), pairs)?;
-        vector_segment_compatibility(&logical.as_ivf()?, "planning consolidation")?
+        vector_segments_are_address_domain(selected.iter())?;
+        let descs: Vec<&PhysicalVectorSegmentDescriptor> =
+            pairs.iter().map(|(_, desc)| desc).collect();
+        check_vector_descriptors_compatibility(dataset, &descs, "planning consolidation").await?
             == VectorSegmentCompatibility::SharedModel
     };
     if shared && selection == Selection::Budgeted {
+        drop(pairs);
         plan.merges.push(OptimizeIndexMerge {
             plan_id: plan.plan_id,
             read_version: plan.read_version,
@@ -551,9 +546,14 @@ async fn plan_selection(
     // selection whose models differ is retrained on its own rows. A shared
     // model is reused; re-encoding under it still drops deleted rows.
     let reference = if shared || selection == Selection::Budgeted {
+        drop(pairs);
         newest
     } else {
-        let params = selection_params(&newest, newest_index.as_ref())?;
+        let params = {
+            let newest_desc = &pairs.last().expect("one descriptor per selected segment").1;
+            selection_params_from_descriptor(dataset, &newest, newest_desc).await?
+        };
+        drop(pairs);
         let fragments = coverage.iter().collect::<Vec<_>>();
         train_model_segment(
             dataset,
@@ -590,6 +590,7 @@ async fn plan_selection(
                 reference: reference.clone(),
                 old_segments: Vec::new(),
                 num_indices_to_merge: Some(0),
+                segment_size_ratio: None,
                 enable_partition_rebalancing: false,
                 retrain: false,
                 rebuild: false,
@@ -605,27 +606,6 @@ async fn plan_selection(
         });
     }
     Ok(rows)
-}
-
-/// The build parameters of `newest`, with the partition count left for the
-/// builder to size from the rows it trains on. IVF_RQ keeps the rotation the
-/// segments of one index share.
-fn selection_params(newest: &IndexMetadata, index: &dyn VectorIndex) -> Result<VectorIndexParams> {
-    let mut params = fresh_vector_segment_params(newest, index)?;
-    for stage in &mut params.stages {
-        match stage {
-            StageParams::Ivf(ivf) => {
-                ivf.num_partitions = None;
-                ivf.centroids = None;
-            }
-            StageParams::RQ(rq) => {
-                let quantizer: RabitQuantizer = index.quantizer().try_into()?;
-                rq.rotation = Some(quantizer.metadata_ref().clone());
-            }
-            _ => {}
-        }
-    }
-    Ok(params)
 }
 
 /// Reanchor only when the same sources still own the surviving coverage. A

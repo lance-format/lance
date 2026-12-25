@@ -54,7 +54,7 @@ use lance_table::format::{BasePath, DataFile, Fragment};
 use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
 use futures::TryStreamExt;
 use lance_datafusion::datagen::DatafusionDatagenExt;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use rand::seq::SliceRandom;
 use rstest::rstest;
 
@@ -893,6 +893,80 @@ async fn test_insert_subschema_nested_in_a_list(
     assert_eq!(data, expected);
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_insert_subschema_nested_in_a_fixed_size_list(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    use arrow_array::FixedSizeListArray;
+
+    let field_a = Arc::new(ArrowField::new("a", DataType::Int32, true));
+    let field_b = Arc::new(ArrowField::new("b", DataType::Int32, true));
+    let batch_of = |fields: Vec<Arc<ArrowField>>, values: Vec<ArrayRef>| {
+        let structs = StructArray::new(fields.clone().into(), values, None);
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Struct(fields.into()),
+            true,
+        ));
+        let list: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item.clone(),
+            1,
+            Arc::new(structs),
+            None,
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "l",
+            DataType::FixedSizeList(item, 1),
+            true,
+        )]));
+        RecordBatch::try_new(schema, vec![list]).unwrap()
+    };
+
+    let full = batch_of(
+        vec![field_a.clone(), field_b.clone()],
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![2])),
+        ],
+    );
+    let test_uri = TempStrDir::default();
+    let write_params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new(vec![Ok(full.clone())], full.schema());
+    Dataset::write(reader, &test_uri, Some(write_params.clone()))
+        .await
+        .unwrap();
+
+    let just_a = batch_of(
+        vec![field_a.clone()],
+        vec![Arc::new(Int32Array::from(vec![3]))],
+    );
+    let reader = RecordBatchIterator::new(vec![Ok(just_a.clone())], just_a.schema());
+    let dataset = Dataset::write(
+        reader,
+        &test_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..write_params
+        }),
+    )
+    .await
+    .unwrap();
+
+    let data = dataset.scan().try_into_batch().await.unwrap();
+    let expected = batch_of(
+        vec![field_a, field_b],
+        vec![
+            Arc::new(Int32Array::from(vec![1, 3])),
+            Arc::new(Int32Array::from(vec![Some(2), None])),
+        ],
+    );
+    assert_eq!(data, expected);
+}
+
 #[tokio::test]
 async fn test_insert_balanced_subschemas() {
     let test_uri = TempStrDir::default();
@@ -1053,7 +1127,7 @@ async fn test_datafile_replacement() {
     // write a new datafile
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&Path::from("data/test.lance"))
         .await
         .unwrap();
@@ -1163,7 +1237,7 @@ async fn test_datafile_partial_replacement() {
     // write a new datafile
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&Path::from("data/test.lance"))
         .await
         .unwrap();
@@ -1355,7 +1429,7 @@ async fn test_datafile_replacement_error() {
         arrow_array::record_batch!(("a", Int32, [4, 5, 6]), ("b", Int32, [7, 8, 9])).unwrap();
     let output = dataset
         .table_state
-        .object_store
+        .storage
         .create(&dataset.data_dir().join("test.lance"))
         .await
         .unwrap();
@@ -1410,7 +1484,7 @@ async fn test_replace_dataset() {
         .unwrap();
 
     ds.table_state
-        .object_store
+        .storage
         .as_ref()
         .remove_dir_all(test_path)
         .await
@@ -2957,7 +3031,7 @@ async fn test_data_replacement_advances_row_lineage() {
     .unwrap();
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&Path::from("data/lineage_replacement.lance"))
         .await
         .unwrap();
@@ -3065,7 +3139,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
 
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&dataset.data_dir().join("replacement.lance"))
         .await
         .unwrap();
@@ -3248,7 +3322,7 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
     let new_a_path = dataset.data_dir().join("merge_new_a.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&new_a_path)
         .await
         .unwrap();
@@ -3351,7 +3425,7 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
 
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&dataset.data_dir().join("replacement_inv.lance"))
         .await
         .unwrap();
@@ -3475,7 +3549,7 @@ async fn test_fts_stale_entries_after_data_replacement() {
     let replacement_path = dataset.data_dir().join("replacement.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&replacement_path)
         .await
         .unwrap();
@@ -3629,7 +3703,7 @@ async fn test_cross_column_fast_search_blocks_column_local_stale_postings() {
     let replacement_path = dataset.data_dir().join("body_replacement.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&replacement_path)
         .await
         .unwrap();
@@ -3811,7 +3885,7 @@ async fn test_vector_index_after_data_replacement() {
     let replacement_path = dataset.data_dir().join("replacement.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&replacement_path)
         .await
         .unwrap();

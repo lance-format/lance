@@ -25,15 +25,18 @@ pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
 mod pagination_vector;
+mod partial_state;
 mod plan;
 mod sort_view;
 mod source;
 mod split;
 #[cfg(test)]
 pub mod test_dataset;
+mod total_order;
 mod vector;
 
 pub(crate) use filter_schema::TableFilterSchema;
+pub(crate) use sort_view::bound_sort_input;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use aggregate_split::AggregateSplitPlan;
@@ -51,8 +54,11 @@ pub use pagination::{
     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
     encode_page_token,
 };
+pub use partial_state::{
+    LateMaterialization, PartialScanOptions, scan_partial_state, scan_partial_state_with_options,
+};
 pub use source::TakeOperation;
-pub use split::SplitOptions;
+pub use split::{IndexSplitPolicy, SplitOptions};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -574,6 +580,14 @@ struct ScalarIndexSelection {
     segment_uuids: Option<Arc<HashSet<Uuid>>>,
 }
 
+type FilterFlatKnnInput = dyn Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync;
+
+#[derive(Clone)]
+struct FlatKnnPrefilter {
+    columns: Vec<String>,
+    filter: Arc<FilterFlatKnnInput>,
+}
+
 #[derive(Clone)]
 pub struct Scanner {
     dataset: Arc<Dataset>,
@@ -611,6 +625,8 @@ pub struct Scanner {
 
     /// Optional full text search query
     full_text_query: Option<FullTextSearchQuery>,
+    /// Optional match count for the immediate SHOULD clauses of a root Boolean query.
+    minimum_should_match: Option<usize>,
 
     /// Logical FTS binding, cached independently of the segments searched by a plan.
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
@@ -666,6 +682,8 @@ pub struct Scanner {
     sort_input_batch_bytes: Option<usize>,
 
     nearest: Option<Query>,
+    /// A filter over the rows of a wholly flat vector search, before scoring.
+    flat_knn_prefilter: Option<FlatKnnPrefilter>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,
     probe_params: ProbeParams,
@@ -1514,7 +1532,12 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, false, None)
+                .filtered_read_source(
+                    &mut filter_plan,
+                    scanner.source_projection().unwrap(),
+                    false,
+                    None,
+                )
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())

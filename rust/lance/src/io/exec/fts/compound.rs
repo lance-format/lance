@@ -35,6 +35,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Dataset;
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
+use crate::index::scalar::inverted::resolve_fts_field;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
@@ -343,7 +344,7 @@ impl CompoundQueryExec {
         }
     }
 
-    /// Additional candidate mask in the indices' row-id domain, or `None` for
+    /// Additional candidate mask by dataset row ID, or `None` for
     /// no external restriction. It does not narrow the statistics corpus.
     /// See [`Self`] for a reconstruction example.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
@@ -897,7 +898,9 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     "FTS index for column {column} has no committed segments"
                 ))
             })?;
-            let field_id = dataset.schema().field_id(&column)?;
+            let granularity = first_index.params().get_document_granularity();
+            let field_id =
+                resolve_fts_field(dataset.schema(), &column, granularity)?.final_field_id;
             let tokenizer = first_index.tokenizer();
             let doc_type = tokenizer.doc_type();
             let residual_seed = QueryLocalFtsIndex::try_with_loaded_tokenizer(
@@ -2221,7 +2224,7 @@ impl CrossColumnCompoundQueryExec {
             .map(|selection| (selection.column.as_str(), selection.segments.as_ref()))
     }
 
-    /// Additional candidate restriction in the indices' row-id domain, or
+    /// Additional candidate restriction by dataset row ID, or
     /// `None` for no external mask. Corpus statistics remain independent of it.
     /// See [`Self::column_segments`] for a reconstruction example.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {

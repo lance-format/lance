@@ -83,7 +83,7 @@ async fn declined_fast_preserves_prefilter_readiness(
         partitions: Arc::new(partitions),
         distances: Arc::new(distances),
     };
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.io_stats_incremental();
     let filter = Arc::new(GatedFilter::new(selected.clone()));
     let trace = Arc::new(SearchTrace::default());

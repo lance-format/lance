@@ -190,7 +190,14 @@ An update preserves `_rowid` and `_row_created_at_version`, while advancing `_ro
 
 ## Relationship to Indexes and Compaction
 
-Secondary indexes currently reference physical row addresses. Stable row IDs preserve logical identity for applications, but they do not make index maintenance unnecessary. Compaction still needs to remap or rebuild affected indexes.
+Stable row IDs preserve logical identity for applications, but they do not make index maintenance unnecessary. On a dataset with stable row IDs, what an index stores depends on its type:
+
+- **Scalar and full-text indexes** store row addresses, so compaction has to remap them, as it does on any other dataset. `ZONEMAP` and `BLOOMFILTER` indexes cannot be remapped: after a default compaction they no longer cover the rewritten fragments, and queries scan those fragments until you run `optimize_indices()` or rebuild the index.
+- **Vector indexes** store stable row IDs by default, so compaction does not have to remap them.
+
+Indexes built by Lance releases older than 17 may store stable row IDs whatever their type. To find out what an existing index stores, check `results_are_row_addrs` for each of its segments, as shown in [Inspect Indexes and Index Coverage](indexing.md#inspect-indexes-and-index-coverage).
+
+[Deferred compaction](compaction.md#index-remapping-and-commit-phases) (`compact_files(defer_index_remap=True)`) postpones the remap, but only works when every index stores row addresses and supports the fragment reuse index. A single vector index built with the defaults is enough for it to fail. See [Tables with stable row IDs](performance.md#tables-with-stable-row-ids) for the other requirements, how to rebuild a scalar index that does not qualify, and the effect on older readers.
 
 Use the normal maintenance sequence: compact first, then optimize or rebuild indexes as needed. See [Indexing and Search](indexing.md#index-lifecycle) and [Table Maintenance](read_and_write.md#table-maintenance).
 

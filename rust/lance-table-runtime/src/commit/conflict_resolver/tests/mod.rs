@@ -17,6 +17,8 @@ use crate::caches::DeletionFileKey;
 use crate::commit::CommitBuilder;
 use crate::test_util::test_commit_table as test_dataset;
 
+mod config_over_missing_versions;
+mod config_replacement;
 mod conflicts;
 mod index_and_config;
 mod messages;
@@ -74,7 +76,7 @@ async fn apply_deletion(delete_rows: &[u32], fragment: &mut Fragment, dataset: &
             deletion_file,
             // Reference deletion file should never enter this apply_deletion. So base path is fine.
             &dataset.state.base,
-            dataset.state.object_store.as_ref(),
+            dataset.state.storage.as_ref(),
         )
         .await
         .unwrap()
@@ -89,7 +91,7 @@ async fn apply_deletion(delete_rows: &[u32], fragment: &mut Fragment, dataset: &
         fragment.id,
         dataset.manifest.version,
         &current_deletions,
-        dataset.state.object_store.as_ref(),
+        dataset.state.storage.as_ref(),
         0,
     )
     .await

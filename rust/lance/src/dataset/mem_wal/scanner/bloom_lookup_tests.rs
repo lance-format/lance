@@ -16,7 +16,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::displayable;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use uuid::Uuid;
 
 use super::{LsmDataSourceCollector, LsmPointLookupPlanner, ShardSnapshot};
@@ -86,7 +86,7 @@ async fn build_flushed_fixture_with_bloom_override(
 ) -> FlushedFixture {
     let temp_dir = tempfile::tempdir().unwrap();
     let base_uri = format!("file://{}", temp_dir.path().display());
-    let (store, base_path) = ObjectStore::from_uri(&base_uri).await.unwrap();
+    let (store, base_path) = Storage::from_uri(&base_uri).await.unwrap();
 
     let base_schema = base_batch.schema();
     let base_dataset = write_dataset(&base_uri, base_batch).await;

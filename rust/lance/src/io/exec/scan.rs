@@ -422,7 +422,7 @@ impl LanceStream {
         } else {
             projection.clone()
         };
-        let io_parallelism = dataset.table_state.object_store.io_parallelism();
+        let io_parallelism = dataset.table_state.storage.io_parallelism();
         let frag_parallelism = config
             .fragment_readahead
             .or(*DEFAULT_FRAGMENT_READAHEAD)
@@ -491,7 +491,7 @@ impl LanceStream {
         }
 
         let scan_scheduler = ScanScheduler::new(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             SchedulerConfig::new(config.io_buffer_size),
         );
         // Shared for this scan so every base file reuses one scheduler per base

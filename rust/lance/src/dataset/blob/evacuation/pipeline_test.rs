@@ -18,14 +18,15 @@ use futures::{StreamExt, stream::BoxStream};
 use lance_arrow::BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend, UploadPart,
+};
 use lance_table::format::BasePath;
 use lance_table_runtime::blob::{BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
-use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as DynObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as OSResult, UploadPart, path::Path as ObjPath,
-};
 use rstest::rstest;
 
 use super::*;
@@ -133,30 +134,22 @@ impl PhaseProbe {
 #[derive(Debug)]
 struct PhaseProbeWrapper(Arc<PhaseProbe>);
 
-impl WrappingObjectStore for PhaseProbeWrapper {
+impl BackendWrapper for PhaseProbeWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn DynObjectStore>,
-    ) -> Arc<dyn DynObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(PhaseProbeStore {
             inner: original,
             probe: self.0.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct PhaseProbeStore {
-    inner: Arc<dyn DynObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     probe: Arc<PhaseProbe>,
 }
 
@@ -172,7 +165,7 @@ fn is_data_path(location: &ObjPath) -> bool {
 }
 
 #[async_trait]
-impl DynObjectStore for PhaseProbeStore {
+impl StorageBackend for PhaseProbeStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -223,7 +216,7 @@ impl DynObjectStore for PhaseProbeStore {
             return result;
         }
         if !options.head && location.extension() == Some("blob") {
-            if let Some(GetRange::Bounded(range)) = &options.range {
+            if let Some(range) = &options.range {
                 self.probe
                     .blob_range_lens
                     .lock()
@@ -249,6 +242,14 @@ impl DynObjectStore for PhaseProbeStore {
         self.inner.get_opts(location, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        location: &ObjPath,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, OSResult<ObjPath>>,
@@ -272,6 +273,14 @@ impl DynObjectStore for PhaseProbeStore {
         entries
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjPath>,
+        offset: &ObjPath,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
         if self.probe.enabled.load(Ordering::SeqCst)
             && prefix.is_some_and(|p| p.as_ref().ends_with("_refs/tags"))
@@ -281,8 +290,25 @@ impl DynObjectStore for PhaseProbeStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: RenameOptions,
+    ) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -309,7 +335,7 @@ impl BarrierFailWrapper {
             })
             .await
             .expect("third PUT must be in flight before injecting failure");
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "BarrierFailStore",
                 source: "injected concurrent rewrite error".into(),
             });
@@ -322,12 +348,12 @@ impl BarrierFailWrapper {
     }
 }
 
-impl WrappingObjectStore for BarrierFailWrapper {
+impl BackendWrapper for BarrierFailWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn DynObjectStore>,
-    ) -> Arc<dyn DynObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(BarrierFailStore {
             inner: original,
             state: Arc::new(Self {
@@ -335,19 +361,11 @@ impl WrappingObjectStore for BarrierFailWrapper {
             }),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct BarrierFailStore {
-    inner: Arc<dyn DynObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     state: Arc<BarrierFailWrapper>,
 }
 
@@ -380,7 +398,7 @@ impl MultipartUpload for BarrierFailUpload {
 }
 
 #[async_trait]
-impl DynObjectStore for BarrierFailStore {
+impl StorageBackend for BarrierFailStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -412,6 +430,14 @@ impl DynObjectStore for BarrierFailStore {
         self.inner.get_opts(location, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        location: &ObjPath,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, OSResult<ObjPath>>,
@@ -423,12 +449,37 @@ impl DynObjectStore for BarrierFailStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjPath>,
+        offset: &ObjPath,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: RenameOptions,
+    ) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -669,10 +720,10 @@ async fn evacuation_overlaps_io_across_all_phases_within_store_cap() {
     let probe = PhaseProbe::new(2);
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(4),
                 block_size: Some(64 * 1024),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
             }),
             ..Default::default()
@@ -765,7 +816,7 @@ async fn evacuation_respects_tighter_registered_base_io_parallelism() {
     let base_probe = PhaseProbe::new(2);
     let mut ds = DatasetBuilder::from_uri(primary_dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(16),
                 ..Default::default()
             }),
@@ -773,10 +824,10 @@ async fn evacuation_respects_tighter_registered_base_io_parallelism() {
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(2),
                 block_size: Some(64 * 1024),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(base_probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(base_probe.clone()))],
                 ..Default::default()
             },
         )
@@ -852,10 +903,10 @@ async fn evacuation_coalesces_sparse_pack_gets_and_preserves_pack_rotation(
     let probe = PhaseProbe::new(1);
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 block_size: Some(64 * 1024),
                 io_parallelism: Some(4),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
             }),
             ..Default::default()
@@ -932,10 +983,10 @@ async fn evacuation_streams_oversized_blob_without_coalescing_buffer() {
     let probe = PhaseProbe::new(1);
     let ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 block_size: Some(64 * 1024),
                 io_parallelism: Some(4),
-                object_store_wrapper: Some(Arc::new(PhaseProbeWrapper(probe.clone()))),
+                backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
                 ..Default::default()
             }),
             ..Default::default()
@@ -943,11 +994,8 @@ async fn evacuation_streams_oversized_blob_without_coalescing_buffer() {
         .load()
         .await
         .unwrap();
-    let capped_store = ds
-        .table_state
-        .object_store
-        .with_max_iop_size_for_test(64 * 1024);
-    let mut ds = ds.with_object_store(Arc::new(capped_store), None);
+    let capped_store = ds.table_state.storage.with_max_iop_size_for_test(64 * 1024);
+    let mut ds = ds.with_storage(Arc::new(capped_store), None);
 
     probe.start();
     let metrics = ds
@@ -996,9 +1044,9 @@ async fn evacuation_concurrent_rewrite_failure_reclaims_completed_and_in_flight_
     let arrived = wrapper.arrived.clone();
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(wrapper),
+                backend_wrappers: vec![wrapper],
                 ..Default::default()
             }),
             ..Default::default()

@@ -301,11 +301,14 @@ async fn delete_splits_each_query_page_into_batches_of_25() {
     let first_batch = (1..=25)
         .map(|version| (base_uri.to_string(), version.to_string()))
         .collect::<Vec<_>>();
-    assert_eq!(deleted_keys(&recorded[2].1, table), first_batch);
-    assert_eq!(
+    let mut batches = [
+        deleted_keys(&recorded[2].1, table),
         deleted_keys(&recorded[3].1, table),
-        vec![(base_uri.to_string(), "26".to_string())]
-    );
+    ];
+    // Chunks within a page execute concurrently, so either batch may arrive first.
+    batches.sort_by_key(|batch| std::cmp::Reverse(batch.len()));
+    assert_eq!(batches[0], first_batch);
+    assert_eq!(batches[1], vec![(base_uri.to_string(), "26".to_string())]);
 }
 
 #[tokio::test(start_paused = true)]

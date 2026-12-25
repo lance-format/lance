@@ -16,10 +16,17 @@
 //! Cross-generation only: within-gen dups collapse via the global dedup's
 //! `(generation, freshness)` tiebreaker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
+};
+use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 
 use lance_index::metrics::NoOpMetricsCollector;
@@ -38,7 +45,7 @@ use crate::dataset::mem_wal::index::encode_pk_tuple;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::{Storage, StorageParams, uri_to_url};
 
 /// Use the dataset registry when opening the standalone primary-key BTree.
 static PK_BTREE_REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
@@ -56,7 +63,11 @@ pub enum GenMembership {
         max_visible_row: Option<u64>,
     },
     /// Probe the SSTable's standalone on-disk PK BTree.
-    OnDisk(Arc<dyn ScalarIndex>),
+    OnDisk {
+        index: Arc<dyn ScalarIndex>,
+        /// Backing store I/O parallelism captured when the SSTable was opened.
+        io_parallelism: usize,
+    },
 }
 
 impl GenMembership {
@@ -70,7 +81,7 @@ impl GenMembership {
                 index_store,
                 max_visible_row,
             } => Ok(max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max))),
-            Self::OnDisk(index) => {
+            Self::OnDisk { index, .. } => {
                 let result = index
                     .search(&SargableQuery::Equals(key.clone()), &NoOpMetricsCollector)
                     .await
@@ -96,7 +107,7 @@ impl GenMembership {
                 .iter()
                 .map(|key| max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max)))
                 .collect()),
-            Self::OnDisk(index) => {
+            Self::OnDisk { index, .. } => {
                 // The flushed PK sidecar is always a BTree (built via
                 // `PK_BTREE_REGISTRY`); downcast to reach the batched probe.
                 let btree = index.as_any().downcast_ref::<BTreeIndex>().ok_or_else(|| {
@@ -110,6 +121,25 @@ impl GenMembership {
         }
     }
 
+    /// Synchronously probe an in-memory membership, returning `None` for on-disk SSTables.
+    pub(super) fn contains_in_memory(&self, key: &ScalarValue) -> Option<bool> {
+        match self {
+            Self::InMemory {
+                index_store,
+                max_visible_row,
+            } => Some(max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max))),
+            Self::OnDisk { .. } => None,
+        }
+    }
+
+    /// Backing store I/O parallelism for an on-disk membership, or `None` for in-memory.
+    pub(super) fn io_parallelism(&self) -> Option<usize> {
+        match self {
+            Self::InMemory { .. } => None,
+            Self::OnDisk { io_parallelism, .. } => Some(*io_parallelism),
+        }
+    }
+
     /// Whether this generation has no (visible) membership — used to skip adding
     /// an empty blocked set. An SSTable always has rows (flush rejects
     /// an empty memtable), so it is never empty.
@@ -119,7 +149,7 @@ impl GenMembership {
                 index_store,
                 max_visible_row,
             } => max_visible_row.is_none() || index_store.pk_is_empty(),
-            Self::OnDisk(_) => false,
+            Self::OnDisk { .. } => false,
         }
     }
 }
@@ -143,6 +173,99 @@ pub fn on_disk_pk_key(values: &[ScalarValue]) -> Result<ScalarValue> {
     }
 }
 
+/// Build the probe key for every row of `batch`, using the primary-key column
+/// positions in `pk_indices`, in the index key space of [`on_disk_pk_key`].
+///
+/// A single-column PK is extracted column-wise by its concrete Arrow type
+/// (covering the scalar/string/binary types accepted by `validate_pk_types`),
+/// skipping the per-row `ScalarValue::try_from_array` dispatch and the
+/// single-element `Vec` + redundant key clone. Unsupported types fall back to
+/// `ScalarValue::try_from_array`. A composite PK encodes each row's tuple into
+/// one `Binary` key via a single reused scratch buffer.
+pub fn on_disk_pk_keys(batch: &RecordBatch, pk_indices: &[usize]) -> Result<Vec<ScalarValue>> {
+    if let [col] = pk_indices {
+        return pk_column_values(batch.column(*col).as_ref());
+    }
+    let columns = pk_indices
+        .iter()
+        .map(|&col| pk_column_values(batch.column(col).as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut column_iters = columns.into_iter().map(Vec::into_iter).collect::<Vec<_>>();
+    let mut keys = Vec::with_capacity(batch.num_rows());
+    let mut scratch = Vec::with_capacity(pk_indices.len());
+    for _ in 0..batch.num_rows() {
+        scratch.clear();
+        for iter in &mut column_iters {
+            if let Some(value) = iter.next() {
+                scratch.push(value);
+            }
+        }
+        keys.push(ScalarValue::Binary(Some(encode_pk_tuple(&scratch)?)));
+    }
+    Ok(keys)
+}
+
+/// Extract one column's values as `ScalarValue`s, downcasting once per batch
+/// and dispatching on the concrete Arrow type for the hot PK types.
+fn pk_column_values(array: &dyn Array) -> Result<Vec<ScalarValue>> {
+    macro_rules! primitive {
+        ($ty:ty, $variant:ident) => {
+            if let Some(arr) = array.as_any().downcast_ref::<$ty>() {
+                return Ok(arr.iter().map(ScalarValue::$variant).collect());
+            }
+        };
+    }
+    match array.data_type() {
+        DataType::Int8 => primitive!(Int8Array, Int8),
+        DataType::Int16 => primitive!(Int16Array, Int16),
+        DataType::Int32 => primitive!(Int32Array, Int32),
+        DataType::Int64 => primitive!(Int64Array, Int64),
+        DataType::UInt8 => primitive!(UInt8Array, UInt8),
+        DataType::UInt16 => primitive!(UInt16Array, UInt16),
+        DataType::UInt32 => primitive!(UInt32Array, UInt32),
+        DataType::UInt64 => primitive!(UInt64Array, UInt64),
+        DataType::Boolean => primitive!(BooleanArray, Boolean),
+        DataType::Utf8 => {
+            if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::Utf8(value.map(|s| s.to_owned())))
+                    .collect());
+            }
+        }
+        DataType::LargeUtf8 => {
+            if let Some(arr) = array.as_any().downcast_ref::<LargeStringArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::LargeUtf8(value.map(|s| s.to_owned())))
+                    .collect());
+            }
+        }
+        DataType::Binary => {
+            if let Some(arr) = array.as_any().downcast_ref::<BinaryArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::Binary(value.map(|b| b.to_vec())))
+                    .collect());
+            }
+        }
+        DataType::LargeBinary => {
+            if let Some(arr) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+                return Ok(arr
+                    .iter()
+                    .map(|value| ScalarValue::LargeBinary(value.map(|b| b.to_vec())))
+                    .collect());
+            }
+        }
+        _ => {}
+    }
+    (0..array.len())
+        .map(|row| {
+            ScalarValue::try_from_array(array, row).map_err(|e| Error::invalid_input(e.to_string()))
+        })
+        .collect()
+}
+
 /// Per-source blocked memberships, keyed by `(shard_id, generation)`. Each value
 /// is the memberships of the generations newer than that source.
 pub type SourceBlockLists = HashMap<(Option<Uuid>, LsmGeneration), Vec<GenMembership>>;
@@ -158,15 +281,16 @@ type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
 pub async fn compute_source_block_lists(
     sources: &[LsmDataSource],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
 ) -> Result<SourceBlockLists> {
     // Membership per non-base source, grouped by shard (generations are
     // per-shard, so supersession is within-shard only).
     let mut by_shard: ShardGenSets = HashMap::new();
     let mut has_base = false;
-    // Flushed PK-BTree opens are cold S3 reads; overlap them with
-    // `try_join_all`. Order is irrelevant — gens are sorted per-shard below.
+    // Flushed PK-BTree opens are cold object-store reads; overlap them up to
+    // the tightest backing store's `io_parallelism`.
+    let mut sstable_paths = Vec::new();
     let mut sstable_loads = Vec::new();
     for source in sources {
         match source {
@@ -191,13 +315,22 @@ pub async fn compute_source_block_lists(
                 shard_id,
                 generation,
                 ..
-            } => sstable_loads.push(async move {
-                let index = open_pk_index(path, session, store_params, sstable_cache).await?;
-                Ok::<_, Error>((*shard_id, *generation, GenMembership::OnDisk(index)))
-            }),
+            } => {
+                sstable_paths.push(path.as_str());
+                sstable_loads.push(async move {
+                    let membership =
+                        open_pk_index(path, session, store_params, sstable_cache).await?;
+                    Ok::<_, Error>((*shard_id, *generation, membership))
+                });
+            }
         }
     }
-    for (shard_id, generation, membership) in futures::future::try_join_all(sstable_loads).await? {
+    let open_cap = sstable_open_parallelism(&sstable_paths, session, store_params).await?;
+    let loaded: Vec<_> = futures::stream::iter(sstable_loads)
+        .buffered(open_cap)
+        .try_collect()
+        .await?;
+    for (shard_id, generation, membership) in loaded {
         by_shard
             .entry(shard_id)
             .or_default()
@@ -210,6 +343,12 @@ pub async fn compute_source_block_lists(
     for (shard, mut gens) in by_shard {
         // Newest-first: a gen's blocked list is its own shard's newer gens.
         gens.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+        if let Some(pair) = gens.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::invalid_input(format!(
+                "duplicate LSM sources for shard {} generation {:?}",
+                shard, pair[0].0
+            )));
+        }
         let mut newer: Vec<GenMembership> = Vec::new();
         for (generation, membership) in gens {
             if !newer.is_empty() {
@@ -242,14 +381,15 @@ pub async fn compute_source_block_lists(
 pub async fn fresh_tier_block_list(
     sources: &[LsmDataSource],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
     watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
 ) -> Result<Vec<GenMembership>> {
     // Membership per source, in source order (`None` = skipped). Flushed
-    // PK-BTree opens are cold S3 reads, so collect them tagged with their slot
-    // and overlap with `try_join_all` rather than opening one at a time.
+    // PK-BTree opens are cold object-store reads, so collect them tagged with
+    // their slot and overlap up to the tightest backing store's `io_parallelism`.
     let mut slots: Vec<Option<GenMembership>> = Vec::with_capacity(sources.len());
+    let mut sstable_paths = Vec::new();
     let mut sstable_loads = Vec::new();
     for source in sources {
         match source {
@@ -291,16 +431,22 @@ pub async fn fresh_tier_block_list(
                 } else {
                     let slot = slots.len();
                     slots.push(None);
+                    sstable_paths.push(path.as_str());
                     sstable_loads.push(async move {
-                        let index =
+                        let membership =
                             open_pk_index(path, session, store_params, sstable_cache).await?;
-                        Ok::<_, Error>((slot, GenMembership::OnDisk(index)))
+                        Ok::<_, Error>((slot, membership))
                     });
                 }
             }
         }
     }
-    for (slot, membership) in futures::future::try_join_all(sstable_loads).await? {
+    let open_cap = sstable_open_parallelism(&sstable_paths, session, store_params).await?;
+    let loaded: Vec<_> = futures::stream::iter(sstable_loads)
+        .buffered(open_cap)
+        .try_collect()
+        .await?;
+    for (slot, membership) in loaded {
         slots[slot] = Some(membership);
     }
     Ok(slots
@@ -352,14 +498,51 @@ fn path_cache_uuid(path: &str) -> Uuid {
     Uuid::from_u128(((hi.finish() as u128) << 64) | lo.finish() as u128)
 }
 
+/// Resolve the tightest backing-store `io_parallelism` across all SSTable roots.
+///
+/// Returns `1` for zero or one SSTable so the common single-SSTable path skips
+/// URI parsing and store-registry lookups.
+async fn sstable_open_parallelism(
+    paths: &[&str],
+    session: Option<&Arc<Session>>,
+    store_params: Option<&StorageParams>,
+) -> Result<usize> {
+    if paths.len() <= 1 {
+        return Ok(1);
+    }
+    let registry = session.map(|s| s.store_registry()).unwrap_or_default();
+    let default_params = StorageParams::default();
+    let params = store_params.unwrap_or(&default_params);
+    let mut seen_roots = HashSet::new();
+    let mut cap = usize::MAX;
+    for &path in paths {
+        let url = uri_to_url(path)?;
+        let root = (
+            url.scheme().to_string(),
+            url.host_str().map(str::to_string),
+            url.port(),
+        );
+        if seen_roots.insert(root) {
+            let (store, _) = Storage::from_uri_and_params(registry.clone(), path, params).await?;
+            cap = cap.min(store.io_parallelism().max(1));
+        }
+    }
+    Ok(cap.min(paths.len()).max(1))
+}
+
 async fn open_pk_index(
     path: &str,
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
-) -> Result<Arc<dyn ScalarIndex>> {
+) -> Result<GenMembership> {
     let dataset = open_sstable(path, session, store_params, sstable_cache, None).await?;
-    load_pk_index(&dataset).await
+    let io_parallelism = dataset.table_state.storage.io_parallelism().max(1);
+    let index = load_pk_index(&dataset).await?;
+    Ok(GenMembership::OnDisk {
+        index,
+        io_parallelism,
+    })
 }
 
 /// Open the standalone PK sidecar using the generation's storage and session cache.
@@ -372,7 +555,7 @@ pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn Sc
         .for_index(&path_cache_uuid(dataset.uri()), None);
     let index_dir = dataset.table_state.base.clone().join(PK_INDEX_DIR);
     let store: Arc<dyn ScalarIndexStore> = Arc::new(LanceIndexStore::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         index_dir,
         Arc::new(index_cache.clone()),
     ));
@@ -418,7 +601,7 @@ pub async fn write_pk_sidecar(
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::cache::LanceCache;
     use lance_index::scalar::btree::train_btree_index;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
 
     use crate::dataset::mem_wal::util::pk_index_path;
 
@@ -440,9 +623,9 @@ pub async fn write_pk_sidecar(
         return Ok(());
     }
     let schema = training[0].schema();
-    let (object_store, base_path) = ObjectStore::from_uri(uri).await?;
+    let (storage, base_path) = Storage::from_uri(uri).await?;
     let store = LanceIndexStore::new(
-        object_store,
+        storage,
         pk_index_path(&base_path),
         Arc::new(LanceCache::no_cache()),
     );
@@ -771,7 +954,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_index::scalar::btree::train_btree_index;
         use lance_index::scalar::lance_format::LanceIndexStore;
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
         let batch = RecordBatch::try_new(
@@ -793,9 +976,9 @@ mod tests {
         index.insert(&batch, 0).unwrap();
         index.insert(&batch, 0).unwrap();
         let training = index.pk_training_batches(8192).unwrap();
-        let (object_store, base_path) = ObjectStore::from_uri(&path).await.unwrap();
+        let (storage, base_path) = Storage::from_uri(&path).await.unwrap();
         let store = LanceIndexStore::new(
-            object_store,
+            storage,
             pk_index_path(&base_path),
             Arc::new(LanceCache::no_cache()),
         );
@@ -807,8 +990,7 @@ mod tests {
             .await
             .unwrap();
 
-        let membership =
-            GenMembership::OnDisk(open_pk_index(&path, None, None, None).await.unwrap());
+        let membership = open_pk_index(&path, None, None, None).await.unwrap();
         let keys: Vec<ScalarValue> = ["item:a", "item:b", "item:zzz"]
             .iter()
             .map(|k| ScalarValue::Utf8(Some(k.to_string())))
@@ -877,5 +1059,21 @@ mod tests {
             .await
             .unwrap();
         assert!(blocks(&sets, 5).await);
+    }
+
+    #[tokio::test]
+    async fn compute_source_block_lists_rejects_duplicate_shard_generation() {
+        let shard = Uuid::new_v4();
+        let sources = vec![
+            active_source(shard, 5, &[1, 2]),
+            active_source(shard, 5, &[2, 3]),
+        ];
+        let err = compute_source_block_lists(&sources, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate LSM sources"),
+            "unexpected error: {err}"
+        );
     }
 }

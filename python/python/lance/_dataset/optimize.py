@@ -67,12 +67,14 @@ class DatasetOptimizer:
          * Repacks a fragment's columns into fewer data files, when
            ``max_data_files_per_fragment`` asks for it
 
-        This method preserves the insertion order of the dataset. This may mean
-        it leaves small fragments in the dataset if they are not adjacent to
-        other fragments that need compaction. For example, if you have fragments
-        with row counts 5 million, 100, and 5 million, the middle fragment will
-        not be compacted because the fragments it is adjacent to do not need
-        compaction.
+        Compaction does not guarantee insertion order across the dataset.
+        Each rewrite task preserves the relative order of surviving rows,
+        but rewritten fragments receive new IDs. For example, if fragments
+        0 and 1 merge into fragment 3 and fragment 2 stays unchanged, the
+        manifest lists fragment 2 before fragment 3.
+
+        This method only merges adjacent fragments, so a small fragment may
+        remain unmerged if neither neighbor needs compaction.
 
         The dataset moves to the new version once the compaction commits. If
         another thread is using the dataset at that moment, it stays at its
@@ -138,6 +140,24 @@ class DatasetOptimizer:
         defer_index_remap: bool, optional
             Whether to defer index remapping during compaction. If not specified,
             uses the manifest config value, or False.
+
+            A dataset with stable row IDs can defer remapping only if every index
+            stores row addresses and applies the fragment reuse index. The
+            ``results_are_row_addrs`` flag in the ``segment_formats`` of
+            ``dataset.stats.index_stats(name)`` checks only the first requirement.
+            JSON (even over BTree), FM and MinHash LSH indices block deferred
+            remapping even when this flag is True. Rebuilding the same index
+            type does not help. Vector indices store stable row IDs by default
+            on these datasets.
+
+            If either requirement fails, the error lists the blocking indices.
+            Set ``defer_index_remap=False`` for eager compaction only if there
+            are no pending remaps from an earlier compaction.
+
+            The first deferred compaction on a dataset with stable row IDs also
+            sets a feature flag. Lance releases older than 17 cannot open that
+            version or any later one, even after the fragment reuse index is
+            cleaned up.
         num_threads: int, optional
             The number of threads to use when performing compaction. If not
             specified, defaults to the number of cores on the machine.
@@ -406,6 +426,13 @@ class DatasetOptimizer:
             The number of fragments whose deletion vector moved into the
             manifest. Nothing is committed when it is zero.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+
         Examples
         --------
         >>> import lance
@@ -426,6 +453,7 @@ class DatasetOptimizer:
         self,
         *,
         num_indices_to_merge: Optional[int] = None,
+        segment_size_ratio: Optional[float] = None,
         enable_partition_rebalancing: Optional[bool] = None,
         index_names: Optional[list[str]] = None,
         retrain: Optional[bool] = None,
@@ -458,6 +486,18 @@ class DatasetOptimizer:
             If set to 0, new delta index will be created.
             If set, vector index partitions are only split and joined when
             `enable_partition_rebalancing` is true.
+        segment_size_ratio: optional, float, default None
+            Choose the number of segments to merge by their size, for each
+            index. The oldest segments are left as they are for as long as each
+            covers more than this many times the rows of all newer ones
+            together. The rest is merged; new rows count as the newest segment.
+            With frequent small updates, `1.5` neither rewrites a large segment
+            every time nor lets small ones pile up.
+            A full-text index counts the deleted rows of a segment that stays
+            in its BM25 statistics until the segment is merged.
+            Cannot be combined with `num_indices_to_merge`, `retrain`,
+            `max_rows_to_consolidate`, `segments_to_consolidate` or
+            `max_rows_to_upgrade`.
         enable_partition_rebalancing: optional, bool, default None
             Whether vector index partitions may split and join when
             `num_indices_to_merge` is set. None is the same as False.
@@ -541,6 +581,7 @@ class DatasetOptimizer:
         """
         self._dataset._ds.optimize_indices(
             num_indices_to_merge=num_indices_to_merge,
+            segment_size_ratio=segment_size_ratio,
             enable_partition_rebalancing=enable_partition_rebalancing,
             index_names=index_names,
             retrain=retrain,
@@ -612,6 +653,13 @@ class DatasetOptimizer:
             Config options for automatic cleanup of the dataset.
             If set, dataset's old versions will be automatically
             cleaned up according to this parameter.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
         """
         self._dataset._ds.update_config(
             {
@@ -621,7 +669,15 @@ class DatasetOptimizer:
         )
 
     def disable_auto_cleanup(self, **kwargs):
-        """Disable every automatic cleanup activation form."""
+        """Disable every automatic cleanup activation form.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. If ``retryable``
+            is true, the change may succeed on the latest version. Call
+            :meth:`LanceDataset.checkout_latest` before retrying.
+        """
         config = self._dataset.config()
         keys = [
             "lance.auto_cleanup.interval",

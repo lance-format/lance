@@ -115,6 +115,11 @@ mod posting_list;
 mod posting_prewarm;
 mod posting_reader;
 mod prewarm;
+mod residual_text;
+#[doc(hidden)]
+pub use residual_text::{
+    AdmittedFtsDocument, AdmittedFtsVocabulary, AdmittedResidualDocView, AdmittedResidualScanner,
+};
 mod scan_statistics;
 mod scheduling;
 mod search;

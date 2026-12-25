@@ -129,9 +129,9 @@ pub async fn migrate_fragments(
                     } else {
                         let dataset = dataset.clone();
                         Either::Right(async move {
-                            let object_store = dataset.object_store(file.base_id).await?;
+                            let storage = dataset.storage(file.base_id).await?;
                             let data_dir = dataset.view().data_file_dir_for_base(file.base_id)?;
-                            object_store
+                            storage
                                 .size(&data_dir.join(file.path.clone()))
                                 .map_ok(|size| {
                                     NonZero::new(size).ok_or_else(|| {
@@ -163,7 +163,7 @@ pub async fn migrate_fragments(
                 ..fragment.clone()
             })
         })
-        .buffered(dataset.state.object_store.io_parallelism())
+        .buffered(dataset.state.storage.io_parallelism())
         // Filter out empty fragments
         .try_filter(|frag| futures::future::ready(frag.num_rows().map(|n| n > 0).unwrap_or(false)))
         .boxed();
@@ -308,8 +308,8 @@ pub(super) async fn migrate_indices(
                     .view()
                     .indice_files_dir(index)?
                     .join(index.uuid.to_string());
-                let object_store = dataset.object_store(index.base_id).await?;
-                list_index_files_with_sizes(&object_store, &index_dir).await
+                let storage = dataset.storage(index.base_id).await?;
+                list_index_files_with_sizes(&storage, &index_dir).await
             }
             .await;
             match result {

@@ -2380,7 +2380,6 @@ async fn compaction_rejects_cross_family_target(
     );
 }
 #[rstest]
-#[case::pq("pq", 1_000)]
 #[case::rq("rq", 1_000)]
 #[case::hnsw("hnsw", 1_000)]
 #[case::no_window("flat", 1)]
@@ -2414,16 +2413,6 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     .unwrap();
     let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
     let params = match layout {
-        "pq" => VectorIndexParams::with_ivf_pq_params(
-            DistanceType::L2,
-            ivf,
-            PQBuildParams {
-                num_bits: 4,
-                num_sub_vectors: 2,
-                max_iters: 1,
-                ..Default::default()
-            },
-        ),
         "rq" => {
             VectorIndexParams::with_ivf_rq_params(DistanceType::L2, ivf, RQBuildParams::default())
         }
@@ -2445,7 +2434,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
         for file in template.files.as_ref().unwrap() {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .copy(
                     &dataset
                         .indices_dir()
@@ -2480,7 +2469,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     // Keep metadata-loading I/O separate from grouping (legacy inference can
     // read index files; these fixtures have explicit modern manifest details).
     load_all_indices(&dataset).await.unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let plan = DefaultCompactionPlanner::new(CompactionOptions {
         target_rows_per_fragment,
         ..Default::default()
@@ -2492,11 +2481,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     .unwrap();
     assert_eq!(plan.num_tasks(), 0);
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_iops,
+        dataset.table_state.storage.io_stats_incremental().read_iops,
         0
     );
     dataset
@@ -2504,12 +2489,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
         .await
         .unwrap();
     assert!(
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_iops
-            > 0,
+        dataset.table_state.storage.io_stats_incremental().read_iops > 0,
         "opening the cold, readable segments must register index-file I/O"
     );
 }

@@ -1284,6 +1284,13 @@ fn test_malformed_header_does_not_size_an_allocation() {
         Err(Error::InvalidEOF)
     ));
 
+    // A JSONPath range must not be expanded to the claimed length either.
+    let path = parse_json_path(b"$[0 to last]").unwrap();
+    assert!(matches!(
+        Selector::new(array.as_raw()).select_values(&path),
+        Err(Error::InvalidJsonb)
+    ));
+
     let largest = crate::largest_allocation();
     assert!(
         largest < 1 << 20,
@@ -1356,4 +1363,247 @@ fn test_truncated_payload_is_rejected() {
             );
         }
     }
+}
+
+/// Nested container deserializers (`seq`, `map`, `struct`, `enum`) must verify
+/// that `current_jentry` is a `CONTAINER_TAG` instead of blindly reading a
+/// header from a scalar payload or from the next sibling element.
+#[test]
+fn test_deserialize_nested_containers_reject_non_container_jentries() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Inner {
+        k: bool,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    enum TaggedEnum {
+        Unit,
+        #[serde(rename = "k")]
+        K(bool),
+        Seq(Vec<i32>),
+        Map(BTreeMap<String, i32>),
+        Tuple(i32, String),
+        Struct {
+            x: i32,
+        },
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct OuterMap {
+        a: BTreeMap<String, bool>,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct OuterStruct {
+        a: Inner,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct OuterEnum {
+        a: TaggedEnum,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct OuterSeq {
+        a: Vec<i32>,
+    }
+
+    // Valid JSON string whose raw UTF-8 bytes match an encoded JSONB object `{"k": true}`:
+    // 0x40000001 (OBJECT len=1), 0x10000001 (STRING len=1), 0x40000000 (TRUE), b'k'.
+    let smuggled_obj =
+        r#"{"a":"\u0040\u0000\u0000\u0001\u0010\u0000\u0000\u0001\u0040\u0000\u0000\u0000k"}"#
+            .parse::<OwnedJsonb>()
+            .unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<OuterMap>(&smuggled_obj.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<OuterStruct>(&smuggled_obj.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<OuterEnum>(&smuggled_obj.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+
+    // A string key whose bytes match an empty OBJECT header must not deserialize as a map key.
+    let smuggled_key = r#"{"@\u0000\u0000\u0000":1}"#.parse::<OwnedJsonb>().unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<BTreeMap<BTreeMap<String, i32>, i32>>(&smuggled_key.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+
+    // Zero-byte scalars before a sibling container must not steal the sibling's header.
+    for json in ["[null,[1,2]]", "[true,[1,2]]", "[false,[1,2]]"] {
+        let owned = json.parse::<OwnedJsonb>().unwrap();
+        assert!(
+            matches!(
+                from_raw_jsonb::<(Vec<i32>,)>(&owned.as_raw()),
+                Err(Error::UnexpectedType)
+            ),
+            "{json}"
+        );
+    }
+    let null_before_obj = r#"[null,{"k":true}]"#.parse::<OwnedJsonb>().unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<(BTreeMap<String, bool>,)>(&null_before_obj.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+    let null_before_enum = r#"[null,{"Unit":null}]"#.parse::<OwnedJsonb>().unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<(TaggedEnum,)>(&null_before_enum.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+    let bool_before_seq = "[true,[1,2]]".parse::<OwnedJsonb>().unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<(Option<Vec<i32>>, Vec<i32>)>(&bool_before_seq.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+
+    // All scalar JEntry tags inside an object must report UnexpectedType for container fields.
+    let scalars = [
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Number(Number::Int64(7)),
+        Value::String(Cow::Borrowed("hi")),
+        Value::Binary(b"abcd"),
+    ];
+    for scalar in scalars {
+        let mut obj = BTreeMap::new();
+        obj.insert("a".to_string(), scalar);
+        let bytes = Value::Object(obj).to_vec();
+        let raw = RawJsonb::new(&bytes);
+        assert!(matches!(
+            from_raw_jsonb::<OuterSeq>(&raw),
+            Err(Error::UnexpectedType)
+        ));
+        assert!(matches!(
+            from_raw_jsonb::<OuterMap>(&raw),
+            Err(Error::UnexpectedType)
+        ));
+        assert!(matches!(
+            from_raw_jsonb::<OuterEnum>(&raw),
+            Err(Error::UnexpectedType)
+        ));
+    }
+
+    // Undefined JEntry type code (0b111) inside an array/object must report InvalidJsonb.
+    let undefined_in_array = OwnedJsonb::from(vec![0x80, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00]);
+    assert!(matches!(
+        from_raw_jsonb::<Vec<Vec<i32>>>(&undefined_in_array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<Vec<BTreeMap<String, i32>>>(&undefined_in_array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<Vec<TaggedEnum>>(&undefined_in_array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // A malformed CONTAINER_TAG with length < 4 must not steal the following sibling container.
+    let short_container_before_sibling = OwnedJsonb::from(vec![
+        0x80, 0x00, 0x00, 0x02, // ARRAY len=2
+        0x50, 0x00, 0x00, 0x00, // elem 0: CONTAINER len=0 (invalid)
+        0x50, 0x00, 0x00, 0x04, // elem 1: CONTAINER len=4
+        0x80, 0x00, 0x00, 0x00, // elem 1 payload: empty ARRAY
+    ]);
+    assert!(matches!(
+        from_raw_jsonb::<(Vec<i32>,)>(&short_container_before_sibling.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<serde_json::Value>(&short_container_before_sibling.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // Enum variants must also reject undefined JEntry tags and malformed container headers.
+    let enum_undefined_unit = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, // OBJECT len=1
+        0x10, 0x00, 0x00, 0x04, // key: STRING len=4
+        0x70, 0x00, 0x00, 0x00, // value: undefined tag 0b111
+        b'U', b'n', b'i', b't',
+    ]);
+    assert!(matches!(
+        from_raw_jsonb::<TaggedEnum>(&enum_undefined_unit.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    let enum_invalid_struct_header = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, // OBJECT len=1
+        0x10, 0x00, 0x00, 0x06, // key: STRING len=6
+        0x50, 0x00, 0x00, 0x04, // value: CONTAINER len=4
+        b'S', b't', b'r', b'u', b'c', b't', 0xE0, 0x00, 0x00, 0x00, // invalid header tag
+    ]);
+    assert!(matches!(
+        from_raw_jsonb::<TaggedEnum>(&enum_invalid_struct_header.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // Option<container> must preserve current_jentry across the null check.
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct OuterOptMap {
+        a: Option<BTreeMap<String, bool>>,
+    }
+    assert!(matches!(
+        from_raw_jsonb::<OuterOptMap>(&smuggled_obj.as_raw()),
+        Err(Error::UnexpectedType)
+    ));
+    let opt_present = r#"{"a":{"k":true}}"#.parse::<OwnedJsonb>().unwrap();
+    assert_eq!(
+        from_raw_jsonb::<OuterOptMap>(&opt_present.as_raw()).unwrap(),
+        OuterOptMap {
+            a: Some(BTreeMap::from([("k".to_string(), true)])),
+        }
+    );
+    let opt_null = r#"{"a":null}"#.parse::<OwnedJsonb>().unwrap();
+    assert_eq!(
+        from_raw_jsonb::<OuterOptMap>(&opt_null.as_raw()).unwrap(),
+        OuterOptMap { a: None }
+    );
+
+    // Nested tuple with extra elements must not silently drop trailing elements or corrupt siblings.
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct WithTuple {
+        a: (i32,),
+        b: i32,
+    }
+    let extra_tuple_elem = r#"{"a":[1,2],"b":3}"#.parse::<OwnedJsonb>().unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<WithTuple>(&extra_tuple_elem.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    let extra_enum_tuple = r#"{"Tuple":[1,"x",99]}"#.parse::<OwnedJsonb>().unwrap();
+    assert!(matches!(
+        from_raw_jsonb::<TaggedEnum>(&extra_enum_tuple.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // Valid nested containers, options, and all enum variants must still deserialize cleanly.
+    let null_option_seq = "[null,[1,2]]".parse::<OwnedJsonb>().unwrap();
+    assert_eq!(
+        from_raw_jsonb::<(Option<Vec<i32>>, Vec<i32>)>(&null_option_seq.as_raw()).unwrap(),
+        (None, vec![1, 2])
+    );
+    let nested_vecs = "[[],[1,2],[]]".parse::<OwnedJsonb>().unwrap();
+    assert_eq!(
+        from_raw_jsonb::<Vec<Vec<i32>>>(&nested_vecs.as_raw()).unwrap(),
+        vec![vec![], vec![1, 2], vec![]]
+    );
+    let nested_enums = r#"[{"Unit":null},{"k":true},{"Seq":[1,2]},{"Map":{"m":3}},{"Tuple":[4,"ok"]},{"Struct":{"x":5}}]"#
+        .parse::<OwnedJsonb>()
+        .unwrap();
+    assert_eq!(
+        from_raw_jsonb::<Vec<TaggedEnum>>(&nested_enums.as_raw()).unwrap(),
+        vec![
+            TaggedEnum::Unit,
+            TaggedEnum::K(true),
+            TaggedEnum::Seq(vec![1, 2]),
+            TaggedEnum::Map(BTreeMap::from([("m".to_string(), 3)])),
+            TaggedEnum::Tuple(4, "ok".to_string()),
+            TaggedEnum::Struct { x: 5 },
+        ]
+    );
 }

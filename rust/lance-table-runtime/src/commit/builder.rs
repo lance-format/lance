@@ -8,7 +8,8 @@ use std::time::Duration;
 use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
     ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
@@ -18,7 +19,6 @@ use lance_table::io::commit::{
     commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction};
-use object_store::path::Path;
 use tracing::info;
 use url::Url;
 
@@ -32,11 +32,13 @@ use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::transaction::{
     ConcurrentVersion, check_versions_since_read, commit_attempt_budget,
-    ensure_prepared_on_published,
+    ensure_branch_exists_after_publish, ensure_prepared_on_published,
+    map_branch_error_after_publish,
 };
 use super::{
-    CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, ReclaimOnLoss, commit_transaction,
+    CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitStats,
+    CommitTransactionOptions, ManifestPublication, ReadSnapshot, ReclaimOnLoss,
+    commit_transaction_with_stats,
 };
 
 /// The table snapshot or URI to commit to.
@@ -149,10 +151,10 @@ pub struct CommitBuilder<'a> {
     manifest_config: ManifestBuildConfig,
     commit_handler: Option<Arc<dyn CommitHandler>>,
     initial_insert_mode: Option<WriteMode>,
-    store_params: Option<ObjectStoreParams>,
-    base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
-    object_store: Option<Arc<ObjectStore>>,
-    source_store: Option<Arc<ObjectStore>>,
+    store_params: Option<StorageParams>,
+    base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
+    storage: Option<Arc<Storage>>,
+    source_store: Option<Arc<Storage>>,
     session: Option<Arc<TableSession>>,
     detached: bool,
     commit_config: CommitConfig,
@@ -169,6 +171,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    read_snapshot: Option<ReadSnapshot>,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
@@ -192,7 +195,7 @@ impl<'a> CommitBuilder<'a> {
             initial_insert_mode: None,
             store_params: None,
             base_store_params: None,
-            object_store: None,
+            storage: None,
             source_store: None,
             session: None,
             detached: false,
@@ -208,11 +211,13 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            read_snapshot: None,
             pending_data_uploads: None,
         }
     }
 
-    pub(crate) fn with_pending_data_uploads(
+    #[doc(hidden)]
+    pub fn with_pending_data_uploads(
         mut self,
         pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Self {
@@ -291,8 +296,8 @@ impl<'a> CommitBuilder<'a> {
     }
 
     /// Pass an object store to use.
-    pub fn with_object_store(mut self, object_store: Arc<ObjectStore>) -> Self {
-        self.object_store = Some(object_store);
+    pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
+        self.storage = Some(storage);
         self
     }
 
@@ -305,7 +310,7 @@ impl<'a> CommitBuilder<'a> {
     /// store, the source URI is opened with its own provider defaults. Supply
     /// the source store whenever it needs custom configuration, even when both
     /// URIs share an authority.
-    pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
+    pub fn with_source_store(mut self, source_store: Arc<Storage>) -> Self {
         self.source_store = Some(source_store);
         self
     }
@@ -361,7 +366,7 @@ impl<'a> CommitBuilder<'a> {
     /// Pass store parameters to use for the dataset.
     ///
     /// If an object store is passed, these parameters will be ignored.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(store_params);
         self
     }
@@ -370,7 +375,7 @@ impl<'a> CommitBuilder<'a> {
     /// and retain them on the committed handle.
     pub fn with_base_store_params(
         mut self,
-        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+        base_store_params: Option<HashMap<String, StorageParams>>,
     ) -> Self {
         self.base_store_params = base_store_params
             .filter(|params| !params.is_empty())
@@ -657,6 +662,46 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Commit only to the table and branch that `snapshot` was read from.
+    ///
+    /// A transaction names the version it read by number. If the table or branch
+    /// was deleted and recreated since, that number can name a version the writer
+    /// never saw. With a snapshot, the commit then fails. Versions committed since
+    /// the snapshot are handled as in any other commit.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::DatasetNotFound`] if the table was deleted or recreated, or
+    ///   [`Error::RefConflict`] if only one of the two tables has a table UUID.
+    /// - [`Error::RefNotFound`] if the branch was deleted or recreated. This includes
+    ///   a branch that was deleted with its table.
+    /// - [`Error::VersionNotFound`] if the version that was read was removed. If the
+    ///   table has no table UUID, this can also mean that it was recreated.
+    /// - [`Error::InvalidInput`] if the transaction read another version, or the
+    ///   destination is another branch.
+    /// - [`Error::NotSupported`] for [`Self::with_detached`], [`Self::execute_batch`]
+    ///   and [`Self::execute_with_decision`].
+    ///
+    /// Storage cannot check the history and write the manifest in one step. If the
+    /// branch is recreated between the two, the version can be written although the
+    /// commit returns [`Error::RefNotFound`]. If the table is recreated between
+    /// the two, a commit to the main branch can succeed.
+    ///
+    /// See [`Table::read_snapshot`] for an example.
+    pub fn with_read_snapshot(mut self, snapshot: ReadSnapshot) -> Self {
+        self.read_snapshot = Some(snapshot);
+        self
+    }
+
+    fn refuse_read_snapshot(&self, commit: &str) -> Result<()> {
+        if self.read_snapshot.is_some() {
+            return Err(Error::not_supported(format!(
+                "{commit} does not support a read snapshot"
+            )));
+        }
+        Ok(())
+    }
+
     /// Use the supplied user index implementation during this commit.
     pub fn with_index_hook(mut self, hook: Arc<dyn CommitIndexHook>) -> Self {
         self.index_hook = Some(hook);
@@ -717,7 +762,7 @@ impl<'a> CommitBuilder<'a> {
             table.state.clear_loaded_index_metadata();
             table
                 .refs
-                .rebind(table.state.object_store.clone(), handler.clone());
+                .rebind(table.state.storage.clone(), handler.clone());
         }
         Ok(table)
     }
@@ -726,6 +771,7 @@ impl<'a> CommitBuilder<'a> {
     /// that returns without submitting a transaction.
     #[doc(hidden)]
     pub async fn decision_table(&self) -> Result<Table> {
+        self.refuse_read_snapshot("execute_with_decision")?;
         let CommitDestination::Table(table) = &self.dest else {
             return Err(Error::invalid_input(
                 "execute_with_decision requires a Table destination",
@@ -782,6 +828,15 @@ impl<'a> CommitBuilder<'a> {
         self.execute_with_lifecycle(transaction, None).await
     }
 
+    /// [`Self::execute`], also returning what the conflict resolver counted for
+    /// this commit.
+    pub async fn execute_with_stats(
+        self,
+        transaction: Transaction,
+    ) -> Result<(Table, CommitStats)> {
+        self.execute_commit(transaction, None, None, None).await
+    }
+
     #[doc(hidden)]
     pub async fn execute_with_lifecycle(
         self,
@@ -789,6 +844,18 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<Table> {
         self.execute_with_publication(transaction, lifecycle, None)
+            .await
+    }
+
+    /// [`Self::execute_with_lifecycle`], also returning what the conflict
+    /// resolver counted for this commit.
+    #[doc(hidden)]
+    pub async fn execute_with_lifecycle_and_stats(
+        self,
+        transaction: Transaction,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
+    ) -> Result<(Table, CommitStats)> {
+        self.execute_commit(transaction, lifecycle, None, None)
             .await
     }
 
@@ -802,6 +869,7 @@ impl<'a> CommitBuilder<'a> {
     ) -> Result<Table> {
         self.execute_commit(transaction, Some(lifecycle), None, Some(source))
             .await
+            .map(|(table, _)| table)
     }
 
     pub(crate) async fn execute_with_publication(
@@ -812,6 +880,7 @@ impl<'a> CommitBuilder<'a> {
     ) -> Result<Table> {
         self.execute_commit(transaction, lifecycle, publication, None)
             .await
+            .map(|(table, _)| table)
     }
 
     async fn execute_commit(
@@ -820,11 +889,14 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         mut publication: Option<&mut ManifestPublication>,
         source_table: Option<&Table>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         let timeout = self.timeout;
         if let Some(t) = timeout
             && t.is_zero()
         {
+            if let Some(pending) = &self.pending_data_uploads {
+                let _ = pending.wait_all().await;
+            }
             if self.append_idempotency_property.is_none()
                 && let Some(artifacts) = self.artifacts.take()
                 && let Some((store, base)) = self.resolve_early_cleanup_target().await
@@ -869,13 +941,13 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
-    async fn resolve_early_cleanup_target(&self) -> Option<(Arc<ObjectStore>, Path)> {
+    async fn resolve_early_cleanup_target(&self) -> Option<(Arc<Storage>, Path)> {
         if let Some(table) = self.dest.table() {
-            return Some((table.state.object_store.clone(), table.state.base.clone()));
+            return Some((table.state.storage.clone(), table.state.base.clone()));
         }
-        if let (CommitDestination::Uri(uri), Some(store)) = (&self.dest, &self.object_store) {
+        if let (CommitDestination::Uri(uri), Some(store)) = (&self.dest, &self.storage) {
             let session = self.session.clone().unwrap_or_default();
-            if let Ok(base) = ObjectStore::extract_path_from_uri(session.store_registry(), uri) {
+            if let Ok(base) = Storage::extract_path_from_uri(session.store_registry(), uri) {
                 return Some((store.clone(), base));
             }
         }
@@ -888,7 +960,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         // Keyed idempotent appends may replay files already published by an
         // earlier attempt, so `NotPublished` on this call never proves those
         // files are unreferenced.
@@ -902,7 +974,8 @@ impl<'a> CommitBuilder<'a> {
         } else {
             None
         };
-        let mut resolved_target: Option<(Arc<ObjectStore>, Path)> = None;
+        let pending_for_cleanup = self.pending_data_uploads.clone();
+        let mut resolved_target: Option<(Arc<Storage>, Path)> = None;
         let result = self
             .execute_attempt(
                 transaction,
@@ -917,6 +990,9 @@ impl<'a> CommitBuilder<'a> {
             && let Some(artifacts) = artifacts
             && let Some((store, base)) = resolved_target.or(early_target)
         {
+            if let Some(pending) = &pending_for_cleanup {
+                let _ = pending.wait_all().await;
+            }
             artifacts.reclaim(store.as_ref(), &base).await;
         }
         result
@@ -928,8 +1004,8 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
-        resolved_target: &mut Option<(Arc<ObjectStore>, Path)>,
-    ) -> Result<Table> {
+        resolved_target: &mut Option<(Arc<Storage>, Path)>,
+    ) -> Result<(Table, CommitStats)> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
         {
@@ -951,6 +1027,18 @@ impl<'a> CommitBuilder<'a> {
             ));
         }
         ensure_prepared_on_published(&transaction)?;
+        if self.detached {
+            self.refuse_read_snapshot("a detached commit")?;
+        }
+        if let Some(snapshot) = &self.read_snapshot
+            && snapshot.version() != transaction.read_version
+        {
+            return Err(Error::invalid_input(format!(
+                "the read snapshot is of version {}, but the transaction read version {}",
+                snapshot.version(),
+                transaction.read_version
+            )));
+        }
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
             lifecycle,
@@ -1020,16 +1108,16 @@ impl<'a> CommitBuilder<'a> {
         // Store used to read the source manifest for a clone (see with_source_store).
         let source_store = self.source_store.clone();
 
-        let (object_store, base_path, commit_handler) = match &self.dest {
+        let (storage, base_path, commit_handler) = match &self.dest {
             CommitDestination::Table(dataset) => (
-                dataset.state.object_store.clone(),
+                dataset.state.storage.clone(),
                 dataset.state.base.clone(),
                 dataset
                     .state
                     .resolve_commit_handler(self.commit_handler.as_ref())?,
             ),
             CommitDestination::Uri(uri) => {
-                let commit_handler = match (&self.object_store, &self.commit_handler) {
+                let commit_handler = match (&self.storage, &self.commit_handler) {
                     // Insert supplies a store and its already resolved handler.
                     (Some(_), Some(handler)) => Some(handler.clone()),
                     (_, handler) => {
@@ -1049,13 +1137,13 @@ impl<'a> CommitBuilder<'a> {
                         }
                     }
                 };
-                let (object_store, base_path) = if let Some(passed_store) = self.object_store {
+                let (storage, base_path) = if let Some(passed_store) = self.storage {
                     (
                         passed_store,
-                        ObjectStore::extract_path_from_uri(session.store_registry(), uri)?,
+                        Storage::extract_path_from_uri(session.store_registry(), uri)?,
                     )
                 } else {
-                    ObjectStore::from_uri_and_params(
+                    Storage::from_uri_and_params(
                         session.store_registry(),
                         uri,
                         &self.store_params.clone().unwrap_or_default(),
@@ -1065,14 +1153,13 @@ impl<'a> CommitBuilder<'a> {
                 let commit_handler = match commit_handler {
                     Some(handler) => handler,
                     None => {
-                        commit_handler_from_url_and_store(uri, &self.store_params, &object_store)
-                            .await?
+                        commit_handler_from_url_and_store(uri, &self.store_params, &storage).await?
                     }
                 };
-                (object_store, base_path, commit_handler)
+                (storage, base_path, commit_handler)
             }
         };
-        *resolved_target = Some((object_store.clone(), base_path.clone()));
+        *resolved_target = Some((storage.clone(), base_path.clone()));
 
         // Validation must see the same per-base bindings as the returned table.
         if let CommitDestination::Table(dataset) = &mut self.dest
@@ -1081,7 +1168,7 @@ impl<'a> CommitBuilder<'a> {
             let state = &mut Arc::make_mut(dataset).state;
             let params = state.base_store_params.get_or_insert_with(Default::default);
             Arc::make_mut(params).extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-            state.clear_base_object_stores();
+            state.clear_base_stores();
         }
         let dest = match &self.dest {
             CommitDestination::Table(dataset) => {
@@ -1125,6 +1212,17 @@ impl<'a> CommitBuilder<'a> {
                     Err(e) => return Err(e),
                 }
             }
+        };
+
+        let dest = match (&self.read_snapshot, dest) {
+            (Some(snapshot), CommitDestination::Table(table)) => {
+                let table = snapshot.checkout(&table, storage.clone()).await?;
+                CommitDestination::Table(Arc::new(table))
+            }
+            (Some(snapshot), CommitDestination::Uri(uri)) => {
+                return Err(snapshot.missing_destination(uri));
+            }
+            (None, dest) => dest,
         };
 
         // Insert stages an Overwrite transaction when the destination is missing.
@@ -1204,12 +1302,16 @@ impl<'a> CommitBuilder<'a> {
             manifest_config
         };
 
+        let mut commit_stats = CommitStats::default();
         let (manifest, manifest_location) = if let Some(dataset) = dest.table() {
             if self.detached {
                 if matches!(manifest_naming_scheme, ManifestNamingScheme::V1) {
                     return Err(Error::not_supported_source(
                         "detached commits cannot be used with v1 manifest paths".into(),
                     ));
+                }
+                if let Some(pending) = &self.pending_data_uploads {
+                    pending.wait_all().await?;
                 }
                 let mut options = CommitTransactionOptions::new(
                     &manifest_config,
@@ -1220,7 +1322,7 @@ impl<'a> CommitBuilder<'a> {
                 options.publication = Some(publication);
                 commit_detached_transaction(
                     dataset,
-                    object_store.as_ref(),
+                    storage.as_ref(),
                     commit_handler.as_ref(),
                     &transaction,
                     options,
@@ -1239,20 +1341,28 @@ impl<'a> CommitBuilder<'a> {
                 .with_pending_data_uploads(self.pending_data_uploads.clone())
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
-                .with_append_idempotency_key(append_idempotency_key);
+                .with_append_idempotency_key(append_idempotency_key)
+                .with_read_snapshot(self.read_snapshot.as_ref());
                 options.publication = Some(publication);
+                // Catalog binding and read-snapshot checkout can replace the
+                // caller's handle with the predecessor of the new commit.
+                if matches!(transaction.operation, Operation::Restore { .. }) {
+                    options.restore_source = self.dest.table();
+                }
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }
-                commit_transaction(
+                let (manifest, location, stats) = commit_transaction_with_stats(
                     dataset,
-                    object_store.as_ref(),
+                    storage.as_ref(),
                     commit_handler.as_ref(),
                     &transaction,
                     options,
                     hooks,
                 )
-                .await?
+                .await?;
+                commit_stats = stats;
+                (manifest, location)
             }
         } else if self.detached {
             // I think we may eventually want this, and we can probably handle it, but leaving a TODO for now
@@ -1260,8 +1370,11 @@ impl<'a> CommitBuilder<'a> {
                 "detached commits cannot currently be used to create new datasets".into(),
             ));
         } else {
+            if let Some(pending) = &self.pending_data_uploads {
+                pending.wait_all().await?;
+            }
             commit_new_dataset_with_publication(
-                object_store.as_ref(),
+                storage.as_ref(),
                 source_store.as_deref(),
                 &commit_handler,
                 &base_path,
@@ -1299,11 +1412,11 @@ impl<'a> CommitBuilder<'a> {
                 if !Arc::ptr_eq(&committed.state.session, &session) {
                     committed.state.set_session(session);
                 }
-                Ok(committed)
+                Ok((committed, commit_stats))
             }
             CommitDestination::Uri(uri) => {
                 let refs = Refs::new(
-                    object_store.clone(),
+                    storage.clone(),
                     commit_handler.clone(),
                     BranchLocation {
                         path: base_path.clone(),
@@ -1312,17 +1425,20 @@ impl<'a> CommitBuilder<'a> {
                     },
                 );
                 let branch_identifier = if let Some(dataset) = dest.table() {
-                    dataset.view().ensure_branch_exists().await?;
+                    ensure_branch_exists_after_publish(dataset, manifest.version).await?;
                     dataset.state.branch_identifier.clone()
                 } else {
                     Arc::new(
                         refs.branches()
                             .get_identifier(manifest.branch.as_deref())
-                            .await?,
+                            .await
+                            .map_err(|error| {
+                                map_branch_error_after_publish(manifest.version, error)
+                            })?,
                     )
                 };
                 let table_state = TableState::new(
-                    object_store,
+                    storage,
                     base_path,
                     uri.to_string(),
                     &manifest,
@@ -1335,7 +1451,10 @@ impl<'a> CommitBuilder<'a> {
                     self.store_params.clone(),
                     self.base_store_params.clone(),
                 );
-                Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
+                Ok((
+                    Table::from_parts(table_state, Arc::new(manifest), refs),
+                    commit_stats,
+                ))
             }
         }
     }
@@ -1365,6 +1484,7 @@ impl<'a> CommitBuilder<'a> {
         transactions: Vec<Transaction>,
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<BatchCommitResult> {
+        self.refuse_read_snapshot("execute_batch")?;
         if transactions.is_empty() {
             return Err(Error::invalid_input_source(
                 "No transactions to commit".into(),
@@ -1532,33 +1652,21 @@ where
 pub async fn resolve_commit_handler(
     uri: &str,
     commit_handler: Option<Arc<dyn CommitHandler>>,
-    store_options: &Option<ObjectStoreParams>,
+    store_params: &Option<StorageParams>,
 ) -> Result<Arc<dyn CommitHandler>> {
-    match validate_commit_handler_override(uri, commit_handler, store_options)? {
+    match validate_commit_handler_override(uri, commit_handler, store_params)? {
         Some(handler) => Ok(handler),
-        None => commit_handler_from_url(uri, store_options).await,
+        None => commit_handler_from_url(uri, store_params).await,
     }
 }
 
 pub fn validate_commit_handler_override(
     uri: &str,
     commit_handler: Option<Arc<dyn CommitHandler>>,
-    store_options: &Option<ObjectStoreParams>,
+    _store_params: &Option<StorageParams>,
 ) -> Result<Option<Arc<dyn CommitHandler>>> {
     match commit_handler {
-        None => {
-            #[allow(deprecated)]
-            if store_options
-                .as_ref()
-                .map(|opts| opts.object_store.is_some())
-                .unwrap_or_default()
-            {
-                return Err(Error::invalid_input(
-                    "when creating a dataset with a custom object store the commit_handler must also be specified",
-                ));
-            }
-            Ok(None)
-        }
+        None => Ok(None),
         Some(commit_handler) => {
             if uri.starts_with("s3+ddb") {
                 Err(Error::invalid_input(

@@ -54,7 +54,7 @@ impl FileFragment {
             if projected.peek().is_none() {
                 continue;
             }
-            let Some(store) = storage.resolved_object_store(file.base_id, bases) else {
+            let Some(store) = storage.resolved_storage(file.base_id, bases) else {
                 continue;
             };
             let Ok(directory) = storage.data_file_dir_for_base(file.base_id, bases) else {
@@ -62,7 +62,7 @@ impl FileFragment {
             };
             let cache = storage
                 .metadata_cache
-                .file_metadata_cache(&file.path_in(directory, &store));
+                .data_file_metadata_cache(&store.store_prefix, &file.path_in(directory, &store));
             for key in projected {
                 if let Some(width) = cache.try_get_immediate_with_key(key) {
                     widths.insert_projection(key.0.clone(), width.0);

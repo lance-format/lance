@@ -24,6 +24,8 @@ type DataFileIdentity = (Option<u32>, String);
 /// Overwrite assigns new IDs to every field, except that a new table keeps the
 /// IDs its fields carry. Merge matches fields by name and type, not positional
 /// Arrow IDs.
+/// Fragments of an Overwrite may also have been staged as appends, which use the
+/// table's own field IDs; those are matched to the new schema by name.
 /// Project may use explicit IDs for renames; its conversion must leave missing
 /// IDs unassigned. New file mappings follow the resolved schema; retained files
 /// are unchanged. Call this at the conversion boundary, before committing the
@@ -40,6 +42,14 @@ pub fn resolve_arrow_field_ids(
     manifest: Option<&Manifest>,
     operation: &mut Operation,
 ) -> Result<()> {
+    if let Some(manifest) = manifest
+        && let Operation::Overwrite {
+            schema, fragments, ..
+        } = operation
+    {
+        resolve_append_staged_field_ids(&manifest.schema, schema, fragments)?;
+    }
+
     if manifest.is_some_and(|manifest| !manifest.uses_non_reusable_field_ids()) {
         match operation {
             Operation::Overwrite { schema, .. }
@@ -216,6 +226,176 @@ fn canonicalize_raw_project_schema(manifest: &Manifest, schema: &mut Schema) -> 
     schema.validate()?;
     schema.verify_primary_key()?;
     Ok(())
+}
+
+/// Renumber overwrite fragments that carry the table's field IDs.
+///
+/// Fragments written in append mode, the default for staged writes, use the IDs
+/// `table_schema` gives their columns. An Arrow `schema` has no IDs and is
+/// numbered by position, so committing those fragments unchanged reads a column
+/// from another column's data, or as null, whenever the two numberings differ.
+///
+/// Writers store fields in schema order, so a numbering explains a fragment only
+/// if it knows every ID in the fragment's files and puts them in that order. A
+/// fragment is rejected if both numberings explain it but disagree, or if it mixes
+/// the table's IDs with IDs that the new schema does not have.
+fn resolve_append_staged_field_ids(
+    table_schema: &Schema,
+    schema: &Schema,
+    fragments: &mut [Fragment],
+) -> Result<()> {
+    let mut positional = schema.clone();
+    positional.try_set_field_id(None)?;
+    let mut by_position = schema.clone();
+    by_position.try_reassign_field_ids(None)?;
+    if !positional
+        .fields_pre_order()
+        .map(|field| field.id)
+        .eq(by_position.fields_pre_order().map(|field| field.id))
+    {
+        // The caller supplied field IDs, so they are not positional.
+        return Ok(());
+    }
+
+    let mut table_to_positional = HashMap::new();
+    for field in &positional.fields {
+        let table_field = table_schema
+            .fields
+            .iter()
+            .find(|table_field| table_field.name == field.name);
+        if let Some(table_field) = table_field {
+            match_field_ids_by_name(table_field, field, &mut table_to_positional);
+        }
+    }
+    let positional_ids = positional
+        .fields_pre_order()
+        .map(|field| (field.id, field.id))
+        .collect::<HashMap<_, _>>();
+
+    let explains = |fragment: &Fragment, ids: &HashMap<i32, i32>| {
+        fragment.referenced_lance_files().all(|file| {
+            // Positional IDs ascend in schema order.
+            let mut previous = -1;
+            file.fields.iter().filter(|id| **id >= 0).all(|id| {
+                ids.get(id)
+                    .is_some_and(|&position| std::mem::replace(&mut previous, position) < position)
+            })
+        })
+    };
+
+    for fragment in fragments {
+        let field_ids = fragment
+            .referenced_lance_files()
+            .flat_map(|file| file.fields.iter().copied())
+            .filter(|id| *id >= 0)
+            .collect::<HashSet<_>>();
+        let changes_ids = field_ids.iter().any(|id| {
+            table_to_positional
+                .get(id)
+                .is_some_and(|position| position != id)
+        });
+        if !changes_ids {
+            continue;
+        }
+
+        let from_table = explains(fragment, &table_to_positional);
+        if from_table && explains(fragment, &positional_ids) {
+            return Err(Error::invalid_input(format!(
+                "Fragment {} has ambiguous field IDs: it omits columns of the overwrite schema, \
+                 and its files can be read as using either the table's IDs or the new schema's. \
+                 Pass a LanceSchema with explicit field IDs",
+                fragment.id
+            )));
+        }
+        if !from_table {
+            if field_ids.iter().all(|id| positional_ids.contains_key(id)) {
+                continue;
+            }
+            return Err(Error::invalid_input(format!(
+                "Fragment {} uses the table's field IDs together with IDs that are not in the \
+                 overwrite schema, so its columns cannot be matched to an Arrow schema. \
+                 Pass a LanceSchema with explicit field IDs",
+                fragment.id
+            )));
+        }
+        check_renumbered_files_readable(fragment, table_schema, &positional, &table_to_positional)?;
+        remap_fragment_field_ids(
+            std::slice::from_mut(fragment),
+            &table_to_positional,
+            &HashSet::new(),
+        );
+    }
+    Ok(())
+}
+
+/// Reject renumbering a fragment whose files would not read back under the new IDs.
+///
+/// A file keeps the layout it was written with, so each renumbered field must
+/// decode the same way under the new schema, for example both packed or both
+/// not. A legacy file locates columns in its page table by their offset from
+/// the smallest field ID, so its IDs can only move together.
+fn check_renumbered_files_readable(
+    fragment: &Fragment,
+    table_schema: &Schema,
+    schema: &Schema,
+    table_to_positional: &HashMap<i32, i32>,
+) -> Result<()> {
+    let reject = |reason: String| {
+        Err(Error::invalid_input(format!(
+            "Fragment {} was written with the table's field IDs and cannot be matched to \
+             the overwrite schema by name: {reason}. Write the fragments with \
+             mode=\"overwrite\" or pass a LanceSchema with explicit field IDs",
+            fragment.id
+        )))
+    };
+    for file in fragment.referenced_lance_files() {
+        let ids = file.fields.iter().filter(|id| **id >= 0);
+        for id in ids.clone() {
+            let (Some(before), Some(after)) = (
+                table_schema.field_by_id(*id),
+                table_to_positional
+                    .get(id)
+                    .and_then(|new_id| schema.field_by_id(*new_id)),
+            ) else {
+                continue;
+            };
+            if let Some(key) = changed_decoding_key(before, after) {
+                return reject(format!(
+                    "the table's field `{}` and the new field `{}` differ in `{key}`, \
+                     so the stored data has another layout",
+                    before.name, after.name
+                ));
+            }
+        }
+        if matches!(file.file_version(), Ok(ConcreteFileVersion::V1)) {
+            let mut shifts = ids.filter_map(|id| table_to_positional.get(id).map(|new| new - id));
+            if let Some(shift) = shifts.next()
+                && shifts.any(|other| other != shift)
+            {
+                return reject(format!(
+                    "its legacy file {} stores columns by their offset from the smallest \
+                     field ID, and the new IDs do not keep those offsets",
+                    file.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record the ID in `field` for each ID in `table_field`, matching children by name.
+fn match_field_ids_by_name(table_field: &Field, field: &Field, ids: &mut HashMap<i32, i32>) {
+    let both_blobs = (table_field.is_blob() || table_field.is_blob_v2())
+        && (field.is_blob() || field.is_blob_v2());
+    if table_field.logical_type != field.logical_type && !both_blobs {
+        return;
+    }
+    ids.insert(table_field.id, field.id);
+    for child in &field.children {
+        if let Some(table_child) = table_field.child(&child.name) {
+            match_field_ids_by_name(table_child, child, ids);
+        }
+    }
 }
 
 fn canonicalize_schema(
@@ -409,6 +589,9 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             // Fragments must contain all fields in the schema
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
+        Operation::Rewrite { groups, .. } => groups.iter().try_for_each(|group| {
+            schema_fragments_valid(Some(manifest), &manifest.schema, &group.new_fragments)
+        }),
         Operation::Project { schema, .. } => {
             // Recheck the actual input files after rebasing over other commits.
             validate_packed_struct_drop(manifest, schema)?;
@@ -705,8 +888,7 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
     }
     fn missing(field: &Field, fragment: &Fragment) -> Error {
         Error::invalid_input(format!(
-            "Fragment {} does not contain non-nullable field \"{}\" (id {}); \
-             appending data that omits a non-nullable column is not allowed",
+            "Fragment {} does not contain non-nullable field \"{}\" (id {})",
             fragment.id, field.name, field.id
         ))
     }
@@ -1129,7 +1311,16 @@ fn shared_field_binding_changes(prior: &Field, new: &Field) -> Option<String> {
             prior.encoding, new.encoding
         ));
     }
-    if prior.dictionary != new.dictionary {
+    // A schema held since a write still has the dictionary values it was inferred
+    // with. The manifest persists only the position, so compare positions when one
+    // side comes from there and has no values.
+    let is_dictionary_changed = match (&prior.dictionary, &new.dictionary) {
+        (Some(prior), Some(new)) if prior.values.is_some() != new.values.is_some() => {
+            prior.offset != new.offset || prior.length != new.length
+        }
+        (prior, new) => prior != new,
+    };
+    if is_dictionary_changed {
         changes.push("dictionary".to_string());
     }
     if changes.is_empty() {
@@ -1208,9 +1399,11 @@ mod tests {
         AddField, AlterField, CompositeOperation, DropField, FieldRef, Ref, SetDeletionFile,
         UserStep,
     };
+    use arrow_array::StringArray;
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
     use roaring::RoaringBitmap;
+    use rstest::rstest;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -1474,10 +1667,11 @@ mod tests {
     #[case::missing_required_parent(vec![vec![0]], false, Some("value"))]
     #[case::split_files(vec![vec![0, 2], vec![3]], true, None)]
     #[case::empty_fragment(vec![], true, Some("id"))]
-    fn test_modern_append_field_coverage(
+    fn test_modern_output_field_coverage(
         #[case] file_fields: Vec<Vec<i32>>,
         #[case] parent_nullable: bool,
         #[case] missing_field: Option<&str>,
+        #[values(false, true)] rewrite: bool,
         #[values(
             ConcreteFileVersion::V2_0,
             ConcreteFileVersion::V2_1,
@@ -1508,30 +1702,45 @@ mod tests {
                 lance_file::versions::data_file_columns(version, file_schema);
             DataFile::new("data.lance", fields, column_indices, version, None, None)
         };
-        let mut complete = Fragment::new(1);
-        complete.files.push(make_file(&schema));
-        let mut partial = Fragment::new(2);
+        let complete = |id| Fragment {
+            files: vec![make_file(&schema)],
+            ..Fragment::new(id)
+        };
+        let inputs = [complete(0), complete(1)];
+        let mut partial = Fragment::new(3);
         partial.files = file_fields
             .iter()
             .map(|fields| make_file(&schema.project_by_ids(fields, false)))
             .collect();
+        let outputs = vec![complete(2), partial];
+        let operation = if rewrite {
+            Operation::Rewrite {
+                groups: inputs
+                    .iter()
+                    .zip(outputs)
+                    .map(|(old, new)| crate::transaction::RewriteGroup {
+                        old_fragments: vec![old.clone()],
+                        new_fragments: vec![new],
+                    })
+                    .collect(),
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            }
+        } else {
+            Operation::Append { fragments: outputs }
+        };
         let manifest = Manifest::new(
             schema,
-            Arc::new(vec![]),
+            Arc::new(inputs.into()),
             DataStorageFormat::new(version),
             HashMap::new(),
         );
-        let result = validate_operation(
-            Some(&manifest),
-            &Operation::Append {
-                fragments: vec![complete, partial],
-            },
-        );
+        let result = validate_operation(Some(&manifest), &operation);
         if let Some(missing_field) = missing_field {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             let message = error.to_string();
-            assert!(message.contains("Fragment 2"), "{message}");
+            assert!(message.contains("Fragment 3"), "{message}");
             assert!(message.contains(missing_field), "{message}");
         } else {
             result.unwrap();
@@ -1983,6 +2192,148 @@ mod tests {
             };
             assert_eq!(schema.fields[0].id, i32::MAX);
         }
+    }
+
+    fn int_schema(names: &[&str]) -> LanceSchema {
+        let fields = names
+            .iter()
+            .map(|name| ArrowField::new(*name, DataType::Int32, true))
+            .collect::<Vec<_>>();
+        LanceSchema::try_from(&ArrowSchema::new(fields)).unwrap()
+    }
+
+    /// A table whose live columns are `columns`, given as `(name, field id)`.
+    fn table_with_columns(columns: &[(&str, i32)], non_reusable: bool) -> Manifest {
+        let mut schema = int_schema(&columns.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        for (field, (_, id)) in schema.fields.iter_mut().zip(columns) {
+            field.id = *id;
+        }
+        let ids = columns.iter().map(|(_, id)| *id).collect();
+        let mut manifest = manifest_with_file_fields(schema, ids);
+        if non_reusable {
+            manifest.activate_non_reusable_field_ids();
+        }
+        manifest
+    }
+
+    fn resolve_overwrite(
+        manifest: &Manifest,
+        mut schema: LanceSchema,
+        file_fields: Vec<i32>,
+    ) -> Result<(LanceSchema, Vec<i32>)> {
+        for field in &mut schema.fields {
+            clear_field_ids(field);
+        }
+        let mut fragment = fragment_with_file_fields(0, "new.lance", file_fields);
+        (
+            fragment.files[0].file_major_version,
+            fragment.files[0].file_minor_version,
+        ) = ConcreteFileVersion::V2_0.to_data_file_numbers();
+        let mut operation = Operation::Overwrite {
+            fragments: vec![fragment],
+            schema,
+            config_upsert_values: None,
+            initial_bases: None,
+        };
+        resolve_arrow_field_ids(Some(manifest), &mut operation)?;
+        let Operation::Overwrite {
+            schema, fragments, ..
+        } = operation
+        else {
+            unreachable!();
+        };
+        Ok((schema, fragments[0].files[0].fields.to_vec()))
+    }
+
+    /// Fragments staged in append mode carry the table's IDs. Each stored
+    /// column must resolve to the column of the same name in the new schema.
+    #[rstest::rstest]
+    #[case::same_layout(&[("a", 0), ("b", 1)], &["a", "b"])]
+    #[case::reordered(&[("a", 0), ("b", 1)], &["b", "a"])]
+    #[case::earlier_column_dropped(&[("b", 1), ("c", 2)], &["b", "c"])]
+    #[case::first_column_cast(&[("a", 3), ("b", 1)], &["a", "b"])]
+    #[case::subset(&[("a", 0), ("b", 1)], &["b"])]
+    fn overwrite_matches_append_staged_fragments_by_name(
+        #[case] table: &[(&str, i32)],
+        #[case] columns: &[&str],
+        #[values(false, true)] non_reusable: bool,
+    ) {
+        let manifest = table_with_columns(table, non_reusable);
+        let staged = columns
+            .iter()
+            .map(|column| manifest.schema.field(column).unwrap().id)
+            .collect();
+
+        let (schema, file_fields) =
+            resolve_overwrite(&manifest, int_schema(columns), staged).unwrap();
+
+        let stored = file_fields
+            .iter()
+            .map(|id| schema.field_by_id(*id).unwrap().name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored, columns);
+    }
+
+    #[rstest::rstest]
+    fn overwrite_keeps_fragments_numbered_by_the_new_schema(
+        #[values(false, true)] non_reusable: bool,
+    ) {
+        let manifest = table_with_columns(&[("b", 0), ("a", 1)], non_reusable);
+
+        // Written in overwrite mode: `a` is 0 and `b` is 1 in the files.
+        let (schema, file_fields) =
+            resolve_overwrite(&manifest, int_schema(&["a", "b"]), vec![0, 1]).unwrap();
+
+        let stored = file_fields
+            .iter()
+            .map(|id| schema.field_by_id(*id).unwrap().name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored, ["a", "b"]);
+    }
+
+    #[test]
+    fn overwrite_matches_reordered_struct_children_by_name() {
+        let schema = |children: [&str; 2]| {
+            let children = children.map(|name| ArrowField::new(name, DataType::Int32, true));
+            LanceSchema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "s",
+                DataType::Struct(children.to_vec().into()),
+                true,
+            )]))
+            .unwrap()
+        };
+        let manifest = manifest_with_file_fields(schema(["x", "y"]), vec![0, 1, 2]);
+
+        let (_, file_fields) =
+            resolve_overwrite(&manifest, schema(["y", "x"]), vec![0, 2, 1]).unwrap();
+
+        assert_eq!(file_fields, [0, 1, 2]);
+    }
+
+    #[test]
+    fn overwrite_rejects_partial_fragment_with_two_readings() {
+        let manifest = table_with_columns(&[("a", 0), ("b", 1)], false);
+
+        // ID 1 is `b` in the table but `a` in the new schema.
+        let err = resolve_overwrite(&manifest, int_schema(&["b", "a"]), vec![1]).unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("ambiguous field IDs"), "{err}");
+    }
+
+    /// `merge_columns` on a table whose column 0 was dropped: the first file still
+    /// lists the dropped column, and the second has a new ID.
+    #[test]
+    fn overwrite_rejects_fragment_mixing_table_and_unknown_ids() {
+        let manifest = table_with_columns(&[("b", 1)], false);
+
+        let err = resolve_overwrite(&manifest, int_schema(&["b", "c"]), vec![0, 1, 2]).unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("not in the overwrite schema"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2720,6 +3071,42 @@ mod tests {
                 .contains(r#"changes field id 0 ("d") without rewriting it in every existing fragment: dictionary."#),
             "unexpected error: {err}"
         );
+    }
+
+    /// A schema held since a write carries dictionary values that the persisted
+    /// manifest does not, so only the positions can tell the two apart.
+    #[rstest]
+    #[case::same_position((0, 0), (0, 0), None)]
+    #[case::moved((100, 2), (0, 0), Some("dictionary"))]
+    #[case::resized((100, 2), (100, 3), Some("dictionary"))]
+    fn test_merge_dictionary_with_values_on_one_side(
+        #[case] persisted: (usize, usize),
+        #[case] held: (usize, usize),
+        #[case] expected: Option<&str>,
+    ) {
+        let field = |(offset, length), values| {
+            let mut field = LanceCoreField::try_from(&ArrowField::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+                true,
+            ))
+            .unwrap();
+            field.dictionary = Some(lance_core::datatypes::Dictionary {
+                offset,
+                length,
+                values,
+            });
+            field
+        };
+        let persisted = field(persisted, None);
+        let held = field(held, Some(Arc::new(StringArray::from(vec!["a", "b"]))));
+
+        for (prior, new) in [(&persisted, &held), (&held, &persisted)] {
+            assert_eq!(
+                shared_field_binding_changes(prior, new).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -38,6 +38,66 @@ dataset.create_index(
 
 The default index name is `<column>_idx`. Pass `name=...` to choose a different name, which is useful when one column needs indexes for different query patterns.
 
+### Build IVF_PQ from Precomputed Partition Artifacts
+
+If you already computed IVF partition assignments and packed PQ codes outside Lance, stream Arrow batches into `PartitionArtifactBuilder`, finish the artifact at a fresh root URI, and then create a whole-dataset V3 `IVF_PQ` index using that root URI. Never pass a bucket file path or `manifest.json` as `precomputed_partition_artifact_uri`.
+
+Each batch needs three columns by name: `_rowid` (`UInt64`, from a scan of the same dataset snapshot and vector column), `__ivf_part_id` (`UInt32`, in `[0, num_partitions)`), and `__pq_code` (`FixedSizeList<UInt8, pq_code_width>`, no nulls, row-major before Lance transposition). For 4-bit PQ, pack two codeword IDs per byte with the even sub-vector in the low nibble and the odd sub-vector in the high nibble. Skip deleted, null, and non-finite vectors, and repeat `_rowid` for each eligible child of a multivector row.
+
+Pin the same Lance version, dataset snapshot, column, metric, centroids, and codebook across encoding and finalization. `grouped_partitions=True` groups adjacent partition IDs inside temporary bucket files without changing the manifest or index format. Callers own deleting the scratch directory after index creation finishes or after abandoning an attempt.
+
+In Python, pass `batches` (an iterable of `pyarrow.RecordBatch`), NumPy `centroids` (`[P, D]`) and `codebook` (`[M, 2**bits, D/M]`), and optional `opts` storage options for the artifact store:
+
+```python
+from lance.indices import PartitionArtifactBuilder
+
+with PartitionArtifactBuilder(uri, 3, 1, storage_options=opts) as writer:
+    for batch in batches:
+        writer.append_batch(batch)
+    files = writer.finish("metadata.json")
+
+dataset.create_index(
+    "vector",
+    "IVF_PQ",
+    metric="L2",
+    num_partitions=3,
+    num_sub_vectors=2,
+    num_bits=4,
+    ivf_centroids=centroids,
+    pq_codebook=codebook,
+    precomputed_partition_artifact_uri=uri,
+    storage_options=opts,
+    retrain=False,
+)
+```
+
+In Java, pass `VectorSchemaRoot` batches and flattened `float[]` arrays in the same order:
+
+```java
+try (PartitionArtifactBuilder writer =
+    PartitionArtifactBuilder.builder(uri, 3, 1).storageOptions(opts).open()) {
+  for (VectorSchemaRoot batch : batches) {
+    writer.appendBatch(batch);
+  }
+  List<String> files = writer.finish("metadata.json");
+}
+
+IvfBuildParams ivf =
+    new IvfBuildParams.Builder()
+        .setNumPartitions(3)
+        .setCentroids(centroids)
+        .setPrecomputedPartitionArtifactUri(uri)
+        .setStorageOptions(opts)
+        .build();
+PQBuildParams pq =
+    new PQBuildParams.Builder().setNumSubVectors(2).setNumBits(4).setCodebook(codebook).build();
+IndexParams params =
+    IndexParams.builder()
+        .setVectorIndexParams(VectorIndexParams.withIvfPqParams(DistanceType.L2, ivf, pq))
+        .build();
+dataset.createIndex(IndexOptions.builder(List.of("vector"), IndexType.IVF_PQ, params).build());
+```
+
 ### Inspect Indexes and Index Coverage
 
 Use `describe_indices()` for index names, types, indexed columns, segment UUIDs, and indexed row counts. Use `stats.index_stats(name)` for index-specific details and unindexed fragment/row counts:
@@ -49,6 +109,25 @@ for index in dataset.describe_indices():
 stats = dataset.stats.index_stats("text_idx")
 print(stats["num_indexed_rows"], stats["num_unindexed_rows"])
 ```
+
+`index_stats` also returns a `segment_formats` list with one entry per segment, in the same order as `segments`:
+
+| Key                                                | Meaning                                                                                                                                                                                                                                                                                                                                 |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uuid`                                             | The UUID of the segment.                                                                                                                                                                                                                                                                                                                |
+| `results_are_row_addrs`                            | On datasets with stable row IDs, `True` means the segment stores row addresses (`(fragment_id << 32) \| offset`). This flag does not indicate FRI support. Without stable row IDs, row IDs and addresses coincide, so ignore this flag.                                                                                                 |
+| `minor_version`, `current_minor_version`, `behind` | The minor version of the layout the segment was written in, the minor version its index type writes now, and whether the segment is behind. Only a dataset that tracks minor versions (see `start_tracking_index_minor_versions()`) has segments behind; `optimize_indices(max_rows_to_upgrade=...)` rebuilds them within a row budget. |
+
+On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses and apply the fragment reuse index (FRI). This check covers the first requirement:
+
+```python
+for index in dataset.describe_indices():
+    stats = dataset.stats.index_stats(index.name)
+    if not all(s["results_are_row_addrs"] for s in stats["segment_formats"]):
+        print(f"{index.name} does not store row addresses")
+```
+
+Even if every segment passes, JSON, FM and MinHash LSH indices still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
 
 To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as `ScalarIndexQuery` or `MaterializeIndex`:
 
@@ -67,7 +146,15 @@ dataset.insert(new_rows)
 dataset.optimize.optimize_indices(index_names=["text_idx", "vector_idx"])
 ```
 
-Omit `index_names` to optimize all indexes. For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
+Omit `index_names` to optimize all indexes.
+
+By default, a scalar or full-text index writes its newest segment again to add the new rows, and a vector index adds one more segment. If you append and optimize often, set `segment_size_ratio` to merge only the small segments. Large segments are then rarely written again, and the number of segments stays small:
+
+```python
+dataset.optimize.optimize_indices(segment_size_ratio=1.5)
+```
+
+For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
 
 ```python
 dataset.optimize.optimize_indices(index_names=["vector_idx"], retrain=True)
@@ -79,16 +166,16 @@ Retraining rebuilds the selected indexes and can be expensive. See [Index Mainte
 
 Updates stored in overlay files also affect index visibility. Lance excludes stale index entries in every search mode. The following table describes whether the changed rows are then evaluated using their current values:
 
-| Query | Default search | `fast_search=True` |
-| --- | --- | --- |
-| Scalar filtering | Evaluate changed rows | Evaluate changed rows |
-| Vector search, full-text search, MinHash | Evaluate changed rows | Skip changed rows |
+| Query                                    | Default search        | `fast_search=True`    |
+| ---------------------------------------- | --------------------- | --------------------- |
+| Scalar filtering                         | Evaluate changed rows | Evaluate changed rows |
+| Vector search, full-text search, MinHash | Evaluate changed rows | Skip changed rows     |
 
 Vector and MinHash searches remain approximate. Full-text search scores need not match a freshly rebuilt index on every query path.
 
 ### Compaction and Rebuilding
 
-Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance.
+Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance: scalar and full-text indexes still store row addresses, while vector indexes store stable row IDs by default. See [Relationship to Indexes and Compaction](row_ids.md#relationship-to-indexes-and-compaction).
 
 See [Table Maintenance](read_and_write.md#table-maintenance), [Compaction Algorithm](compaction.md), and [Performance Guide](performance.md) for compaction, remapping, memory, and cache details.
 

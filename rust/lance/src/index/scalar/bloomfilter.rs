@@ -1,62 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use datafusion::execution::SendableRecordBatchStream;
 use lance_index::frag_reuse::CompactFragReuseIndex;
-use lance_index::scalar::CreatedIndex;
 use lance_index::scalar::bloomfilter::{
     BloomFilterIndex, merge_bloomfilter_indices, merge_bloomfilter_indices_with_new_data,
     read_bloomfilter_file_info, read_bloomfilter_zone_fragments,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::{CreatedIndex, ScalarIndex};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
+use super::segment_merge::{downcast_sources, open_dyn_sources};
 use crate::index::frag_reuse::StagedRemappingPlans;
 use crate::{Dataset, Result, dataset::index::LanceIndexStoreExt};
 
-/// Merge one caller-defined group of source BloomFilter segments into a single segment.
-pub(in crate::index) async fn merge_segments(
-    dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
-    staged: Option<&StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
-    let merge = SegmentMerge::new(dataset, "BloomFilter", &segments)?;
-    let fragment_filters = effective_coverage(dataset, merge.segments())?;
-    let fragment_bitmap = fragment_filters
-        .iter()
-        .fold(RoaringBitmap::new(), |acc, effective| acc | effective);
-
-    let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = open_and_merge_segments(
-        dataset,
-        merge.field_path(),
-        merge.segments(),
-        None,
-        &new_store,
-        &fragment_filters,
-        staged,
-    )
-    .await?;
-
-    Ok(merge.build_metadata(
-        new_uuid,
-        merge.dataset_version(),
-        fragment_bitmap,
-        super::BuiltScalarIndex::from_created(created_index, &new_store),
-    ))
-}
-
-/// Merge the zones `segments` hold over `fragment_filters`, and the zones
-/// trained from `new_data` when there is any, into `new_store`.
+/// Train replacement zones with the same criteria as the retained sources.
 pub(in crate::index) async fn open_and_merge_segments(
     dataset: &Dataset,
     field_path: &str,
     segments: &[&IndexMetadata],
-    new_data: Option<SendableRecordBatchStream>,
-    new_store: &LanceIndexStore,
     fragment_filters: &[RoaringBitmap],
+    training: Vec<lance_table::format::Fragment>,
+    new_store: &LanceIndexStore,
     staged: Option<&StagedRemappingPlans>,
 ) -> Result<CreatedIndex> {
     let covers_nothing = fragment_filters.iter().all(RoaringBitmap::is_empty);
@@ -77,12 +43,18 @@ pub(in crate::index) async fn open_and_merge_segments(
         .map(|(source, effective)| (*source, *effective))
         .collect::<Vec<_>>();
 
-    match new_data {
-        Some(new_data) => {
-            merge_bloomfilter_indices_with_new_data(&source_indices, new_data, new_store).await
-        }
-        None => merge_bloomfilter_indices(&source_indices, new_store).await,
+    if training.is_empty() {
+        return merge_bloomfilter_indices(&source_indices, new_store).await;
     }
+    let data = super::scan_training_data(
+        dataset,
+        field_path,
+        &opened[0].update_criteria().data_criteria,
+        Some(super::TrainingRows::Fragments(training)),
+        super::TrainingScanOptions::default(),
+    )
+    .await?;
+    merge_bloomfilter_indices_with_new_data(&source_indices, data, new_store).await
 }
 
 /// Whether the zones of `segments` merge with zones built with the parameters

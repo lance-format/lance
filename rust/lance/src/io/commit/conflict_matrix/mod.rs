@@ -67,6 +67,8 @@ mod oracle;
 #[cfg(test)]
 mod placement;
 #[cfg(test)]
+mod read_assertions;
+#[cfg(test)]
 mod scenarios;
 
 #[cfg(test)]
