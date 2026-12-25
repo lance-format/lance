@@ -546,7 +546,8 @@ impl MergeInsertParams {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
