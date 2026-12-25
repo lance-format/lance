@@ -18,12 +18,13 @@ use crate::{
         CommitBuilder, ExternalBlobMode, WriteMode, WriteParams,
         builder::DatasetBuilder,
         fragment::{FileFragment, FragReadConfig},
+        scanner::AggregateExpr,
         transaction::{DataReplacementGroup, Operation, Transaction},
     },
 };
 use arrow::{
     array::AsArray,
-    datatypes::{Int32Type, UInt8Type, UInt32Type, UInt64Type},
+    datatypes::{Int32Type, Int64Type, UInt8Type, UInt32Type, UInt64Type},
 };
 use arrow_array::RecordBatch;
 use arrow_array::{
@@ -6666,6 +6667,162 @@ async fn scan_blobs_as_logical_writes_another_dataset() {
     );
 }
 
+/// The columns, filter and row addresses of a scan are kept. A blob column can be
+/// renamed, and a column that only has the name of a blob column is left alone.
+#[tokio::test]
+async fn logical_blob_stream_copies_part_of_a_dataset() {
+    let source_dir = TempStrDir::default();
+    let external = TempDir::default();
+    let external_path = external.std_path().join("external.bin");
+    std::fs::write(&external_path, b"the writer's").unwrap();
+    let uri = format!("file://{}", external_path.display());
+    let mut blobs = BlobArrayBuilder::new(4);
+    blobs.push_bytes(b"left out").unwrap();
+    blobs.push_bytes(b"kept").unwrap();
+    blobs.push_null().unwrap();
+    blobs.push_uri(uri).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("blob", true),
+    ]));
+    let ids = Arc::new(Int32Array::from_iter_values(0..4));
+    let batch = RecordBatch::try_new(schema, vec![ids, blobs.finish().unwrap()]).unwrap();
+    let source = write_blob_dataset(&source_dir, batch, vec![]).await;
+    let source = crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await;
+
+    // Another dataset can have storage options that find another object at the URI.
+    let stream = source.scan().try_into_logical_blob_stream().await.unwrap();
+    let err = stream.try_collect::<Vec<_>>().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Cannot copy the external blobs of column 'blob'"),
+        "{err}"
+    );
+
+    let mut scan = source.scan();
+    scan.project(&["blob", "id"]).unwrap();
+    scan.filter("id IN (1, 2)").unwrap();
+    scan.with_row_address();
+    let stream = scan.try_into_logical_blob_stream().await.unwrap();
+    let schema = stream.schema();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    let rows = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+
+    let names: Vec<_> = schema.fields().iter().map(|field| field.name()).collect();
+    assert_eq!(names, ["blob", "id", lance_core::ROW_ADDR]);
+    let addresses = rows[lance_core::ROW_ADDR].as_primitive::<UInt64Type>();
+    // Two rows per fragment.
+    assert_eq!(addresses.values(), &[1, 1 << 32]);
+    let blobs = rows["blob"].as_struct();
+    let data = blobs["data"].as_binary::<i64>();
+    assert_eq!(data.value(0), b"kept");
+    assert!(blobs.is_null(1));
+
+    let mut scan = source.scan();
+    scan.project_with_transform(&[("blob", "id + 1"), ("copy", "blob")])
+        .unwrap();
+    scan.filter("id = 1").unwrap();
+    let stream = scan.try_into_logical_blob_stream().await.unwrap();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(batches[0]["blob"].as_primitive::<Int32Type>().value(0), 2);
+    let copy = batches[0]["copy"].as_struct();
+    assert_eq!(copy["data"].as_binary::<i64>().value(0), b"kept");
+
+    // The payloads are found through the row addresses.
+    let mut scan = source.scan();
+    scan.project_with_transform(&[(lance_core::ROW_ADDR, "id"), ("blob", "blob")])
+        .unwrap();
+    let Err(err) = scan.try_into_logical_blob_stream().await else {
+        panic!("the row addresses are hidden");
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+    let mut scan = source.scan();
+    scan.aggregate(AggregateExpr::builder().count_star().build())
+        .unwrap();
+    let stream = scan.try_into_logical_blob_stream().await.unwrap();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 4);
+}
+
+/// A schema can select some of the children of a struct that holds a blob.
+#[tokio::test]
+async fn logical_blob_stream_reads_part_of_a_struct() {
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(b"value").unwrap();
+    let fields: arrow_schema::Fields = vec![
+        blob_field("blob", true),
+        Field::new("n", DataType::Int32, true),
+    ]
+    .into();
+    let n = Arc::new(Int32Array::from(vec![7]));
+    let meta = StructArray::new(fields.clone(), vec![blobs.finish().unwrap(), n], None);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "meta",
+        DataType::Struct(fields),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(meta)]).unwrap();
+    let dir = TempStrDir::default();
+    let source = write_blob_dataset(&dir, batch, vec![]).await;
+
+    for (column, child) in [("meta.blob", "blob"), ("meta.n", "n")] {
+        let mut scan = source.scan();
+        scan.project_with_schema(&source.schema().project(&[column]).unwrap())
+            .unwrap();
+        let stream = scan.try_into_logical_blob_stream().await.unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let meta = batches[0]["meta"].as_struct();
+        assert_eq!(meta.column_names(), [child]);
+        if child == "blob" {
+            let data = &meta["blob"].as_struct()["data"];
+            assert_eq!(data.as_binary::<i64>().value(0), b"value");
+        } else {
+            assert_eq!(meta["n"].as_primitive::<Int32Type>().value(0), 7);
+        }
+    }
+}
+
+/// Legacy blobs are read as their bytes, once the stream is polled.
+#[tokio::test]
+async fn logical_blob_stream_reads_legacy_blobs() {
+    let field = Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+        BLOB_META_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![field]));
+    let values = LargeBinaryArray::from(vec![Some(b"legacy".as_slice()), None]);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values.clone())]).unwrap();
+    let dir = TempStrDir::default();
+    let source = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let scans = Arc::new(AtomicUsize::new(0));
+    let counter = scans.clone();
+    let mut scan = source.scan();
+    scan.scan_stats_callback(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    // Reading only the schema does not start the scan.
+    let schema = scan.try_into_logical_blob_stream().await.unwrap().schema();
+    assert_eq!(scans.load(Ordering::SeqCst), 0);
+
+    let stream = scan.try_into_logical_blob_stream().await.unwrap();
+    assert_eq!(stream.schema(), schema);
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(scans.load(Ordering::SeqCst), 1);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0]["blob"].as_binary::<i64>(), &values);
+}
+
 /// Managed blobs, in the table's own area and under a registered base, copy as
 /// their bytes.
 #[tokio::test]
@@ -6872,13 +7029,15 @@ async fn test_blob_in_map_or_fixed_size_list_is_rejected_from_v2_2() {
     assert_not_supported(result);
 
     let test_dir = TempStrDir::default();
-    Dataset::write(
+    let dataset = Dataset::write(
         empty(map_schema(legacy_blob)),
         &test_dir,
         Some(params(WriteMode::Create, LanceFileVersion::V2_1)),
     )
     .await
     .unwrap();
+    let stream = Arc::new(dataset).scan_blobs_as_logical().await.unwrap();
+    assert!(stream.try_collect::<Vec<_>>().await.unwrap().is_empty());
 }
 
 /// Marking an ordinary binary field nested in a Map as Blob v2 through the

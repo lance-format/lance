@@ -60,6 +60,7 @@ from ._dataset.scanner import (
     VectorSearchQuery,
     _check_non_negative,
     _check_positive,
+    _contains_blob_field,
     _serialize_expression,
     _slice_tuples,
     _without_pagination_and_ordering,
@@ -3688,10 +3689,20 @@ class LanceDataset(pa.dataset.Dataset):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_merge_reader(data_obj, schema)
         if ignore_overlapping_columns:
             # Not `self.schema`, which holds only the columns of the default scan.
             left_names = {*self._ds.schema.names, *_ROW_METADATA_COLUMNS}
+            if isinstance(data_obj, LanceDataset):
+                data_obj = data_obj.scanner()
+            if type(data_obj) is LanceScanner and not any(
+                _contains_blob_field(field)
+                for field in data_obj.projected_schema
+                if field.name not in left_names
+            ):
+                # Do not read the values of blobs that are ignored.
+                data_obj = data_obj.to_reader()
+        reader = _coerce_merge_reader(data_obj, schema)
+        if ignore_overlapping_columns:
             right_schema = reader.schema
             keep = [
                 i
@@ -8470,6 +8481,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - LanceDataset or LanceScanner. Blobs are copied. The write fails if a
+          row to copy has an external Blob v2 value.
         - An object exposing the Arrow PyCapsule stream protocol (requires
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
