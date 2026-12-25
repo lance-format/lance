@@ -1486,6 +1486,38 @@ def test_validate_vector_index_null_vectors(tmp_path):
     validate_vector_index(dataset, "vector")
 
 
+@pytest.mark.parametrize("sample_size", [None, 31])
+def test_validate_vector_index_nested_column(tmp_path, sample_size):
+    rng = np.random.default_rng(13004)
+    for idx, mode in enumerate(("create", "append")):
+        raw = rng.standard_normal((16, 8)).astype(np.float32)
+        if idx == 0:
+            raw[3, 0] = np.nan
+        vecs = pa.FixedSizeListArray.from_arrays(
+            pa.array(raw.ravel()),
+            8,
+            mask=pa.array([i == 1 for i in range(16)]),
+        )
+        inner = pa.StructArray.from_arrays(
+            [vecs], names=["v-1"], mask=pa.array([i == 2 for i in range(16)])
+        )
+        outer = pa.StructArray.from_arrays(
+            [vecs, inner],
+            names=["v", "mid"],
+            mask=pa.array([i == 0 for i in range(16)]),
+        )
+        tbl = pa.table({"id": range(idx * 16, (idx + 1) * 16), "top": outer})
+        dataset = lance.write_dataset(tbl, tmp_path, mode=mode)
+    dataset.delete("id = 4")
+    dataset = dataset.create_index("top.v", index_type="IVF_FLAT", num_partitions=1)
+    dataset = dataset.create_index(
+        "top.mid.`v-1`", index_type="IVF_FLAT", num_partitions=1, metric="dot"
+    )
+    validate_vector_index(dataset, "top.v", sample_size=sample_size)
+    validate_vector_index(dataset, "top.mid.`v-1`", sample_size=sample_size)
+    validate_vector_index(dataset, "`top`.`mid`.`v-1`", sample_size=sample_size)
+
+
 @pytest.mark.parametrize("precision", ["highest", "medium"])
 def test_torch_cpu_index_preserves_matmul_precision(tmp_path, precision):
     import subprocess
