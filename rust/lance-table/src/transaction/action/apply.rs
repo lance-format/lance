@@ -1079,13 +1079,8 @@ impl WorkingManifest {
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
         }
-        enable_features_already_in_use(
-            &mut manifest,
-            &indices,
-            current_manifest,
-            &current_indices,
-        )
-        .map_err(ApplyError::Internal)?;
+        enable_features_already_in_use(&mut manifest, &indices, current_manifest, &current_indices)
+            .map_err(ApplyError::Internal)?;
         ensure_features_enabled(&manifest, &indices).map_err(ApplyError::rejection)?;
 
         Ok((manifest, indices))
